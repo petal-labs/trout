@@ -1,0 +1,186 @@
+//! Homogeneous bounded dynamic task groups for structured `async scope` concurrency.
+//!
+//! A `TaskGroup[In, Out, E]` is created inside `async scope(mut tasks) |s|` via:
+//! - `s.group(mut frames, capacity, worker)` for `worker: fn(In) -> Result[Out, E] ! ...`
+//! - `s.group_with(mut frames, capacity, ctx, worker)` for `worker: fn(Ctx, In) -> Result[Out, E] ! ...`
+//!
+//! Each child specialization lowers to a single reusable stackless coroutine frame.
+//! Capacity is bounded at creation (`1 ..= MAX_GROUP_CAPACITY`, bounded by the enclosing
+//! `TaskPool` and `frames` pool) and never unrolled into the program.
+/// Platform-enforced upper bound on the number of concurrent slots in one task group.
+pub const MAX_GROUP_CAPACITY: i64 = 65536
+
+/// Maximum per-slot frame reservation accepted by `checked_frame_bytes` (64 MiB).
+pub const MAX_SLOT_BYTES: i64 = 67108864
+
+/// Errors returned by dynamic task-group creation, reservation, and capacity queries.
+pub enum GroupError {
+    InvalidCapacity,
+    PoolExhausted,
+    Full,
+    DrainRequired,
+    Closed,
+    Failed,
+    Cancelled,
+}
+
+/// Errors returned by `try_spawn` and `spawn`, returning the unadmitted input value to the caller
+/// so uniquely owned connection handles are never lost or leaked on refused admission.
+pub enum SpawnError[T] {
+    SpawnFull(T),
+    SpawnDrainRequired(T),
+    SpawnClosed(T),
+    SpawnFailed(T),
+    SpawnCancelled(T),
+}
+
+/// Errors returned by nonblocking `try_next`.
+pub enum NextError[E] {
+    NextEmpty,
+    NextFailed(E),
+}
+
+/// Linear reservation permit for one slot in a `TaskGroup`.
+/// Must be consumed by `spawn_reserved(move permit, input)` or `release_permit(move permit)`.
+pub struct Permit @p {
+    slot: i64,
+}
+
+/// Fixed-capacity homogeneous scoped task group bound to its enclosing `async scope`.
+///
+/// The group owns `capacity` disjoint coroutine frames allocated once from the caller's
+/// `frames` pool. Exiting the enclosing `async scope` cancels, acknowledges, and reclaims
+/// any remaining slots so no child can ever escape the scope.
+pub struct TaskGroup[In, Out, E] @p {
+    frames: i64,
+    capacity: i64,
+}
+
+/// Overflow-checked total frame bytes required for `capacity` slots of `bytes_per_slot` bytes.
+pub fn checked_frame_bytes(capacity: i64, bytes_per_slot: i64) -> Option[i64] {
+    if capacity <= 0 || capacity > MAX_GROUP_CAPACITY {
+        return None
+    }
+    if bytes_per_slot <= 0 || bytes_per_slot > MAX_SLOT_BYTES {
+        return None
+    }
+    Some(capacity * bytes_per_slot)
+}
+
+impl[In, Out, E] TaskGroup[In, Out, E] {
+    /// Nonblocking slot reservation. Returns `Err(Full)`, `Err(Closed)`, `Err(Failed)`, or `Err(Cancelled)`.
+    pub fn try_reserve(mut self) -> Result[Permit, GroupError] {
+        Err(Closed)
+    }
+
+    /// Waits for capacity by driving active children. Returns `Err(DrainRequired)` if all slots
+    /// hold undrained completions so a single-owner producer/consumer never deadlocks.
+    pub fn reserve(mut self) -> Result[Permit, GroupError] ! Async {
+        Err(Closed)
+    }
+
+    /// Admits `input` into a previously reserved `permit` slot (infallible while permit is valid).
+    pub fn spawn_reserved(mut self, move permit: Permit, input: In) -> bool {
+        false
+    }
+
+    /// Releases an unused `permit` back to the group (e.g., when `accept` times out or fails).
+    pub fn release_permit(mut self, move permit: Permit) -> bool {
+        false
+    }
+
+    /// Nonblocking admission. On refusal, returns `input` untouched inside `SpawnError[In]`.
+    pub fn try_spawn(mut self, input: In) -> Result[bool, SpawnError[In]] {
+        Err(SpawnClosed(input))
+    }
+
+    /// Waits for space (driving active children) and admits `input`. On refusal or `DrainRequired`,
+    /// returns `input` untouched inside `SpawnError[In]`.
+    pub fn spawn(mut self, input: In) -> Result[bool, SpawnError[In]] ! Async {
+        Err(SpawnClosed(input))
+    }
+
+    /// Nonblocking completion dequeue in FIFO completion order.
+    /// Returns `Ok(Some(out))`, `Ok(None)` when empty and idle, `Err(NextEmpty)` while active,
+    /// or `Err(NextFailed(err))` for the first causal error.
+    pub fn try_next(mut self) -> Result[Option[Out], NextError[E]] {
+        Ok(None)
+    }
+
+    /// Drives active children until the next completion arrives (FIFO completion order),
+    /// returning `Ok(Some(out))`, `Ok(None)` when no active or completed tasks remain,
+    /// or `Err(first_error)` on fail-fast error.
+    pub fn next(mut self) -> Result[Option[Out], E] ! Async {
+        Ok(None)
+    }
+
+    /// Closes admission so subsequent reservations/spawns fail with `Closed`; active children finish normally.
+    pub fn close(mut self) -> bool {
+        false
+    }
+
+    /// Closes admission, cancels all active children, acknowledges in-flight I/O, releases owned handles,
+    /// and discards undrained completions.
+    pub fn cancel_all(mut self) -> bool {
+        false
+    }
+
+    /// Closes admission and drives all remaining tasks to completion, reclaiming slots and returning
+    /// the number of `Ok` results drained or the first causal `Err`.
+    pub fn drain(mut self) -> Result[i64, E] ! Async {
+        Ok(0)
+    }
+
+    /// Configured fixed slot capacity of this group.
+    pub fn capacity(self) -> i64 {
+        self.capacity
+    }
+
+    /// Number of currently reserved, running, or cancelling slots.
+    pub fn live(self) -> i64 {
+        0
+    }
+
+    /// Number of completed slots waiting to be consumed or drained.
+    pub fn completed(self) -> i64 {
+        0
+    }
+
+    /// Whether admission has been closed.
+    pub fn is_closed(self) -> bool {
+        true
+    }
+
+    /// Whether a child has recorded a fail-fast error.
+    pub fn is_failed(self) -> bool {
+        false
+    }
+}
+
+@test
+fn checked_frame_bytes_bounds() {
+    assert(match checked_frame_bytes(0, 64) {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match checked_frame_bytes(-1, 64) {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match checked_frame_bytes(65537, 64) {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match checked_frame_bytes(64, 0) {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match checked_frame_bytes(64, 67108865) {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match checked_frame_bytes(64, 512) {
+        Some(n) => n == 32768,
+        None => false,
+    })
+}

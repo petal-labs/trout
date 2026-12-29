@@ -839,6 +839,26 @@ impl FileTable {
             self.services.close(id);
         }
     }
+    fn group_operation(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
+        if op == Op::GroupReownHandle as i64 {
+            let Ok(bytes) = <[u8; 8]>::try_from(buf) else {
+                return crate::task_pool::GROUP_ERR_INVALID_CAPACITY;
+            };
+            let handle_id = i64::from_le_bytes(bytes);
+            if !self.services.group_attach_handle(arg, handle_id) {
+                return crate::task_pool::GROUP_ERR_STALE;
+            }
+            if let Some(net) = self.services.net.as_mut() {
+                let _ = net.reown(handle_id, owner);
+            }
+            return 0;
+        }
+        let (result, handles) = self.services.group_operation(op, arg, owner);
+        for id in handles.into_iter().rev() {
+            self.release_handle(id);
+        }
+        result
+    }
     fn close_slot(&mut self, sub: Subsystem, id: i64) -> bool {
         self.slots.close(sub, &mut self.services, id)
     }
@@ -1441,6 +1461,24 @@ ops! {
     ScopeBeginMany,
     ScopePark,
     ScopeResume,
+    GroupBegin = 809,
+    GroupReserve,
+    GroupReleasePermit,
+    GroupSpawnReserved,
+    GroupSelectSlot,
+    GroupSelectProducer,
+    GroupPopReady,
+    GroupCompleteOk,
+    GroupCompleteErr,
+    GroupPopNext,
+    GroupTakeErrorSlot,
+    GroupReclaimSlot,
+    GroupPopCancel,
+    GroupCancelAck,
+    GroupClose,
+    GroupCancelAll,
+    GroupQuery,
+    GroupReownHandle,
     ThreadSupported = 840,
     ThreadAtomicNew,
     ThreadAtomicLoad,
@@ -2361,7 +2399,7 @@ impl FileTable {
 
     /// Core ops: decimal text, the standard streams, environment, clock, entropy, signals
     /// and scheduling. Core reaches other subsystems' state only through slot vtables.
-    fn core_input(&mut self, op: i64, buf: &[u8], arg: i64, _owner: usize) -> i64 {
+    fn core_input(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
         if !slots::admit(Subsystem::Core, op) {
             return UNKNOWN_OP;
         }
@@ -2412,6 +2450,9 @@ impl FileTable {
         }
         if (Op::ChannelNew as i64..=Op::ScopeResume as i64).contains(&op) {
             return self.services.channel_operation(op, arg);
+        }
+        if (Op::GroupBegin as i64..=Op::GroupReownHandle as i64).contains(&op) {
+            return self.group_operation(op, buf, arg, owner);
         }
         // The only Core ops in the service table are the scope ops.
         if let Some(op) = Op::service(op) {

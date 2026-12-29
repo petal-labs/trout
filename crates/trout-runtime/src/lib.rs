@@ -24,7 +24,7 @@ mod sigpipe;
 pub mod standard;
 pub use shared_pool::{SharedChunk, SharedPool};
 pub mod task_graph;
-mod task_pool;
+pub mod task_pool;
 pub mod telemetry;
 pub mod threads;
 
@@ -40,7 +40,7 @@ pub use pools::{
     SlicePoolMark, SlotPool, StackPool, SubPool,
 };
 pub use task_graph::{TaskGraph, TaskNode};
-pub use task_pool::TaskPoolTelemetry;
+pub use task_pool::{MAX_GROUP_CAPACITY, RingBuf, SlotId, SlotState, TaskPoolTelemetry};
 pub use telemetry::{
     LatencySummary, ReactorWaitStats, TelemetrySnapshot, ThreadDispatchStats, TimeDomainMetrics,
 };

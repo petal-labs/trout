@@ -1,0 +1,276 @@
+//! Bounded dynamic task group concurrency benchmark (#231).
+//!
+//! CLI: `dynamic_task_group [completions] [capacity] [mode]`
+//! - mode 0 (default): steady-state bounded completions at `capacity` (supports 1..=1024+)
+//! - mode 1: burst admission + delayed consumer (`DrainRequired`) + immediate slot reuse
+//! - mode 2: cancellation while full + immediate slot reuse
+use std::env
+
+use std::fmt
+
+use std::task
+
+fn step_work(idx: i64) -> Result[i64, i64] ! Async {
+    let pair = idx / 2
+    let lane = (idx % 2) + 1
+    let x = ((pair * 6364136223846793005) +% 1442695040888963407) ^ (lane * 1013904223)
+    Ok((x & 1048575) + 1)
+}
+
+fn run_bounded_completions(total: i64, capacity: i64) -> i64 ! Async {
+    let mut tasks = TaskPool::fixed(capacity)
+    pool frames = StackPool::fixed(262144)
+    async scope(mut tasks) |s| {
+        let mut g = match s.group(mut frames, capacity, step_work) {
+            Ok(group) => group,
+            Err(_) => return -1,
+        }
+        let mut submitted: i64 = 0
+        let mut acc: i64 = 0
+        while submitted < total {
+            match g.try_spawn(submitted) {
+                Ok(_) => {
+                    submitted += 1
+                },
+                Err(task::SpawnFull(_)) => {
+                    // Drain all currently ready completions to amortize dispatch and reuse slots immediately.
+                    let mut drained_any: bool = false
+                    let mut draining: bool = true
+                    while draining {
+                        match g.try_next() {
+                            Ok(Some(v)) => {
+                                acc = acc +% v
+                                drained_any = true
+                            },
+                            _ => {
+                                draining = false
+                            },
+                        }
+                    }
+                    if !drained_any {
+                        match g.next().await {
+                            Ok(Some(v)) => {
+                                acc = acc +% v
+                            },
+                            _ => return -2,
+                        }
+                    }
+                },
+                Err(_) => return -3,
+            }
+        }
+        let _ = g.close()
+        let mut tail: bool = true
+        while tail {
+            match g.next().await {
+                Ok(Some(v)) => {
+                    acc = acc +% v
+                },
+                Ok(None) => {
+                    tail = false
+                },
+                Err(_) => return -4,
+            }
+        }
+        match g.drain().await {
+            Ok(_) => acc,
+            Err(_) => -5,
+        }
+    }
+}
+
+fn run_burst_delayed_consumer(total: i64, capacity: i64) -> i64 ! Async {
+    let mut tasks = TaskPool::fixed(capacity)
+    pool frames = StackPool::fixed(262144)
+    async scope(mut tasks) |s| {
+        let mut g = match s.group(mut frames, capacity, step_work) {
+            Ok(group) => group,
+            Err(_) => return -1,
+        }
+        let mut submitted: i64 = 0
+        let mut acc: i64 = 0
+        let mut drain_required_hits: i64 = 0
+        while submitted < total {
+            // Burst admit up to capacity, then intentionally probe `spawn().await` while completions
+            // sit undrained so we exercise the non-deadlocking `SpawnDrainRequired` path.
+            let mut filling: bool = true
+            while filling && submitted < total {
+                match g.try_spawn(submitted) {
+                    Ok(_) => {
+                        submitted += 1
+                    },
+                    Err(task::SpawnFull(rejected)) => {
+                        match g.spawn(rejected).await {
+                            Ok(_) => {
+                                submitted += 1
+                            },
+                            Err(task::SpawnDrainRequired(_)) => {
+                                drain_required_hits += 1
+                                filling = false
+                            },
+                            Err(_) => return -2,
+                        }
+                    },
+                    Err(_) => return -3,
+                }
+            }
+            // Delayed batch consumer drains the whole window before immediate reuse.
+            let mut draining: bool = true
+            while draining {
+                match g.try_next() {
+                    Ok(Some(v)) => {
+                        acc = acc +% v
+                    },
+                    _ => {
+                        draining = false
+                    },
+                }
+            }
+        }
+        let _ = g.close()
+        let mut tail: bool = true
+        while tail {
+            match g.next().await {
+                Ok(Some(v)) => {
+                    acc = acc +% v
+                },
+                Ok(None) => {
+                    tail = false
+                },
+                Err(_) => return -4,
+            }
+        }
+        match g.drain().await {
+            Ok(_) => {
+                if total > capacity && drain_required_hits <= 0 {
+                    return -6
+                }
+                acc
+            },
+            Err(_) => -5,
+        }
+    }
+}
+
+fn run_cancel_while_full_and_reuse(rounds: i64, capacity: i64) -> i64 ! Async {
+    let mut tasks = TaskPool::fixed(capacity)
+    pool frames = StackPool::fixed(262144)
+    let mut cancelled_waves: i64 = 0
+    for _r in 0..rounds {
+        let w1 = async scope(mut tasks) |s| {
+            let mut g = match s.group(mut frames, capacity, step_work) {
+                Ok(group) => group,
+                Err(_) => return -1,
+            }
+            let mut i: i64 = 0
+            while i < capacity {
+                match g.try_spawn(i) {
+                    Ok(_) => {
+                        i += 1
+                    },
+                    Err(_) => return -2,
+                }
+            }
+            // Cancel while completely full, then drain cleanly.
+            let _ = g.cancel_all()
+            match g.drain().await {
+                Ok(_) => 1,
+                Err(_) => -3,
+            }
+        }
+        if w1 != 1 {
+            return w1
+        }
+        cancelled_waves += 1
+    }
+    // Immediate slot reuse after cancellation waves: verify exact checksum on 2*capacity items.
+    let reused = run_bounded_completions(capacity * 2, capacity).await
+    if reused < 0 {
+        return reused
+    }
+    reused +% cancelled_waves
+}
+
+@sim_test(42)
+fn deterministic_dynamic_group_benchmark() ! Async {
+    let a = run_bounded_completions(256, 1).await
+    let b = run_bounded_completions(256, 2).await
+    let c = run_bounded_completions(256, 64).await
+    let d = run_burst_delayed_consumer(256, 16).await
+    assert(a > 0)
+    assert_eq(a, b)
+    assert_eq(a, c)
+    assert_eq(a, d)
+    let e = run_cancel_while_full_and_reuse(4, 16).await
+    assert(e > 0)
+}
+
+pub fn main() -> i64 ! Async, Env, IO {
+    pool p = StackPool::fixed(4096)
+    let mut total: i64 = 100000
+    let mut capacity: i64 = 64
+    let mut mode: i64 = 0
+    match env::args(mut p, 128) {
+        Ok(args) => {
+            if args.len > 1 {
+                match fmt::parse_i64(args[1]) {
+                    Some(v) => {
+                        if v > 0 {
+                            total = v
+                        }
+                    },
+                    None => {
+                    },
+                }
+            }
+            if args.len > 2 {
+                match fmt::parse_i64(args[2]) {
+                    Some(v) => {
+                        if v > 0 {
+                            capacity = v
+                        }
+                    },
+                    None => {
+                    },
+                }
+            }
+            if args.len > 3 {
+                match fmt::parse_i64(args[3]) {
+                    Some(v) => {
+                        if v >= 0 {
+                            mode = v
+                        }
+                    },
+                    None => {
+                    },
+                }
+            }
+        },
+        Err(_) => {
+        },
+    }
+    let checksum = if mode == 1 {
+        run_burst_delayed_consumer(total, capacity).await
+    } else if mode == 2 {
+        run_cancel_while_full_and_reuse(total, capacity).await
+    } else {
+        run_bounded_completions(total, capacity).await
+    }
+    if checksum < 0 {
+        return 1
+    }
+    let mut w = match fmt::writer(mut p, 256) {
+        Ok(w) => w,
+        Err(_) => return 2,
+    }
+    let _ = w.write_str("completions=")
+    let _ = w.write_i64(total)
+    let _ = w.write_str(" capacity=")
+    let _ = w.write_i64(capacity)
+    let _ = w.write_str(" mode=")
+    let _ = w.write_i64(mode)
+    let _ = w.write_str(" checksum=")
+    let _ = w.write_i64(checksum)
+    println(fmt::finish_view(w))
+    0
+}

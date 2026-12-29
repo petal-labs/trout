@@ -40,6 +40,8 @@ pub fn linear_handle(name: &str) -> bool {
             | "std__net__UdpSocket"
             | "std__tls__TlsStream"
             | "std__tls__TlsListener"
+            | "std__task__Permit"
+            | "std__task__TaskGroup"
     )
 }
 fn resource(t: &TypeExpr) -> bool {
@@ -77,6 +79,7 @@ struct Check<'a> {
     process_library: bool,
     signal_library: bool,
     thread_library: bool,
+    task_library: bool,
     scope: Option<String>,
     out: &'a mut Vec<CheckDiagnostic>,
 }
@@ -118,6 +121,7 @@ pub(super) fn check(
         process_library: file.bundled_std && module == Some("std::process"),
         thread_library: file.bundled_std && module == Some("std::thread"),
         signal_library: file.bundled_std && module == Some("std::signal"),
+        task_library: file.bundled_std && module == Some("std::task"),
         out,
     }
     .block(&d.body, &mut locals, true);
@@ -247,20 +251,25 @@ impl Check<'_> {
                 return result;
             }
             ExprKind::Call { callee, args } => {
-                if let ExprKind::Field { target, name } = &callee.kind
-                    && matches!(&target.kind,ExprKind::Ident(s) if Some(s)==self.scope.as_ref())
-                    && matches!(name.as_str(), "spawn" | "try_join" | "race")
+                let call_base = match &callee.kind {
+                    ExprKind::Bracket { target, .. } => target.as_ref(),
+                    _ => callee,
+                };
+                if let ExprKind::Field { target, name } = &call_base.kind
+                    && matches!(&target.kind, ExprKind::Ident(s) if Some(s) == self.scope.as_ref())
+                    && matches!(
+                        name.as_str(),
+                        "spawn" | "try_join" | "race" | "group" | "group_with"
+                    )
                 {
-                    let mut linear = false;
+                    let is_group = matches!(name.as_str(), "group" | "group_with");
+                    let mut linear = is_group;
                     for a in args {
                         linear |= self.expr(&a.expr, env, true);
                     }
                     return linear;
                 }
-                let base = match &callee.kind {
-                    ExprKind::Bracket { target, .. } => target.as_ref(),
-                    _ => callee,
-                };
+                let base = call_base;
                 let n = match &base.kind {
                     ExprKind::Ident(n) => n.as_str(),
                     ExprKind::Path(p) => p.last_ident(),
@@ -306,6 +315,17 @@ impl Check<'_> {
                 let sig = self.sigs.callee(base);
                 let mut payload = false;
                 let mut generic_linear_returned = false;
+                let task_group_method = match &base.kind {
+                    ExprKind::Field { name, .. }
+                        if matches!(
+                            name.as_str(),
+                            "spawn_reserved" | "release_permit" | "try_spawn" | "spawn"
+                        ) && sig.is_some_and(|s| s.name == *name) =>
+                    {
+                        Some(name.as_str())
+                    }
+                    _ => None,
+                };
                 let method_receiver_in_callee = matches!(&base.kind, ExprKind::Field { .. })
                     && sig
                         .is_some_and(|s| matches!(s.params.first(), Some(Param::Receiver { .. })));
@@ -332,7 +352,17 @@ impl Check<'_> {
                 }
                 let param_offset = usize::from(method_receiver_in_callee);
                 for (i, a) in args.iter().enumerate() {
-                    let constructor = matches!(n, "Some" | "Ok" | "Err");
+                    let constructor = matches!(
+                        n,
+                        "Some"
+                            | "Ok"
+                            | "Err"
+                            | "SpawnFull"
+                            | "SpawnDrainRequired"
+                            | "SpawnClosed"
+                            | "SpawnFailed"
+                            | "SpawnCancelled"
+                    );
                     let param = sig.and_then(|s| s.params.get(i + param_offset));
                     let receiver_move = matches!(
                         param,
@@ -341,50 +371,63 @@ impl Check<'_> {
                             ..
                         })
                     );
-                    let consuming = a.mode == ParamMode::Move || constructor || receiver_move;
+                    let task_input_consume = matches!(
+                        (task_group_method, i),
+                        (Some("spawn_reserved"), 1) | (Some("try_spawn" | "spawn"), 0)
+                    );
+                    let consuming = a.mode == ParamMode::Move
+                        || constructor
+                        || receiver_move
+                        || task_input_consume;
                     let r = self.expr(&a.expr, env, consuming);
                     if r && !constructor {
-                        let allowed_param = match (sig, param) {
-                            (Some(_), Some(Param::Receiver { .. })) => true,
-                            (
-                                Some(_),
-                                Some(Param::Named {
-                                    ty: ParamType::Type(t),
-                                    ..
-                                }),
-                            ) if resource(t) => true,
-                            (
-                                Some(s),
-                                Some(Param::Named {
-                                    mode,
-                                    ty: ParamType::Type(t),
-                                    ..
-                                }),
-                            ) => {
-                                let generic_param = s
-                                    .generics
-                                    .iter()
-                                    .find(|g| !g.is_effect && type_mentions_generic(t, &g.name));
-                                if let Some(g) = generic_param {
-                                    let returns_generic = s
-                                        .ret_type
-                                        .as_ref()
-                                        .is_some_and(|rt| type_mentions_generic(rt, &g.name));
-                                    if *mode == ParamMode::Move {
-                                        if returns_generic {
-                                            generic_linear_returned = true;
-                                            true
+                        let allowed_param = if task_input_consume {
+                            if matches!(task_group_method, Some("try_spawn" | "spawn")) {
+                                generic_linear_returned = true;
+                            }
+                            true
+                        } else {
+                            match (sig, param) {
+                                (Some(_), Some(Param::Receiver { .. })) => true,
+                                (
+                                    Some(_),
+                                    Some(Param::Named {
+                                        ty: ParamType::Type(t),
+                                        ..
+                                    }),
+                                ) if resource(t) => true,
+                                (
+                                    Some(s),
+                                    Some(Param::Named {
+                                        mode,
+                                        ty: ParamType::Type(t),
+                                        ..
+                                    }),
+                                ) => {
+                                    let generic_param = s.generics.iter().find(|g| {
+                                        !g.is_effect && type_mentions_generic(t, &g.name)
+                                    });
+                                    if let Some(g) = generic_param {
+                                        let returns_generic = s
+                                            .ret_type
+                                            .as_ref()
+                                            .is_some_and(|rt| type_mentions_generic(rt, &g.name));
+                                        if *mode == ParamMode::Move {
+                                            if returns_generic {
+                                                generic_linear_returned = true;
+                                                true
+                                            } else {
+                                                false
+                                            }
                                         } else {
-                                            false
+                                            true
                                         }
                                     } else {
-                                        true
+                                        false
                                     }
-                                } else {
-                                    false
                                 }
+                                _ => false,
                             }
-                            _ => false,
                         };
                         if !allowed_param {
                             self.fail(
@@ -414,6 +457,7 @@ impl Check<'_> {
                     && !self.compression_library
                     && !self.crypto_library
                     && !self.process_library
+                    && !self.task_library
                 {
                     self.fail(
                         e.span,
@@ -435,6 +479,8 @@ impl Check<'_> {
                         self.crypto_library
                     } else if path.last_ident().starts_with("std__process__") {
                         self.process_library
+                    } else if path.last_ident().starts_with("std__task__") {
+                        self.task_library
                     } else {
                         self.io_library
                     };
@@ -452,15 +498,17 @@ impl Check<'_> {
             }
             ExprKind::Match { scrutinee, arms } => {
                 let r = self.expr(scrutinee, env, true);
+                let err_linear = is_err_linear_expr(scrutinee);
                 let mut yes = false;
                 let mut end = env.clone();
                 for a in arms {
                     let mut arm = env.clone();
-                    bind(
-                        &a.pattern,
-                        r && !matches!(&a.pattern,Pattern::Variant{path,..} if path.last_ident()=="Err"),
-                        &mut arm,
-                    );
+                    let arm_linear = if err_linear {
+                        r && matches!(&a.pattern, Pattern::Variant { path, .. } if path.last_ident() == "Err")
+                    } else {
+                        r && !matches!(&a.pattern, Pattern::Variant { path, .. } if path.last_ident() == "Err")
+                    };
+                    bind(&a.pattern, arm_linear, &mut arm);
                     yes |= self.expr(&a.body, &mut arm, take);
                     if !expr_diverges(&a.body) {
                         join(&mut end, &arm);
@@ -567,6 +615,23 @@ fn expr_diverges(e: &Expr) -> bool {
         } => block_diverges(then_branch) && expr_diverges(else_e),
         ExprKind::Match { arms, .. } => {
             !arms.is_empty() && arms.iter().all(|a| expr_diverges(&a.body))
+        }
+        _ => false,
+    }
+}
+
+fn is_err_linear_expr(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Grouped(inner) | ExprKind::Await(inner) => is_err_linear_expr(inner),
+        ExprKind::Call { callee, .. } => {
+            let base = match &callee.kind {
+                ExprKind::Bracket { target, .. } => target.as_ref(),
+                _ => callee,
+            };
+            matches!(
+                &base.kind,
+                ExprKind::Field { name, .. } if matches!(name.as_str(), "try_spawn" | "spawn")
+            )
         }
         _ => false,
     }

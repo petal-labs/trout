@@ -18,6 +18,7 @@ mod numeric;
 mod pools;
 mod regions;
 mod scope;
+mod task_group;
 mod threads;
 use closures::Closure;
 mod standard;
@@ -1261,6 +1262,7 @@ struct FnLowerer<'a> {
     subst: BTreeMap<String, ResolvedTy>,
     task: Option<scope::Child>,
     inline: Vec<scope::InlineReturn>,
+    group_scope: Option<task_group::GroupScopeCtx>,
     ret_ty: ResolvedTy,
     ret_out_ptr: Option<String>,
     locals: BTreeMap<String, MirType>,
@@ -1303,6 +1305,7 @@ impl<'a> FnLowerer<'a> {
         if !self.terminated {
             if matches!(term, MirTerminator::Return | MirTerminator::ReturnVal(_)) {
                 if let Some(to) = self.inline.last().cloned() {
+                    self.emit_group_teardown_for_return(to.depth);
                     self.drop_scopes_from(to.depth);
                     if let (MirTerminator::ReturnVal(val), Some(dst)) = (&term, to.scalar) {
                         self.emit(MirStmt::Assign {
@@ -1312,6 +1315,7 @@ impl<'a> FnLowerer<'a> {
                     }
                     term = MirTerminator::Jump(to.label);
                 } else {
+                    self.emit_group_teardown_for_return(0);
                     self.drop_scopes_from(0);
                 }
             }
@@ -4655,6 +4659,9 @@ impl<'a> FnLowerer<'a> {
         if let Some(pool) = self.pool_constructor(callee, args, expected)? {
             return Ok(pool);
         }
+        if let Some(group_val) = self.try_lower_task_group_call(callee, args)? {
+            return Ok(group_val);
+        }
 
         // 0b. Built-in `layout_of[T](n)`
         if let ExprKind::Bracket { target, .. } = &callee.kind
@@ -5486,7 +5493,11 @@ impl<'a> FnLowerer<'a> {
             None => ResolvedTy::Unit,
         };
 
-        if self.task.is_some()
+        if (self.task.is_some()
+            || self
+                .group_scope
+                .as_ref()
+                .is_some_and(|g| g.active.is_some()))
             && self.call_may_suspend(&tmpl.decl, explicit_effects, &closure_bindings)
         {
             let mut decl = tmpl.decl;
@@ -6387,6 +6398,7 @@ fn synthesize_ffi_wrapper(
         regions: Regions::default(),
         task: None,
         inline: Vec::new(),
+        group_scope: None,
         loop_stack: Vec::new(),
     };
 
@@ -6659,6 +6671,7 @@ fn lower_single_fn(
         regions: Regions::default(),
         task: None,
         inline: Vec::new(),
+        group_scope: None,
         loop_stack: Vec::new(),
     };
 

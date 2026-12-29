@@ -15,9 +15,12 @@ pub(crate) struct Reactor {
 
 impl Reactor {
     pub fn new() -> io::Result<Self> {
+        Self::with_capacity(16)
+    }
+    pub fn with_capacity(capacity: usize) -> io::Result<Self> {
         Ok(Self {
             poll: Poll::new()?,
-            events: Events::with_capacity(16),
+            events: Events::with_capacity(capacity.clamp(16, 256)),
             registrations: Cell::new(0),
             polls: 0,
             event_count: 0,
@@ -59,6 +62,11 @@ impl Reactor {
         self.events
             .iter()
             .any(|event| event.token() == Token(token))
+    }
+    pub fn ready_tokens(&self, out: &mut Vec<usize>) {
+        for event in &self.events {
+            out.push(event.token().0);
+        }
     }
     pub fn stats(&self) -> ReactorWaitStats {
         ReactorWaitStats {

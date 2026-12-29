@@ -16,16 +16,20 @@ pub(crate) trait NetSlot: std::any::Any + std::fmt::Debug {
     /// The highest socket id owned by `[start, start + extent)`.
     fn last_owned(&self, start: usize, extent: usize) -> Option<i64>;
     fn close(&mut self, id: i64) -> bool;
+    /// Transfers pool ownership of an active socket/TLS handle to `owner` (used for single-owner handoff).
+    fn reown(&mut self, id: i64, owner: usize) -> bool;
     /// Whether a simulated wait on `id` can make progress. Unknown ids are ready.
     fn ready(&self, id: i64, write: bool) -> bool;
     /// Blocks until a socket in `sources` (id, wants write) or a signal descriptor in
-    /// `signals` (token, fd) is ready, or `end` passes.
+    /// `signals` (token, fd) is ready, or `end` passes. If `ready_out` is `Some`, appends
+    /// ready socket/signal tokens reported by the OS reactor.
     #[cfg(not(target_family = "wasm"))]
     fn wait(
         &self,
         sources: &[(i64, bool)],
         signals: &[(usize, std::os::fd::RawFd)],
         end: Option<std::time::Instant>,
+        ready_out: Option<&mut Vec<usize>>,
     ) -> io::Result<ReactorWaitStats>;
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
 }

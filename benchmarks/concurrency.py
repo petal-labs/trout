@@ -51,13 +51,8 @@ import run as bench_run  # noqa: E402
 
 SCHEMA_VERSION = 1
 
-# Pending dynamic workloads reserved for downstream issues (#231, #232, #234).
+# Pending dynamic workloads reserved for downstream issues (#232, #234).
 PENDING_WORKLOADS: dict[str, dict[str, str]] = {
-    "dynamic_task_group_completions": {
-        "blocked_by": "#231",
-        "reason": "dynamic bounded task groups not yet implemented on main",
-        "kind": "spawn",
-    },
     "http_concurrent_mixed_peers": {
         "blocked_by": "#232",
         "reason": "concurrent HTTP/1.1 connection handling not yet implemented on main",
@@ -77,6 +72,7 @@ PENDING_WORKLOADS: dict[str, dict[str, str]] = {
 
 ACTIVE_WORKLOAD_ORDER = [
     "spawn_completions",
+    "dynamic_task_group_completions",
     "channel_pingpong_cap1",
     "channel_pingpong_cap64",
     "channel_oneshot",
@@ -92,6 +88,12 @@ ACTIVE_WORKLOAD_ORDER = [
 TIER_PRESETS: dict[str, dict[str, dict[str, int]]] = {
     "smoke": {
         "spawn_completions": {"pairs": 1000, "in_flight_bound": 2},
+        "dynamic_task_group_completions": {
+            "completions": 4_000,
+            "capacity": 64,
+            "sweep_completions": 2_048,
+            "cancel_rounds": 8,
+        },
         "channel_pingpong_cap1": {"capacity": 1, "rounds": 200},
         "channel_pingpong_cap64": {"capacity": 64, "rounds": 200},
         "channel_oneshot": {"capacity": 1, "rounds": 200},
@@ -105,6 +107,12 @@ TIER_PRESETS: dict[str, dict[str, dict[str, int]]] = {
     },
     "standard": {
         "spawn_completions": {"pairs": 50_000, "in_flight_bound": 2},
+        "dynamic_task_group_completions": {
+            "completions": 100_000,
+            "capacity": 64,
+            "sweep_completions": 10_000,
+            "cancel_rounds": 32,
+        },
         "channel_pingpong_cap1": {"capacity": 1, "rounds": 2000},
         "channel_pingpong_cap64": {"capacity": 64, "rounds": 2000},
         "channel_oneshot": {"capacity": 1, "rounds": 2000},
@@ -118,6 +126,12 @@ TIER_PRESETS: dict[str, dict[str, dict[str, int]]] = {
     },
     "full": {
         "spawn_completions": {"pairs": 50_000, "in_flight_bound": 2},
+        "dynamic_task_group_completions": {
+            "completions": 100_000,
+            "capacity": 64,
+            "sweep_completions": 100_000,
+            "cancel_rounds": 64,
+        },
         "channel_pingpong_cap1": {"capacity": 1, "rounds": 10_000},
         "channel_pingpong_cap64": {"capacity": 64, "rounds": 10_000},
         "channel_oneshot": {"capacity": 1, "rounds": 10_000},
@@ -873,6 +887,135 @@ def run_suite(
                 "maxrss_kib": res["maxrss_kib"],
                 "cpu_user_ms": res["cpu_user_ms"],
                 "cpu_sys_ms": res["cpu_sys_ms"],
+            },
+            "telemetry": res["telemetry"],
+        }
+
+    # 1b. Bounded dynamic task groups (#231): 100k completions, capacities 1/2/64/1024,
+    # burst admission + delayed consumer, cancellation while full, and capacity-2 comparison vs try_join.
+    if _selected("dynamic_task_group_completions"):
+        cfg = preset["dynamic_task_group_completions"]
+        total_ops = cfg["completions"]
+        cap = cfg["capacity"]
+        sweep_n = cfg["sweep_completions"]
+        cancel_rounds = cfg["cancel_rounds"]
+        expected = expected_spawn_checksum(total_ops // 2)
+        expected_sweep = expected_spawn_checksum(sweep_n // 2)
+        capacities["dynamic_task_group_completions"] = {"in_flight_bound": cap, "sweep": [1, 2, 64, 1024]}
+        loads["dynamic_task_group_completions"] = {"cumulative_completions": total_ops, "sweep_completions": sweep_n}
+        src = CONC_DIR / "dynamic_task_group.tr"
+        exe = bin_dir / "dynamic_task_group"
+        build = build_trout_binary(trout_bin, src, exe, profile, cache_root / "dyn_group", scratch)
+        sim = run_sim_test_check(trout_bin, src, profile, seed, cache_root / "dyn_group_sim", telemetry_enabled)
+
+        def _make_tg_validator(exp_total: int, exp_cap: int, exp_mode: int, exp_checksum: int | None):
+            def _val(out: str) -> dict[str, str]:
+                kv = parse_kv_line(out)
+                if (
+                    int(kv.get("completions", "-1")) != exp_total
+                    or int(kv.get("capacity", "-1")) != exp_cap
+                    or int(kv.get("mode", "-1")) != exp_mode
+                ):
+                    raise RuntimeError(
+                        f"dynamic_task_group_completions header mismatch: {out!r} "
+                        f"expected completions={exp_total} capacity={exp_cap} mode={exp_mode}"
+                    )
+                if exp_checksum is not None and int(kv.get("checksum", "0")) != exp_checksum:
+                    raise RuntimeError(
+                        f"dynamic_task_group_completions checksum mismatch: {out!r} expected checksum={exp_checksum}"
+                    )
+                return kv
+            return _val
+
+        res = run_binary_trials(
+            [str(exe), str(total_ops), str(cap), "0"],
+            warmup=warmup,
+            runs=runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_make_tg_validator(total_ops, cap, 0, expected),
+        )
+        med_s = res["wall_ms"]["median"] / 1000.0
+
+        # Capacity sweep (1, 2, 64, 1024) + burst/delayed consumer (mode 1) + cancel-while-full (mode 2).
+        sub_runs = max(1, min(3, runs))
+        sub_warmup = min(1, warmup)
+        capacity_sweep: dict[str, Any] = {}
+        for sweep_cap in (1, 2, 64, 1024):
+            sres = run_binary_trials(
+                [str(exe), str(sweep_n), str(sweep_cap), "0"],
+                warmup=sub_warmup,
+                runs=sub_runs,
+                telemetry_enabled=telemetry_enabled,
+                validator=_make_tg_validator(sweep_n, sweep_cap, 0, expected_sweep),
+            )
+            smed_s = sres["wall_ms"]["median"] / 1000.0
+            capacity_sweep[f"cap_{sweep_cap}"] = {
+                "capacity": sweep_cap,
+                "completions": sweep_n,
+                "wall_ms": sres["wall_ms"],
+                "cost_per_completion_ns": round((smed_s * 1e9) / sweep_n, 2) if sweep_n > 0 else 0.0,
+                "maxrss_kib": sres["maxrss_kib"],
+            }
+
+        burst_res = run_binary_trials(
+            [str(exe), str(sweep_n), "64", "1"],
+            warmup=0,
+            runs=1,
+            telemetry_enabled=telemetry_enabled,
+            validator=_make_tg_validator(sweep_n, 64, 1, expected_sweep),
+        )
+        cancel_res = run_binary_trials(
+            [str(exe), str(cancel_rounds), "64", "2"],
+            warmup=0,
+            runs=1,
+            telemetry_enabled=telemetry_enabled,
+            validator=_make_tg_validator(cancel_rounds, 64, 2, None),
+        )
+
+        cap2_ns = capacity_sweep["cap_2"]["cost_per_completion_ns"]
+        static_try_join_ns = (
+            workloads["spawn_completions"]["metrics"]["cost_per_completion_ns"]
+            if "spawn_completions" in workloads and workloads["spawn_completions"].get("status") == "ok"
+            else None
+        )
+        cap2_vs_try_join_ratio = (
+            round(cap2_ns / static_try_join_ns, 3)
+            if static_try_join_ns and static_try_join_ns > 0
+            else None
+        )
+
+        workloads["dynamic_task_group_completions"] = {
+            "status": "ok",
+            "kind": "spawn",
+            "config": {
+                "cumulative_completions": total_ops,
+                "in_flight_bound": cap,
+                "sweep_capacities": [1, 2, 64, 1024],
+                "sweep_completions": sweep_n,
+                "cancel_rounds": cancel_rounds,
+            },
+            "build": build,
+            "correctness": {
+                "checksum": str(expected),
+                "expected_checksum": str(expected),
+                "verified": True,
+                "cumulative_completions": total_ops,
+                "peak_live_slots": cap,
+                "burst_delayed_verified": True,
+                "cancel_while_full_verified": True,
+                "sim_test": sim,
+            },
+            "metrics": {
+                "wall_ms": res["wall_ms"],
+                "throughput_ops_s": round(total_ops / med_s, 2) if med_s > 0 else 0.0,
+                "cost_per_completion_ns": round((med_s * 1e9) / total_ops, 2),
+                "maxrss_kib": res["maxrss_kib"],
+                "cpu_user_ms": res["cpu_user_ms"],
+                "cpu_sys_ms": res["cpu_sys_ms"],
+                "capacity_sweep": capacity_sweep,
+                "cap2_vs_try_join_cost_ratio": cap2_vs_try_join_ratio,
+                "burst_delayed_wall_ms": burst_res["wall_ms"]["median"],
+                "cancel_while_full_wall_ms": cancel_res["wall_ms"]["median"],
             },
             "telemetry": res["telemetry"],
         }

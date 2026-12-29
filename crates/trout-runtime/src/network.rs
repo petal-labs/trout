@@ -136,6 +136,13 @@ impl NetSlot for Network {
     fn close(&mut self, id: i64) -> bool {
         self.entries.remove(&id).is_some()
     }
+    fn reown(&mut self, id: i64, owner: usize) -> bool {
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return false;
+        };
+        entry.owner = owner;
+        true
+    }
     fn ready(&self, id: i64, write: bool) -> bool {
         self.entries.get(&id).is_none_or(|e| match &e.socket {
             Socket::VListen { queue: q, .. } | Socket::VUnixListen { queue: q, .. } => {
@@ -153,8 +160,9 @@ impl NetSlot for Network {
         sources: &[(i64, bool)],
         signals: &[(usize, std::os::fd::RawFd)],
         end: Option<Instant>,
+        ready_out: Option<&mut Vec<usize>>,
     ) -> io::Result<crate::telemetry::ReactorWaitStats> {
-        let mut reactor = Reactor::new()?;
+        let mut reactor = Reactor::with_capacity(sources.len().saturating_add(signals.len()))?;
         for (token, fd) in signals {
             reactor.register(&mut SourceFd(fd), *token, Interest::READABLE)?;
         }
@@ -175,6 +183,9 @@ impl NetSlot for Network {
             self.register(&reactor, id, interest)?;
         }
         reactor.poll_until(end)?;
+        if let Some(out) = ready_out {
+            reactor.ready_tokens(out);
+        }
         Ok(reactor.stats())
     }
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
