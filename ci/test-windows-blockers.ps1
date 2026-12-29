@@ -14,15 +14,21 @@ function Test-Report([string[]]$Lines, $Status, $ExpectFailure, $Strict = $false
 }
 try {
     $known = @(
-        'crates\trout-runtime\src\network.rs:10:5: error[E0432]: unresolved import `mio::unix`',
-        'crates/trout-runtime/src/services.rs:30:36: error[E0433]: could not find `fd` in `os`',
-        'crates/trout-runtime/src/network.rs:836:38: error[E0599]: no method named `as_raw_fd`',
-        'error: could not compile `trout-runtime` (lib) due to 3 previous errors'
+        'crates\trout-rt-abi\src\console.rs:7:1: error: the console runtime needs a POSIX or wasi-libc C library',
+        'crates/trout-rt-abi/src/memory.rs:45:60: error[E0425]: cannot find value `ANON` in this scope: not found in this scope',
+        'crates/trout-rt-abi/src/console.rs:41:20: error[E0308]: mismatched types: expected `i32`, found `()`',
+        'error: could not compile `trout-rt-abi` (lib) due to 3 previous errors'
     )
+    Test-Report @('crates/trout-runtime/src/network.rs:10:5: error[E0432]: unresolved import `mio::unix`') 101 $true
+    Test-Report $known[0..1] 101 $true
+    Test-Report ($known + 'crates/trout-rt-abi/src/console.rs:43:20: error[E0308]: mismatched types') 101 $true
     $cli = 'error: failed to run custom build command for `trout-cli v0.2.0`'
+    Test-Report @('Finished') 0 $false
     Test-Report @('Finished') 0 $false $true
-    Test-Report $known 101 $false
-    Test-Report ($known + $cli + '  failed to build libtrout_rt.a') 101 $false
+    Test-Report @('No compiler diagnostics') 101 $true
+    Test-Report $known 0 $true
+    Test-Report $known 101 $true
+    Test-Report ($known + $cli + '  failed to build trout_rt.lib') 101 $true
     Test-Report ($known + $cli) 101 $true
     Test-Report ($known + 'crates/trout-runtime/src/network.rs:11:3: error[E0308]: mismatched types') 101 $true
     Test-Report ($known + 'error: failed to run custom build command for `aws-lc-sys v0.48.0`') 101 $true

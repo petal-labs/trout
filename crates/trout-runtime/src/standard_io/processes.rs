@@ -1,6 +1,6 @@
 //! Subprocess dispatch. Only the standard module can stage a command. Its setup
 //! and spawn run synchronously, with no user callbacks or scheduling points.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use super::{CoreCtx, Subsystem, SubsystemState};
 use super::{FileTable, Op};
 use std::io::{self, ErrorKind};
@@ -40,13 +40,13 @@ pub(super) fn operation(code: i64) -> Option<Op> {
     OPS.get(usize::try_from(index).ok()?).map(|(op, _)| *op)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod native;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) use native::Subprocesses;
 
-// Subprocesses exist only on Unix; elsewhere process ops never create the slot.
-#[cfg(unix)]
+// Native process handles are released with their owner.
+#[cfg(any(unix, windows))]
 impl SubsystemState for Subprocesses {
     fn subsystem(&self) -> Subsystem {
         Subsystem::Process
@@ -74,7 +74,7 @@ impl SubsystemState for Subprocesses {
 
 impl FileTable {
     /// The subprocess slot, created by the first process op.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn subprocesses(&mut self) -> &mut Subprocesses {
         self.slots.get_or_insert()
     }
@@ -88,13 +88,13 @@ impl FileTable {
         if self.virtual_fs.is_some() {
             return Err(ErrorKind::Unsupported.into());
         }
-        if op == Op::ProcessExit && cfg!(any(unix, target_os = "wasi")) {
+        if op == Op::ProcessExit && cfg!(any(unix, windows, target_os = "wasi")) {
             let code = u8::try_from(arg).unwrap_or(1);
             std::process::exit(i32::from(code));
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         return self.native_process_input(op, buf, arg, owner);
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (buf, owner);
             Err(ErrorKind::Unsupported.into())
@@ -104,9 +104,9 @@ impl FileTable {
         if self.virtual_fs.is_some() {
             return Err(ErrorKind::Unsupported.into());
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         return self.subprocesses().output(op, buf, arg);
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (op, buf, arg);
             Err(ErrorKind::Unsupported.into())

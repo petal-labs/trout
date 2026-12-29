@@ -121,11 +121,10 @@ try {
         & (Join-Path $PSScriptRoot 'windows-blockers.ps1') -Log $log -Status $status -RequireFullWorkspace:$RequireFullWorkspace
     }
 
-    # These crates already build independently of the Unix-only runtime.
+    # Require the host runtime independently of CLI bundling.
     Invoke-Checked cargo.exe ($base + @('-p','trout-syntax','-p','trout-core','-p','trout-kernel',
-        '-p','trout-check','-p','trout-db','-p','trout-lir','-p','trout-verify'))
-    # Resolve the transitive native dependency separately. It isn't part of
-    # the feature graph of the compiler-only selection above.
+        '-p','trout-check','-p','trout-db','-p','trout-lir','-p','trout-verify','-p','trout-runtime'))
+    # Keep a standalone native dependency check in the inventory.
     Invoke-Checked cargo.exe ($base + @('-p','aws-lc-sys'))
 } finally {
     Stop-Transcript | Out-Null

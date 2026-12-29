@@ -44,6 +44,20 @@ pub fn io_error_code(kind: ErrorKind) -> i64 {
     }
 }
 
+fn fs_error_code(error: io::Error) -> i64 {
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(1314) {
+        // ERROR_PRIVILEGE_NOT_HELD when creating a symlink without permission.
+        return io_error_code(ErrorKind::PermissionDenied);
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(32 | 33)) {
+        // ERROR_SHARING_VIOLATION or ERROR_LOCK_VIOLATION.
+        return io_error_code(ErrorKind::WouldBlock);
+    }
+    io_error_code(error.kind())
+}
+
 const OPEN_READ: i64 = 1;
 const OPEN_WRITE: i64 = 2;
 const OPEN_APPEND: i64 = 4;
@@ -81,7 +95,11 @@ enum OpenFile {
 
 #[derive(Debug)]
 enum OpenDir {
+    #[cfg(not(windows))]
     Host(fs::ReadDir),
+    // WIN32_FIND_DATA is much larger than a virtual directory iterator.
+    #[cfg(windows)]
+    Host(Box<fs::ReadDir>),
     Virtual(VecDeque<(String, u8)>),
 }
 
@@ -162,7 +180,9 @@ fn host_metadata_bytes(meta: &fs::Metadata, out: &mut [u8]) -> io::Result<usize>
     let readonly = meta.permissions().readonly();
     #[cfg(unix)]
     let mode = meta.permissions().mode();
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let mode = 0; // Windows attributes do not describe POSIX permissions.
+    #[cfg(not(any(unix, windows)))]
     let mode = if file_type == FT_DIRECTORY {
         0o040755
     } else if file_type == FT_SYMLINK {
@@ -196,7 +216,7 @@ fn host_read_at(f: &mut File, offset: u64, buf: &mut [u8]) -> io::Result<usize> 
         let cur = f.stream_position()?;
         f.seek(SeekFrom::Start(offset))?;
         let res = f.read(buf);
-        let _ = f.seek(SeekFrom::Start(cur));
+        f.seek(SeekFrom::Start(cur))?;
         res
     }
 }
@@ -220,7 +240,7 @@ fn host_write_at(f: &mut File, offset: u64, buf: &[u8]) -> io::Result<usize> {
         let cur = f.stream_position()?;
         f.seek(SeekFrom::Start(offset))?;
         let res = f.write_all(buf).map(|()| buf.len());
-        let _ = f.seek(SeekFrom::Start(cur));
+        f.seek(SeekFrom::Start(cur))?;
         res
     }
 }
@@ -230,7 +250,16 @@ fn host_symlink(target: &Path, link: &Path) -> io::Result<()> {
     {
         std::os::unix::fs::symlink(target, link)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let resolved = link.parent().unwrap_or(Path::new(".")).join(target);
+        if resolved.is_dir() {
+            std::os::windows::fs::symlink_dir(target, link)
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (target, link);
         Err(ErrorKind::Unsupported.into())
@@ -238,6 +267,26 @@ fn host_symlink(target: &Path, link: &Path) -> io::Result<()> {
 }
 
 impl VirtualFs {
+    // The virtual namespace and its serialized paths use '/' on every host.
+    // Both operands have already been resolved into normal components.
+    fn append(path: &mut PathBuf, suffix: &Path) {
+        #[cfg(windows)]
+        {
+            if path != Path::new("/") {
+                path.as_mut_os_string().push("/");
+            }
+            path.as_mut_os_string().push(suffix);
+        }
+        #[cfg(not(windows))]
+        path.push(suffix);
+    }
+
+    fn rebase(base: &Path, suffix: &Path) -> PathBuf {
+        let mut path = base.to_owned();
+        Self::append(&mut path, suffix);
+        path
+    }
+
     fn data(&mut self, location: &FileLocation) -> Option<&mut Vec<u8>> {
         match location {
             FileLocation::Linked(path) => self.files.get_mut(path),
@@ -285,7 +334,7 @@ impl VirtualFs {
                     if self.files.contains_key(&cur) {
                         return Err(ErrorKind::NotADirectory.into());
                     }
-                    cur.push(seg);
+                    Self::append(&mut cur, Path::new(seg));
                     if let Some(target) = self.symlinks.get(&cur)
                         && (!pending.is_empty() || follow_final)
                     {
@@ -552,7 +601,7 @@ impl VirtualFs {
             let suffix = old
                 .strip_prefix(from)
                 .map_err(|_| ErrorKind::InvalidInput)?;
-            let new_path = to.join(suffix);
+            let new_path = Self::rebase(to, suffix);
             self.files.insert(new_path.clone(), data);
             if let Some(ino) = self.inodes.remove(&old) {
                 self.inodes.insert(new_path.clone(), ino);
@@ -572,7 +621,7 @@ impl VirtualFs {
             let suffix = old
                 .strip_prefix(from)
                 .map_err(|_| ErrorKind::InvalidInput)?;
-            let new_path = to.join(suffix);
+            let new_path = Self::rebase(to, suffix);
             self.symlinks.insert(new_path.clone(), target);
             if let Some(mt) = self.mtimes.remove(&old) {
                 self.mtimes.insert(new_path, mt);
@@ -589,7 +638,7 @@ impl VirtualFs {
             let suffix = old
                 .strip_prefix(from)
                 .map_err(|_| ErrorKind::InvalidInput)?;
-            let new_path = to.join(suffix);
+            let new_path = Self::rebase(to, suffix);
             self.directories.insert(new_path.clone());
             if let Some(mt) = self.mtimes.remove(&old) {
                 self.mtimes.insert(new_path, mt);
@@ -602,7 +651,7 @@ impl VirtualFs {
             } = handle
                 && let Ok(suffix) = path.strip_prefix(from)
             {
-                *path = to.join(suffix);
+                *path = Self::rebase(to, suffix);
             }
         }
         Ok(())
@@ -617,6 +666,9 @@ pub struct FileTable {
     files: Handles,
     dirs: DirHandles,
     temporary: BTreeMap<i64, PathBuf>,
+    // Windows does not expose fcntl(F_GETFL) to reject empty write-only mappings.
+    #[cfg(windows)]
+    write_only: BTreeSet<i64>,
     virtual_locks: BTreeMap<i64, bool>,
     // Compression, crypto, mapping, subprocess and thread state, created by the first call
     // into that subsystem. The network's slot lives in `services`, beside the scheduler.
@@ -674,7 +726,9 @@ impl FileTable {
     }
     fn requires_directory(path: &Path) -> bool {
         let raw = path.as_os_str().as_encoded_bytes();
-        raw.ends_with(b"/") || raw.ends_with(b"/.")
+        raw.ends_with(b"/")
+            || raw.ends_with(b"/.")
+            || cfg!(windows) && (raw.ends_with(b"\\") || raw.ends_with(b"\\."))
     }
     pub fn open(&mut self, bytes: &[u8], write: bool, owner: usize) -> Option<i64> {
         self.open_file(
@@ -790,6 +844,10 @@ impl FileTable {
             if file.metadata()?.is_dir() {
                 return Err(ErrorKind::IsADirectory.into());
             }
+            #[cfg(windows)]
+            if !read {
+                self.write_only.insert(id);
+            }
             OpenFile::Host(file)
         };
         self.files.insert(id, (owner, file));
@@ -867,6 +925,8 @@ impl FileTable {
         self.slots.get_or_insert()
     }
     pub fn close(&mut self, id: i64) -> bool {
+        #[cfg(windows)]
+        self.write_only.remove(&id);
         self.virtual_locks.remove(&id);
         if let Some(path) = self.temporary.remove(&id) {
             let _ = self.unlink_temp(id, &path);
@@ -1211,7 +1271,10 @@ impl FileTable {
             self.events.push((4, id));
             OpenDir::Virtual(entries.into())
         } else {
-            OpenDir::Host(fs::read_dir(path)?)
+            let entries = fs::read_dir(path)?;
+            #[cfg(windows)]
+            let entries = Box::new(entries);
+            OpenDir::Host(entries)
         };
         self.dirs.insert(id, (owner, dir));
         self.services.telemetry.on_handle_acquired();
@@ -2539,7 +2602,7 @@ impl FileTable {
         if (Op::FileLock as i64..=Op::FileUnlock as i64).contains(&op) {
             let result = self
                 .file_lock(op, arg, buf == b"x")
-                .map_or_else(|e| io_error_code(e.kind()), i64::from);
+                .map_or_else(fs_error_code, i64::from);
             self.services
                 .record(|| format!("fs.lock {op} {arg} {result}"));
             return result;
@@ -2548,9 +2611,7 @@ impl FileTable {
             return code;
         }
         if op == Op::TempCreate as i64 {
-            let result = self
-                .create_temp(buf, owner)
-                .unwrap_or_else(|e| io_error_code(e.kind()));
+            let result = self.create_temp(buf, owner).unwrap_or_else(fs_error_code);
             self.services.record(|| {
                 format!(
                     "fs.temp_create {result} {}",
@@ -2562,7 +2623,7 @@ impl FileTable {
         if op == Op::TempPersist as i64 {
             let result = self
                 .persist_temp(arg, buf)
-                .map_or_else(|e| io_error_code(e.kind()), |()| 0);
+                .map_or_else(fs_error_code, |()| 0);
             self.services.record(|| {
                 format!(
                     "fs.temp_persist {arg} {result} {}",
@@ -2580,7 +2641,7 @@ impl FileTable {
             };
             let result = self
                 .open_dir_io(&path, owner, limit, buf.len())
-                .unwrap_or_else(|e| io_error_code(e.kind()));
+                .unwrap_or_else(fs_error_code);
             self.services
                 .record(|| format!("fs.open_dir_bounded {arg} {} {result}", buf.len()));
             return result;
@@ -2588,7 +2649,7 @@ impl FileTable {
         if let Some((op, name)) = Op::path_op(op) {
             let result = match self.path_operation(op, buf, owner) {
                 Ok(v) => v,
-                Err(e) => io_error_code(e.kind()),
+                Err(e) => fs_error_code(e),
             };
             self.services
                 .record(|| format!("fs.{name} {result} {}", trout_core::sha256_prefixed(buf)));
@@ -2606,7 +2667,7 @@ impl FileTable {
             let whence = i64::from_le_bytes(buf[8..16].try_into().unwrap());
             let result = match self.seek_io(arg, offset, whence) {
                 Ok(pos) => pos,
-                Err(e) => io_error_code(e.kind()),
+                Err(e) => fs_error_code(e),
             };
             self.services
                 .record(|| format!("fs.seek {arg} {offset} {whence} {result}"));
@@ -2619,7 +2680,7 @@ impl FileTable {
             let size = i64::from_le_bytes(buf[..8].try_into().unwrap());
             let result = match self.set_len_io(arg, size) {
                 Ok(v) => v,
-                Err(e) => io_error_code(e.kind()),
+                Err(e) => fs_error_code(e),
             };
             self.services
                 .record(|| format!("fs.set_len {arg} {size} {result}"));
@@ -2631,7 +2692,7 @@ impl FileTable {
                 let mode = if create { Op::FileCreate } else { Op::FileOpen };
                 let result = match self.open_file(buf, mode, owner) {
                     Ok(id) => id,
-                    Err(e) => io_error_code(e.kind()),
+                    Err(e) => fs_error_code(e),
                 };
                 self.services.record(|| {
                     format!(
@@ -2644,7 +2705,7 @@ impl FileTable {
             x if x == Op::FileOpenWith as i64 => {
                 let result = match self.open_with_flags(buf, arg, owner, false, 6) {
                     Ok(id) => id,
-                    Err(e) => io_error_code(e.kind()),
+                    Err(e) => fs_error_code(e),
                 };
                 self.services.record(|| {
                     format!(
@@ -2665,7 +2726,7 @@ impl FileTable {
                 });
                 match res {
                     Ok(n) => i64::try_from(n).unwrap_or(-1),
-                    Err(e) => io_error_code(e.kind()),
+                    Err(e) => fs_error_code(e),
                 }
             }
             x if x == Op::FileWriteAt as i64 => {
@@ -2682,14 +2743,14 @@ impl FileTable {
                 });
                 match res {
                     Ok(n) => i64::try_from(n).unwrap_or(-1),
-                    Err(e) => io_error_code(e.kind()),
+                    Err(e) => fs_error_code(e),
                 }
             }
             x if x == Op::FileSyncAll as i64 || x == Op::FileSyncData as i64 => {
                 let data_only = x == Op::FileSyncData as i64;
                 let result = match self.sync_io(arg, data_only) {
                     Ok(v) => v,
-                    Err(e) => io_error_code(e.kind()),
+                    Err(e) => fs_error_code(e),
                 };
                 self.services.record(|| {
                     format!(
@@ -2709,7 +2770,7 @@ impl FileTable {
                 self.services.record(|| format!("fs.size {arg} {ok_len:?}"));
                 match res {
                     Ok(n) => i64::try_from(n).unwrap_or(-1),
-                    Err(e) => io_error_code(e.kind()),
+                    Err(e) => fs_error_code(e),
                 }
             }
             x if x == Op::FileClose as i64 => {
@@ -2725,7 +2786,7 @@ impl FileTable {
                     .and_then(|path| self.open_dir_io(path, owner, usize::MAX, usize::MAX))
                 {
                     Ok(id) => id,
-                    Err(e) => io_error_code(e.kind()),
+                    Err(e) => fs_error_code(e),
                 };
                 self.services.record(|| {
                     format!("fs.open_dir {result} {}", trout_core::sha256_prefixed(buf))
@@ -2893,9 +2954,7 @@ impl FileTable {
             return UNKNOWN_OP;
         }
         if op == Op::DirIdentity as i64 {
-            let result = self
-                .dir_identity(buf)
-                .unwrap_or_else(|e| io_error_code(e.kind()));
+            let result = self.dir_identity(buf).unwrap_or_else(fs_error_code);
             self.services.record(|| format!("fs.dir_identity {result}"));
             return result;
         }
@@ -2919,7 +2978,7 @@ impl FileTable {
                 });
                 match res {
                     Ok(n) => i64::try_from(n).unwrap_or(-1),
-                    Err(e) => io_error_code(e.kind()),
+                    Err(e) => fs_error_code(e),
                 }
             }
             x if x == Op::FileReadAt as i64 => {
@@ -2936,7 +2995,7 @@ impl FileTable {
                 });
                 match res {
                     Ok(n) => i64::try_from(n).unwrap_or(-1),
-                    Err(e) => io_error_code(e.kind()),
+                    Err(e) => fs_error_code(e),
                 }
             }
             x if x == Op::FileMetadata as i64 || x == Op::FileSymlinkMetadata as i64 => {
@@ -2956,7 +3015,7 @@ impl FileTable {
                 });
                 match res {
                     Ok(n) => i64::try_from(n).unwrap_or(-1),
-                    Err(e) => io_error_code(e.kind()),
+                    Err(e) => fs_error_code(e),
                 }
             }
             x if x == Op::FileHandleMetadata as i64 => {
@@ -2970,7 +3029,7 @@ impl FileTable {
                 });
                 match res {
                     Ok(n) => i64::try_from(n).unwrap_or(-1),
-                    Err(e) => io_error_code(e.kind()),
+                    Err(e) => fs_error_code(e),
                 }
             }
             x if x == Op::FileReadLink as i64 => {
@@ -2984,7 +3043,7 @@ impl FileTable {
                 });
                 match res {
                     Ok(n) => i64::try_from(n).unwrap_or(-1),
-                    Err(e) => io_error_code(e.kind()),
+                    Err(e) => fs_error_code(e),
                 }
             }
             x if x == Op::FileCanonicalize as i64 => {
@@ -2998,7 +3057,7 @@ impl FileTable {
                 });
                 match res {
                     Ok(n) => i64::try_from(n).unwrap_or(-1),
-                    Err(e) => io_error_code(e.kind()),
+                    Err(e) => fs_error_code(e),
                 }
             }
             x if x == Op::DirNext as i64 => {
@@ -3012,7 +3071,7 @@ impl FileTable {
                 });
                 match res {
                     Ok(n) => i64::try_from(n).unwrap_or(-1),
-                    Err(e) => io_error_code(e.kind()),
+                    Err(e) => fs_error_code(e),
                 }
             }
             _ => -1,

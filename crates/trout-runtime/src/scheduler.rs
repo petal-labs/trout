@@ -787,9 +787,13 @@ impl Services {
                 .iter()
                 .map(|&id| (usize::MAX - id as usize, self.signals.fd(id)))
                 .collect();
-            #[cfg(not(unix))]
-            let signals = [];
-            return net.wait(&sources, &signals, end, ready_out);
+            return net.wait(
+                &sources,
+                #[cfg(unix)]
+                &signals,
+                end,
+                ready_out,
+            );
         }
         if !sources.is_empty() {
             // Only network ops wait on a socket, so without the network no source exists.

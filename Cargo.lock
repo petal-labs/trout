@@ -1632,6 +1632,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "trout-core",
+ "winapi-util",
  "x509-cert",
  "zeroize",
 ]
@@ -1702,6 +1703,15 @@ checksum = "4eb4c69d7ac7005043cb32a34e46c722a95b1fd46d638e22d114af725e2318a1"
 dependencies = [
  "hashbrown 0.17.2",
  "libm",
+]
+
+[[package]]
+name = "winapi-util"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
