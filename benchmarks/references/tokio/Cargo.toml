@@ -1,0 +1,10 @@
+[package]
+name = "trout-bench-tokio-ref"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+tokio = { version = "=1.43.0", features = ["rt", "rt-multi-thread", "sync", "net", "time", "io-util"] }

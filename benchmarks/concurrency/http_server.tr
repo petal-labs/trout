@@ -1,0 +1,113 @@
+use std::env
+
+use std::fmt
+
+use std::http
+
+use std::net
+
+struct BenchHandler {
+    tag: i64,
+}
+
+impl http::Handler for BenchHandler {
+    pub fn handle(mut self, mut p: @stack, _req: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
+        http::response_text(mut p, http::status_ok(), "trout-bench-ok\n")
+    }
+}
+
+pub fn main() -> i64 ! Async, Clock, Env, IO, Net {
+    pool p = StackPool::fixed(16384)
+    let mut max_conns: i64 = 32
+    let mut read_timeout_ms: i64 = 500
+    match env::args(mut p, 256) {
+        Ok(args) => {
+            if args.len > 1 {
+                match fmt::parse_i64(args[1]) {
+                    Some(v) => {
+                        if v > 0 {
+                            max_conns = v
+                        }
+                    },
+                    None => {
+                    },
+                }
+            }
+            if args.len > 2 {
+                match fmt::parse_i64(args[2]) {
+                    Some(v) => {
+                        if v > 0 {
+                            read_timeout_ms = v
+                        }
+                    },
+                    None => {
+                    },
+                }
+            }
+        },
+        Err(_) => {
+        },
+    }
+    let mut listener = match net::listen(mut p, "127.0.0.1:0") {
+        Ok(l) => l,
+        Err(_) => return 1,
+    }
+    let mut abuf = match Bytes::try_alloc(mut p, 64, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = listener.close()
+            return 2
+        },
+    }
+    let n = match net::listener_addr(listener, mut abuf) {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = listener.close()
+            return 3
+        },
+    }
+    let view = match core::view(abuf, 0, n) {
+        Some(v) => v,
+        None => {
+            let _ = listener.close()
+            return 4
+        },
+    }
+    let addr = match Str::from_bytes(mut p, view) {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = listener.close()
+            return 5
+        },
+    }
+    println(addr)
+    let mut cfg = http::default_server_config()
+    cfg.read_timeout_ms = read_timeout_ms
+    cfg.write_timeout_ms = read_timeout_ms
+    cfg.keep_alive_timeout_ms = read_timeout_ms
+    cfg.max_requests_per_conn = 1
+    let srv = http::Server { config: cfg }
+    let mut served: i64 = 0
+    let mut errors: i64 = 0
+    for _i in 0..max_conns {
+        match srv.serve_tcp_once[BenchHandler](mut listener, 5000, BenchHandler { tag: 1 }).await {
+            Ok(k) => {
+                served += k
+            },
+            Err(_) => {
+                errors += 1
+            },
+        }
+    }
+    let _ = listener.close()
+    let mut w = match fmt::writer(mut p, 128) {
+        Ok(w) => w,
+        Err(_) => return 6,
+    }
+    let _ = w.write_str("served=")
+    let _ = w.write_i64(served)
+    let _ = w.write_str(" errors=")
+    let _ = w.write_i64(errors)
+    println(fmt::finish_view(w))
+    0
+}

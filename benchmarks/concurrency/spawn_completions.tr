@@ -1,0 +1,70 @@
+use std::env
+
+use std::fmt
+
+fn step_work(seed: i64, lane: i64) -> Result[i64, i64] ! Async {
+    let x = ((seed * 6364136223846793005) +% 1442695040888963407) ^ (lane * 1013904223)
+    Ok((x & 1048575) + 1)
+}
+
+fn run_pairs(pairs: i64) -> i64 ! Async {
+    let mut tasks = TaskPool::fixed(2)
+    let mut acc: i64 = 0
+    for i in 0..pairs {
+        let res = async scope(mut tasks) |s| {
+            let a = s.spawn(step_work(i, 1))
+            let b = s.spawn(step_work(i, 2))
+            s.try_join(a, b).await
+        }
+        match res {
+            Ok((x, y)) => {
+                acc = acc +% x +% y
+            },
+            Err(_) => return -1,
+        }
+    }
+    acc
+}
+
+@sim_test
+fn deterministic_bounded_completions() ! Async {
+    let sum = run_pairs(128).await
+    assert(sum != 0)
+    assert_eq(sum, run_pairs(128).await)
+}
+
+pub fn main() -> i64 ! Async, Env, IO {
+    pool p = StackPool::fixed(4096)
+    let mut pairs: i64 = 50000
+    match env::args(mut p, 128) {
+        Ok(args) => {
+            if args.len > 1 {
+                match fmt::parse_i64(args[1]) {
+                    Some(v) => {
+                        if v > 0 {
+                            pairs = v
+                        }
+                    },
+                    None => {
+                    },
+                }
+            }
+        },
+        Err(_) => {
+        },
+    }
+    let checksum = run_pairs(pairs).await
+    if checksum < 0 {
+        return 1
+    }
+    let mut w = match fmt::writer(mut p, 256) {
+        Ok(w) => w,
+        Err(_) => return 2,
+    }
+    let _ = w.write_str("completions=")
+    let _ = w.write_i64(pairs * 2)
+    let _ = w.write_str(" peak_slots=2 checksum=")
+    let _ = w.write_i64(checksum)
+    println(fmt::finish_view(w))
+    0
+}

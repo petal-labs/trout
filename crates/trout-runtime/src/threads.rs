@@ -1,7 +1,9 @@
 //! Scoped, value-only workers and pool-owned synchronization objects.
 use crate::standard_io::{CoreCtx, Op, Subsystem, SubsystemState, process};
+use crate::telemetry::ThreadDispatchStats;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
 
@@ -92,10 +94,16 @@ pub(crate) struct Resources {
     registry: Arc<Registry>,
     owned: BTreeMap<i64, usize>,
 }
+#[derive(Default)]
+struct DispatchMetrics {
+    yields: AtomicU64,
+    parks: AtomicU64,
+}
 #[derive(Clone)]
 struct Worker {
     registry: Arc<Registry>,
     schedule: Option<Arc<Schedule>>,
+    metrics: Option<Arc<DispatchMetrics>>,
     index: usize,
 }
 thread_local! {static WORKER: RefCell<Option<Worker>> = const { RefCell::new(None) };}
@@ -211,10 +219,15 @@ impl Resources {
         }
         let w = worker();
         if op == Op::ThreadYield {
-            if let Some(w) = &w
-                && let Some(s) = &w.schedule
-            {
-                s.switch(w.index, false);
+            if let Some(w) = &w {
+                if let Some(m) = &w.metrics {
+                    m.yields.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(s) = &w.schedule {
+                    s.switch(w.index, false);
+                } else {
+                    std::thread::yield_now();
+                }
             } else {
                 std::thread::yield_now();
             }
@@ -374,6 +387,11 @@ impl Resources {
                 return DEADLOCK;
             }
             if let Some(w) = &w
+                && let Some(m) = &w.metrics
+            {
+                m.parks.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(w) = &w
                 && let Some(s) = &w.schedule
             {
                 drop(store);
@@ -443,11 +461,13 @@ fn run_worker(
     index: usize,
     registry: &Arc<Registry>,
     schedule: &Option<Arc<Schedule>>,
+    metrics: &Option<Arc<DispatchMetrics>>,
     f: impl FnOnce(),
 ) {
     WORKER.set(Some(Worker {
         registry: registry.clone(),
         schedule: schedule.clone(),
+        metrics: metrics.clone(),
         index,
     }));
     if let Some(s) = schedule {
@@ -460,20 +480,24 @@ fn run_worker(
 fn dispatch(
     registry: Arc<Registry>,
     sim: bool,
+    telemetry_enabled: bool,
     left: impl FnOnce() + Send,
     right: impl FnOnce(),
-) -> (i64, Vec<String>) {
+) -> (i64, Vec<String>, ThreadDispatchStats) {
     if worker().is_some() {
-        return (DEADLOCK, Vec::new());
+        return (DEADLOCK, Vec::new(), ThreadDispatchStats::default());
     }
     let schedule = sim.then(|| Arc::new(Schedule::default()));
+    let metrics = telemetry_enabled.then(|| Arc::new(DispatchMetrics::default()));
+    let mut spawned = false;
     let code = std::thread::scope(|scope| {
-        let Ok(first) = std::thread::Builder::new()
-            .spawn_scoped(scope, || run_worker(0, &registry, &schedule, left))
-        else {
+        let Ok(first) = std::thread::Builder::new().spawn_scoped(scope, || {
+            run_worker(0, &registry, &schedule, &metrics, left)
+        }) else {
             return SPAWN_FAILED;
         };
-        run_worker(1, &registry, &schedule, right);
+        spawned = true;
+        run_worker(1, &registry, &schedule, &metrics, right);
         if first.join().is_ok() { 0 } else { INVALID }
     });
     let mut events = Vec::new();
@@ -482,7 +506,17 @@ fn dispatch(
         events.append(&mut s.state.lock().unwrap().events);
         events.push("thread.scope.join".into());
     }
-    (code, events)
+    let stats = if let Some(m) = metrics {
+        ThreadDispatchStats {
+            threads_spawned: u64::from(spawned),
+            peak_threads: if spawned { 2 } else { 1 },
+            yields: m.yields.load(Ordering::Relaxed),
+            parks: m.parks.load(Ordering::Relaxed),
+        }
+    } else {
+        ThreadDispatchStats::default()
+    };
+    (code, events, stats)
 }
 /// Execute two interpreted workers under the same deterministic synchronization scheduler.
 pub fn simulate(
@@ -494,8 +528,12 @@ pub fn simulate(
         return UNSUPPORTED;
     }
     let registry = files.slot_mut::<Resources>().registry();
-    let (code, events) = dispatch(registry, true, left, right);
+    let telemetry_enabled = files.services.telemetry.enabled;
+    let (code, events, stats) = dispatch(registry, true, telemetry_enabled, left, right);
     files.services.trace.extend(events);
+    if telemetry_enabled {
+        files.services.telemetry.on_thread_dispatch(stats);
+    }
     code
 }
 
@@ -520,17 +558,31 @@ pub fn pair(
     {
         return INVALID;
     }
-    let (registry, sim) = process(|p| (p.slot_mut::<Resources>().registry(), p.services.is_sim()));
+    let (registry, sim, telemetry_enabled) = process(|p| {
+        (
+            p.slot_mut::<Resources>().registry(),
+            p.services.is_sim(),
+            p.services.telemetry.enabled,
+        )
+    });
     // The ABI exposed each frame address. Recreate its pointer only for its
     // synchronous callback, while the allocating frame is still live.
-    let (code, events) = dispatch(
+    let (code, events, stats) = dispatch(
         registry,
         sim,
+        telemetry_enabled,
         || a(std::ptr::with_exposed_provenance_mut(x)),
         || b(std::ptr::with_exposed_provenance_mut(y)),
     );
-    if sim {
-        process(|p| p.services.trace.extend(events));
+    if sim || telemetry_enabled {
+        process(|p| {
+            if sim {
+                p.services.trace.extend(events);
+            }
+            if telemetry_enabled {
+                p.services.telemetry.on_thread_dispatch(stats);
+            }
+        });
     }
     code
 }
@@ -547,8 +599,9 @@ mod tests {
         let id = resources.input(Op::ThreadRwNew, &123_i64.to_ne_bytes(), 0, 64);
         let (entered, reader) = mpsc::channel();
         let (release, received) = mpsc::channel();
-        let (code, events) = dispatch(
+        let (code, events, _) = dispatch(
             resources.registry(),
+            false,
             false,
             move || {
                 let mut resource = Resources::default();

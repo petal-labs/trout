@@ -5,8 +5,11 @@ from pathlib import Path
 import random
 import subprocess
 
+import sys
+
 ROOT = Path(__file__).resolve().parents[1]
 TROUT = ROOT / "target/release/trout"
+TROUT_RT = ROOT / "target/runtime/libtrout_rt.a"
 COMPILE_BUDGET_US = 100_000
 
 
@@ -36,13 +39,51 @@ def benchmark(output):
         raise SystemExit("runtime parity or Cranelift p50 compile budget failed")
 
 
+def concurrency(output, suite, runs):
+    cmd = [
+        sys.executable,
+        str(ROOT / "benchmarks/concurrency.py"),
+        "run",
+        "--profile", "release",
+        "--suite", suite,
+        "--runs", str(runs),
+        "--warmup", "2",
+        "--telemetry", "both",
+        "--trout-bin", str(TROUT),
+        "--out", str(output),
+    ]
+    if TROUT_RT.is_file():
+        cmd.extend(["--trout-rt", str(TROUT_RT)])
+    subprocess.run(cmd, cwd=ROOT, check=True)
+    report = json.loads(output.read_text())
+    if report.get("schema_version") != 1:
+        raise SystemExit(f"unexpected concurrency schema_version: {report.get('schema_version')}")
+    for name, info in report.get("workloads", {}).items():
+        status = info.get("status")
+        if status == "ok":
+            if not info.get("correctness", {}).get("verified"):
+                raise SystemExit(f"concurrency workload {name} failed correctness verification")
+        elif status == "skipped":
+            if not info.get("reason"):
+                raise SystemExit(f"skipped concurrency workload {name} missing explicit reason")
+        elif status != "pending":
+            raise SystemExit(f"unexpected status {status!r} for workload {name}")
+    print(f"concurrency nightly report written to {output} ({len(report['workloads'])} entries)")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("soak").add_argument("seed", type=int)
     sub.add_parser("bench").add_argument("output", type=Path)
+    p_conc = sub.add_parser("concurrency")
+    p_conc.add_argument("output", type=Path)
+    p_conc.add_argument("--suite", choices=["smoke", "standard", "full"], default="standard")
+    p_conc.add_argument("--runs", type=int, default=7)
     args = parser.parse_args()
     if args.cmd == "soak":
         soak(args.seed)
-    else:
+    elif args.cmd == "bench":
         benchmark(args.output)
+    else:
+        concurrency(args.output, args.suite, args.runs)

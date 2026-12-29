@@ -1,0 +1,124 @@
+use std::env
+
+use std::fmt
+
+use std::fs
+
+use std::http
+
+use std::tls
+
+struct TlsBenchHandler {
+    tag: i64,
+}
+
+impl http::Handler for TlsBenchHandler {
+    pub fn handle(mut self, mut p: @stack, _req: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
+        http::response_text(mut p, http::status_ok(), "trout-tls-bench-ok\n")
+    }
+}
+
+pub fn main() -> i64 ! Async, Clock, Env, FS, IO, Net, Rand {
+    pool p = StackPool::fixed(65536)
+    let args = match env::args(mut p, 4096) {
+        Ok(a) => a,
+        Err(_) => return 1,
+    }
+    if args.len < 3 {
+        return 2
+    }
+    let cert = match fs::read_file(mut p, args[1]) {
+        Ok(b) => b,
+        Err(_) => return 3,
+    }
+    let key = match fs::read_file(mut p, args[2]) {
+        Ok(b) => b,
+        Err(_) => return 4,
+    }
+    let mut max_conns: i64 = 16
+    let mut read_timeout_ms: i64 = 1000
+    if args.len > 3 {
+        match fmt::parse_i64(args[3]) {
+            Some(v) => {
+                if v > 0 {
+                    max_conns = v
+                }
+            },
+            None => {
+            },
+        }
+    }
+    if args.len > 4 {
+        match fmt::parse_i64(args[4]) {
+            Some(v) => {
+                if v > 0 {
+                    read_timeout_ms = v
+                }
+            },
+            None => {
+            },
+        }
+    }
+    let mut listener = match tls::listen_with_policy(mut p, "127.0.0.1:0", cert, key, tls::PreferHybrid) {
+        Ok(l) => l,
+        Err(_) => return 5,
+    }
+    let mut abuf = match Bytes::try_alloc(mut p, 64, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = tls::close_listener(move listener)
+            return 6
+        },
+    }
+    let n = match tls::listener_addr(listener, mut abuf) {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = tls::close_listener(move listener)
+            return 7
+        },
+    }
+    let view = match core::view(abuf, 0, n) {
+        Some(v) => v,
+        None => {
+            let _ = tls::close_listener(move listener)
+            return 8
+        },
+    }
+    let addr = match Str::from_bytes(mut p, view) {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = tls::close_listener(move listener)
+            return 9
+        },
+    }
+    println(addr)
+    let mut cfg = http::default_server_config()
+    cfg.read_timeout_ms = read_timeout_ms
+    cfg.write_timeout_ms = read_timeout_ms
+    cfg.keep_alive_timeout_ms = read_timeout_ms
+    cfg.max_requests_per_conn = 1
+    let srv = http::Server { config: cfg }
+    let mut served: i64 = 0
+    let mut errors: i64 = 0
+    for _i in 0..max_conns {
+        match srv.serve_tls_once[TlsBenchHandler](mut listener, 5000, TlsBenchHandler { tag: 1 }).await {
+            Ok(k) => {
+                served += k
+            },
+            Err(_) => {
+                errors += 1
+            },
+        }
+    }
+    let _ = tls::close_listener(move listener)
+    let mut w = match fmt::writer(mut p, 128) {
+        Ok(w) => w,
+        Err(_) => return 10,
+    }
+    let _ = w.write_str("served=")
+    let _ = w.write_i64(served)
+    let _ = w.write_str(" errors=")
+    let _ = w.write_i64(errors)
+    println(fmt::finish_view(w))
+    0
+}

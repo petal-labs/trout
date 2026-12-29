@@ -1,0 +1,174 @@
+use std::channel
+
+use std::clock
+
+use std::env
+
+use std::fmt
+
+use std::net
+
+use std::slice
+
+fn hold_udp_then_sleep() -> Result[i64, net::NetError] ! Async, Clock, Net {
+    pool p = StackPool::fixed(128)
+    let _sock = net::udp_bind(mut p, "127.0.0.1:0")?
+    let _ = clock::sleep_ns(1000000000).await
+    Ok(1)
+}
+
+fn fail_fast() -> Result[i64, net::NetError] ! Async, Clock {
+    let _ = clock::sleep_ns(1000).await
+    Err(net::Failed)
+}
+
+fn slow_branch() -> i64 ! Async, Clock {
+    let _ = clock::sleep_ns(1000000000).await
+    1
+}
+
+fn fast_branch() -> i64 ! Async, Clock {
+    let _ = clock::sleep_ns(1000).await
+    2
+}
+
+fn run_cancel_teardown(rounds: i64, mut samples: Slice[i64]) -> (i64, i64, i64) ! Async, Clock, Net {
+    let mut exhaustions: i64 = 0
+    let mut cancels: i64 = 0
+    let mut acc: i64 = 0
+    let mut tasks2 = TaskPool::fixed(2)
+    let mut tasks3 = TaskPool::fixed(3)
+    for i in 0..rounds {
+        // 1. Bounded pool exhaustion must fail cleanly with zero leak.
+        pool tiny = StackPool::fixed(16)
+        match Bytes::try_alloc(mut tiny, 64, 0) {
+            Ok(_) => return (-1, -1, -1),
+            Err(_) => {
+                exhaustions += 1
+            },
+        }
+        match channel::bounded[i64](mut tiny, 8) {
+            Ok(_) => return (-1, -1, -1),
+            Err(_) => {
+                exhaustions += 1
+            },
+        }
+        // 2. Eager try_join cancellation must close sibling's UDP socket before reclaim.
+        let t0 = clock::now_ns()
+        let joined = async scope(mut tasks2) |s| {
+            let a = s.spawn(hold_udp_then_sleep())
+            let b = s.spawn(fail_fast())
+            s.try_join(a, b).await
+        }
+        let dt = clock::now_ns() - t0
+        match joined {
+            Ok(_) => return (-1, -1, -1),
+            Err(_) => {
+                cancels += 1
+                acc += 1
+            },
+        }
+        if i < samples.len {
+            let _ = core::set(mut samples, i, if dt > 0 {
+                dt
+            } else {
+                0
+            })
+        }
+        // 3. Multi-branch race cancels both slower siblings cleanly.
+        let winner = async scope(mut tasks3) |s| {
+            let a = s.spawn(slow_branch())
+            let b = s.spawn(fast_branch())
+            let c = s.spawn(slow_branch())
+            s.race(a, b, c).await
+        }
+        if winner != 2 {
+            return (-1, -1, -1)
+        }
+        cancels += 2
+        acc += winner
+    }
+    (exhaustions, cancels, acc)
+}
+
+fn pct(sorted: Slice[i64], num: i64) -> i64 {
+    if sorted.len <= 0 || num < 0 || num > 100 {
+        return 0
+    }
+    let idx = ((sorted.len - 1) * num) / 100
+    match core::get(sorted, idx) {
+        Some(v) => v,
+        None => 0,
+    }
+}
+
+@sim_test
+fn deterministic_cancel_exhaustion_and_teardown() ! Async, Clock, Net, Mem {
+    pool sp = StackPool::fixed(4096)
+    let mut samples = match sp.try_alloc_slice[i64](32, 0) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let (exh, can, acc) = run_cancel_teardown(32, mut samples).await
+    assert_eq(exh, 64)
+    assert_eq(can, 96)
+    assert_eq(acc, 96)
+}
+
+pub fn main() -> i64 ! Async, Clock, Env, IO, Net, Mem {
+    pool arg_pool = StackPool::fixed(4096)
+    let mut rounds: i64 = 250
+    match env::args(mut arg_pool, 128) {
+        Ok(args) => {
+            if args.len > 1 {
+                match fmt::parse_i64(args[1]) {
+                    Some(v) => {
+                        if v > 0 {
+                            rounds = v
+                        }
+                    },
+                    None => {
+                    },
+                }
+            }
+        },
+        Err(_) => {
+        },
+    }
+    pool sample_pool = StackPool::virtual(rounds * 8 + 4096)
+    let mut samples = match sample_pool.try_alloc_slice[i64](rounds, 0) {
+        Ok(s) => s,
+        Err(_) => return 2,
+    }
+    let (exh, can, acc) = run_cancel_teardown(rounds, mut samples).await
+    if exh < 0 {
+        return 1
+    }
+    slice::sort[i64](mut samples)
+    let p50 = pct(samples, 50)
+    let p95 = pct(samples, 95)
+    let p99 = pct(samples, 99)
+    let mut w = match fmt::writer(mut arg_pool, 256) {
+        Ok(w) => w,
+        Err(_) => return 3,
+    }
+    let _ = w.write_str("rounds=")
+    let _ = w.write_i64(rounds)
+    let _ = w.write_str(" exhaustions=")
+    let _ = w.write_i64(exh)
+    let _ = w.write_str(" cancels=")
+    let _ = w.write_i64(can)
+    let _ = w.write_str(" checksum=")
+    let _ = w.write_i64(acc)
+    let _ = w.write_str(" cancel_p50_ns=")
+    let _ = w.write_i64(p50)
+    let _ = w.write_str(" cancel_p95_ns=")
+    let _ = w.write_i64(p95)
+    let _ = w.write_str(" cancel_p99_ns=")
+    let _ = w.write_i64(p99)
+    println(fmt::finish_view(w))
+    0
+}

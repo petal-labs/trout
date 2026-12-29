@@ -1,0 +1,236 @@
+use std::channel
+
+use std::clock
+
+use std::env
+
+use std::fmt
+
+use std::slice
+
+fn ping_task(mut tx: channel::Channel[i64], mut rx: channel::Channel[i64], rounds: i64, mut samples: Slice[i64]) -> Result[i64, channel::ChannelError] ! Async, Clock {
+    let mut acc: i64 = 0
+    for i in 0..rounds {
+        let v = i + 1
+        let t0 = clock::now_ns()
+        let _ = tx.send(v).await?
+        let reply = match rx.recv().await? {
+            Some(n) => n,
+            None => return Err(channel::Closed),
+        }
+        let dt = clock::now_ns() - t0
+        if reply != v {
+            return Err(channel::Unavailable)
+        }
+        if i < samples.len {
+            let _ = core::set(mut samples, i, if dt > 0 {
+                dt
+            } else {
+                0
+            })
+        }
+        acc += reply
+    }
+    let _ = tx.close()
+    Ok(acc)
+}
+
+fn pong_task(mut rx: channel::Channel[i64], mut tx: channel::Channel[i64], rounds: i64) -> Result[i64, channel::ChannelError] ! Async {
+    let mut acc: i64 = 0
+    for i in 0..rounds {
+        let expected = i + 1
+        let got = match rx.recv().await? {
+            Some(n) => n,
+            None => return Err(channel::Closed),
+        }
+        if got != expected {
+            return Err(channel::Unavailable)
+        }
+        let _ = tx.send(got).await?
+        acc += got
+    }
+    let _ = tx.close()
+    Ok(acc)
+}
+
+fn oneshot_send(mut tx: channel::Oneshot[i64], val: i64) -> Result[i64, channel::ChannelError] ! Async {
+    let sent = tx.try_send(val)?
+    if !sent {
+        return Err(channel::Unavailable)
+    }
+    Ok(val)
+}
+
+fn oneshot_recv(mut rx: channel::Oneshot[i64]) -> Result[i64, channel::ChannelError] ! Async {
+    match rx.try_recv()? {
+        Some(n) => Ok(n),
+        None => Err(channel::Closed),
+    }
+}
+
+fn run_pingpong(mut ch_pool: @stack, capacity: i64, rounds: i64, mut samples: Slice[i64]) -> Result[i64, channel::ChannelError] ! Async, Clock, Alloc(ch_pool) {
+    let mut req_tx = match channel::bounded[i64](mut ch_pool, capacity) {
+        Ok(c) => c,
+        Err(_) => return Err(channel::Unavailable),
+    }
+    let mut req_rx = req_tx
+    let mut resp_tx = match channel::bounded[i64](mut ch_pool, capacity) {
+        Ok(c) => c,
+        Err(_) => return Err(channel::Unavailable),
+    }
+    let mut resp_rx = resp_tx
+    let mut tasks = TaskPool::fixed(2)
+    let (a, b) = async scope(mut tasks) |s| {
+        let t1 = s.spawn(ping_task(mut req_tx, mut resp_rx, rounds, mut samples))
+        let t2 = s.spawn(pong_task(mut req_rx, mut resp_tx, rounds))
+        s.try_join(t1, t2).await
+    }?
+    if a != b {
+        return Err(channel::Unavailable)
+    }
+    Ok(a)
+}
+
+fn run_oneshot(rounds: i64, mut samples: Slice[i64]) -> Result[i64, channel::ChannelError] ! Async, Clock {
+    let mut acc: i64 = 0
+    let mut tasks = TaskPool::fixed(2)
+    for i in 0..rounds {
+        pool op_pool = StackPool::fixed(1024)
+        let mut tx = match channel::oneshot[i64](mut op_pool) {
+            Ok(c) => c,
+            Err(_) => return Err(channel::Unavailable),
+        }
+        let mut rx = tx
+        let v = i + 1
+        let t0 = clock::now_ns()
+        let (a, b) = async scope(mut tasks) |s| {
+            let s_task = s.spawn(oneshot_send(mut tx, v))
+            let r_task = s.spawn(oneshot_recv(mut rx))
+            s.try_join(s_task, r_task).await
+        }?
+        let dt = clock::now_ns() - t0
+        if a != v || b != v {
+            return Err(channel::Unavailable)
+        }
+        if i < samples.len {
+            let _ = core::set(mut samples, i, if dt > 0 {
+                dt
+            } else {
+                0
+            })
+        }
+        acc += b
+    }
+    Ok(acc)
+}
+
+fn pct(sorted: Slice[i64], num: i64) -> i64 {
+    if sorted.len <= 0 || num < 0 || num > 100 {
+        return 0
+    }
+    let idx = ((sorted.len - 1) * num) / 100
+    match core::get(sorted, idx) {
+        Some(v) => v,
+        None => 0,
+    }
+}
+
+@sim_test
+fn deterministic_channels_fifo_and_oneshot() ! Async, Clock {
+    pool sp = StackPool::fixed(16384)
+    let mut s1 = match sp.try_alloc_slice[i64](32, 0) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let r1 = match run_pingpong(mut sp, 1, 32, mut s1).await {
+        Ok(v) => v,
+        Err(_) => -1,
+    }
+    assert_eq(r1, 528)
+    let r64 = match run_pingpong(mut sp, 64, 32, mut s1).await {
+        Ok(v) => v,
+        Err(_) => -1,
+    }
+    assert_eq(r64, 528)
+    let ro = match run_oneshot(32, mut s1).await {
+        Ok(v) => v,
+        Err(_) => -1,
+    }
+    assert_eq(ro, 528)
+}
+
+pub fn main() -> i64 ! Async, Clock, Env, IO, Mem {
+    pool arg_pool = StackPool::fixed(4096)
+    let mut mode = "cap1"
+    let mut rounds: i64 = 2000
+    match env::args(mut arg_pool, 128) {
+        Ok(args) => {
+            if args.len > 1 {
+                mode = args[1]
+            }
+            if args.len > 2 {
+                match fmt::parse_i64(args[2]) {
+                    Some(v) => {
+                        if v > 0 {
+                            rounds = v
+                        }
+                    },
+                    None => {
+                    },
+                }
+            }
+        },
+        Err(_) => {
+        },
+    }
+    pool sample_pool = StackPool::virtual(rounds * 8 + 16384)
+    let mut samples = match sample_pool.try_alloc_slice[i64](rounds, 0) {
+        Ok(s) => s,
+        Err(_) => return 2,
+    }
+    let res = if mode.eq("cap1") {
+        run_pingpong(mut sample_pool, 1, rounds, mut samples).await
+    } else if mode.eq("cap64") {
+        run_pingpong(mut sample_pool, 64, rounds, mut samples).await
+    } else if mode.eq("oneshot") {
+        run_oneshot(rounds, mut samples).await
+    } else {
+        return 3
+    }
+    let checksum = match res {
+        Ok(v) => v,
+        Err(_) => return 4,
+    }
+    slice::sort[i64](mut samples)
+    let p50 = pct(samples, 50)
+    let p95 = pct(samples, 95)
+    let p99 = pct(samples, 99)
+    let mx = if samples.len > 0 {
+        samples[samples.len - 1]
+    } else {
+        0
+    }
+    let mut w = match fmt::writer(mut arg_pool, 256) {
+        Ok(w) => w,
+        Err(_) => return 5,
+    }
+    let _ = w.write_str("mode=")
+    let _ = w.write_str(mode)
+    let _ = w.write_str(" rounds=")
+    let _ = w.write_i64(rounds)
+    let _ = w.write_str(" checksum=")
+    let _ = w.write_i64(checksum)
+    let _ = w.write_str(" rtt_p50_ns=")
+    let _ = w.write_i64(p50)
+    let _ = w.write_str(" rtt_p95_ns=")
+    let _ = w.write_i64(p95)
+    let _ = w.write_str(" rtt_p99_ns=")
+    let _ = w.write_i64(p99)
+    let _ = w.write_str(" rtt_max_ns=")
+    let _ = w.write_i64(mx)
+    println(fmt::finish_view(w))
+    0
+}

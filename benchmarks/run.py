@@ -16,6 +16,8 @@ Example usage:
 from __future__ import annotations
 
 import argparse
+import datetime
+import hashlib
 import json
 import os
 import platform
@@ -58,29 +60,81 @@ def is_x86_64() -> bool:
     return platform.machine().lower() in ("x86_64", "amd64")
 
 
-def discover_trout() -> Path | None:
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(65536):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def format_mtime(ts: float) -> str:
+    return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def newest_source_mtime(repo: Path = REPO) -> tuple[float, Path | None]:
+    """Return (mtime, path) of the newest Rust/C/Trout source file under crates/ or std/."""
+    newest_ts = 0.0
+    newest_path: Path | None = None
+    for sub in ("crates", "std"):
+        base = repo / sub
+        if not base.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = [d for d in dirnames if d not in ("target", ".git", "node_modules")]
+            for name in filenames:
+                if not name.endswith((".rs", ".c", ".h", ".tr", ".toml")):
+                    continue
+                p = Path(dirpath) / name
+                try:
+                    ts = p.stat().st_mtime
+                except OSError:
+                    continue
+                if ts > newest_ts:
+                    newest_ts = ts
+                    newest_path = p
+    return newest_ts, newest_path
+
+
+def check_artifact_staleness(artifact: Path, repo: Path = REPO) -> tuple[bool, Path | None]:
+    """Return (is_stale, newest_source) comparing artifact mtime against crates/ and std/."""
+    try:
+        art_mtime = artifact.stat().st_mtime
+    except OSError:
+        return False, None
+    src_mtime, src_path = newest_source_mtime(repo)
+    if src_path is not None and art_mtime < src_mtime:
+        return True, src_path
+    return False, src_path
+
+
+def _pick_newest(candidates: list[Path]) -> Path | None:
+    existing = [p for p in candidates if p.is_file()]
+    if not existing:
+        return None
+    return max(existing, key=lambda p: p.stat().st_mtime)
+
+
+def discover_trout(repo: Path = REPO) -> Path | None:
     if env := os.environ.get("TROUT_BIN"):
         p = Path(env)
         return p if p.is_file() else None
-    for cand in (REPO / "target/release/trout", REPO / "target/debug/trout"):
-        if cand.is_file():
-            return cand
+    picked = _pick_newest([repo / "target/release/trout", repo / "target/debug/trout"])
+    if picked is not None:
+        return picked
     found = shutil.which("trout")
     return Path(found) if found else None
 
 
-def discover_trout_rt_archive() -> Path | None:
+def discover_trout_rt_archive(repo: Path = REPO) -> Path | None:
     if env := os.environ.get("TROUT_RT_ARCHIVE"):
         p = Path(env)
         return p if p.is_file() else None
-    for cand in (
-        REPO / "target/runtime/libtrout_rt.a",
-        REPO / "target/release/libtrout_rt.a",
-        REPO / "target/debug/libtrout_rt.a",
-    ):
-        if cand.is_file():
-            return cand
-    return None
+    return _pick_newest([
+        repo / "target/runtime/libtrout_rt.a",
+        repo / "target/release/libtrout_rt.a",
+        repo / "target/debug/libtrout_rt.a",
+    ])
 
 
 def discover_blood() -> Path | None:
@@ -136,18 +190,18 @@ def ensure_launcher() -> Path | None:
     return exe
 
 
-def run_timed_child(
+def run_timed_child_rusage(
     cmd: list[str],
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
-) -> tuple[int, str, float, int]:
-    """Run a child process and return (returncode, stdout, elapsed_s, maxrss_kib)."""
+) -> tuple[int, str, float, int, float, float]:
+    """Run a child process and return (returncode, stdout, elapsed_s, maxrss_kib, user_ms, sys_ms)."""
     launcher = ensure_launcher()
     if launcher is not None:
         with tempfile.TemporaryDirectory() as tmp:
             stats_path = Path(tmp) / "stats"
             proc = subprocess.run(
-                [str(launcher), str(stats_path), *cmd],
+                [str(launcher), "--rusage", str(stats_path), *cmd],
                 cwd=str(cwd) if cwd else None,
                 env=env,
                 capture_output=True,
@@ -155,8 +209,11 @@ def run_timed_child(
             )
             if proc.returncode != 0:
                 raise RuntimeError(f"Command failed ({proc.returncode}): {' '.join(cmd)}\nstderr: {proc.stderr}")
-            rc_s, ns_s, rss_s = stats_path.read_text().split()
-        return int(rc_s), proc.stdout.strip(), int(ns_s) / 1e9, int(rss_s)
+            parts = stats_path.read_text().split()
+            rc_s, ns_s, rss_s = parts[0], parts[1], parts[2]
+            user_us = int(parts[3]) if len(parts) > 3 else 0
+            sys_us = int(parts[4]) if len(parts) > 4 else 0
+        return int(rc_s), proc.stdout.strip(), int(ns_s) / 1e9, int(rss_s), user_us / 1000.0, sys_us / 1000.0
     t0 = time.perf_counter()
     proc = subprocess.Popen(
         cmd,
@@ -176,7 +233,17 @@ def run_timed_child(
         raise RuntimeError(f"Command failed ({rc}): {' '.join(cmd)}\nstderr: {err_text}")
     # Linux reports ru_maxrss in KiB; macOS reports bytes.
     maxrss_kib = int(rusage.ru_maxrss // 1024) if sys.platform == "darwin" else int(rusage.ru_maxrss)
-    return rc, out_text.strip(), elapsed, maxrss_kib
+    return rc, out_text.strip(), elapsed, maxrss_kib, rusage.ru_utime * 1000.0, rusage.ru_stime * 1000.0
+
+
+def run_timed_child(
+    cmd: list[str],
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[int, str, float, int]:
+    """Run a child process and return (returncode, stdout, elapsed_s, maxrss_kib)."""
+    rc, out, elapsed, maxrss, _, _ = run_timed_child_rusage(cmd, cwd=cwd, env=env)
+    return rc, out, elapsed, maxrss
 
 
 def build_cmd(
@@ -307,6 +374,13 @@ def compare_reports(base_path: Path, cand_path: Path) -> None:
             "maxrss and, to a lesser degree, wall time are not comparable",
             file=sys.stderr,
         )
+    base_bin = base["meta"].get("trout_bin")
+    cand_bin = cand["meta"].get("trout_bin")
+    if base_bin and cand_bin and base_bin != cand_bin:
+        print(
+            f"warning: reports used different trout binaries (base: {base_bin}, candidate: {cand_bin})",
+            file=sys.stderr,
+        )
     print(f"{'benchmark':14s} {'variant':18s} {'base ms':>10s} {'cand ms':>10s} {'speedup':>9s} {'base strip':>11s} {'cand strip':>11s}")
     print("-" * 92)
     for bench, binfo in base["benchmarks"].items():
@@ -372,7 +446,28 @@ def main() -> None:
         "rss_source": "launcher" if ensure_launcher() else "python-wait4",
     }
     if trout_bin:
+        print(f"trout: {trout_bin} (built {format_mtime(trout_bin.stat().st_mtime)})", flush=True)
+        stale, newest_src = check_artifact_staleness(trout_bin)
+        if stale and newest_src is not None:
+            print(
+                f"warning: {trout_bin} is older than {newest_src}; rebuild or set TROUT_BIN",
+                file=sys.stderr,
+            )
         meta["trout_version"] = subprocess.check_output([str(trout_bin), "--version"], text=True).strip()
+        meta["trout_bin"] = str(trout_bin)
+        meta["trout_bin_sha256"] = sha256_file(trout_bin)
+        meta["trout_bin_stale"] = stale
+    if trout_rt:
+        print(f"trout_rt: {trout_rt} (built {format_mtime(trout_rt.stat().st_mtime)})", flush=True)
+        rt_stale, newest_src = check_artifact_staleness(trout_rt)
+        if rt_stale and newest_src is not None:
+            print(
+                f"warning: {trout_rt} is older than {newest_src}; rebuild or set TROUT_RT_ARCHIVE",
+                file=sys.stderr,
+            )
+        meta["trout_rt_archive"] = str(trout_rt)
+        meta["trout_rt_sha256"] = sha256_file(trout_rt)
+        meta["trout_rt_stale"] = rt_stale
     if rustc_bin:
         meta["rustc_version"] = subprocess.check_output([str(rustc_bin), "--version"], text=True).strip()
     if blood_bin:

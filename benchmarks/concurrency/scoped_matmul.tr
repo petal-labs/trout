@@ -1,0 +1,169 @@
+use std::env
+
+use std::fmt
+
+use std::thread
+
+struct MatRange {
+    n: i64,
+    row_start: i64,
+    row_end: i64,
+}
+
+fn matmul_rows(r: MatRange) -> i64 ! Mem {
+    let n = r.n
+    let rows = r.row_end - r.row_start
+    let total_b = n * n
+    let total_a = rows * n
+    pool p = StackPool::virtual((total_a * 2 + total_b) * 8 + 8192)
+    let mut a = match p.try_alloc_slice[f64](total_a, 0.0) {
+        Ok(s) => s,
+        Err(_) => return -1,
+    }
+    let mut b = match p.try_alloc_slice[f64](total_b, 0.0) {
+        Ok(s) => s,
+        Err(_) => return -1,
+    }
+    let mut c = match p.try_alloc_slice[f64](total_a, 0.0) {
+        Ok(s) => s,
+        Err(_) => return -1,
+    }
+    for i in 0..n {
+        let row = i * n
+        for j in 0..n {
+            b[row + j] = (((i * 11 + j * 5 + 1) % 89) as f64) * 0.01
+        }
+    }
+    for local_i in 0..rows {
+        let i = r.row_start + local_i
+        let row = local_i * n
+        for j in 0..n {
+            a[row + j] = (((i * 7 + j * 13 + 3) % 97) as f64) * 0.01
+        }
+    }
+    for local_i in 0..rows {
+        let i_row = local_i * n
+        for k in 0..n {
+            let aik = a[i_row + k]
+            let k_row = k * n
+            for j in 0..n {
+                c[i_row + j] = c[i_row + j] + aik * b[k_row + j]
+            }
+        }
+    }
+    let mut acc: i64 = 0
+    for local_i in 0..rows {
+        let i_row = local_i * n
+        let mut row_sum: f64 = 0.0
+        for j in 0..n {
+            row_sum += c[i_row + j]
+        }
+        acc += (row_sum * 1000.0) as i64
+    }
+    acc
+}
+
+fn run_serial(n: i64, rounds: i64) -> i64 ! Mem {
+    let mid = n / 2
+    let top = MatRange { n: n, row_start: 0, row_end: mid }
+    let bot = MatRange { n: n, row_start: mid, row_end: n }
+    let mut acc: i64 = 0
+    for _r in 0..rounds {
+        let x = matmul_rows(top)
+        let y = matmul_rows(bot)
+        if x < 0 || y < 0 {
+            return -1
+        }
+        acc += x + y
+    }
+    acc
+}
+
+fn run_scoped(n: i64, rounds: i64) -> i64 ! Mem, Thread {
+    let mid = n / 2
+    let top = MatRange { n: n, row_start: 0, row_end: mid }
+    let bot = MatRange { n: n, row_start: mid, row_end: n }
+    let mut acc: i64 = 0
+    for _r in 0..rounds {
+        match thread::scope(matmul_rows, top, matmul_rows, bot) {
+            Ok((x, y)) => {
+                if x < 0 || y < 0 {
+                    return -1
+                }
+                acc += x + y
+            },
+            Err(_) => return -1,
+        }
+    }
+    acc
+}
+
+@sim_test
+fn deterministic_serial_and_scoped_matmul_parity() ! Mem, Thread {
+    let s = run_serial(32, 1)
+    let p = run_scoped(32, 1)
+    assert(s > 0)
+    assert_eq(s, p)
+}
+
+pub fn main() -> i64 ! Env, IO, Mem, Thread {
+    pool arg_pool = StackPool::fixed(4096)
+    let mut mode = "scoped"
+    let mut n: i64 = 192
+    let mut rounds: i64 = 4
+    match env::args(mut arg_pool, 128) {
+        Ok(args) => {
+            if args.len > 1 {
+                mode = args[1]
+            }
+            if args.len > 2 {
+                match fmt::parse_i64(args[2]) {
+                    Some(v) => {
+                        if v >= 2 {
+                            n = v
+                        }
+                    },
+                    None => {
+                    },
+                }
+            }
+            if args.len > 3 {
+                match fmt::parse_i64(args[3]) {
+                    Some(v) => {
+                        if v > 0 {
+                            rounds = v
+                        }
+                    },
+                    None => {
+                    },
+                }
+            }
+        },
+        Err(_) => {
+        },
+    }
+    let checksum = if mode.eq("serial") {
+        run_serial(n, rounds)
+    } else if mode.eq("scoped") {
+        run_scoped(n, rounds)
+    } else {
+        return 2
+    }
+    if checksum < 0 {
+        return 1
+    }
+    let mut w = match fmt::writer(mut arg_pool, 256) {
+        Ok(w) => w,
+        Err(_) => return 3,
+    }
+    let _ = w.write_str("mode=")
+    let _ = w.write_str(mode)
+    let _ = w.write_str(" n=")
+    let _ = w.write_i64(n)
+    let _ = w.write_str(" rounds=")
+    let _ = w.write_i64(rounds)
+    let _ = w.write_str(" checksum=")
+    let _ = w.write_i64(checksum)
+    println(fmt::finish_view(w))
+    0
+}
