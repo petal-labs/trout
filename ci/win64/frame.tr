@@ -1,0 +1,11 @@
+pub fn touch(n: i64) -> i64 {
+    pool p = StackPool::fixed(65536)
+    let mut xs = match Bytes::try_alloc(mut p, n, 1) {
+        Ok(b) => b,
+        Err(_) => return -1,
+    }
+    for i in 0..n {
+        xs[i] = i as u8
+    }
+    core::octet(xs, n - 1) as i64
+}
