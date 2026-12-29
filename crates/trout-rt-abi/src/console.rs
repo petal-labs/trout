@@ -1,12 +1,19 @@
-//! Console output through the C library's `write`, with no Rust formatting or
-//! `std::io` machinery, so a program that only prints links almost no runtime.
+//! Unbuffered scalar output without Rust formatting or host services.
+#[cfg(windows)]
+#[path = "console/windows.rs"]
+mod windows;
+#[cfg(not(windows))]
 use std::ffi::c_void;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicU8, Ordering};
+#[cfg(windows)]
+use windows::{leave, stderr, stdout};
 
-#[cfg(not(any(unix, target_os = "wasi")))]
-compile_error!("the console runtime needs a POSIX or wasi-libc C library");
+#[cfg(not(any(unix, windows, target_os = "wasi")))]
+compile_error!("the console runtime needs POSIX, Win32 or wasi-libc");
 
 /// `struct iovec`, laid out identically on Linux, macOS and wasi-libc.
+#[cfg(not(windows))]
 #[repr(C)]
 struct IoVec {
     base: *const c_void,
@@ -14,6 +21,7 @@ struct IoVec {
 }
 
 // errno: `__error` on macOS/iOS/FreeBSD; `__errno_location` on glibc, musl and wasi-libc.
+#[cfg(not(windows))]
 unsafe extern "C" {
     fn writev(fd: i32, iov: *const IoVec, count: i32) -> isize;
     fn write(fd: i32, buf: *const c_void, len: usize) -> isize;
@@ -26,6 +34,7 @@ unsafe extern "C" {
     fn __errno_location() -> *mut i32;
 }
 
+#[cfg(not(windows))]
 const EINTR: i32 = 4;
 #[cfg(unix)]
 const SIGPIPE: i32 = 13;
@@ -33,11 +42,13 @@ const SIGPIPE: i32 = 13;
 const SIG_ERR: usize = usize::MAX;
 
 /// Leave the process with `code`, flushing nothing: console output is unbuffered.
+#[cfg(not(windows))]
 fn leave(code: i32) -> ! {
     // SAFETY: `exit` takes any status and does not return.
     unsafe { exit(code) }
 }
 
+#[cfg(not(windows))]
 fn last_errno() -> i32 {
     // SAFETY: the C library returns a valid thread-local errno slot on these targets.
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
@@ -103,11 +114,12 @@ fn put(buf: &mut [u8], at: usize, byte: u8) {
     }
 }
 
-/// Write every byte to `fd`, retrying EINTR and short writes; any other error exits 1.
-fn write_all(fd: i32, mut bytes: &[u8]) {
+/// Write every byte to stdout, retrying EINTR and short writes; any other error exits 1.
+#[cfg(not(windows))]
+fn stdout(mut bytes: &[u8]) {
     while !bytes.is_empty() {
         // SAFETY: `bytes` is a live slice, so the pointer is readable for its length.
-        let n = unsafe { write(fd, bytes.as_ptr().cast(), bytes.len()) };
+        let n = unsafe { write(1, bytes.as_ptr().cast(), bytes.len()) };
         if n > 0 {
             bytes = advance(bytes, n as usize);
         } else if n == 0 || last_errno() != EINTR {
@@ -116,8 +128,7 @@ fn write_all(fd: i32, mut bytes: &[u8]) {
     }
 }
 
-/// The bytes followed by a newline on stdout, in a single system call. When stdout is a pipe,
-/// a single write keeps concurrent lines from interleaving only up to `PIPE_BUF` bytes.
+/// Use a single write for short lines, including when redirected to a pipe.
 pub fn write_line(bytes: &[u8]) {
     catch_sigpipe();
     let mut line = [0u8; 512];
@@ -128,9 +139,20 @@ pub fn write_line(bytes: &[u8]) {
         put(&mut line, bytes.len(), b'\n');
         // SAFETY: `bytes.len() + 1 <= line.len()`, so the pointer and length are in bounds.
         let out = unsafe { core::slice::from_raw_parts(line.as_ptr(), bytes.len() + 1) };
-        write_all(1, out);
+        stdout(out);
         return;
     }
+    long_line(bytes);
+}
+
+#[cfg(windows)]
+fn long_line(bytes: &[u8]) {
+    stdout(bytes);
+    stdout(b"\n");
+}
+
+#[cfg(not(windows))]
+fn long_line(bytes: &[u8]) {
     let iov = [
         IoVec {
             base: bytes.as_ptr().cast(),
@@ -152,10 +174,10 @@ pub fn write_line(bytes: &[u8]) {
         }
     };
     if written < bytes.len() {
-        write_all(1, advance(bytes, written));
-        write_all(1, b"\n");
+        stdout(advance(bytes, written));
+        stdout(b"\n");
     } else if written == bytes.len() {
-        write_all(1, b"\n");
+        stdout(b"\n");
     }
 }
 
@@ -173,7 +195,8 @@ fn digits_into(buf: &mut [u8], mut at: usize, mut rest: u64) -> usize {
 }
 
 /// Decimal digits of `value` (with `-` for negatives) followed by a newline.
-pub fn print_i64(value: i64) {
+#[unsafe(no_mangle)]
+pub extern "C" fn trout_rt_print_i64(value: i64) {
     let mut buf = [0u8; 21];
     let mut at = buf.len() - 1;
     put(&mut buf, at, b'\n');
@@ -183,11 +206,12 @@ pub fn print_i64(value: i64) {
         put(&mut buf, at, b'-');
     }
     catch_sigpipe();
-    write_all(1, advance(&buf, at));
+    stdout(advance(&buf, at));
 }
 
 /// Write `trout trap (<code>): <reason>` and a newline to stderr, then exit.
-pub fn trap(code: i64) -> ! {
+#[unsafe(no_mangle)]
+pub extern "C" fn trout_rt_trap(code: i64) -> ! {
     let reason = match code {
         100 => "assertion failed",
         101 => "FFI precondition (req) violated",
@@ -221,7 +245,13 @@ pub fn trap(code: i64) -> ! {
     push(reason.as_bytes());
     push(b"\n");
     // SAFETY: `push` keeps `len <= line.len()`.
-    let mut out: &[u8] = unsafe { core::slice::from_raw_parts(line.as_ptr(), len) };
+    let out = unsafe { core::slice::from_raw_parts(line.as_ptr(), len) };
+    stderr(out);
+    leave((code & 255) as i32)
+}
+
+#[cfg(not(windows))]
+fn stderr(mut out: &[u8]) {
     while !out.is_empty() {
         // SAFETY: `out` is a live slice, so the pointer is readable for its length.
         let n = unsafe { write(2, out.as_ptr().cast(), out.len()) };
@@ -231,23 +261,14 @@ pub fn trap(code: i64) -> ! {
             break;
         }
     }
-    leave((code & 255) as i32)
 }
-
-// The C-ABI entry points that console-only programs reach live in this module so
-// that rustc places them in the same codegen unit as the code above. An ELF
-// linker extracts whole archive members, so sharing a unit with unrelated
-// entry points (for example `trout_rt_print_f64`) would pull in the host
-// services and std's panic and backtrace code through that unit's references.
-forward!(trout_rt_print_i64(value: i64) -> () = print_i64);
-forward!(trout_rt_trap(code: i64) -> ! = trap);
 
 /// # Safety
 /// A non-null pointer must refer to a readable NUL-terminated string for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn trout_rt_print_str(text: *const std::ffi::c_char) {
     if text.is_null() {
-        trap(100);
+        trout_rt_trap(100);
     }
     // SAFETY: the caller supplies a terminated string, and the borrow ends before returning.
     write_line(unsafe { std::ffi::CStr::from_ptr(text) }.to_bytes());
@@ -258,5 +279,5 @@ pub unsafe extern "C" fn trout_rt_print_str(text: *const std::ffi::c_char) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn trout_rt_print_bytes(data: *const u8, len: i64) {
     // SAFETY: the caller guarantees the lifetime and extent of this borrow.
-    write_line(unsafe { crate::scalar::byte_slice(data, len) });
+    write_line(unsafe { crate::bytes::byte_slice(data, len) });
 }

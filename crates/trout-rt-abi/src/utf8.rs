@@ -3,7 +3,7 @@
 //! would link the host services that function uses into every program that validates text.
 //! The validator is written out instead of calling `core::str::from_utf8`, which sits in
 //! the one `core` archive member whose panic paths reference std's panic and backtrace code.
-use crate::scalar::byte_slice;
+use crate::bytes::byte_slice;
 
 /// # Safety
 /// The input follows the same readable byte-slice contract as trout_rt_print_bytes.

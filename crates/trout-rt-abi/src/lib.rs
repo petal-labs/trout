@@ -10,6 +10,7 @@ macro_rules! forward {
 mod console;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use console::trout_rt_trap;
+mod bytes;
 mod memory;
 mod pool_op;
 mod scalar;
@@ -46,7 +47,7 @@ macro_rules! io_shims {
         ) -> i64 {
             // SAFETY: the view is borrowed only for this synchronous dispatch, and this
             // function's caller guarantees len readable bytes.
-            let buf = unsafe { $crate::scalar::byte_slice(data, len) };
+            let buf = unsafe { $crate::bytes::byte_slice(data, len) };
             $input_fn(op, buf, arg, owner as usize)
         }
         io_shims!(@output $output => $output_fn);
@@ -66,7 +67,7 @@ macro_rules! io_shims {
         ) -> i64 {
             // SAFETY: the view is borrowed only for this synchronous dispatch, and this
             // function's caller guarantees len readable bytes.
-            let buf = unsafe { $crate::scalar::byte_slice(data, len) };
+            let buf = unsafe { $crate::bytes::byte_slice(data, len) };
             // SAFETY: lowering supplies live Bytes headers for vectored ops. The runtime
             // validates all lengths and disjoint mutable ranges before borrowing a nonempty
             // payload, and the borrows end with this synchronous dispatch.
