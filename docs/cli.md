@@ -59,7 +59,7 @@ trout spec lock --target x86_64-pc-windows-msvc -o windows.spec examples/runnabl
 trout verify --target x86_64-pc-windows-msvc --lock-baseline windows.spec examples/runnable/verified_contracts.tr
 ```
 
-The Windows x64 MSVC profile supports analysis only. Object generation, linking and execution remain unavailable. Windows GNU and ARM64 triples are rejected. MSVC uses LLP64 with 8-byte pointers and 4-byte C `long`. Trout integer widths, 64-bit `usize`, pool layouts and strict IEEE-754 semantics stay fixed. The object and executable suffixes are `.obj` and `.exe`.
+The Windows x64 MSVC profile supports analysis and object generation. For example, run `trout build --target x86_64-pc-windows-msvc --backend cranelift -o hello.obj benchmarks/trout/hello.tr`. Both Cranelift and `--backend llvm` emit AMD64 COFF. Adding `--lto=thin` to LLVM emits bitcode for an LTO-capable linker. Windows executable linking, sysroot installation and execution through the CLI remain unavailable. Windows GNU and ARM64 triples are rejected. MSVC uses LLP64 with 8-byte pointers and 4-byte C `long`. Trout integer widths, 64-bit `usize`, pool layouts and strict IEEE-754 semantics stay fixed. The object and executable suffixes are `.obj` and `.exe`.
 
 Linux, macOS and both Wasm targets retain `lp64-ieee754-strict-v0.1`. Windows uses `llp64-ieee754-strict-v0.3`. Identical inputs under the same policy produce the same `trout.lock.spec` bytes on any host. Changing policy requires reviewing a separate baseline. A mismatch reports `L0101`. The local `trout.lock.spec`, when present, must still match the approved baseline. Dependency pins in `trout.lock` keep their portable v1 policy.
 

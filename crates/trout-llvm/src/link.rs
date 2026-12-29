@@ -25,7 +25,7 @@ pub struct CrossLinkConfig {
 
 /// Finds the target's LLD driver, including rustc's bundled Wasm linker.
 pub fn discover_lld_for_target(target: TargetProfile) -> Option<PathBuf> {
-    target.require_codegen().ok()?;
+    target.require_linking().ok()?;
     let names: &[&str] = if target.is_wasm() {
         &["wasm-ld"]
     } else if target == TargetProfile::MACOS_ARM64 {
@@ -142,9 +142,6 @@ pub fn compile_entry_object_for_target(
     target: TargetProfile,
     dir: &Path,
 ) -> Result<Vec<u8>, LlvmError> {
-    target
-        .require_codegen()
-        .map_err(|message| LlvmError { message })?;
     fs::create_dir_all(dir).map_err(link_io)?;
     let work = super::NativeScratch::in_dir(dir).map_err(link_io)?;
     let src = work.join("entry.c");
@@ -286,6 +283,11 @@ pub fn link_native(
     bin: &Path,
     dir: &Path,
 ) -> Result<(), LlvmError> {
+    if cfg!(windows) {
+        TargetProfile::WINDOWS_X64
+            .require_linking()
+            .map_err(|message| LlvmError { message })?;
+    }
     let strip = inputs.strip;
     link_native_unstripped(inputs, lto, opt, bin, dir)?;
     // ld64's `-S -x` leaves exported symbols such as `_trout_main`; the system `strip` removes
@@ -384,7 +386,7 @@ pub fn link_native_for_target(
     cross: &CrossLinkConfig,
 ) -> Result<(), LlvmError> {
     target
-        .require_codegen()
+        .require_linking()
         .map_err(|message| LlvmError { message })?;
     if TargetProfile::host().ok() == Some(target)
         && cross.sysroot.is_none()

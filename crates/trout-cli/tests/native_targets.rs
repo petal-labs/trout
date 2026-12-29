@@ -7,6 +7,7 @@ use trout_syntax::parse_source;
 
 const LINUX: &str = "x86_64-unknown-linux-gnu";
 const AARCH64_LINUX: &str = "aarch64-unknown-linux-gnu";
+const WINDOWS: &str = "x86_64-pc-windows-msvc";
 const MAC: &str = "aarch64-apple-darwin";
 
 fn trout() -> Command {
@@ -29,13 +30,19 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 #[test]
-fn builds_both_object_formats_and_keeps_target_caches_separate() {
+fn builds_all_native_object_formats_and_keeps_target_caches_separate() {
     let dir = scratch("target_objects");
     let src = dir.join("main.tr");
     let obj = dir.join("out.o");
     fs::write(&src, "fn main() -> i64 { 7 }\n").unwrap();
     for backend in ["cranelift", "llvm"] {
-        for (target, warm) in [(LINUX, false), (MAC, false), (LINUX, true)] {
+        for (target, warm) in [
+            (LINUX, false),
+            (MAC, false),
+            (WINDOWS, false),
+            (WINDOWS, true),
+            (LINUX, true),
+        ] {
             let report = success(
                 trout()
                     .args([
@@ -59,7 +66,9 @@ fn builds_both_object_formats_and_keeps_target_caches_separate() {
                 "{report}"
             );
             let bytes = fs::read(&obj).unwrap();
-            if target == MAC {
+            if target == WINDOWS {
+                assert_eq!(&bytes[..2], &0x8664u16.to_le_bytes());
+            } else if target == MAC {
                 assert_eq!(&bytes[..8], &[0xcf, 0xfa, 0xed, 0xfe, 12, 0, 0, 1]);
             } else {
                 assert_eq!(&bytes[..6], b"\x7fELF\x02\x01");
@@ -87,7 +96,11 @@ fn builds_both_object_formats_and_keeps_target_caches_separate() {
                     ir.contains(&format!("target triple = \"{target}\"")),
                     "{ir}"
                 );
-                let mangling = if target == MAC { "o" } else { "e" };
+                let mangling = match target {
+                    MAC => "o",
+                    WINDOWS => "w",
+                    _ => "e",
+                };
                 assert!(
                     ir.contains(&format!("target datalayout = \"e-m:{mangling}-")),
                     "{ir}"
@@ -112,8 +125,8 @@ fn rejects_unknown_targets_and_foreign_binary_links_before_emission() {
             "unsupported target",
         ),
         (
-            vec!["--target", "x86_64-pc-windows-msvc"],
-            "verification and layout only",
+            vec!["--target", WINDOWS, "--bin"],
+            "Windows executable linking",
         ),
         (vec!["--target", foreign, "--bin"], "link"),
     ] {
@@ -311,6 +324,57 @@ fn strict_verification_switches_policy_in_a_shared_disk_cache() {
         if target == LINUX {
             assert!(String::from_utf8_lossy(&out.stderr).contains("verifier policy changed"));
         }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn win64_interpreter_reference_and_unsupported_imports() {
+    let program = include_str!("../../../ci/win64/shared.tr");
+    let ast = parse_source(program).unwrap();
+    let mir = lower_to_mir("shared", &[ast], &BTreeMap::new()).unwrap();
+    let output = run_mir_main(&mir, 500_000).unwrap();
+    assert_eq!(output.stdout, ["win64", "4294967301"]);
+    assert_eq!(output.ret_i64, 37);
+    let trap = trout_mir::interp::run_mir_fn(&mir, "trout_assertion", &[0], 500_000).unwrap_err();
+    assert_eq!(trap.message, "trout_rt_trap(100)");
+    for sig in ["bad(p: Pair) -> i64", "bad(x: i64) -> Pair"] {
+        let src =
+            format!("struct Pair {{ a: i64, b: f64 }}\ntrusted extern \"C\" {{ fn {sig} ! FFI }}");
+        let ast = parse_source(&src).unwrap();
+        let error = lower_to_mir("bad", &[ast], &BTreeMap::new()).unwrap_err();
+        assert!(error.message.contains("scalar C ABI"), "{error}");
+    }
+}
+
+#[test]
+fn win64_llvm_preserves_verified_facts() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/prefix_sums");
+    let dir = scratch("win64_verified");
+    let ir = success(
+        trout()
+            .args([
+                "build",
+                "--target",
+                WINDOWS,
+                "--backend",
+                "llvm",
+                "--emit-ir",
+                "-o",
+            ])
+            .arg(dir.join("verified.obj"))
+            .arg(root.join("prefix.spec.tr"))
+            .arg(root.join("prefix.tr"))
+            .output()
+            .unwrap(),
+    );
+    for fact in [
+        "call void @llvm.assume",
+        "ptr noalias %pool",
+        "add nsw i64",
+        "uwtable",
+    ] {
+        assert!(ir.contains(fact), "{fact}");
     }
     fs::remove_dir_all(dir).unwrap();
 }

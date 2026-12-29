@@ -26,7 +26,13 @@ pub(super) fn header(out: &mut String, f: &MirFn, params: &str, bytes: u64, targ
         let _ = writeln!(out, " {{");
         return;
     }
-    let probes = r#""probe-stack"="inline-asm""#;
+    // MSVC x64 lowers large fixed frames through __chkstk. Leave probe
+    // selection to the target and require SEH tables for non-leaf functions.
+    let probes = if target == TargetProfile::WINDOWS_X64 {
+        "uwtable"
+    } else {
+        r#""probe-stack"="inline-asm""#
+    };
     let linkage = if f.exported { "dso_local" } else { "internal" };
     if target != TargetProfile::MACOS_ARM64 || bytes < DARWIN_LARGE_FRAME_BYTES {
         let _ = writeln!(

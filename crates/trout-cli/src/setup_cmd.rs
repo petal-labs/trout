@@ -402,7 +402,7 @@ fn cmd_setup_sysroot(args: &[String]) -> ExitCode {
         }
     };
 
-    if let Err(error) = target.require_codegen() {
+    if let Err(error) = target.require_linking() {
         eprintln!("error: {error}");
         return ExitCode::FAILURE;
     }

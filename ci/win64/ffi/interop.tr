@@ -1,0 +1,37 @@
+trusted extern "C" {
+    fn mix(a: i64, b: f64, c: i64, d: f64, e: i64, f: f64) -> f64 ! FFI
+
+    fn home(a: i64, b: i64, c: i64, d: i64, e: i64) -> i64 ! FFI
+
+    fn check_guard(x: i64) -> i64 ! FFI
+      req x >= 0
+      ens ret >= 0
+}
+
+struct Pair { a: i64, b: f64 }
+
+pub fn pair(x: i64, y: f64) -> Pair {
+    Pair { a: x + 1, b: y * 2.0 }
+}
+
+pub fn leaf(x: i64) -> i64 {
+    x + 1
+}
+
+pub fn roundtrip(a: i64, b: f64, c: i64, d: f64, e: i64, f: f64) -> f64 ! FFI {
+    let n = mix(a, b, c, d, e, f)
+    n + b + d + f
+}
+
+pub fn call_home(x: i64) -> i64 ! FFI {
+    let n = home(x, 2, 3, 4, 5)
+    n + x
+}
+
+pub fn guarded(x: i64) -> i64 ! FFI {
+    check_guard(x)
+}
+
+pub fn unused() -> i64 {
+    425
+}

@@ -1511,7 +1511,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Err(error) = target.require_codegen() {
+    if build_bin && let Err(error) = target.require_linking() {
         eprintln!("error: {error}");
         return ExitCode::FAILURE;
     }
@@ -1813,7 +1813,7 @@ impl ExecutionOptions {
             }
         }
         let target = triple.map_or_else(TargetProfile::host, TargetProfile::for_triple)?;
-        target.require_codegen()?;
+        target.require_linking()?;
         if !target.is_wasm() && TargetProfile::host().ok() != Some(target) {
             return Err(format!(
                 "cannot execute {} on this host; use trout build for a cross-compiled native binary",
