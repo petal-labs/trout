@@ -3,6 +3,7 @@
 //! and monomorphized generics) to native host machine code (`.o`) via Cranelift with zero `unsafe`.
 
 mod darwin;
+mod win64;
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
@@ -66,7 +67,7 @@ pub fn compile_mir_to_object_for_target(
     mir: &MirModule,
     target: TargetProfile,
 ) -> Result<CraneliftArtifact, CraneliftError> {
-    target.require_codegen().map_err(err)?;
+    let windows = target == TargetProfile::WINDOWS_X64;
     let start = Instant::now();
 
     let mut flag_builder = settings::builder();
@@ -95,13 +96,17 @@ pub fn compile_mir_to_object_for_target(
         .finish(settings::Flags::new(flag_builder))
         .map_err(|e| err(format!("failed building host ISA: {e}")))?;
 
-    let obj_builder = ObjectBuilder::new(
+    let mut obj_builder = ObjectBuilder::new(
         isa,
         mir.name.clone(),
         cranelift_module::default_libcall_names(),
     )
     .map_err(|e| err(format!("ObjectBuilder failed: {e}")))?;
+    if windows {
+        obj_builder.per_function_section(true);
+    }
     let mut module = ObjectModule::new(obj_builder);
+    let mut unwind = Vec::new();
 
     let target_cfg = module.target_config();
     let ptr_ty = target_cfg.pointer_type();
@@ -261,12 +266,21 @@ pub fn compile_mir_to_object_for_target(
             &mut ctx,
             &mut fb_ctx,
         )?;
+        if windows {
+            win64::direct_references(&mut ctx);
+        }
         clif_ir.push_str(&format!("; --- {} ---\n{}\n", mfn.export_name, ctx.func));
 
         darwin::define(&mut module, id, &mut ctx, target)?;
+        if windows {
+            unwind.push(win64::record(&module, id, &ctx)?);
+        }
     }
 
-    let product = module.finish();
+    let mut product = module.finish();
+    for record in unwind {
+        record.emit(&mut product)?;
+    }
     let object_bytes = product
         .emit()
         .map_err(|e| err(format!("object emit failed: {e}")))?;

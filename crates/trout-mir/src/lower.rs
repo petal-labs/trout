@@ -6333,6 +6333,13 @@ fn synthesize_ffi_wrapper(
         Some(rt) => index.resolve_type(rt, &empty_subst)?,
         None => ResolvedTy::Unit,
     };
+    // The C import has no implicit Trout out pointer. Never silently
+    // reinterpret a by-value aggregate as a scalar machine pointer.
+    if ret_ty.is_aggregate() {
+        return Err(err(
+            "FFI call currently supports scalar C ABI returns or unit",
+        ));
+    }
     let mir_ret_ty = ret_ty.scalar_mir_type();
 
     let mut params = Vec::new();
@@ -6352,6 +6359,9 @@ fn synthesize_ffi_wrapper(
             return Err(err("FFI signature requires named typed parameters"));
         };
         let pty = index.resolve_type(te, &empty_subst)?;
+        if pty.is_aggregate() {
+            return Err(err("FFI call currently supports scalar C ABI arguments"));
+        }
         let mty = pty.scalar_mir_type();
         ext_param_tys.push(mty);
         params.push(MirParam {

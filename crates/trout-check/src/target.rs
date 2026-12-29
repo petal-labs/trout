@@ -89,11 +89,11 @@ impl TargetProfile {
             })
     }
 
-    /// Prevent an analysis-only target from falling through to Unix backend defaults.
-    pub fn require_codegen(self) -> Result<(), String> {
+    /// Keep object-only targets out of the Unix linker and sysroot paths.
+    pub fn require_linking(self) -> Result<(), String> {
         if self == Self::WINDOWS_X64 {
             return Err(format!(
-                "{} supports verification and layout only; Windows object emission and linking are not available yet",
+                "{} supports object generation only. Windows executable linking is not available yet",
                 self.triple
             ));
         }

@@ -1,0 +1,55 @@
+name: Windows code generation
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  win64:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      RUST_MIN_STACK: 16777216
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare x64 toolchain
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component llvm-tools-preview --no-self-update
+          if (!(Get-Command nasm.exe -ErrorAction Ignore)) {
+            $dir = Join-Path $env:ProgramFiles NASM
+            if (!(Test-Path (Join-Path $dir nasm.exe))) {
+              choco install nasm --yes --no-progress
+            }
+            $dir >> $env:GITHUB_PATH
+          }
+          rustc -vV
+      - name: Build the CLI and check interpreter, FFI and verification expectations
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --locked -p trout-cli
+          cargo test --locked -p trout-cli --test native_targets win64_
+      - name: Inspect objects and run the MSVC differential harness
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & (Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $env:PATH += ";$(rustc --print sysroot)/lib/rustlib/x86_64-pc-windows-msvc/bin"
+          python ci/test_win64_codegen.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: win64-codegen
+          path: |
+            target/win64/*.json
+            target/win64/*.txt
+            target/win64/*.asm
+            target/win64/*.map
