@@ -78,49 +78,49 @@ fn trout_mcp_binary_end_to_end_all_12_tools() {
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#.to_string(),
         format!(
             r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"trout_surface","arguments":{{"manifest":"{}"}}}}}}"#,
-            demo_manifest.display()
+            trout_check::paths::file_uri(&demo_manifest)
         ),
         format!(
             r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"trout_verify","arguments":{{"manifest":"{}"}}}}}}"#,
-            demo_manifest.display()
+            trout_check::paths::file_uri(&demo_manifest)
         ),
         format!(
             r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"trout_effects","arguments":{{"manifest":"{}"}}}}}}"#,
-            demo_manifest.display()
+            trout_check::paths::file_uri(&demo_manifest)
         ),
         format!(
             r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"trout_layout","arguments":{{"manifest":"{}"}}}}}}"#,
-            demo_manifest.display()
+            trout_check::paths::file_uri(&demo_manifest)
         ),
         format!(
             r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"trout_trust_audit","arguments":{{"manifest":"{}"}}}}}}"#,
-            demo_manifest.display()
+            trout_check::paths::file_uri(&demo_manifest)
         ),
         format!(
             r#"{{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{{"name":"trout_definition","arguments":{{"manifest":"{}","symbol":"Account::credit"}}}}}}"#,
-            demo_manifest.display()
+            trout_check::paths::file_uri(&demo_manifest)
         ),
         format!(
             r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"trout_check","arguments":{{"manifest":"{}"}}}}}}"#,
-            demo_manifest.display()
+            trout_check::paths::file_uri(&demo_manifest)
         ),
         format!(
             r#"{{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{{"name":"trout_run","arguments":{{"manifest":"{}","backend":"cranelift"}}}}}}"#,
-            demo_manifest.display()
+            trout_check::paths::file_uri(&demo_manifest)
         ),
         format!(
             r#"{{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{{"name":"trout_test","arguments":{{"files":["{}"],"backend":"cranelift","seed":"0xA1B2_C3D4"}}}}}}"#,
-            stdlib_test_file.display()
+            trout_check::paths::file_uri(&stdlib_test_file)
         ),
         r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"trout_sim","arguments":{"seed":"0xA1B2_C3D4"}}}"#.to_string(),
         format!(
             r#"{{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{{"name":"trout_fmt","arguments":{{"manifest":"{}","check":true}}}}}}"#,
-            demo_manifest.display()
+            trout_check::paths::file_uri(&demo_manifest)
         ),
         format!(
             r#"{{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{{"name":"trout_spec_lock","arguments":{{"files":["{}","{}"]}}}}}}"#,
-            prefix_spec.display(),
-            prefix_impl.display()
+            trout_check::paths::file_uri(&prefix_spec),
+            trout_check::paths::file_uri(&prefix_impl)
         ),
     ];
 

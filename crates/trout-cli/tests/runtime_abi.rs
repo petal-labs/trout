@@ -1,4 +1,6 @@
 //! Link an independent C caller to the exact archive shipped with the compiler.
+mod native_support;
+
 use std::{fs, process::Command};
 
 #[test]
@@ -6,7 +8,9 @@ fn archive_runs_os_and_sim_callbacks_and_preserves_output() {
     let tmp = std::env::temp_dir().join(format!("trout_abi_test_{}", std::process::id()));
     fs::create_dir(&tmp).unwrap();
     let driver = tmp.join("driver.c");
-    let exe = tmp.join("driver");
+    let exe = tmp
+        .join("driver")
+        .with_extension(std::env::consts::EXE_EXTENSION);
     fs::write(
         &driver,
         r#"
@@ -57,8 +61,7 @@ fn run_driver(
         .arg(include)
         .arg(driver)
         .args(object)
-        .arg(env!("TROUT_RUNTIME_ARCHIVE"))
-        .args(env!("TROUT_RUNTIME_LINK_LIBS").split_whitespace())
+        .args(native_support::runtime_link_args())
         .arg("-o")
         .arg(exe)
         .output()
@@ -82,8 +85,10 @@ fn compiled_trout_poll_functions_run_inside_the_static_runtime() {
         trout_mir::lower_async_to_mir("scope", &[trout_syntax::parse_source(src).unwrap()])
             .unwrap();
     let driver = tmp.join("scope.c");
-    let object = tmp.join("scope.o");
-    let exe = tmp.join("scope");
+    let object = tmp.join("scope").with_extension(env!("TROUT_ENTRY_EXT"));
+    let exe = tmp
+        .join("scope")
+        .with_extension(std::env::consts::EXE_EXTENSION);
     let source = r#"
 #include "trout_rt.h"
 extern void trout_fetch_pair_init(int64_t *, int64_t, int64_t);
@@ -125,7 +130,9 @@ fn concurrent_console_lines_do_not_interleave() {
     let tmp = std::env::temp_dir().join(format!("trout_console_lines_{}", std::process::id()));
     fs::create_dir(&tmp).unwrap();
     let driver = tmp.join("lines.c");
-    let exe = tmp.join("lines");
+    let exe = tmp
+        .join("lines")
+        .with_extension(std::env::consts::EXE_EXTENSION);
     fs::write(
         &driver,
         r#"
@@ -161,7 +168,9 @@ fn long_console_lines_take_the_vectored_path() {
     let tmp = std::env::temp_dir().join(format!("trout_console_long_{}", std::process::id()));
     fs::create_dir(&tmp).unwrap();
     let driver = tmp.join("long.c");
-    let exe = tmp.join("long");
+    let exe = tmp
+        .join("long")
+        .with_extension(std::env::consts::EXE_EXTENSION);
     let line = "x".repeat(100_000);
     fs::write(
         &driver,

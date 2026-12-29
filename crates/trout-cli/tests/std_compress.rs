@@ -90,7 +90,9 @@ fn linear_streams_cannot_be_copied_forged_or_used_after_close() {
 fn reference_libraries_read_trout_output_and_generate_multiblock_input() {
     let dir = NativeScratch::create().unwrap();
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let binary = dir.join("compress");
+    let binary = dir
+        .join("compress")
+        .with_extension(std::env::consts::EXE_EXTENSION);
     let built = Command::new(env!("CARGO_BIN_EXE_trout"))
         .args(["build", "--bin", "--release", "-o"])
         .arg(&binary)
@@ -98,7 +100,7 @@ fn reference_libraries_read_trout_output_and_generate_multiblock_input() {
         .output()
         .unwrap();
     assert!(built.status.success(), "{built:?}");
-    let run = Command::new("python3")
+    let run = Command::new(if cfg!(windows) { "python" } else { "python3" })
         .arg(fixtures.join("compression_reference.py"))
         .arg(binary)
         .output()

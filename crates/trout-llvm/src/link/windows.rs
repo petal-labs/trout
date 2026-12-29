@@ -240,6 +240,9 @@ pub fn link(
     let mut args = vec![
         "/machine:x64".into(),
         "/subsystem:console".into(),
+        // Optimized regex calls can nest several large frames. Reserve 8 MiB
+        // of address space and leave page commitment and probing to Windows.
+        "/stack:8388608".into(),
         "/opt:ref".into(),
         "/incremental:no".into(),
         format!("/out:{}", path_arg(&staged)?),

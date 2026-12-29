@@ -8,7 +8,7 @@ use trout_check::TargetProfile;
 
 pub fn find_on_path(name: &str) -> Option<PathBuf> {
     env::split_paths(&env::var_os("PATH")?)
-        .map(|dir| dir.join(name))
+        .map(|dir| dir.join(format!("{name}{}", env::consts::EXE_SUFFIX)))
         .find(|path| {
             let Ok(meta) = fs::metadata(path) else {
                 return false;

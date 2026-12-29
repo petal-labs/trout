@@ -1,4 +1,6 @@
 use std::io::Cursor;
+use std::path::Path;
+use trout_check::paths::file_uri;
 use trout_core::JsonVal;
 use trout_lsp::json_rpc::{json_int, json_obj_get, json_str, read_lsp_message};
 use trout_lsp::run_lsp;
@@ -66,7 +68,7 @@ pub fn fetch_async(x: u64) -> u64 ! Async {
     r + saved
 }
 ";
-    let uri = "file:///showcase.tr";
+    let uri = &file_uri(Path::new("/showcase.tr"));
     let esc = escape_json_str(src);
     let msgs = run_session(&[
         frame(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#),
@@ -213,8 +215,8 @@ pub fn run_calc(x: i64) -> i64 {
     helper_add(acc, 2)
 }
 ";
-    let lib_uri = "file:///ws/lib.tr";
-    let main_uri = "file:///ws/main.tr";
+    let lib_uri = &file_uri(Path::new("/ws/lib.tr"));
+    let main_uri = &file_uri(Path::new("/ws/main.tr"));
     let msgs = run_session(&[
         frame(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#),
         frame(&format!(
@@ -329,7 +331,7 @@ fn bad_mem() -> Result[SlotPool[i64], PoolFull] {
     SlotPool::try_reserve(8)
 }
 ";
-    let uri = "file:///quickfix.tr";
+    let uri = &file_uri(Path::new("/quickfix.tr"));
     let msgs = run_session(&[
         frame(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#),
         frame(&format!(

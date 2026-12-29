@@ -4,13 +4,14 @@
 //! 2. `trout-cranelift` native host machine code
 //! 3. `trout-llvm` (`clang -O3`) native host machine code with `noalias`, `nsw`, and `@llvm.assume`
 
+mod driver;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::process::Command;
 use trout_check::{VerifierPolicy, layout_of_slice};
 use trout_cranelift::compile_mir_to_object;
 use trout_lir::{ExecContext, StackPoolRuntime, Val};
-use trout_llvm::compile_mir_to_o3_object;
+use trout_llvm::{LtoMode, compile_mir_to_o3_object};
 use trout_mir::lower_to_mir;
 use trout_syntax::parse_source;
 use trout_verify::verify_workspace;
@@ -145,57 +146,14 @@ fn three_way_differential_lir_vs_cranelift_vs_llvm_o3_is_bit_identical() {
     assert!(llvm_art.llvm_ir.contains("add nsw i64"));
     assert!(llvm_art.llvm_ir.contains("call void @llvm.assume(i1"));
 
-    // 4. Link both native `.o` files against the identical C driver
-    let harness_c = tmp.join("harness.c");
-    let cranelift_o = tmp.join("cranelift.o");
-    let llvm_o = tmp.join("llvm_o3.o");
-    let cranelift_bin = tmp.join("runner_cranelift");
-    let llvm_bin = tmp.join("runner_llvm_o3");
-
-    std::fs::write(&harness_c, HARNESS_C).unwrap();
-    std::fs::write(&cranelift_o, &cranelift_art.object_bytes).unwrap();
-    std::fs::write(&llvm_o, &llvm_art.object_bytes).unwrap();
-
-    let link_cl = Command::new("clang")
-        .args([
-            "-O0",
-            harness_c.to_str().unwrap(),
-            cranelift_o.to_str().unwrap(),
-            "-o",
-            cranelift_bin.to_str().unwrap(),
-        ])
-        .output()
-        .expect("failed linking Cranelift binary");
-    assert!(
-        link_cl.status.success(),
-        "Cranelift link failed: {}",
-        String::from_utf8_lossy(&link_cl.stderr)
+    // 4-5. Link and run both objects against the identical C driver.
+    let (cl_stdout, ll_stdout) = driver::run_pair(
+        &tmp,
+        HARNESS_C,
+        &cranelift_art.object_bytes,
+        &llvm_art.object_bytes,
+        LtoMode::None,
     );
-
-    let link_ll = Command::new("clang")
-        .args([
-            "-O3",
-            harness_c.to_str().unwrap(),
-            llvm_o.to_str().unwrap(),
-            "-o",
-            llvm_bin.to_str().unwrap(),
-        ])
-        .output()
-        .expect("failed linking LLVM O3 binary");
-    assert!(
-        link_ll.status.success(),
-        "LLVM link failed: {}",
-        String::from_utf8_lossy(&link_ll.stderr)
-    );
-
-    // 5. Execute BOTH native binaries and compare against trout-lir reference interpreter!
-    let cl_run = Command::new(&cranelift_bin).output().unwrap();
-    assert!(cl_run.status.success());
-    let cl_stdout = String::from_utf8(cl_run.stdout).unwrap();
-
-    let ll_run = Command::new(&llvm_bin).output().unwrap();
-    assert!(ll_run.status.success());
-    let ll_stdout = String::from_utf8(ll_run.stdout).unwrap();
 
     // 6. Compute exact expected reference trace from trout-lir interpreter
     let lir_stdout = run_lir_reference_cases(&files);

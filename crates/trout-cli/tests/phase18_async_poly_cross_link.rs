@@ -212,39 +212,47 @@ fn setup_sysroot_doctor_and_cross_os_link_pipeline_invoke_target_linker_with_for
         foreign.triple
     );
 
-    // 3. Create a stub linker script that inspects the compiled foreign objects & linker flags
+    // 3. Use a native stub on every host. Windows cannot run a shebang linker.
     let args_log = tmp.join("linker_args.txt");
     let obj_magic_log = tmp.join("obj_magics.txt");
-    let mock_ld = tmp.join(if foreign == TargetProfile::MACOS_ARM64 {
+    let name = if foreign == TargetProfile::MACOS_ARM64 {
         "ld64.lld"
     } else {
         "ld.lld"
-    });
-    let script = format!(
-        "#!/bin/sh\n\
-         set -e\n\
-         printf '%s\\n' \"$@\" > \"{}\"\n\
-         out=\"\"\n\
-         prev=\"\"\n\
-         for a in \"$@\"; do\n\
-           if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; fi\n\
-           case \"$a\" in\n\
-             *.o) if [ -f \"$a\" ]; then python3 -c 'import sys; b=open(sys.argv[1],\"rb\").read(4); print(sys.argv[1], b.hex())' \"$a\" >> \"{}\"; fi ;;\n\
-           esac\n\
-           prev=\"$a\"\n\
-         done\n\
-         printf 'MOCK_CROSS_BIN\\n' > \"$out\"\n",
-        args_log.display(),
-        obj_magic_log.display()
-    );
-    fs::write(&mock_ld, script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&mock_ld).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&mock_ld, perms).unwrap();
+    };
+    let mock_ld = tmp.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let mock_src = tmp.join("mock_linker.rs");
+    fs::write(&mock_src, r#"
+use std::{env, fs, io::Write, path::Path};
+
+fn main() {
+    let args: Vec<_> = env::args().skip(1).collect();
+    let exe = env::current_exe().unwrap();
+    let dir = exe.parent().unwrap();
+    fs::write(dir.join("linker_args.txt"), args.join("\n")).unwrap();
+    let mut magics = fs::File::create(dir.join("obj_magics.txt")).unwrap();
+    for arg in &args {
+        if arg.ends_with(".o") && Path::new(arg).is_file() {
+            let obj = fs::read(arg).unwrap();
+            writeln!(magics, "{arg} {:08x}", u32::from_be_bytes(obj[..4].try_into().unwrap())).unwrap();
+        }
     }
+    let output = args.windows(2).find(|pair| pair[0] == "-o").unwrap();
+    fs::write(&output[1], "MOCK_CROSS_BIN\n").unwrap();
+}
+"#).unwrap();
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let compiled = Command::new(rustc)
+        .arg("--edition=2024")
+        .arg(&mock_src)
+        .arg("-o")
+        .arg(&mock_ld)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "mock linker compilation: {compiled:?}"
+    );
 
     let src = tmp.join("hello.tr");
     fs::write(&src, "fn main() -> i64 { 42 }\n").unwrap();
@@ -252,6 +260,9 @@ fn setup_sysroot_doctor_and_cross_os_link_pipeline_invoke_target_linker_with_for
 
     // Auto-discovers installed sysroot from TROUT_HOME while using explicit `--linker`!
     let build = Command::new(trout_bin())
+        // Cargo exports the CLI build script's host archive to integration
+        // tests. Cross-linking must discover the installed target archive.
+        .env_remove("TROUT_RUNTIME_ARCHIVE")
         .env("TROUT_HOME", &trout_home)
         .args([
             "build",
@@ -277,14 +288,22 @@ fn setup_sysroot_doctor_and_cross_os_link_pipeline_invoke_target_linker_with_for
 
     let logged_args = fs::read_to_string(&args_log).unwrap();
     let logged_magics = fs::read_to_string(&obj_magic_log).unwrap();
+    let installed = trout_home
+        .join("sysroots")
+        .join(foreign.triple)
+        .join("lib/libtrout_rt.a");
+    assert!(
+        logged_args.lines().any(|arg| Path::new(arg) == installed),
+        "expected installed target runtime archive in linker arguments:\n{logged_args}"
+    );
     if foreign == TargetProfile::LINUX_X64 {
         assert!(
             logged_args.contains("--sysroot="),
             "expected --sysroot passed to ld.lld:\n{logged_args}"
         );
         assert!(
-            logged_args.contains("-lpthread") && logged_args.contains("libtrout_rt.a"),
-            "expected runtime archive & link-libs passed to ld.lld:\n{logged_args}"
+            logged_args.contains("-lpthread"),
+            "expected link-libs passed to ld.lld:\n{logged_args}"
         );
         // Both compiled entry.o and trout.o MUST have ELF magic `7f454c46`!
         let elf_count = logged_magics
@@ -296,10 +315,6 @@ fn setup_sysroot_doctor_and_cross_os_link_pipeline_invoke_target_linker_with_for
             "expected both entry.o and trout.o to be ELF objects:\n{logged_magics}"
         );
     } else {
-        assert!(
-            logged_args.contains("libtrout_rt.a"),
-            "expected runtime archive passed to ld64.lld:\n{logged_args}"
-        );
         let macho_count = logged_magics
             .lines()
             .filter(|l| l.ends_with("cffaedfe"))

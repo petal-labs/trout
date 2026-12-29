@@ -136,7 +136,9 @@ fn starter_app_tgrep_verifies_tests_runs_and_handles_cli_flags() {
     );
 
     let tmp = fresh_temp_dir("tgrep");
-    let bin = tmp.join("tgrep");
+    let bin = tmp
+        .join("tgrep")
+        .with_extension(std::env::consts::EXE_EXTENSION);
     let build = run_trout_in(
         &app_dir,
         &["build", "--bin", "--release", "-o", bin.to_str().unwrap()],
@@ -180,7 +182,9 @@ fn starter_app_tjson_verifies_tests_runs_and_emits_valid_json() {
     );
 
     let tmp = fresh_temp_dir("tjson");
-    let bin = tmp.join("tjson");
+    let bin = tmp
+        .join("tjson")
+        .with_extension(std::env::consts::EXE_EXTENSION);
     let build = run_trout_in(
         &app_dir,
         &["build", "--bin", "--release", "-o", bin.to_str().unwrap()],
@@ -243,7 +247,9 @@ fn starter_app_imgfilter_verifies_tests_runs_and_writes_valid_ppm() {
     );
 
     let tmp = fresh_temp_dir("imgfilter");
-    let bin = tmp.join("imgfilter");
+    let bin = tmp
+        .join("imgfilter")
+        .with_extension(std::env::consts::EXE_EXTENSION);
     let out_ppm = tmp.join("inverted.ppm");
     let build = run_trout_in(
         &app_dir,
@@ -320,7 +326,9 @@ fn starter_app_sim_client_verifies_tests_with_deterministic_seed42_trace_and_run
     assert!(trace_str.contains("async.reclaim"), "{trace_str}");
 
     let tmp = fresh_temp_dir("sim_client");
-    let bin = tmp.join("sim_client");
+    let bin = tmp
+        .join("sim_client")
+        .with_extension(std::env::consts::EXE_EXTENSION);
     let build = run_trout_in(
         &app_dir,
         &["build", "--bin", "--release", "-o", bin.to_str().unwrap()],
@@ -351,7 +359,7 @@ fn demo_artifacts_generator_check_emits_expected_verdicts_and_traces() {
     let tmp = fresh_temp_dir("demo_artifacts");
     let out_json = tmp.join("demos.json");
 
-    let py = Command::new("python3")
+    let py = Command::new(if cfg!(windows) { "python" } else { "python3" })
         .current_dir(&root)
         .args([
             "ci/generate-demo-artifacts.py",

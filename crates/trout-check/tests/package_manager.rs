@@ -91,8 +91,8 @@ fn workspace_mvs_with_path_and_pinned_git_deps_writes_and_verifies_lockfile() {
     // 3. Create multi-package `[workspace]` with members `app`, `mid_a`, `mid_b`
     let ws_dir = base.join("ws");
     fs::create_dir_all(&ws_dir).unwrap();
-    let git_url = format!("file://{}", git_repo.display());
-    let rev_url = format!("file://{}", rev_repo.display());
+    let git_url = trout_check::paths::file_uri(&git_repo);
+    let rev_url = trout_check::paths::file_uri(&rev_repo);
     fs::write(
         ws_dir.join("trout.toml"),
         format!(
@@ -728,8 +728,8 @@ fn checker_catches_undeclared_body_ambient_ops_impl_unverified_and_workspace_edg
         &tag_app,
         &format!(
             "[package]\nname = \"tag_app\"\nversion = \"0.1.0\"\n\n\
-             [dependencies]\ntag_dep = {{ git = \"file://{}\", tag = \"release-alpha\" }}\n",
-            tag_repo.display()
+             [dependencies]\ntag_dep = {{ git = \"{}\", tag = \"release-alpha\" }}\n",
+            trout_check::paths::file_uri(&tag_repo)
         ),
         "main.tr",
         "use tag_dep\npub fn main() -> i64 { tag_dep::n() }\n",

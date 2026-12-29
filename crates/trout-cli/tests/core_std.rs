@@ -143,6 +143,8 @@ fn std_imports_are_namespaced_resolved_and_locked_transitively() {
     );
 }
 
+const APP: &str = if cfg!(windows) { "app.exe" } else { "app" };
+
 fn parity(source: &str, expected: &str) {
     let p = Project::new();
     p.write("src/main.tr", source);
@@ -154,12 +156,12 @@ fn parity(source: &str, expected: &str) {
                 "--backend",
                 backend,
                 "-o",
-                "app",
+                APP,
                 "src/main.tr",
             ],
             None,
         ));
-        let run = Command::new(p.0.join("app"))
+        let run = Command::new(p.0.join(APP))
             .current_dir(&p.0)
             .output()
             .unwrap();
@@ -190,13 +192,25 @@ fn parity(source: &str, expected: &str) {
 #[test]
 fn environment_snapshots_and_terminal_detection_match_the_host() {
     let p = Project::new();
-    p.write("src/main.tr", include_str!("fixtures/environment.tr"));
+    let source = include_str!("fixtures/environment.tr");
+    #[cfg(windows)]
+    let source = &source
+        .replace("/client", r"\\client.exe")
+        .replace("/child", r"\\child")
+        .replace("HOME", "USERPROFILE")
+        .replace("TMPDIR", "TMP");
+    p.write("src/main.tr", source);
+    let client = if cfg!(windows) {
+        "client.exe"
+    } else {
+        "client"
+    };
     p.write("child/marker", "");
     for flags in [&["--backend", "cranelift"][..], &["--release"][..]] {
-        let mut build = vec!["build", "--bin", "-o", "client"];
+        let mut build = vec!["build", "--bin", "-o", client];
         build.extend_from_slice(flags);
         success(p.cmd(&build, None));
-        let exe = p.0.join("client");
+        let exe = p.0.join(client);
         let output = Command::new(&exe)
             .current_dir(&p.0)
             .env_clear()
@@ -207,11 +221,16 @@ fn environment_snapshots_and_terminal_detection_match_the_host() {
             .unwrap();
         assert!(output.status.success(), "{flags:?}: {output:?}");
 
-        // Give each fd a tty independently. The guest returns one bit per fd.
-        let tty = Command::new("python3")
-            .args([
-                "-c",
-                r#"import os, pty, subprocess, sys
+        #[cfg(windows)]
+        success(Command::new(&exe).arg("tty").output().unwrap());
+
+        #[cfg(unix)]
+        {
+            // Give each fd a tty independently. The guest returns one bit per fd.
+            let tty = Command::new("python3")
+                .args([
+                    "-c",
+                    r#"import os, pty, subprocess, sys
 master, slave = pty.openpty()
 try:
     for expected in (0, 1, 2, 4, 7):
@@ -223,11 +242,12 @@ finally:
     os.close(master)
     os.close(slave)
 "#,
-            ])
-            .arg(&exe)
-            .output()
-            .unwrap();
-        success(tty);
+                ])
+                .arg(&exe)
+                .output()
+                .unwrap();
+            success(tty);
+        }
         let mut simulated = vec!["test", "--seed", "42"];
         simulated.extend_from_slice(flags);
         assert!(success(p.cmd(&simulated, None)).contains("1 passed"));
@@ -404,12 +424,12 @@ fn main()->i64 ! FS,IO,Env {
                 "--backend",
                 backend,
                 "-o",
-                "app",
+                APP,
                 "src/main.tr",
             ],
             None,
         ));
-        let mut child = Command::new(p.0.join("app"))
+        let mut child = Command::new(p.0.join(APP))
             .arg("arg")
             .env("TROUT_STD_TEST", "val")
             .current_dir(&p.0)

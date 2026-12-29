@@ -5,13 +5,12 @@
 //! `link_native_executable`, and produces bit-identical stdout + exit code vs
 //! `trout-mir::interp` and `trout-cranelift` on `examples/runnable/bench_matrix_pool.tr`.
 
+mod driver;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::process::Command;
 use trout_cranelift::compile_mir_to_object;
-use trout_llvm::{
-    LtoMode, compile_mir_to_o3_object_with_lto, is_llvm_bitcode, link_native_executable,
-};
+use trout_llvm::{LtoMode, compile_mir_to_o3_object_with_lto, is_llvm_bitcode};
 use trout_mir::interp::run_mir_main;
 use trout_mir::lower_to_mir;
 use trout_syntax::parse_source;
@@ -70,19 +69,6 @@ fn thinlto_bitcode_and_standalone_binary_match_cranelift_and_interp() {
 
     // 2. Cranelift standalone binary
     let cl_art = compile_mir_to_object(&mir).unwrap();
-    let cl_bin = scratch.join("bench_cl");
-    link_native_executable(
-        STANDALONE_SHIM_C,
-        &cl_art.object_bytes,
-        LtoMode::None,
-        "-O0",
-        &cl_bin,
-        &scratch.join("cl"),
-    )
-    .unwrap();
-    let cl_run = Command::new(&cl_bin).output().unwrap();
-    assert!(cl_run.status.success());
-    let cl_stdout = String::from_utf8(cl_run.stdout).unwrap();
 
     // 3. LLVM -O3 ThinLTO bitcode + standalone binary
     let thin_art = compile_mir_to_o3_object_with_lto(&mir, &scratch, LtoMode::Thin).unwrap();
@@ -92,19 +78,13 @@ fn thinlto_bitcode_and_standalone_binary_match_cranelift_and_interp() {
         "expected LLVM ThinLTO bitcode magic header, got {:?}",
         &thin_art.object_bytes[..8.min(thin_art.object_bytes.len())]
     );
-    let thin_bin = scratch.join("bench_thinlto");
-    link_native_executable(
+    let (cl_stdout, thin_stdout) = driver::run_pair(
+        &scratch,
         STANDALONE_SHIM_C,
+        &cl_art.object_bytes,
         &thin_art.object_bytes,
         LtoMode::Thin,
-        "-O3",
-        &thin_bin,
-        &scratch.join("thin"),
-    )
-    .unwrap();
-    let thin_run = Command::new(&thin_bin).output().unwrap();
-    assert!(thin_run.status.success());
-    let thin_stdout = String::from_utf8(thin_run.stdout).unwrap();
+    );
 
     let _ = std::fs::remove_dir_all(&scratch);
 

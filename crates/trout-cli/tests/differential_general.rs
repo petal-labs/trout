@@ -8,6 +8,8 @@
 //! - Recursion (`gcd`, `fib`), `for`/`while` loops, `if`/`else if`/`else`, `&&`/`||`
 //! - Wrapping (`+%`), saturating (`+|`/`-|`), and checked (`+?`/`-?`) `u8` arithmetic
 
+mod native_support;
+
 use std::collections::BTreeMap;
 use std::process::Command;
 use trout_cranelift::compile_mir_to_object;
@@ -22,7 +24,14 @@ const RUNTIME_DRIVER_C: &str = r#"
 
 extern int64_t trout_main(void);
 
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 int main(void) {
+#ifdef _WIN32
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
     int64_t ret = trout_main();
     printf("RET=%lld\n", (long long)ret);
     return 0;
@@ -184,10 +193,14 @@ fn three_way_differential_general_ast_lowering_interp_cranelift_llvm_o3() {
     assert!(ll_art.llvm_ir.contains("ptr noalias %out_ret"));
 
     let driver_c = tmp.join("driver.c");
-    let cl_o = tmp.join("gen_cl.o");
-    let ll_o = tmp.join("gen_ll.o");
-    let cl_bin = tmp.join("run_cl");
-    let ll_bin = tmp.join("run_ll");
+    let cl_o = tmp.join("gen_cl").with_extension(env!("TROUT_ENTRY_EXT"));
+    let ll_o = tmp.join("gen_ll").with_extension(env!("TROUT_ENTRY_EXT"));
+    let cl_bin = tmp
+        .join("run_cl")
+        .with_extension(std::env::consts::EXE_EXTENSION);
+    let ll_bin = tmp
+        .join("run_ll")
+        .with_extension(std::env::consts::EXE_EXTENSION);
     std::fs::write(&driver_c, RUNTIME_DRIVER_C).unwrap();
     std::fs::write(&cl_o, &cl_art.object_bytes).unwrap();
     std::fs::write(&ll_o, &ll_art.object_bytes).unwrap();
@@ -204,8 +217,7 @@ fn three_way_differential_general_ast_lowering_interp_cranelift_llvm_o3() {
                 "-o",
                 bin.to_str().unwrap(),
             ])
-            .arg(env!("TROUT_RUNTIME_ARCHIVE"))
-            .args(env!("TROUT_RUNTIME_LINK_LIBS").split_whitespace())
+            .args(native_support::runtime_link_args())
             .output()
             .expect("clang link failed");
         assert!(
@@ -277,10 +289,14 @@ fn three_way_differential_methods_pools_slices_and_closures() {
         let ll_art = compile_mir_to_o3_object(&mir, &tmp).expect("LLVM O3 failed");
 
         let driver_c = tmp.join("driver.c");
-        let cl_o = tmp.join("p5_cl.o");
-        let ll_o = tmp.join("p5_ll.o");
-        let cl_bin = tmp.join("run_cl");
-        let ll_bin = tmp.join("run_ll");
+        let cl_o = tmp.join("p5_cl").with_extension(env!("TROUT_ENTRY_EXT"));
+        let ll_o = tmp.join("p5_ll").with_extension(env!("TROUT_ENTRY_EXT"));
+        let cl_bin = tmp
+            .join("run_cl")
+            .with_extension(std::env::consts::EXE_EXTENSION);
+        let ll_bin = tmp
+            .join("run_ll")
+            .with_extension(std::env::consts::EXE_EXTENSION);
         std::fs::write(&driver_c, RUNTIME_DRIVER_C).unwrap();
         std::fs::write(&cl_o, &cl_art.object_bytes).unwrap();
         std::fs::write(&ll_o, &ll_art.object_bytes).unwrap();
@@ -297,8 +313,7 @@ fn three_way_differential_methods_pools_slices_and_closures() {
                     "-o",
                     bin.to_str().unwrap(),
                 ])
-                .arg(env!("TROUT_RUNTIME_ARCHIVE"))
-                .args(env!("TROUT_RUNTIME_LINK_LIBS").split_whitespace())
+                .args(native_support::runtime_link_args())
                 .output()
                 .expect("clang link failed");
             assert!(

@@ -1074,34 +1074,34 @@ fn pin_step_scripts() -> Vec<String> {
 
 /// Runs one pin-step script with `curl` stubbed to serve `toolchain` as `toolchain.txt`.
 fn run_pin_step(dir: &Path, script: &str, toolchain: &str) -> Output {
-    let bin = dir.join("bin");
-    fs::create_dir_all(&bin).unwrap();
-    let served = dir.join("served-toolchain.txt");
-    fs::write(&served, toolchain).unwrap();
-    let curl = bin.join("curl");
-    fs::write(
-        &curl,
-        "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = -o ]; then out=$2; shift; fi\n  shift\ndone\ncp \"$SERVED\" \"$out\"\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let runner_temp = dir.join("runner-temp");
-    fs::create_dir_all(&runner_temp).unwrap();
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    Command::new("bash")
-        .args(["-e", "-c", script])
-        .env("PATH", path)
-        .env("SERVED", &served)
-        .env("RUNNER_TEMP", &runner_temp)
-        .env("GITHUB_OUTPUT", dir.join("github-output"))
+    fs::write(dir.join("served-toolchain.txt"), toolchain).unwrap();
+    fs::create_dir_all(dir.join("runner-temp")).unwrap();
+    // A Bash function always takes precedence over the real curl, including
+    // when Git Bash rewrites PATH on Windows. Keep fixture paths shell-local.
+    let stub = r#"
+curl() {
+  local out=
+  while (( $# )); do
+    if [[ $1 == -o ]]; then out=$2; shift; fi
+    shift
+  done
+  cp served-toolchain.txt "$out"
+}
+"#;
+    // System32's bash.exe launches WSL, even when Git's bin directory
+    // precedes System32 on PATH. Invoke Git Bash by its full path.
+    #[cfg(windows)]
+    let bash = std::env::var_os("ProgramFiles")
+        .map(|root| PathBuf::from(root).join("Git/bin/bash.exe"))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("bash"));
+    #[cfg(not(windows))]
+    let bash = "bash";
+    Command::new(bash)
+        .current_dir(dir)
+        .args(["-e", "-c", &format!("{stub}\n{script}")])
+        .env("RUNNER_TEMP", "runner-temp")
+        .env("GITHUB_OUTPUT", "github-output")
         .env("TROUT_INDEX", "https://example.invalid/trout-index")
         .output()
         .expect("run bash")

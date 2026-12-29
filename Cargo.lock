@@ -1586,6 +1586,7 @@ name = "trout-registry"
 version = "0.2.0"
 dependencies = [
  "ed25519-dalek",
+ "getrandom 0.4.4",
  "p256",
  "p384",
  "sha2",

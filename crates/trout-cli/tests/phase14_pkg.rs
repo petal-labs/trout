@@ -83,7 +83,7 @@ fn workspace_mvs_cli_commands_update_and_offline_vendor_build() {
         git(&git_repo, &["commit", "-m", &format!("v{ver}")]);
         git(&git_repo, &["tag", &format!("v{ver}")]);
     }
-    let git_url = format!("file://{}", git_repo.display());
+    let git_url = trout_check::paths::file_uri(&git_repo);
 
     // Create extra path dep to exercise `trout add` / `trout remove`
     let bonus_dir = base.join("bonus_dep");
@@ -371,7 +371,9 @@ fn workspace_mvs_cli_commands_update_and_offline_vendor_build() {
         String::from_utf8_lossy(&off_verify.stderr)
     );
 
-    let out_bin = base.join("ws_app_offline");
+    let out_bin = base
+        .join("ws_app_offline")
+        .with_extension(std::env::consts::EXE_EXTENSION);
     let off_build = run_trout(
         &[
             "build",

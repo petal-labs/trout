@@ -756,7 +756,9 @@ fn check_net_error_kinds() -> i64 ! Async, Net {
     if !l1.close() {
         return 16
     }
-    let ok_refused = match net::connect(mut p, bound_addr, 200).await {
+    // Winsock can retry a refused loopback connection for several seconds.
+    // Let it report the socket error before our own deadline expires.
+    let ok_refused = match net::connect(mut p, bound_addr, 10000).await {
         Err(e) => match e {
             net::ConnectionRefused => e.kind() == io::ErrorKind::ConnectionRefused,
             _ => false,

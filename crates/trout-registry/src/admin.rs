@@ -48,14 +48,14 @@ fn key_err(message: String) -> RegistryError {
 // Key files
 // ---------------------------------------------------------------------------
 
-/// Generates an Ed25519 key from `/dev/urandom` and writes its seed to a new file at
-/// `path` (never overwriting one) with mode 0600. Returns the raw public key.
+/// Generates an Ed25519 key using the OS random source and writes its seed to a new file at
+/// `path` (never overwriting one) with mode 0600 on Unix. On Windows,
+/// use a private directory as the file inherits its ACL. Returns the raw public key.
 pub fn generate_key_file(path: &Path) -> Result<[u8; 32]> {
     let shown = path.display();
     let mut seed = [0u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut seed))
-        .map_err(|e| key_err(format!("cannot read random bytes from /dev/urandom: {e}")))?;
+    getrandom::fill(&mut seed)
+        .map_err(|e| key_err(format!("cannot obtain random bytes from the OS: {e}")))?;
     let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
     let mut line = SEED_PREFIX.as_bytes().to_vec();
     line.extend_from_slice(b64_encode(&seed).as_bytes());
@@ -93,7 +93,14 @@ pub fn load_signing_key(path: &Path) -> Result<SigningKey> {
     let shown = path.display();
     let io = |e: std::io::Error| key_err(format!("cannot read key file `{shown}`: {e}"));
     // Check and read through one handle, so the checked file is the one that is read.
-    let mut file = std::fs::File::open(path).map_err(io)?;
+    let mut file = std::fs::File::open(path).map_err(|e| {
+        // Windows refuses ordinary file opens on directories before metadata is available.
+        if path.is_dir() {
+            key_err(format!("key file `{shown}` is not a regular file"))
+        } else {
+            io(e)
+        }
+    })?;
     let meta = file.metadata().map_err(io)?;
     if !meta.is_file() {
         return Err(key_err(format!("key file `{shown}` is not a regular file")));
@@ -530,11 +537,11 @@ mod tests {
         let other = generate_key_file(&dir.join("root-2.key")).unwrap();
         assert_ne!(public, other);
 
-        // Error messages never include the seed.
-        let seed = text.trim_end().trim_start_matches("trout-ed25519-seed:");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            // Error messages never include the seed.
+            let seed = text.trim_end().trim_start_matches("trout-ed25519-seed:");
             for mode in [0o640, 0o604, 0o660] {
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
                 let e = load_signing_key(&path).unwrap_err();

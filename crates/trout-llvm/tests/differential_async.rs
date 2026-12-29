@@ -5,13 +5,14 @@
 //! MIR (`init` + `poll`), verifies:
 //! 1. Fixed frame layout & zero heap allocations (`frame_bytes == 48`, `2` await points)
 //! 2. Bit-identical step-by-step `Pending(op_id, arg)` / `Ready(val)` execution across
-//!    Cranelift native `.o`, LLVM `-O3` native `.o` (with `noalias %frame` & `noalias %out_poll`),
+//!    Cranelift native object, LLVM `-O3` native object (with `noalias %frame` & `noalias %out_poll`),
 //!    and `trout-mir::interp`
 //! 3. `TaskPool` completion-before-reclaim I/O guard enforcement driven by the compiled poll states!
 
-use std::process::Command;
+mod driver;
+
 use trout_cranelift::compile_mir_to_object;
-use trout_llvm::compile_mir_to_o3_object;
+use trout_llvm::{LtoMode, compile_mir_to_o3_object};
 use trout_mir::{ERR_POOL_FULL, lower_async_to_mir, run_mir_frame_init, run_mir_frame_poll};
 use trout_runtime::{SimRuntime, StackPool, TaskPool};
 use trout_syntax::parse_source;
@@ -84,38 +85,13 @@ fn three_way_compiled_stackless_async_future_frame_state_machine() {
     assert!(ll_art.llvm_ir.contains("ptr noalias %frame"));
     assert!(ll_art.llvm_ir.contains("ptr noalias %out_poll"));
 
-    let driver_c = tmp.join("async_driver.c");
-    let cl_o = tmp.join("async_cl.o");
-    let ll_o = tmp.join("async_ll.o");
-    let cl_bin = tmp.join("run_async_cl");
-    let ll_bin = tmp.join("run_async_ll");
-    std::fs::write(&driver_c, ASYNC_DRIVER_C).unwrap();
-    std::fs::write(&cl_o, &cl_art.object_bytes).unwrap();
-    std::fs::write(&ll_o, &ll_art.object_bytes).unwrap();
-
-    for (opt, obj, bin, label) in [
-        ("-O0", &cl_o, &cl_bin, "Cranelift"),
-        ("-O3", &ll_o, &ll_bin, "LLVM O3"),
-    ] {
-        let link = Command::new("clang")
-            .args([
-                opt,
-                driver_c.to_str().unwrap(),
-                obj.to_str().unwrap(),
-                "-o",
-                bin.to_str().unwrap(),
-            ])
-            .output()
-            .expect("clang link failed");
-        assert!(
-            link.status.success(),
-            "{label} async link failed: {}",
-            String::from_utf8_lossy(&link.stderr)
-        );
-    }
-
-    let cl_out = String::from_utf8(Command::new(&cl_bin).output().unwrap().stdout).unwrap();
-    let ll_out = String::from_utf8(Command::new(&ll_bin).output().unwrap().stdout).unwrap();
+    let (cl_out, ll_out) = driver::run_pair(
+        &tmp,
+        ASYNC_DRIVER_C,
+        &cl_art.object_bytes,
+        &ll_art.object_bytes,
+        LtoMode::None,
+    );
 
     let expected = "\
 p0|tag=0|op=0|val=10|state=1
@@ -300,7 +276,7 @@ fn three_way_compiled_async_scope_try_split_try_join_and_sim_runtime_bridge() {
     assert_eq!(res_pf.value, Err(ERR_POOL_FULL));
     assert!(res_pf.reclaim_after_ack);
 
-    // 2. Compile the exact same scoped MIR to BOTH Cranelift (.o) AND LLVM -O3 (.o) and verify bit-identical execution!
+    // 2. Compile the exact same scoped MIR to BOTH Cranelift AND LLVM -O3 and verify bit-identical execution!
     let tmp = std::env::temp_dir().join(format!("trout_diff_scoped_async_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
@@ -311,38 +287,13 @@ fn three_way_compiled_async_scope_try_split_try_join_and_sim_runtime_bridge() {
     assert!(ll_art.llvm_ir.contains("ptr noalias %frame"));
     assert!(ll_art.llvm_ir.contains("ptr noalias %out_poll"));
 
-    let driver_c = tmp.join("scoped_driver.c");
-    let cl_o = tmp.join("scoped_cl.o");
-    let ll_o = tmp.join("scoped_ll.o");
-    let cl_bin = tmp.join("run_scoped_cl");
-    let ll_bin = tmp.join("run_scoped_ll");
-    std::fs::write(&driver_c, SCOPED_DRIVER_C).unwrap();
-    std::fs::write(&cl_o, &cl_art.object_bytes).unwrap();
-    std::fs::write(&ll_o, &ll_art.object_bytes).unwrap();
-
-    for (opt, obj, bin, label) in [
-        ("-O0", &cl_o, &cl_bin, "Cranelift"),
-        ("-O3", &ll_o, &ll_bin, "LLVM O3"),
-    ] {
-        let link = Command::new("clang")
-            .args([
-                opt,
-                driver_c.to_str().unwrap(),
-                obj.to_str().unwrap(),
-                "-o",
-                bin.to_str().unwrap(),
-            ])
-            .output()
-            .expect("clang link failed");
-        assert!(
-            link.status.success(),
-            "{label} scoped async link failed: {}",
-            String::from_utf8_lossy(&link.stderr)
-        );
-    }
-
-    let cl_out = String::from_utf8(Command::new(&cl_bin).output().unwrap().stdout).unwrap();
-    let ll_out = String::from_utf8(Command::new(&ll_bin).output().unwrap().stdout).unwrap();
+    let (cl_out, ll_out) = driver::run_pair(
+        &tmp,
+        SCOPED_DRIVER_C,
+        &cl_art.object_bytes,
+        &ll_art.object_bytes,
+        LtoMode::None,
+    );
     let expected = "\
 ok_start|tag=3|a0=41|a1=42|b0=1024|b1=1024|st=1
 ok_c0|tag=0|st=1
@@ -474,38 +425,13 @@ fn three_way_compiled_effect_polymorphic_async_combinator_future_frame() {
     assert!(ll_art.llvm_ir.contains("ptr noalias %frame"));
     assert!(ll_art.llvm_ir.contains("ptr noalias %out_poll"));
 
-    let driver_c = tmp.join("poly_driver.c");
-    let cl_o = tmp.join("poly_cl.o");
-    let ll_o = tmp.join("poly_ll.o");
-    let cl_bin = tmp.join("run_poly_cl");
-    let ll_bin = tmp.join("run_poly_ll");
-    std::fs::write(&driver_c, POLY_ASYNC_DRIVER_C).unwrap();
-    std::fs::write(&cl_o, &cl_art.object_bytes).unwrap();
-    std::fs::write(&ll_o, &ll_art.object_bytes).unwrap();
-
-    for (opt, obj, bin, label) in [
-        ("-O0", &cl_o, &cl_bin, "Cranelift"),
-        ("-O3", &ll_o, &ll_bin, "LLVM O3"),
-    ] {
-        let link = Command::new("clang")
-            .args([
-                opt,
-                driver_c.to_str().unwrap(),
-                obj.to_str().unwrap(),
-                "-o",
-                bin.to_str().unwrap(),
-            ])
-            .output()
-            .expect("clang link failed");
-        assert!(
-            link.status.success(),
-            "{label} poly async link failed: {}",
-            String::from_utf8_lossy(&link.stderr)
-        );
-    }
-
-    let cl_out = String::from_utf8(Command::new(&cl_bin).output().unwrap().stdout).unwrap();
-    let ll_out = String::from_utf8(Command::new(&ll_bin).output().unwrap().stdout).unwrap();
+    let (cl_out, ll_out) = driver::run_pair(
+        &tmp,
+        POLY_ASYNC_DRIVER_C,
+        &cl_art.object_bytes,
+        &ll_art.object_bytes,
+        LtoMode::None,
+    );
 
     let expected = "\
 p0|tag=0|op=0|val=10|state=1

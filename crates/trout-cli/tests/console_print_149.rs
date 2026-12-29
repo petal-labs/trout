@@ -1,7 +1,9 @@
 //! Console printing and trap output go straight to `write(2)` (#149).
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
 
 fn temp(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("trout_console_149_{name}_{}", std::process::id()));

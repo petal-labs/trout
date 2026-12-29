@@ -24,8 +24,12 @@ fn cli_build_emits_cranelift_and_llvm_o3_ir_and_native_objects() {
     let imp = root.join("examples/prefix_sums/prefix.tr");
     let tmp = std::env::temp_dir().join(format!("trout_cli_p2_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp);
-    let cl_o = tmp.join("prefix_cl.o");
-    let ll_o = tmp.join("prefix_ll.o");
+    let cl_o = tmp
+        .join("prefix_cl")
+        .with_extension(env!("TROUT_ENTRY_EXT"));
+    let ll_o = tmp
+        .join("prefix_ll")
+        .with_extension(env!("TROUT_ENTRY_EXT"));
 
     let cl = Command::new(trout_bin())
         .args([
@@ -125,8 +129,8 @@ fn cli_mcp_stdio_roundtrip() {
     let payload = format!(
         "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}\n\
          {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"trout_surface\",\"arguments\":{{\"files\":[\"{}\",\"{}\"]}}}}}}\n",
-        spec.display(),
-        imp.display()
+        trout_check::paths::file_uri(&spec),
+        trout_check::paths::file_uri(&imp)
     );
     child
         .stdin

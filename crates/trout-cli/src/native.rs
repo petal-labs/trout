@@ -644,6 +644,18 @@ mod tests {
         let root = temp("prune");
         let runtime = root.join("runtime");
         let set_age = |path: &Path, age: Duration| {
+            #[cfg(windows)]
+            let file = {
+                use std::os::windows::fs::OpenOptionsExt;
+                // SetFileTime on directories needs FILE_FLAG_BACKUP_SEMANTICS
+                // and FILE_WRITE_ATTRIBUTES on the same handle.
+                fs::OpenOptions::new()
+                    .access_mode(0x100)
+                    .custom_flags(0x0200_0000)
+                    .open(path)
+                    .unwrap()
+            };
+            #[cfg(not(windows))]
             let file = fs::File::open(path).unwrap();
             file.set_modified(SystemTime::now() - age).unwrap();
         };

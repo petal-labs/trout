@@ -13,9 +13,9 @@ impl NativeScratch {
 
     pub fn in_dir(parent: &Path) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let mut builder = fs::DirBuilder::new();
+        let builder = &mut fs::DirBuilder::new();
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
         loop {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = parent.join(format!("trout_native_{}_{id}", std::process::id()));

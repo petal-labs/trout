@@ -77,11 +77,22 @@ fn directory_operations_and_utf8_match_host_and_replay() {
         format!("{FILE_OPERATIONS}\n@sim_test\nfn fs_replay() -> i64 ! FS {{ exercise() }}"),
     )
     .unwrap();
+    // Win32 disallows control characters in filenames. Keep the byte budget
+    // and ordering identical, and exercise newlines in the virtual filesystem.
+    #[cfg(windows)]
+    fs::write(
+        &source,
+        format!("{FILE_OPERATIONS}\nfn main() -> i64 ! FS {{ exercise() }}")
+            .replace(r"a\nb", "a b"),
+    )
+    .unwrap();
     let mut traces = Vec::new();
     for backend in ["cranelift", "llvm"] {
         let sandbox = dir.join(backend);
         fs::create_dir_all(&sandbox).unwrap();
-        let exe = sandbox.join("client");
+        let exe = sandbox
+            .join("client")
+            .with_extension(std::env::consts::EXE_EXTENSION);
         let cli = env!("CARGO_BIN_EXE_trout");
         let build = Command::new(cli)
             .args(["build", "--bin", "--backend", backend, "-o"])

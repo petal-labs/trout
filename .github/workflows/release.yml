@@ -15,6 +15,27 @@ permissions:
   contents: write
 
 jobs:
+  windows-gate:
+    name: Require passing Windows CI on the tagged main commit
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the exact commit before publishing
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          api="repos/$GITHUB_REPOSITORY/actions"
+          run=$(gh api "$api/workflows/ci.yml/runs?event=push&branch=main&head_sha=$sha&per_page=1" |
+            jq -er --arg sha "$sha" '.workflow_runs[0] | select(.head_sha == $sha and .conclusion == "success") | .id')
+          gh api "$api/runs/$run/jobs?per_page=100" |
+            jq -e 'any(.jobs[]; .name == "Windows x64 release gate" and .conclusion == "success")'
+
   build-archives:
     name: Build Archive (${{ matrix.target }})
     strategy:
@@ -84,7 +105,7 @@ jobs:
 
   publish:
     name: Publish Release & Homebrew Formula
-    needs: smoke-test
+    needs: [smoke-test, windows-gate]
     runs-on: ubuntu-latest
     steps:
       - name: Require Homebrew tap token for tagged releases

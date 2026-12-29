@@ -40,7 +40,7 @@ pub fn discover_lld_for_target(target: TargetProfile) -> Option<PathBuf> {
     if let Some(path_var) = env::var_os("PATH") {
         for dir in env::split_paths(&path_var) {
             for name in names {
-                let cand = dir.join(name);
+                let cand = dir.join(format!("{name}{}", env::consts::EXE_SUFFIX));
                 if cand.is_file() {
                     return Some(cand);
                 }
@@ -89,7 +89,9 @@ fn rust_wasm_lld() -> Option<PathBuf> {
         return None;
     }
     let libdir = std::str::from_utf8(&out.stdout).ok()?.trim();
-    let lld = Path::new(libdir).parent()?.join("bin/rust-lld");
+    let lld = Path::new(libdir)
+        .parent()?
+        .join(format!("bin/rust-lld{}", env::consts::EXE_SUFFIX));
     lld.is_file().then_some(lld)
 }
 

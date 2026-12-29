@@ -14,6 +14,8 @@
 
 - Added [Windows x64 runtime host services](docs/windows-host.md) for files, mappings, locks, temporary replacement and child processes, including bounded concurrent stdout and stderr capture. (#248)
 
+- Added a [Windows x64 release gate](docs/windows-parity.md) for the locked workspace, proof certificates, standard library, native backends and portable locks. (#255)
+
 - Added [Windows networking and concurrency](docs/windows-network.md) with persistent Mio readiness registrations for TCP, UDP and TLS, interface and multicast support, and native loopback and deterministic replay tests. (#249)
 
 - Added [native Windows benchmarks](benchmarks/README.md#windows-x64-msvc) with child peak working set and CPU measurements, cache and checksum checks, and same-revision noise reports for Cranelift, LLVM O3 and ThinLTO. (#254)

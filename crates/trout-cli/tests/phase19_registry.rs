@@ -1517,6 +1517,19 @@ fn blob_count(cache: &Path) -> usize {
     walk(&cache.join("registry/blobs"))
 }
 
+/// A review shows a command for a shell. Backslashes in Windows paths
+/// and whitespace in temporary directories must be quoted there.
+fn review_path(path: &str) -> String {
+    if path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-_./:@=+,%".contains(c))
+    {
+        path.to_owned()
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
 /// The `re-run with:` line of a refusal, which must be the last line of `err`.
 fn rerun_line(err: &str) -> &str {
     let last = err.trim_end().lines().last().unwrap_or_default();
@@ -1575,7 +1588,8 @@ fn add_needing_net_prints_review_and_changes_nothing() {
     assert_eq!(
         rerun_line(&err),
         format!(
-            "re-run with: trout add trout-http --version 0.3.0 --manifest {m} --allow trout-http:Net"
+            "re-run with: trout add trout-http --version 0.3.0 --manifest {} --allow trout-http:Net",
+            review_path(m)
         )
     );
     assert_app_dir_clean(&manifest, &["trout.toml"]);
@@ -1651,7 +1665,10 @@ fn transitive_net_escalation_refused_with_path() {
     assert!(err.contains("app → a → b → c"), "{err}");
     assert_eq!(
         rerun_line(&err),
-        format!("re-run with: trout add a --version 1.0.0 --manifest {m} --allow c:Net")
+        format!(
+            "re-run with: trout add a --version 1.0.0 --manifest {} --allow c:Net",
+            review_path(m)
+        )
     );
 
     let mut granted = args.to_vec();
@@ -1693,7 +1710,8 @@ fn partial_grant_refused() {
     assert_eq!(
         rerun_line(&err),
         format!(
-            "re-run with: trout add trout-http --version 0.3.0 --manifest {m} --allow trout-http:Net --allow trout-json-extra:Net"
+            "re-run with: trout add trout-http --version 0.3.0 --manifest {} --allow trout-http:Net --allow trout-json-extra:Net",
+            review_path(m)
         )
     );
 
@@ -1768,7 +1786,8 @@ fn unapproved_ffi_refused() {
     assert_eq!(
         rerun_line(&err),
         format!(
-            "re-run with: trout add trout-http --version 0.3.0 --manifest {m} --allow trout-http:FFI --trust-ffi trout-http"
+            "re-run with: trout add trout-http --version 0.3.0 --manifest {} --allow trout-http:FFI --trust-ffi trout-http",
+            review_path(m)
         )
     );
 }
@@ -1794,7 +1813,8 @@ fn unapproved_unverified_refused() {
     assert_eq!(
         rerun_line(&err),
         format!(
-            "re-run with: trout add trout-http --version 0.3.0 --manifest {m} --trust-unverified trout-http"
+            "re-run with: trout add trout-http --version 0.3.0 --manifest {} --trust-unverified trout-http",
+            review_path(m)
         )
     );
 
@@ -1844,7 +1864,10 @@ fn update_needing_new_grant_keeps_lock_and_suggests_update_flags() {
     assert!(err.contains("app → trout-http"), "{err}");
     assert_eq!(
         rerun_line(&err),
-        format!("re-run with: trout update trout-http --manifest {m} --allow trout-http:Net")
+        format!(
+            "re-run with: trout update trout-http --manifest {} --allow trout-http:Net",
+            review_path(m)
+        )
     );
 
     // Re-running with the flag writes the grant on the dependency and the new lock.
@@ -2008,10 +2031,18 @@ fn trust_ffi_flag_writes_trust_ffi_and_succeeds() {
     let m = manifest.to_str().unwrap();
     let args = ["add", "trout-http", "--version", "0.3.0", "--manifest", m];
     let err = assert_refused_with_review(&args, &reg, &manifest);
-    let rerun = rerun_line(&err)
-        .trim_start_matches("re-run with: ")
-        .to_string();
-    let rerun: Vec<&str> = rerun.split(' ').skip(1).collect();
+    // Check the exact shell representation but pass the original path to
+    // Command::args as a single argument, even if it contains spaces.
+    let prefix = format!(
+        "re-run with: trout add trout-http --version 0.3.0 --manifest {} ",
+        review_path(m)
+    );
+    let flags = rerun_line(&err)
+        .strip_prefix(&prefix)
+        .expect("review command");
+    assert_eq!(flags, "--allow trout-http:FFI --trust-ffi trout-http");
+    let mut rerun = args.to_vec();
+    rerun.extend(flags.split(' '));
     run_ok(
         &rerun,
         &reg,
@@ -2092,7 +2123,8 @@ fn dev_dependency_grant_goes_into_its_entry() {
     assert_eq!(
         rerun_line(&err),
         format!(
-            "re-run with: trout add trout-http --version 0.3.0 --dev --manifest {m} --allow trout-http:Net"
+            "re-run with: trout add trout-http --version 0.3.0 --dev --manifest {} --allow trout-http:Net",
+            review_path(m)
         )
     );
     let mut granted = args.to_vec();
@@ -2267,7 +2299,8 @@ fn quoted_capability_key_is_in_force_for_the_review_and_the_checker() {
     assert_eq!(
         rerun_line(&err),
         format!(
-            "re-run with: trout add trout-http --version 0.3.0 --manifest {m} --allow trout-http:Net"
+            "re-run with: trout add trout-http --version 0.3.0 --manifest {} --allow trout-http:Net",
+            review_path(m)
         )
     );
     let mut granted = args.to_vec();
@@ -2968,7 +3001,8 @@ fn unverified_spec_impl_member_accepted_with_trust_flag() {
     assert_eq!(
         rerun_line(&err),
         format!(
-            "re-run with: trout add trout-http --version 0.3.0 --manifest {m} --trust-unverified trout-http"
+            "re-run with: trout add trout-http --version 0.3.0 --manifest {} --trust-unverified trout-http",
+            review_path(m)
         )
     );
 
