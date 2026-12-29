@@ -1,11 +1,6 @@
 //! Native C ABI. Pointer ownership and lengths are specified in include/trout_rt.h.
-// Export a safe runtime function with its stable C symbol and signature.
-macro_rules! forward {
-    ($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $f:path) => {
-        #[unsafe(no_mangle)]
-        pub extern "C" fn $name($($arg: $ty),*) -> $ret { $f($($arg),*) }
-    };
-}
+#[macro_use]
+mod forward;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod console;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

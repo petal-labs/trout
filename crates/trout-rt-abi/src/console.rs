@@ -114,8 +114,8 @@ fn put(buf: &mut [u8], at: usize, byte: u8) {
     }
 }
 
-/// Write every byte to stdout, retrying EINTR and short writes; any other error exits 1.
 #[cfg(not(windows))]
+/// Write every byte to stdout, retrying EINTR and short writes; any other error exits 1.
 fn stdout(mut bytes: &[u8]) {
     while !bytes.is_empty() {
         // SAFETY: `bytes` is a live slice, so the pointer is readable for its length.
@@ -142,42 +142,39 @@ pub fn write_line(bytes: &[u8]) {
         stdout(out);
         return;
     }
-    long_line(bytes);
-}
-
-#[cfg(windows)]
-fn long_line(bytes: &[u8]) {
-    stdout(bytes);
-    stdout(b"\n");
-}
-
-#[cfg(not(windows))]
-fn long_line(bytes: &[u8]) {
-    let iov = [
-        IoVec {
-            base: bytes.as_ptr().cast(),
-            len: bytes.len(),
-        },
-        IoVec {
-            base: b"\n".as_ptr().cast(),
-            len: 1,
-        },
-    ];
-    let written = loop {
-        // SAFETY: both iovecs describe live, readable slices for the whole call.
-        let n = unsafe { writev(1, iov.as_ptr(), 2) };
-        if n >= 0 {
-            break n as usize;
-        }
-        if last_errno() != EINTR {
-            leave(1);
-        }
-    };
-    if written < bytes.len() {
-        stdout(advance(bytes, written));
+    #[cfg(windows)]
+    {
+        stdout(bytes);
         stdout(b"\n");
-    } else if written == bytes.len() {
-        stdout(b"\n");
+    }
+    #[cfg(not(windows))]
+    {
+        let iov = [
+            IoVec {
+                base: bytes.as_ptr().cast(),
+                len: bytes.len(),
+            },
+            IoVec {
+                base: b"\n".as_ptr().cast(),
+                len: 1,
+            },
+        ];
+        let written = loop {
+            // SAFETY: both iovecs describe live, readable slices for the whole call.
+            let n = unsafe { writev(1, iov.as_ptr(), 2) };
+            if n >= 0 {
+                break n as usize;
+            }
+            if last_errno() != EINTR {
+                leave(1);
+            }
+        };
+        if written < bytes.len() {
+            stdout(advance(bytes, written));
+            stdout(b"\n");
+        } else if written == bytes.len() {
+            stdout(b"\n");
+        }
     }
 }
 
@@ -195,8 +192,7 @@ fn digits_into(buf: &mut [u8], mut at: usize, mut rest: u64) -> usize {
 }
 
 /// Decimal digits of `value` (with `-` for negatives) followed by a newline.
-#[unsafe(no_mangle)]
-pub extern "C" fn trout_rt_print_i64(value: i64) {
+pub fn print_i64(value: i64) {
     let mut buf = [0u8; 21];
     let mut at = buf.len() - 1;
     put(&mut buf, at, b'\n');
@@ -210,8 +206,7 @@ pub extern "C" fn trout_rt_print_i64(value: i64) {
 }
 
 /// Write `trout trap (<code>): <reason>` and a newline to stderr, then exit.
-#[unsafe(no_mangle)]
-pub extern "C" fn trout_rt_trap(code: i64) -> ! {
+pub fn trap(code: i64) -> ! {
     let reason = match code {
         100 => "assertion failed",
         101 => "FFI precondition (req) violated",
@@ -246,12 +241,11 @@ pub extern "C" fn trout_rt_trap(code: i64) -> ! {
     push(b"\n");
     // SAFETY: `push` keeps `len <= line.len()`.
     let out = unsafe { core::slice::from_raw_parts(line.as_ptr(), len) };
+    #[cfg(windows)]
     stderr(out);
-    leave((code & 255) as i32)
-}
-
-#[cfg(not(windows))]
-fn stderr(mut out: &[u8]) {
+    #[cfg(not(windows))]
+    let mut out = out;
+    #[cfg(not(windows))]
     while !out.is_empty() {
         // SAFETY: `out` is a live slice, so the pointer is readable for its length.
         let n = unsafe { write(2, out.as_ptr().cast(), out.len()) };
@@ -261,14 +255,23 @@ fn stderr(mut out: &[u8]) {
             break;
         }
     }
+    leave((code & 255) as i32)
 }
+
+// The C-ABI entry points that console-only programs reach live in this module so
+// that rustc places them in the same codegen unit as the code above. An ELF
+// linker extracts whole archive members, so sharing a unit with unrelated
+// entry points (for example `trout_rt_print_f64`) would pull in the host
+// services and std's panic and backtrace code through that unit's references.
+forward!(trout_rt_print_i64(value: i64) -> () = print_i64);
+forward!(trout_rt_trap(code: i64) -> ! = trap);
 
 /// # Safety
 /// A non-null pointer must refer to a readable NUL-terminated string for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn trout_rt_print_str(text: *const std::ffi::c_char) {
     if text.is_null() {
-        trout_rt_trap(100);
+        trap(100);
     }
     // SAFETY: the caller supplies a terminated string, and the borrow ends before returning.
     write_line(unsafe { std::ffi::CStr::from_ptr(text) }.to_bytes());

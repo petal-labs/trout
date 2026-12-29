@@ -1,4 +1,5 @@
 """Run from the repository root in an x64 Visual Studio developer shell."""
+import hashlib
 import json
 import os
 import platform
@@ -18,12 +19,14 @@ def run(*args, **kwargs):
 
 def build():
     run("rustc", "-Vv")
-    print(platform.platform(), sys.version)
+    print(platform.platform(), platform.processor(), sys.version)
+    print("MSVC", os.getenv("VCToolsVersion"), "SDK", os.getenv("WindowsSDKVersion"))
     rust = ["rustc", "--edition=2024", "-Dwarnings", SOURCE / "windows.rs"]
     run(*rust, "--test", "-o", "tests.exe")
     run(OUT / "tests.exe", "--test-threads=1")
     run(*rust, "--crate-type=staticlib", "-Cpanic=abort", "-Copt-level=3",
         "-Ccodegen-units=256", "--print", "native-static-libs=libs.txt", "-o", "abi.lib")
+    print("ABI SHA-256", hashlib.sha256(Path("abi.lib").read_bytes()).hexdigest())
     libs = Path("libs.txt").read_text().split()
     for name in ["windows", "noop", "hello"]:
         source = SOURCE / ("windows.c" if name == "windows" else "minimal.c")

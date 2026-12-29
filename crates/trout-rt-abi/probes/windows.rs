@@ -14,6 +14,9 @@ pub mod release_hook;
 pub mod shared_pool;
 pub use pools::PoolFull;
 
+#[macro_use]
+#[path = "../src/forward.rs"]
+mod forward;
 #[path = "../src/bytes.rs"]
 mod bytes;
 #[path = "../src/console.rs"]
