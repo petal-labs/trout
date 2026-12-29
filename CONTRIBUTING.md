@@ -80,3 +80,44 @@ The workspace forbids unsafe Rust except in the reviewed `trout-rt-abi` crate, w
 ### Link a C host
 
 Use `cargo build --profile runtime -p trout-rt-abi` to build `target/runtime/libtrout_rt.a`. Link the archive with the compiled Trout objects and include [trout_rt.h](crates/trout-rt-abi/include/trout_rt.h). Run `cargo rustc --profile runtime -p trout-rt-abi -- --print native-static-libs` to list the system libraries required by the target.
+
+### Windows x64 bring-up (#244)
+
+Windows is still experimental. From a fresh x64 PowerShell 7.2+ on x64 Windows,
+install Visual Studio Build Tools with **Desktop development with C++**, x64
+MSVC and a Windows SDK. Install Rustup, LLVM (Clang and lld-link), NASM and
+CMake on PATH. The locked `aws-lc-sys` build uses a native assembler. From
+the repository root run the same checks as the Windows CI job.
+
+```powershell
+rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --no-self-update
+pwsh -NoProfile -File ./ci/test-windows-blockers.ps1
+pwsh -NoProfile -File ./ci/windows.ps1
+```
+
+The script locates Visual Studio using vswhere and enters its x64 developer
+shell. It compiles and links C and Rust in a path containing spaces, checks
+the COFF machine types, and runs the PE file. If a tool is missing, follow
+the diagnostic and restart PowerShell after updating PATH. Check
+`target/windows-diagnostics/` (CI artifact `windows-x64-msvc-diagnostics`)
+for the tool inventory, first and warm timings, full Cargo logs and
+per-crate blocker reports. Timings are diagnostic only. Each invocation
+uses a fresh build directory keyed by the complete target triple, verbose
+Rust version and Cargo.lock hash. Only that invocation reuses it.
+
+The moving `windows-latest` image is recorded separately from the tested
+host and tools. No minimum Windows, SDK, MSVC, Rust or LLVM version has
+been qualified. Record a tested floor from a passing pinned host in #255
+before claiming support.
+
+| Temporary blocker | Owner and removal condition |
+| --- | --- |
+| Unix socket and signal descriptors in `trout-runtime` | #249, remove the descriptor diagnostic allowance when Windows registration compiles |
+| Console output and virtual mappings in `trout-rt-abi` (currently downstream of the runtime) | #247, require the native archive once console and guarded mappings build |
+| CLI nested runtime build failure alongside the known descriptor errors | #251, remove once the MSVC archive builds and bundles |
+| Full workspace parity | #255, run `./ci/windows.ps1 -RequireFullWorkspace` and retire the temporary allowances |
+
+The syntax, core, kernel, checker, database, LIR, verifier and native
+AWS-LC builds are mandatory. New compiler errors and setup failures fail
+the job. Promote newly portable crates to the required check as their
+dependencies land.
