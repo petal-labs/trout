@@ -3,12 +3,15 @@
 use crate::reactor::Reactor;
 use crate::services::{NetSlot, Services};
 use crate::standard_io::Op;
+#[cfg(unix)]
+use mio::unix::SourceFd;
 #[cfg(not(target_family = "wasm"))]
 use mio::{
     Interest,
     net::{TcpListener, TcpStream, UdpSocket},
-    unix::SourceFd,
 };
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::{self, ErrorKind},
@@ -18,7 +21,6 @@ use std::{
 use std::{
     io::{Read, Write},
     net::ToSocketAddrs,
-    os::fd::AsRawFd,
     time::{Duration, Instant},
 };
 mod multicast;
@@ -158,11 +160,15 @@ impl NetSlot for Network {
     fn wait(
         &self,
         sources: &[(i64, bool)],
-        signals: &[(usize, std::os::fd::RawFd)],
+        #[cfg(unix)] signals: &[(usize, std::os::fd::RawFd)],
         end: Option<Instant>,
         ready_out: Option<&mut Vec<usize>>,
     ) -> io::Result<crate::telemetry::ReactorWaitStats> {
-        let mut reactor = Reactor::with_capacity(sources.len().saturating_add(signals.len()))?;
+        let capacity = sources.len();
+        #[cfg(unix)]
+        let capacity = capacity.saturating_add(signals.len());
+        let mut reactor = Reactor::with_capacity(capacity)?;
+        #[cfg(unix)]
         for (token, fd) in signals {
             reactor.register(&mut SourceFd(fd), *token, Interest::READABLE)?;
         }
@@ -179,8 +185,19 @@ impl NetSlot for Network {
                 .and_modify(|v| *v = v.add(interest))
                 .or_insert(interest);
         }
+        // Mio on Windows associates a source with a single selector. Keep the
+        // duplicate handles alive for this poll, leaving the originals unbound.
+        #[cfg(windows)]
+        let mut registered = Vec::with_capacity(interests.len());
         for (id, interest) in interests {
+            #[cfg(unix)]
             self.register(&reactor, id, interest)?;
+            #[cfg(windows)]
+            {
+                let mut source = self.poll_source(id)?;
+                reactor.register(&mut source, id as usize, interest)?;
+                registered.push(source);
+            }
         }
         reactor.poll_until(end)?;
         if let Some(out) = ready_out {
@@ -802,7 +819,7 @@ impl Network {
         views: &mut [io::IoSliceMut<'_>],
     ) -> io::Result<usize> {
         match &mut self.entry(id)?.socket {
-            #[cfg(unix)]
+            #[cfg(not(target_family = "wasm"))]
             Socket::Stream(s) => s.read_vectored(views),
             #[cfg(unix)]
             Socket::UnixStream(s) => s.read_vectored(views),
@@ -819,7 +836,7 @@ impl Network {
         views: &[io::IoSlice<'_>],
     ) -> io::Result<usize> {
         match &mut self.entry(id)?.socket {
-            #[cfg(unix)]
+            #[cfg(not(target_family = "wasm"))]
             Socket::Stream(s) => s.write_vectored(views),
             #[cfg(unix)]
             Socket::UnixStream(s) => s.write_vectored(views),
@@ -830,7 +847,35 @@ impl Network {
         }
     }
 
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(windows)]
+    fn poll_source(&self, id: i64) -> io::Result<Box<dyn mio::event::Source>> {
+        use socket2::SockRef;
+        let listener = |s: &TcpListener| -> io::Result<Box<dyn mio::event::Source>> {
+            Ok(Box::new(TcpListener::from_std(
+                SockRef::from(s).try_clone()?.into(),
+            )))
+        };
+        let stream = |s: &TcpStream| -> io::Result<Box<dyn mio::event::Source>> {
+            Ok(Box::new(TcpStream::from_std(
+                SockRef::from(s).try_clone()?.into(),
+            )))
+        };
+        match &self.entries.get(&id).ok_or(ErrorKind::NotFound)?.socket {
+            Socket::Listener(s) => listener(s),
+            Socket::Stream(s) => stream(s),
+            Socket::Udp(s) => Ok(Box::new(UdpSocket::from_std(
+                SockRef::from(s).try_clone()?.into(),
+            ))),
+            Socket::Tls(t) => match (t.listener(), t.stream()) {
+                (Some(l), _) => listener(l),
+                (None, Some(s)) => stream(s?),
+                (None, None) => Err(ErrorKind::InvalidInput.into()),
+            },
+            _ => Err(ErrorKind::InvalidInput.into()),
+        }
+    }
+
+    #[cfg(unix)]
     fn register(&self, poll: &Reactor, id: i64, interest: Interest) -> io::Result<()> {
         let fd = match &self.entries.get(&id).ok_or(ErrorKind::NotFound)?.socket {
             Socket::Listener(s) => s.as_raw_fd(),
@@ -859,6 +904,35 @@ impl Network {
 mod tests {
     use super::*;
     use crate::services::Services;
+
+    #[cfg(windows)]
+    #[test]
+    fn consecutive_polls_keep_the_original_socket_usable() {
+        let mut net = Network::default();
+        let listener = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        net.entries.insert(
+            7,
+            Entry {
+                owner: 0,
+                socket: Socket::Listener(listener),
+                target: None,
+                peer: None,
+            },
+        );
+        for id in 8..10 {
+            let _client = std::net::TcpStream::connect(addr).unwrap();
+            let mut ready = Vec::new();
+            net.wait(
+                &[(7, false)],
+                Some(Instant::now() + Duration::from_secs(5)),
+                Some(&mut ready),
+            )
+            .unwrap();
+            assert!(ready.contains(&7));
+            assert_eq!(net.accept(7, 0, id).unwrap(), id);
+        }
+    }
 
     #[test]
     fn ipv6_zone_ids_parse_numeric_and_native_interface() {

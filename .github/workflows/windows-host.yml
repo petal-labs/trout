@@ -1,0 +1,50 @@
+name: Windows host services
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    name: Native runtime and portable std (Windows x64 MSVC)
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      RUST_MIN_STACK: 16777216
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare MSVC Rust and NASM for aws-lc-sys
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component clippy --no-self-update
+          if (!(Get-Command nasm.exe -ErrorAction Ignore)) {
+            $dir = Join-Path $env:ProgramFiles NASM
+            if (!(Test-Path (Join-Path $dir nasm.exe))) {
+              choco install nasm --yes --no-progress
+            }
+            $dir >> $env:GITHUB_PATH
+          }
+          rustc -vV
+          cargo --version
+          cmake --version
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,OSArchitecture
+      - name: Run locked runtime tests and report host measurements
+        env:
+          TROUT_HOST_MEASURE: 1
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          nasm -v
+          cargo test --locked -p trout-runtime
+      - name: Run portable std tests with the MIR interpreter
+        run: cargo run --locked -p trout-mir --example host_std
+      - name: Lint native runtime including test helpers
+        run: cargo clippy --locked -p trout-runtime --all-targets -- -D warnings

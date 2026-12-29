@@ -29,7 +29,28 @@ fn directory_path(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+#[cfg(windows)]
+fn windows_identity(path: &Path, follow: bool) -> io::Result<(u64, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let flags = FILE_FLAG_BACKUP_SEMANTICS
+        | if follow {
+            0
+        } else {
+            FILE_FLAG_OPEN_REPARSE_POINT
+        };
+    // Query directory identities without asking for data or backup privileges.
+    let file = fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(flags)
+        .open(path)?;
+    open_identity(&file)
+}
+
 fn name_identity(path: &Path) -> io::Result<(u64, u64)> {
+    #[cfg(windows)]
+    return windows_identity(path, false);
     #[cfg(unix)]
     {
         let md = fs::symlink_metadata(path)?;
@@ -40,7 +61,7 @@ fn name_identity(path: &Path) -> io::Result<(u64, u64)> {
         let st = rustix::fs::lstat(path)?;
         Ok((st.st_dev, st.st_ino))
     }
-    #[cfg(not(any(unix, target_os = "wasi")))]
+    #[cfg(not(any(unix, windows, target_os = "wasi")))]
     {
         let _ = path;
         Err(ErrorKind::Unsupported.into())
@@ -48,6 +69,11 @@ fn name_identity(path: &Path) -> io::Result<(u64, u64)> {
 }
 
 fn open_identity(file: &fs::File) -> io::Result<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        let info = winapi_util::file::information(file)?;
+        Ok((info.volume_serial_number(), info.file_index()))
+    }
     #[cfg(unix)]
     {
         let md = file.metadata()?;
@@ -58,7 +84,7 @@ fn open_identity(file: &fs::File) -> io::Result<(u64, u64)> {
         let st = rustix::fs::fstat(file)?;
         Ok((st.st_dev, st.st_ino))
     }
-    #[cfg(not(any(unix, target_os = "wasi")))]
+    #[cfg(not(any(unix, windows, target_os = "wasi")))]
     {
         let _ = file;
         Err(ErrorKind::Unsupported.into())
@@ -70,7 +96,7 @@ impl FileTable {
         let input = Self::path(bytes).ok_or(ErrorKind::InvalidInput)?;
         let path = if let Some(vfs) = &self.virtual_fs {
             vfs.resolve_path(input, false)?
-        } else if !cfg!(any(unix, target_os = "wasi")) {
+        } else if !cfg!(any(unix, windows, target_os = "wasi")) {
             return Err(ErrorKind::Unsupported.into());
         } else {
             // Resolving the parent keeps cleanup independent of subsequent cwd changes.
@@ -155,6 +181,25 @@ impl FileTable {
                 },
             )
         };
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            if windows_identity(&dest_dir, true)?.0 != name_identity(source)?.0 {
+                return Err(ErrorKind::Unsupported.into());
+            }
+            match fs::symlink_metadata(&dest) {
+                Ok(md) if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
+                    return Err(ErrorKind::Unsupported.into());
+                }
+                Ok(md) if md.is_dir() => return Err(ErrorKind::IsADirectory.into()),
+                Ok(md) if md.permissions().readonly() => {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
         let expected = name_identity(source)?;
         self.temporary.remove(&id);
         self.close(id);
@@ -194,6 +239,11 @@ impl FileTable {
                 Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
                 Err(e) => return Err(e),
             };
+            #[cfg(windows)]
+            {
+                let _ = md;
+                windows_identity(&path, true)?
+            }
             #[cfg(unix)]
             {
                 (md.dev(), md.ino())
@@ -204,7 +254,7 @@ impl FileTable {
                 let st = rustix::fs::stat(&path)?;
                 (st.st_dev, st.st_ino)
             }
-            #[cfg(not(any(unix, target_os = "wasi")))]
+            #[cfg(not(any(unix, windows, target_os = "wasi")))]
             {
                 let _ = md;
                 return Err(ErrorKind::Unsupported.into());

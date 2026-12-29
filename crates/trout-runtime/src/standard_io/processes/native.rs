@@ -1,9 +1,13 @@
 use super::super::{FileTable, Op, last_owned};
+#[cfg(unix)]
 use mio::net::UnixStream;
+#[cfg(unix)]
 use mio::{Events, Interest, Poll, Token};
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, Read, Write};
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 
@@ -48,9 +52,13 @@ impl Drop for OwnedChild {
 /// neither can block the other. Stderr grows backward and is compacted once at EOF.
 #[derive(Debug, Default)]
 struct Capture {
+    #[cfg(unix)]
     streams: [Option<UnixStream>; 2],
+    #[cfg(windows)]
+    streams: [Option<io::PipeReader>; 2],
 }
 
+#[cfg(unix)]
 impl Capture {
     fn pipe(&mut self, index: usize) -> io::Result<Stdio> {
         let (reader, writer) = std::os::unix::net::UnixStream::pair()?;
@@ -59,7 +67,7 @@ impl Capture {
         Ok(Stdio::from(OwnedFd::from(writer)))
     }
 
-    fn collect(&mut self, buf: &mut [u8]) -> io::Result<(usize, usize)> {
+    fn collect(&mut self, buf: &mut [u8], _child: &mut Child) -> io::Result<(usize, usize)> {
         let mut poll = Poll::new()?;
         let mut events = Events::with_capacity(2);
         for (i, stream) in self.streams.iter_mut().enumerate() {
@@ -110,6 +118,9 @@ impl Capture {
     }
 }
 
+#[cfg(windows)]
+mod windows;
+
 fn text(buf: &[u8]) -> io::Result<&str> {
     let s = std::str::from_utf8(buf).map_err(|_| ErrorKind::InvalidData)?;
     if s.contains('\0') {
@@ -127,7 +138,11 @@ fn key(buf: &[u8]) -> io::Result<&str> {
     }
 }
 fn status(s: ExitStatus) -> i64 {
-    i64::from(s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(0)))
+    #[cfg(unix)]
+    return i64::from(s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(0)));
+    // Keep Win32 exception codes out of the negative Trout error range.
+    #[cfg(windows)]
+    return i64::from(s.code().expect("Windows exit code") as u32);
 }
 
 impl Prepared {
@@ -211,7 +226,7 @@ impl Subprocesses {
             (Op::ProcessPipeRead, Resource::Out(r)) => r.read(buf)?,
             (Op::ProcessPipeRead, Resource::Err(r)) => r.read(buf)?,
             (Op::ProcessCapture, Resource::Child(c)) => {
-                let (n, stderr_len) = c.capture.collect(buf)?;
+                let (n, stderr_len) = c.capture.collect(buf, &mut c.os)?;
                 c.stderr_len = stderr_len;
                 n
             }
@@ -240,7 +255,18 @@ impl FileTable {
         match op {
             Op::ProcessBegin => {
                 self.subprocesses().preparing = None;
-                let mut command = Command::new(text(buf)?);
+                let program = text(buf)?;
+                #[cfg(windows)]
+                if std::path::Path::new(program)
+                    .extension()
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")
+                    })
+                {
+                    // These invoke a command interpreter with different quoting rules.
+                    return Err(ErrorKind::Unsupported.into());
+                }
+                let mut command = Command::new(program);
                 self.environment.apply(&mut command);
                 self.subprocesses().preparing = Some(Prepared::new(command, arg)?);
                 Ok(0)

@@ -27,7 +27,7 @@ pub(crate) trait NetSlot: std::any::Any + std::fmt::Debug {
     fn wait(
         &self,
         sources: &[(i64, bool)],
-        signals: &[(usize, std::os::fd::RawFd)],
+        #[cfg(unix)] signals: &[(usize, std::os::fd::RawFd)],
         end: Option<std::time::Instant>,
         ready_out: Option<&mut Vec<usize>>,
     ) -> io::Result<ReactorWaitStats>;

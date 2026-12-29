@@ -10,7 +10,7 @@ impl FileTable {
         let unlock = op == Op::FileUnlock as i64;
         let blocking = op == Op::FileLock as i64;
         match file {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             OpenFile::Host(f) => {
                 if unlock {
                     f.unlock()?;
@@ -33,7 +33,7 @@ impl FileTable {
                     }
                 }
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             OpenFile::Host(_) => return Err(ErrorKind::Unsupported.into()),
             OpenFile::Virtual { location, .. } => {
                 if unlock {

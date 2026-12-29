@@ -37,8 +37,13 @@ getrandom = "0.4.4"
 # Stable std does not expose WASI device/inode metadata.
 rustix = { version = "1.1.7", features = ["event", "fs"] }
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1"
+
+[target.'cfg(any(unix, windows))'.dependencies]
 memmap2 = "0.9"
+
+[target.'cfg(unix)'.dependencies]
 if-addrs = { version = "0.16", features = ["link-local"] }
 signal-hook = { version = "0.4.6", default-features = false }
 
@@ -47,3 +52,10 @@ tempfile = "3"
 
 [lints]
 workspace = true
+
+[target.'cfg(any(unix, windows))'.dev-dependencies]
+tempfile = "3"
+
+[[test]]
+name = "native_host"
+harness = false

@@ -19,6 +19,25 @@ fn key(bytes: &[u8]) -> io::Result<&str> {
 }
 
 impl Environment {
+    // Keep the spelling of the most recent edit for vars() and child commands.
+    fn edited_key<'a>(&'a self, key: &'a str) -> &'a str {
+        #[cfg(windows)]
+        if let Some(name) = self
+            .edits
+            .keys()
+            .find(|name| name.eq_ignore_ascii_case(key))
+        {
+            return name;
+        }
+        key
+    }
+
+    fn edit(&mut self, name: String, value: Option<String>) {
+        #[cfg(windows)]
+        self.edits.retain(|k, _| !k.eq_ignore_ascii_case(&name));
+        self.edits.insert(name, value);
+    }
+
     pub(crate) fn stage_key(&mut self, bytes: &[u8]) {
         self.staged_key = key(bytes).ok().map(str::to_owned);
     }
@@ -29,17 +48,17 @@ impl Environment {
             .ok()
             .filter(|v| !v.contains('\0'))
             .ok_or(ErrorKind::InvalidInput)?;
-        self.edits.insert(key, Some(value.to_owned()));
+        self.edit(key, Some(value.to_owned()));
         Ok(())
     }
 
     pub(crate) fn remove(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.edits.insert(key(bytes)?.to_owned(), None);
+        self.edit(key(bytes)?.to_owned(), None);
         Ok(())
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<OsString> {
-        match self.edits.get(key) {
+        match self.edits.get(self.edited_key(key)) {
             Some(value) => value.as_deref().map(OsString::from),
             None => std::env::var_os(key),
         }
@@ -57,6 +76,16 @@ impl Environment {
     }
 
     pub(crate) fn temp_dir(&self) -> PathBuf {
+        #[cfg(windows)]
+        {
+            for name in ["TMP", "TEMP", "USERPROFILE", "SystemRoot"] {
+                if let Some(path) = self.get(name).filter(|v| !v.is_empty()) {
+                    return PathBuf::from(path);
+                }
+            }
+            std::env::temp_dir()
+        }
+        #[cfg(not(windows))]
         match self.edits.get("TMPDIR") {
             Some(Some(dir)) => PathBuf::from(dir),
             Some(None) => PathBuf::from("/tmp"),
@@ -65,7 +94,8 @@ impl Environment {
     }
 
     pub(crate) fn home_dir(&self) -> io::Result<PathBuf> {
-        match self.edits.get("HOME") {
+        let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        match self.edits.get(self.edited_key(name)) {
             Some(value) => value.as_ref().map(PathBuf::from),
             None => std::env::home_dir(),
         }
@@ -87,7 +117,7 @@ impl Environment {
         };
         for (k, v) in std::env::vars_os() {
             let k = k.to_str().ok_or(ErrorKind::InvalidData)?;
-            if !self.edits.contains_key(k) {
+            if !self.edits.contains_key(self.edited_key(k)) {
                 append(k)?;
                 append(v.to_str().ok_or(ErrorKind::InvalidData)?)?;
             }

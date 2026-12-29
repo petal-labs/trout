@@ -7,7 +7,7 @@ use super::*;
 pub(super) enum Mapping {
     #[cfg(not(target_family = "wasm"))]
     Bytes(Box<[u8]>),
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Anonymous(memmap2::Mmap),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Reflink { view: memmap2::MmapRaw, file: File },
@@ -50,16 +50,18 @@ impl Mapping {
     fn parts(&self) -> (*const u8, usize) {
         match self {
             Self::Bytes(bytes) => (bytes.as_ptr(), bytes.len()),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Anonymous(map) => (map.as_ptr(), map.len()),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Reflink { view, .. } => (view.as_ptr(), view.len()),
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn snapshot(file: &File, limit: usize) -> io::Result<Self> {
+        #[cfg(unix)]
         use rustix::fs::{OFlags, fcntl_getfl};
+        #[cfg(unix)]
         if fcntl_getfl(file)?.contains(OFlags::WRONLY) {
             return Err(ErrorKind::PermissionDenied.into());
         }
@@ -90,7 +92,17 @@ impl Mapping {
             });
         }
         let mut map = memmap2::MmapOptions::new().len(len).map_anon()?;
+        #[cfg(unix)]
         file.read_exact_at(&mut map, 0)?;
+        #[cfg(windows)]
+        {
+            let mut reader = file;
+            let cur = reader.stream_position()?;
+            reader.rewind()?;
+            let result = reader.read_exact(&mut map);
+            reader.seek(SeekFrom::Start(cur))?;
+            result?;
+        }
         Ok(Self::Anonymous(map.make_read_only()?))
     }
 }
@@ -169,9 +181,13 @@ impl FileTable {
                 bytes.extend_from_slice(data);
                 Mapping::Bytes(bytes.into_boxed_slice())
             }
-            #[cfg(unix)]
+            #[cfg(windows)]
+            OpenFile::Host(_) if self.write_only.contains(&id) => {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            #[cfg(any(unix, windows))]
             OpenFile::Host(file) => Mapping::snapshot(file, limit)?,
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             OpenFile::Host(_) => return Err(ErrorKind::Unsupported.into()),
         };
         let handle = self.services.new_id().ok_or(ErrorKind::OutOfMemory)?;
@@ -236,7 +252,7 @@ impl FileTable {
         #[cfg(not(target_family = "wasm"))]
         match self.mapping(id)? {
             Mapping::Bytes(b) => b.get(offset).copied(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Mapping::Anonymous(m) => m.get(offset).copied(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Mapping::Reflink { file, .. } => {
