@@ -347,3 +347,30 @@ jobs:
           test "$("$RUNNER_TEMP/cross-bins/poly-llvm")" = "$(printf '91\ntrout-v0.3-poly-ok')"
           test "$("$RUNNER_TEMP/cross-bins/large-pool-thinlto")" = "$(printf '234\nok')"
           echo "All macOS-ARM64 -> Linux-x86_64 cross-linked binaries executed cleanly!"
+
+  windows-msvc:
+    name: Windows x64 MSVC bring-up
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable Rust MSVC and NASM for aws-lc-sys
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --no-self-update
+          if ($LASTEXITCODE) { throw 'Install Rust via rustup with the x64 MSVC host.' }
+          if (!(Get-Command nasm.exe -ErrorAction Ignore) -and !(Test-Path (Join-Path $env:ProgramFiles 'NASM/nasm.exe'))) {
+            choco install nasm --yes --no-progress
+          }
+      - name: Test Windows blocker policy
+        run: ./ci/test-windows-blockers.ps1
+      - name: Probe native tools and check the locked workspace twice
+        run: ./ci/windows.ps1
+      - name: Save Windows inventory, timings and portability blockers
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-msvc-diagnostics
+          path: target/windows-diagnostics/
+          if-no-files-found: warn

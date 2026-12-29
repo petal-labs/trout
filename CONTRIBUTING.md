@@ -80,3 +80,45 @@ The workspace forbids unsafe Rust except in the reviewed `trout-rt-abi` crate, w
 ### Link a C host
 
 Use `cargo build --profile runtime -p trout-rt-abi` to build `target/runtime/libtrout_rt.a`. Link the archive with the compiled Trout objects and include [trout_rt.h](crates/trout-rt-abi/include/trout_rt.h). Run `cargo rustc --profile runtime -p trout-rt-abi -- --print native-static-libs` to list the system libraries required by the target.
+
+### Windows x64 bring-up (#244)
+
+Windows is still experimental. From a fresh x64 PowerShell 7.2+ on x64 Windows,
+install Visual Studio Build Tools with **Desktop development with C++**, x64
+MSVC and a Windows SDK. Install Rustup, LLVM (Clang and lld-link), NASM and
+CMake on PATH. The locked `aws-lc-sys` build uses a native assembler. From
+the repository root run the same checks as the Windows CI job.
+
+```powershell
+rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --no-self-update
+pwsh -NoProfile -File ./ci/test-windows-blockers.ps1
+pwsh -NoProfile -File ./ci/windows.ps1
+```
+
+The script locates Visual Studio using vswhere and enters its x64 developer
+shell. It compiles and links C and Rust in a path containing spaces, checks
+the COFF machine types, and runs the PE file. If a tool is missing, follow
+the diagnostic and restart PowerShell after updating PATH. Check
+`target/windows-diagnostics/` (CI artifact `windows-x64-msvc-diagnostics`)
+for the tool inventory, first and warm timings, full Cargo logs and
+per-crate blocker reports. Timings are diagnostic only. Each invocation
+uses a fresh build directory keyed by the complete target triple, verbose
+Rust version and Cargo.lock hash. Only that invocation reuses it.
+
+The [first successful native probe](https://github.com/petal-labs/trout/actions/runs/52455283114/job/162270872784)
+ran on Windows Server 2025 x64 (build 26100), PowerShell 7.6.11, MSVC
+14.52.37025, SDK 10.0.26100.0, Rust 1.101.0, Clang and LLD 20.1.8, NASM
+2.16.01 and CMake 4.5.0. This is the earliest tested configuration for
+the probe. The moving `windows-latest` label is recorded separately.
+Qualify minimum versions for the full toolchain in #255.
+
+| Temporary blocker | Owner and removal condition |
+| --- | --- |
+| Existing POSIX console and mapping errors in `trout-rt-abi` | #247, require the full workspace as soon as the Win32 console module lands |
+| CLI nested archive failure alongside those exact three ABI errors | #247, remove with the ABI diagnostics. Native executable linking remains in #251 |
+| Full workspace parity | #255, run `./ci/windows.ps1 -RequireFullWorkspace` and retire the temporary allowances |
+
+The syntax, core, kernel, checker, database, LIR, verifier, runtime and native
+AWS-LC builds are mandatory. New compiler errors and setup failures fail
+the job. Promote newly portable crates to the required check as their
+dependencies land.
