@@ -112,6 +112,16 @@ fn user_variant_named_like_std() {
     assert!(found[0].contains("Option") && found[0].contains("Choice"));
 }
 
+/// A user enum named `Result` or `Option` is the one enum its variants build, not a second
+/// candidate beside the built-in of the same name.
+#[test]
+fn user_enum_named_like_builtin_is_not_ambiguous() {
+    let src = "enum Result[T, E] {\n    Ok(T),\n    Err(E),\n}\n\n\
+               enum Option[T] {\n    Some(T),\n    None,\n}\n\n\
+               fn main() -> i64 {\n    let r = Ok(3)\n    let o = Some(4)\n    let n = None\n    0\n}\n";
+    assert!(e0180(src).is_empty(), "{:?}", diags(src));
+}
+
 /// A user enum that declares `None` or `Ok` must not make std's own bare `None` or `Ok`
 /// ambiguous: in std code only built-in and std enums are candidates.
 #[test]

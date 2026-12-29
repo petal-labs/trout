@@ -1456,8 +1456,10 @@ impl<'a> CallIndex<'a> {
     }
 
     /// The enums a bare variant name can build: the built-in `Option` or `Result` for
-    /// `Some`, `None`, `Ok` and `Err`, then every declared enum with the variant. In std code
-    /// (`std_code`) user enums are not candidates, so a user enum never makes std ambiguous.
+    /// `Some`, `None`, `Ok` and `Err`, then every other declared enum with the variant. An
+    /// enum declared under the built-in's own name is that one candidate, not a second one.
+    /// In std code (`std_code`) user enums are not candidates, so a user enum never makes
+    /// std ambiguous.
     fn variant_candidates(&self, variant: &str, std_code: bool) -> Vec<String> {
         let builtin = match variant {
             "Some" | "None" => Some("Option"),
@@ -1472,7 +1474,7 @@ impl<'a> CallIndex<'a> {
                     .get(variant)
                     .into_iter()
                     .flatten()
-                    .filter(|(_, std_enum)| *std_enum || !std_code)
+                    .filter(|(e, std_enum)| (*std_enum || !std_code) && builtin != Some(e.as_str()))
                     .map(|(e, _)| e.clone()),
             )
             .collect()

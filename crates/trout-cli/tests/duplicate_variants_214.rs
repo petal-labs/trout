@@ -78,3 +78,18 @@ fn result_helpers_with_bare_ok_and_err_beside_user_ok_run() {
 fn shared_variant_of_user_generic_enum_passed_to_generic_function_runs() {
     assert_eq!(build_and_run(&["generic_enum.tr"]), "7\n8\n9\n");
 }
+
+/// A closure passed to a std higher-order function (`result::map`, `option::map`,
+/// `slice::fold`, `thread::scope`) is user code even when std inlines it, so its bare
+/// `Dark` and `Light` resolve to the user enum `Shade`.
+#[test]
+fn user_closure_in_std_higher_order_function_sees_user_variants() {
+    assert_eq!(build_and_run(&["closure_in_std_hof.tr"]), "6\n8\n6\n31\n");
+}
+
+/// User enums named `Result` and `Option` are the one enum their variants build, so bare
+/// `Ok`, `Err`, `Some` and `None` are not ambiguous with the built-ins of the same name.
+#[test]
+fn user_enums_named_result_and_option_run() {
+    assert_eq!(build_and_run(&["user_builtin_names.tr"]), "4\n3\n5\n3\n");
+}

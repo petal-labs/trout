@@ -1,0 +1,39 @@
+enum Result[T, E] {
+    Ok(T),
+    Err(E),
+}
+
+enum Option[T] {
+    Some(T),
+    None,
+}
+
+fn half(n: i64) -> Result[i64, i64] {
+    if n % 2 == 0 {
+        Ok(n / 2)
+    } else {
+        Err(n)
+    }
+}
+
+fn main() -> i64 ! IO {
+    match half(8) {
+        Ok(v) => println(v),
+        Err(e) => println(e),
+    }
+    match half(3) {
+        Ok(v) => println(v),
+        Err(e) => println(e),
+    }
+    let o = Some(5)
+    match o {
+        Some(v) => println(v),
+        None => println(0),
+    }
+    let r = Ok(3)
+    match r {
+        Ok(v) => println(v),
+        Err(_) => println(0),
+    }
+    0
+}

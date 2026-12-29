@@ -19,6 +19,9 @@ pub(super) struct Closure {
     // Original pool identities survive capture-parameter renaming during specialization.
     pool_accesses: BTreeMap<(String, String), bool>,
     pub(super) suspends: bool,
+    /// Whether the creating code is std. The body resolves bare variants as its author
+    /// wrote it, even when a std callee inlines it.
+    pub(super) std_code: bool,
 }
 
 impl Closure {
@@ -240,6 +243,7 @@ impl FnLowerer<'_> {
             captured_closures,
             pool_accesses: self.pool_accesses(body, params),
             suspends,
+            std_code: self.std_code,
         }
     }
 
@@ -286,6 +290,7 @@ impl FnLowerer<'_> {
             captured_closures: BTreeMap::new(),
             pool_accesses: BTreeMap::new(),
             suspends: decl_has_direct_async(&tmpl.decl),
+            std_code: self.std_code,
         })
     }
 

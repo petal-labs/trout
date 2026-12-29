@@ -398,7 +398,7 @@ impl WorkspaceIndex {
         candidates.extend(
             declared
                 .iter()
-                .filter(|(_, std_enum)| *std_enum || !std_code)
+                .filter(|(e, std_enum)| (*std_enum || !std_code) && builtin != Some(e.as_str()))
                 .map(|(e, _)| e.as_str()),
         );
         match candidates.as_slice() {
@@ -4639,10 +4639,12 @@ impl<'a> FnLowerer<'a> {
             for (pname, aval) in closure.params.iter().zip(arg_vals) {
                 self.bind_pattern(&Pattern::Ident(pname.clone(), callee.span), aval, None)?;
             }
-            let res = self.lower_expr(&closure.body, expected)?;
+            let saved_std = std::mem::replace(&mut self.std_code, closure.std_code);
+            let res = self.lower_expr(&closure.body, expected);
+            self.std_code = saved_std;
             self.vars = saved_vars;
             self.closures = saved_closures;
-            return Ok(res);
+            return res;
         }
 
         if let ExprKind::Path(p) = &callee.kind
