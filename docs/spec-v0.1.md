@@ -59,7 +59,7 @@ Trout is an **agentic-first, zero-GC systems programming language** built around
 - **Newline termination & continuation:** Statements are newline-terminated (no semicolons). A newline is treated as **continuation whitespace** (not a statement break) when:
   1. Inside unclosed `( ... )` or `[ ... ]`, OR
   2. Immediately following a binary operator, `,`, `=`, `->`, `=>`, `!`, `{`, or a contract keyword (`req`, `ens`, `inv`, `dec`), OR
-  3. The next non-comment line begins with `.` (fluent chaining such as `.await?`) or `else`.
+  3. The next non-comment line begins with `.` (fluent chaining such as `.await?`), `else`, or one of the binary operators `+`, `*`, `/`, `&&`, `||`, `==`, `!=`, `<`, `<=`, `>`, `>=`. A line that begins with `-` always starts a new expression (unary negation), never a subtraction continuing the line above; to continue a subtraction, end the previous line with `-`.
 - **Trailing commas:** Permitted (and enforced on multi-line lists by `trout fmt`) in all comma-separated lists (`ParamList`, `GenericParams`, `ArgList`, `StructFields`, `EnumVariants`, `MatchArms`, `TupleExpr`).
 - **Disambiguating indexing (`a[i]`) vs. generic application (`f[T](y)`):**
   - The parser emits a unified `BracketSuffix(target, items)` node where each item is parsed as `TypeOrExpr`.

@@ -14,15 +14,19 @@ use trout_llvm::NativeScratch;
 const TIMEOUT_SECS: u64 = 60;
 
 /// Runs the CLI with a private cache and kills it after `secs`. `None` means it was killed.
+/// On Unix the CLI leads its own process group and the kill reaches the whole group, so a
+/// program `trout run` started cannot outlive it holding the output pipes open.
 fn trout_with_timeout(args: &[&str], secs: u64) -> (Option<i32>, String, String) {
     let cache = NativeScratch::create().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_trout"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_trout"));
+    command
         .args(args)
         .env("TROUT_CACHE_DIR", &*cache)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn trout");
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command.spawn().expect("spawn trout");
     let drain = |mut pipe: Box<dyn Read + Send>| {
         thread::spawn(move || {
             let mut buf = Vec::new();
@@ -33,18 +37,24 @@ fn trout_with_timeout(args: &[&str], secs: u64) -> (Option<i32>, String, String)
     let stdout = drain(Box::new(child.stdout.take().unwrap()));
     let stderr = drain(Box::new(child.stderr.take().unwrap()));
     let deadline = Instant::now() + Duration::from_secs(secs);
-    let code = loop {
+    loop {
         if let Some(status) = child.try_wait().expect("wait for trout") {
-            break Some(status.code().unwrap_or(-1));
+            let code = Some(status.code().unwrap_or(-1));
+            return (code, stdout.join().unwrap(), stderr.join().unwrap());
         }
         if Instant::now() >= deadline {
+            #[cfg(unix)]
+            let _ = Command::new("kill")
+                .args(["-KILL", &format!("-{}", child.id())])
+                .status();
             let _ = child.kill();
             let _ = child.wait();
-            break None;
+            // A descendant outside the group could still hold the pipes: leave the readers
+            // detached rather than wait on them.
+            return (None, String::new(), String::new());
         }
         thread::sleep(Duration::from_millis(50));
-    };
-    (code, stdout.join().unwrap(), stderr.join().unwrap())
+    }
 }
 
 fn write_source(dir: &NativeScratch, name: &str, source: &str) -> PathBuf {

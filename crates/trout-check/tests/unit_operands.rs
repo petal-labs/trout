@@ -1,7 +1,8 @@
 //! Unit operands in arithmetic and bitwise operators (`E0181`) and negation statements that
 //! have no effect (`E0182`).
 
-use trout_check::{CheckOptions, check_workspace};
+use std::{fs, path::Path};
+use trout_check::{CheckOptions, check_workspace, stdlib};
 use trout_syntax::{Span, parse_source};
 
 fn diags(src: &str) -> Vec<(&'static str, String, Span)> {
@@ -66,6 +67,46 @@ fn negation_statement_has_no_effect() {
 }
 
 #[test]
+fn negated_call_statement_is_discarded_not_effect_free() {
+    let src = "fn g() -> i64 { 1 }\nfn f() -> i64 { -g()\n 0 }";
+    let found = with_code(src, "E0182");
+    assert_eq!(found.len(), 1, "{:?}", diags(src));
+    let (_, message, _) = &found[0];
+    assert!(message.contains("discarded"), "{message}");
+    assert!(!message.contains("no effect"), "{message}");
+    assert!(message.contains("previous line"), "{message}");
+}
+
+#[test]
+fn pure_line_then_negated_tail_is_rejected() {
+    for prev in ["a.n", "a.n * 2 + 1", "(a.n < 3)", "7", "a"] {
+        let src =
+            format!("struct P {{ n: i64 }}\nfn f(a: P, b: i64) -> i64 {{\n    {prev}\n    - b\n}}");
+        let found = with_code(&src, "E0182");
+        assert_eq!(found.len(), 1, "`{prev}`: {:?}", diags(&src));
+        let (_, message, span) = &found[0];
+        assert!(message.contains("previous line"), "{message}");
+        assert_eq!(&src[span.start..span.end], "- b");
+    }
+}
+
+#[test]
+fn effectful_line_then_negated_tail_is_fine() {
+    for src in [
+        "fn g() { }\nfn f(b: i64) -> i64 {\n    g()\n    -b\n}",
+        "fn f(a: i64, b: i64) -> i64 {\n    let x = a\n    -b\n}",
+        "fn f(a: i64, b: i64) -> i64 {\n    let mut x = a\n    x = b\n    -x\n}",
+        "struct P { n: i64 }\nimpl P { fn get(self) -> i64 { self.n } }\nfn f(p: P, b: i64) -> i64 {\n    p.get()\n    -b\n}",
+    ] {
+        assert!(
+            with_code(src, "E0182").is_empty(),
+            "{src}: {:?}",
+            diags(src)
+        );
+    }
+}
+
+#[test]
 fn negation_tail_is_fine() {
     let src = "fn f(x: i64) -> i64 { -x }";
     assert!(diags(src).is_empty(), "{:?}", diags(src));
@@ -101,4 +142,43 @@ fn non_unit_operands_are_clean() {
     ] {
         assert_eq!(e0181_count(src), 0, "{src}: {:?}", diags(src));
     }
+}
+
+fn tr_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            tr_files(&path, out);
+        } else if path.extension().is_some_and(|x| x == "tr") {
+            out.push(path);
+        }
+    }
+}
+
+/// Every `.tr` file in std, the examples and the benchmarks checks without `E0181` or
+/// `E0182`, so neither rule rejects code the repository already relies on.
+#[test]
+fn corpus_has_no_unit_operand_or_negation_diagnostics() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = Vec::new();
+    for dir in ["std", "examples", "benchmarks"] {
+        tr_files(&root.join(dir), &mut files);
+    }
+    files.sort();
+    assert!(files.len() > 50, "corpus not found: {} files", files.len());
+    let mut found = Vec::new();
+    for path in &files {
+        let src = fs::read_to_string(path).unwrap();
+        let name = path.display().to_string();
+        let ast = parse_source(&src).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let linked = stdlib::link(vec![(path.clone(), src, ast)])
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let asts: Vec<_> = linked.into_iter().map(|(_, _, ast)| ast).collect();
+        for d in check_workspace(&asts, &[], CheckOptions::default()).diagnostics {
+            if d.code == "E0181" || d.code == "E0182" {
+                found.push(format!("{name}: {} {}: {}", d.code, d.symbol, d.message));
+            }
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
 }

@@ -2662,28 +2662,79 @@ impl visit::VisitMut for CallChecker<'_> {
                 }
                 StmtKind::Expr(value) => {
                     self.expr(value);
-                    if matches!(
-                        value.kind,
-                        ExprKind::Unary {
-                            op: UnaryOp::Neg,
-                            ..
-                        }
-                    ) {
+                    if let ExprKind::Unary {
+                        op: UnaryOp::Neg,
+                        expr,
+                    } = &value.kind
+                    {
+                        let what = if is_pure_value(expr) {
+                            "this negation has no effect"
+                        } else {
+                            "the value of this negation is discarded"
+                        };
                         self.diagnostics.push(CheckDiagnostic {
                             code: "E0182",
                             severity: "error",
                             symbol: self.symbol.into(),
                             span: value.span,
-                            message: "this negation has no effect; if it was meant to continue the previous line as a subtraction, put the `-` on that line".into(),
+                            message: format!("{what}; if it was meant to continue the previous line as a subtraction, put the `-` on that line"),
                         });
                     }
                 }
             }
         }
         if let Some(tail) = &mut block.tail {
+            // `a` then `- b` on the next line, ending a block, parses as a discarded `a`
+            // and a `-b` result: almost always a subtraction split across lines.
+            if matches!(
+                tail.kind,
+                ExprKind::Unary {
+                    op: UnaryOp::Neg,
+                    ..
+                }
+            ) && let Some(Stmt {
+                kind: StmtKind::Expr(prev),
+                ..
+            }) = block.stmts.last()
+                && is_pure_value(prev)
+            {
+                self.diagnostics.push(CheckDiagnostic {
+                    code: "E0182",
+                    severity: "error",
+                    symbol: self.symbol.into(),
+                    span: tail.span,
+                    message: "this negation starts a new expression, so the value of the previous line is discarded; if it was meant to continue the previous line as a subtraction, put the `-` on that line".into(),
+                });
+            }
             self.expr(tail);
         }
         self.locals = outer;
+    }
+}
+
+/// Whether evaluating `e` only computes a value: identifiers, literals, field accesses, and
+/// arithmetic or comparisons of those. Calls, method calls, `await`, control flow and
+/// assignments (blocks with a non-expression statement) are not pure values.
+fn is_pure_value(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::IntLit(_)
+        | ExprKind::FloatLit(_)
+        | ExprKind::StringLit(_)
+        | ExprKind::BoolLit(_)
+        | ExprKind::Ident(_)
+        | ExprKind::Path(_)
+        | ExprKind::SelfRef => true,
+        ExprKind::Grouped(inner) | ExprKind::Unary { expr: inner, .. } => is_pure_value(inner),
+        ExprKind::Cast { expr, .. } => is_pure_value(expr),
+        ExprKind::Field { target, .. } => is_pure_value(target),
+        ExprKind::Binary { lhs, rhs, .. } => is_pure_value(lhs) && is_pure_value(rhs),
+        ExprKind::Block(b) => {
+            b.stmts
+                .iter()
+                .all(|st| matches!(&st.kind, StmtKind::Expr(v) if is_pure_value(v)))
+                && b.tail.as_deref().is_none_or(is_pure_value)
+        }
+        _ => false,
     }
 }
 
