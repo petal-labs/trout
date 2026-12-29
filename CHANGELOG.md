@@ -2,6 +2,8 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- Fixed [LSP and MCP file identity](docs/cli.md#editor-and-agent-protocols) on Windows and Unix. LSP uses UTF-16 positions and refreshes diagnostics after saves, renames, closes and target changes. (#253)
+
 - Added [Windows x64 MSVC executable builds](docs/cli.md#windows-executable-builds) with Cranelift, LLVM O3 and ThinLTO, native run, test and bench commands, and an executable toolchain probe in doctor. (#251)
 
 - Added [Windows x64 MSVC object generation](docs/cli.md#verification-targets) with Cranelift, LLVM O3 and ThinLTO. Native tests cover the Win64 ABI, unwind data and stack probes. (#250)

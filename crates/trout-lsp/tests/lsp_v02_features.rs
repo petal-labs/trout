@@ -388,3 +388,66 @@ fn bad_mem() -> Result[SlotPool[i64], PoolFull] {
         .and_then(json_str);
     assert_eq!(edit_text, Some(", Async"));
 }
+
+#[test]
+fn close_discards_unsaved_symbols_and_rename_moves_the_overlay() {
+    let msgs = run_session(&[
+        frame(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","text":"fn marker() {}"}}}"#,
+        ),
+        frame(
+            r#"{"jsonrpc":"2.0","method":"workspace/didRenameFiles","params":{"files":[{"oldUri":"untitled:a","newUri":"untitled:b"}]}}"#,
+        ),
+        frame(
+            r#"{"jsonrpc":"2.0","id":1,"method":"workspace/symbol","params":{"query":"marker"}}"#,
+        ),
+        frame(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"untitled:b"}}}"#,
+        ),
+        frame(
+            r#"{"jsonrpc":"2.0","id":2,"method":"workspace/symbol","params":{"query":"marker"}}"#,
+        ),
+        frame(r#"{"jsonrpc":"2.0","id":3,"method":"shutdown"}"#),
+        frame(
+            r#"{"jsonrpc":"2.0","id":4,"method":"workspace/symbol","params":{"query":"marker"}}"#,
+        ),
+        frame(r#"{"jsonrpc":"2.0","method":"exit"}"#),
+    ]);
+    let Some(JsonVal::Array(symbols)) = json_obj_get(response_by_id(&msgs, 1), "result") else {
+        panic!("missing symbols")
+    };
+    assert_eq!(symbols.len(), 1);
+    let loc = json_obj_get(&symbols[0], "location").unwrap();
+    assert_eq!(
+        json_obj_get(loc, "uri").and_then(json_str),
+        Some("untitled:b")
+    );
+    assert_eq!(
+        json_obj_get(response_by_id(&msgs, 2), "result"),
+        Some(&JsonVal::Array(vec![]))
+    );
+    assert!(json_obj_get(response_by_id(&msgs, 4), "error").is_some());
+}
+
+#[test]
+fn diagnostics_use_the_source_and_range_of_the_defining_document() {
+    let msgs = run_session(&[
+        frame(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","text":"fn broken() -> i64 ens ret == 1 { 0 }"}}}"#,
+        ),
+        frame(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:b","text":"fn clean() {}"}}}"#,
+        ),
+    ]);
+    let diagnostics = |i: usize| {
+        let params = json_obj_get(&msgs[i], "params").unwrap();
+        let Some(JsonVal::Array(d)) = json_obj_get(params, "diagnostics") else {
+            panic!("missing diagnostics")
+        };
+        (json_obj_get(params, "uri").and_then(json_str).unwrap(), d)
+    };
+    assert_eq!(diagnostics(0).1.len(), 1);
+    assert_eq!(diagnostics(1).0, "untitled:b");
+    assert!(diagnostics(1).1.is_empty());
+    assert_eq!(diagnostics(2), diagnostics(0));
+}

@@ -40,7 +40,11 @@ pub fn file_uri(path: &Path) -> String {
     } else {
         &bytes
     };
-    for &b in path {
+    for (index, &b) in path.iter().enumerate() {
+        if index == 0 && drive(path) {
+            uri.push(b.to_ascii_uppercase() as char);
+            continue;
+        }
         if windows && b == b'\\' {
             uri.push('/');
         } else if b.is_ascii_alphanumeric() || b"-._~/:".contains(&b) {
@@ -53,12 +57,20 @@ pub fn file_uri(path: &Path) -> String {
 }
 
 pub fn path_from_uri(uri: &str) -> Option<PathBuf> {
-    let rest = uri.strip_prefix("file://")?;
+    if !uri.get(..7)?.eq_ignore_ascii_case("file://") || uri.chars().any(char::is_control) {
+        return None;
+    }
+    let rest = &uri[7..];
     let slash = rest.find('/')?;
     let (authority, path) = rest.split_at(slash);
     let mut bytes = Vec::new();
-    if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+    if path.starts_with("//") || path.contains(['?', '#']) {
+        return None;
+    }
+    let remote = !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost");
+    if remote {
         if !cfg!(windows)
+            || matches!(authority, "." | "..")
             || !authority
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
@@ -67,9 +79,6 @@ pub fn path_from_uri(uri: &str) -> Option<PathBuf> {
         }
         bytes.extend_from_slice(b"//");
         bytes.extend_from_slice(authority.as_bytes());
-    }
-    if path.contains(['?', '#']) {
-        return None;
     }
     let mut iter = path.bytes();
     while let Some(b) = iter.next() {
@@ -81,6 +90,18 @@ pub fn path_from_uri(uri: &str) -> Option<PathBuf> {
                 return None;
             }
             decoded
+        } else if b == b'\\' {
+            // Some Windows clients send native drive separators. Never accept a
+            // backslash that could turn a local URI into a network/device path.
+            if !cfg!(windows)
+                || remote
+                || bytes.len() < 3
+                || !bytes[1].is_ascii_alphabetic()
+                || bytes[2] != b':'
+            {
+                return None;
+            }
+            b'/'
         } else {
             b
         };
@@ -89,6 +110,13 @@ pub fn path_from_uri(uri: &str) -> Option<PathBuf> {
         }
         bytes.push(c);
     }
+    if bytes.starts_with(b"/")
+        && bytes.get(1).is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(2) == Some(&b':')
+        && !drive(&bytes[1..])
+    {
+        return None;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
@@ -96,12 +124,49 @@ pub fn path_from_uri(uri: &str) -> Option<PathBuf> {
     }
     #[cfg(not(unix))]
     {
-        let local = bytes
-            .strip_prefix(b"/")
-            .filter(|p| drive(p))
-            .unwrap_or(&bytes);
-        String::from_utf8(local.to_vec()).ok().map(PathBuf::from)
+        let path = String::from_utf8(bytes).ok()?;
+        let local = path
+            .strip_prefix('/')
+            .filter(|s| drive(s.as_bytes()))
+            .unwrap_or(&path);
+        let components = if remote {
+            let (_, share_path) = local[2..].split_once('/')?;
+            if !component(share_path.split('/').next()?) {
+                return None;
+            }
+            share_path
+        } else {
+            local
+                .get(2..)
+                .filter(|_| drive(local.as_bytes()))
+                .unwrap_or(local)
+        };
+        if components
+            .split('/')
+            .any(|s| !matches!(s, "" | "." | "..") && !component(s))
+        {
+            return None;
+        }
+        Some(PathBuf::from(
+            local.replace('/', std::path::MAIN_SEPARATOR_STR),
+        ))
     }
+}
+
+/// Collapse existing file aliases while retaining the first spelling for diagnostics.
+/// A missing input must still reach the normal read error path.
+pub fn unique_inputs(paths: &[String]) -> Vec<&String> {
+    let mut seen = std::collections::BTreeSet::new();
+    paths
+        .iter()
+        .filter(|p| {
+            paths.len() < 2
+                || match Path::new(p).canonicalize() {
+                    Ok(path) => seen.insert(path),
+                    Err(_) => true,
+                }
+        })
+        .collect()
 }
 
 /// A junction and a symlink can both redirect a directory walk.
