@@ -59,11 +59,29 @@ trout spec lock --target x86_64-pc-windows-msvc -o windows.spec examples/runnabl
 trout verify --target x86_64-pc-windows-msvc --lock-baseline windows.spec examples/runnable/verified_contracts.tr
 ```
 
-The Windows x64 MSVC profile supports analysis and object generation. For example, run `trout build --target x86_64-pc-windows-msvc --backend cranelift -o hello.obj benchmarks/trout/hello.tr`. Both Cranelift and `--backend llvm` emit AMD64 COFF. Adding `--lto=thin` to LLVM emits bitcode for an LTO-capable linker. Windows executable linking, sysroot installation and execution through the CLI remain unavailable. Windows GNU and ARM64 triples are rejected. MSVC uses LLP64 with 8-byte pointers and 4-byte C `long`. Trout integer widths, 64-bit `usize`, pool layouts and strict IEEE-754 semantics stay fixed. The object and executable suffixes are `.obj` and `.exe`.
+The Windows x64 MSVC profile supports analysis and object generation. For example, run `trout build --target x86_64-pc-windows-msvc --backend cranelift -o hello.obj benchmarks/trout/hello.tr`. Both Cranelift and `--backend llvm` emit AMD64 COFF. Adding `--lto=thin` to LLVM emits bitcode for an LTO-capable linker. Linking and executing these programs requires an x64 MSVC host. Windows GNU and ARM64 triples are rejected. MSVC uses LLP64 with 8-byte pointers and 4-byte C `long`. Trout integer widths, 64-bit `usize`, pool layouts and strict IEEE-754 semantics stay fixed. The object and executable suffixes are `.obj` and `.exe`.
 
 Linux, macOS and both Wasm targets retain `lp64-ieee754-strict-v0.1`. Windows uses `llp64-ieee754-strict-v0.3`. Identical inputs under the same policy produce the same `trout.lock.spec` bytes on any host. Changing policy requires reviewing a separate baseline. A mismatch reports `L0101`. The local `trout.lock.spec`, when present, must still match the approved baseline. Dependency pins in `trout.lock` keep their portable v1 policy.
 
 Proof, layout and object cache keys are versioned. Old entries become cold misses and need no manual migration. Proofs share an arithmetic policy across LP64 and Wasm. Frame and object caches distinguish concrete target triples even when arithmetic agrees.
+
+### Windows executable builds
+
+Install Visual Studio C++ Build Tools with the x64 MSVC toolset and Windows 10 or 11 SDK, and LLVM with Clang and lld-link. Building Trout itself also needs NASM for aws-lc-sys. In either ordinary PowerShell or a Visual Studio developer shell, `trout doctor --json` compiles a ThinLTO probe, links it against the runtime and checks its output and exit code.
+
+```powershell
+trout build benchmarks/trout/hello.tr
+trout build --bin --release --lto=thin -o "hello world.exe" benchmarks/trout/hello.tr
+& ".\hello world.exe"
+trout run --release --lto=thin benchmarks/trout/hello.tr
+```
+
+On this host the default build writes `a.obj`, and `--bin` writes `a.exe`. An explicit `-o` path is used verbatim. IR-only output needs no linker. The default backend is Cranelift. Use `--release` for LLVM O3 and add `--lto=thin` to link LLVM bitcode with lld-link. Native `run` and `test` accept the same release and ThinLTO options. Native tests, simulations and benchmarks use the same toolchain. For release builds, `--symbols` preserves the COFF symbol table while retaining dead stripping. This does not produce a PDB.
+
+- Set `TROUT_CC` to select Clang. For nonstandard library layouts, point `TROUT_MSVC_ROOT` at a versioned VC tools directory containing `lib/x64` and `TROUT_WINDOWS_SDK` at the Windows Kits 10 root or its versioned library directory containing `um/x64` and `ucrt/x64`.
+- Build options `--linker`, `--runtime-archive` and `--sysroot` take precedence over `TROUT_LINKER`, `TROUT_RUNTIME_ARCHIVE` and `TROUT_SYSROOT`. The corresponding variables ending in `_X86_64_PC_WINDOWS_MSVC` take precedence over the generic variables.
+- Trout looks for `lib/trout_rt.lib` in the selected or installed sysroot before staging the embedded runtime in its cache. Use `trout setup sysroot x86_64-pc-windows-msvc --runtime-archive PATH` for a managed copy. In `link-libs.txt` quote search paths containing spaces, for example `/libpath:"C:\my libraries" example.lib`.
+- Set `TROUT_LINK_TRACE` to a JSON Lines file to capture linker arguments and archive and link timings. Records contain local paths. To repeat the CI checks after a debug CLI build, run `python -X utf8 ci/test_windows_link.py standard` or use `developer` in the x64 developer shell.
 
 ### Cross-compilation
 

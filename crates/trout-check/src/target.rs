@@ -89,11 +89,11 @@ impl TargetProfile {
             })
     }
 
-    /// Keep object-only targets out of the Unix linker and sysroot paths.
+    /// Windows executables need the native MSVC runtime and SDK.
     pub fn require_linking(self) -> Result<(), String> {
-        if self == Self::WINDOWS_X64 {
+        if self == Self::WINDOWS_X64 && Self::host().ok() != Some(self) {
             return Err(format!(
-                "{} supports object generation only. Windows executable linking is not available yet",
+                "Windows executable linking for {} requires a native x64 MSVC host. Omit --bin for cross-object emission",
                 self.triple
             ));
         }

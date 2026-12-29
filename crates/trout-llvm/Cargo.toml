@@ -10,6 +10,11 @@ trout-runtime = { path = "../trout-runtime" }
 
 trout-check = { path = "../trout-check" }
 
+object = { version = "0.40", default-features = false, features = ["read_core", "archive"] }
+
+[target.'cfg(windows)'.dependencies]
+find-msvc-tools = "0.1.18"
+
 [dev-dependencies]
 trout-cranelift = { path = "../trout-cranelift" }
 trout-lir = { path = "../trout-lir" }

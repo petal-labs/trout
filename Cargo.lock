@@ -1547,6 +1547,8 @@ dependencies = [
 name = "trout-llvm"
 version = "0.2.0"
 dependencies = [
+ "find-msvc-tools",
+ "object",
  "trout-check",
  "trout-cranelift",
  "trout-lir",

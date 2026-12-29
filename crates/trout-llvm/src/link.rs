@@ -1,4 +1,5 @@
 //! Link a native or cross-OS entry point, compiled Trout object, and optional prebuilt runtime.
+pub mod windows;
 use super::{LlvmError, LtoMode, is_llvm_bitcode};
 use std::{
     env,
@@ -13,6 +14,7 @@ use trout_check::TargetProfile;
 pub fn clang_binary() -> OsString {
     env::var_os("TROUT_CC")
         .filter(|v| !v.is_empty())
+        .or_else(|| windows::find_tool("clang"))
         .unwrap_or_else(|| OsString::from("clang"))
 }
 
@@ -25,7 +27,9 @@ pub struct CrossLinkConfig {
 
 /// Finds the target's LLD driver, including rustc's bundled Wasm linker.
 pub fn discover_lld_for_target(target: TargetProfile) -> Option<PathBuf> {
-    target.require_linking().ok()?;
+    if target == TargetProfile::WINDOWS_X64 {
+        return windows::find_tool("lld-link").map(PathBuf::from);
+    }
     let names: &[&str] = if target.is_wasm() {
         &["wasm-ld"]
     } else if target == TargetProfile::MACOS_ARM64 {
@@ -284,9 +288,7 @@ pub fn link_native(
     dir: &Path,
 ) -> Result<(), LlvmError> {
     if cfg!(windows) {
-        TargetProfile::WINDOWS_X64
-            .require_linking()
-            .map_err(|message| LlvmError { message })?;
+        return windows::link(inputs, lto, bin, dir, &CrossLinkConfig::default()).map(drop);
     }
     let strip = inputs.strip;
     link_native_unstripped(inputs, lto, opt, bin, dir)?;
@@ -388,6 +390,9 @@ pub fn link_native_for_target(
     target
         .require_linking()
         .map_err(|message| LlvmError { message })?;
+    if target == TargetProfile::WINDOWS_X64 {
+        return windows::link(inputs, lto, bin, dir, cross).map(drop);
+    }
     if TargetProfile::host().ok() == Some(target)
         && cross.sysroot.is_none()
         && cross.linker.is_none()

@@ -12,6 +12,13 @@ use trout_llvm::{
 };
 use trout_mir::{MirModule, MirType};
 
+pub const HOST_ARCHIVE: &str = if cfg!(target_env = "msvc") {
+    "trout_rt.lib"
+} else {
+    "libtrout_rt.a"
+};
+const EMBEDDED: &[u8] = include_bytes!(env!("TROUT_RUNTIME_ARCHIVE"));
+
 const ENTRY_C: &str = include_str!("../../trout-rt-abi/entry.c");
 
 #[derive(Debug, Clone, Default)]
@@ -78,8 +85,12 @@ pub fn list_installed_sysroots() -> Vec<InstalledSysrootInfo> {
         let Some(triple) = root.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        let has_runtime =
-            root.join("lib/libtrout_rt.a").is_file() || root.join("libtrout_rt.a").is_file();
+        let archive = if triple == TargetProfile::WINDOWS_X64.triple {
+            "trout_rt.lib"
+        } else {
+            "libtrout_rt.a"
+        };
+        let has_runtime = root.join("lib").join(archive).is_file() || root.join(archive).is_file();
         let has_sysroot = root.join("sysroot").is_dir()
             || root.join("usr").is_dir()
             || (triple != TargetProfile::WASM32_UNKNOWN.triple && root.join("lib").is_dir());
@@ -175,6 +186,58 @@ pub fn resolve_cross_target_link(
         .clone()
         .or_else(|| setting("TROUT_SYSROOT"))
         .or_else(|| installed.clone());
+    if target == TargetProfile::WINDOWS_X64 {
+        target.require_linking()?;
+        if let Some(root) = &base
+            && !root.is_dir()
+        {
+            return Err(format!(
+                "Windows sysroot {} is not a directory",
+                root.display()
+            ));
+        }
+        let linker = opts.linker.clone().or_else(|| setting("TROUT_LINKER"));
+        if let Some(path) = &linker
+            && !path.is_file()
+        {
+            return Err(format!(
+                "Windows lld-link does not exist at {}",
+                path.display()
+            ));
+        }
+        let runtime_archive = opts
+            .runtime_archive
+            .clone()
+            .or_else(|| setting("TROUT_RUNTIME_ARCHIVE"))
+            .or_else(|| {
+                base.iter()
+                    .flat_map(|p| [p.join("lib").join("trout_rt.lib"), p.join("trout_rt.lib")])
+                    .find(|p| p.is_file())
+            });
+        let mut link_libs = env!("TROUT_RUNTIME_LINK_LIBS").to_owned();
+        if let Some(path) = base.as_ref().and_then(|p| {
+            [p.join("link-libs.txt"), p.join("lib/link-libs.txt")]
+                .into_iter()
+                .find(|p| p.is_file())
+        }) {
+            link_libs.push(' ');
+            link_libs.push_str(
+                &fs::read_to_string(&path)
+                    .map_err(|e| format!("cannot read {}: {e}", path.display()))?,
+            );
+        }
+        return Ok(ResolvedTargetLink {
+            runtime_archive,
+            link_libs,
+            cross: CrossLinkConfig {
+                sysroot: base.map(|root| {
+                    let sub = root.join("sysroot");
+                    if sub.is_dir() { sub } else { root }
+                }),
+                linker,
+            },
+        });
+    }
     let sysroot = if target.is_freestanding_wasm() {
         None
     } else {
@@ -251,8 +314,8 @@ pub fn resolve_cross_target_link(
     })
 }
 
-/// Returns `<cache_root>/runtime/<sha256_hex>/libtrout_rt.a`, writing `bytes` there first
-/// unless a file of the same length is already present. `sha256_hex` is the SHA-256 of `bytes`.
+/// Stage the bundled archive under its content hash. On Windows verify even
+/// equal-length hits, since LLD need not read any unused archive members.
 /// The write goes to a unique temporary file that is renamed into place, so concurrent
 /// builds never observe a partial archive.
 pub fn cached_runtime_archive(
@@ -262,8 +325,10 @@ pub fn cached_runtime_archive(
 ) -> io::Result<PathBuf> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = cache_root.join("runtime").join(sha256_hex);
-    let path = dir.join("libtrout_rt.a");
-    if fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64) {
+    let path = dir.join(HOST_ARCHIVE);
+    if fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+        && (!cfg!(windows) || archive_matches(&path, bytes))
+    {
         return Ok(path);
     }
     fs::create_dir_all(&dir)?;
@@ -282,6 +347,18 @@ pub fn cached_runtime_archive(
     }
     prune_runtime_cache(&cache_root.join("runtime"), sha256_hex, SystemTime::now());
     Ok(path)
+}
+
+fn archive_matches(path: &Path, bytes: &[u8]) -> bool {
+    use io::Read;
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buffer = [0u8; 32768];
+    bytes.chunks(buffer.len()).all(|expected| {
+        let chunk = &mut buffer[..expected.len()];
+        file.read_exact(chunk).is_ok() && chunk == expected
+    })
 }
 
 /// Directories of other runtime builds untouched for this long are removed. The margin keeps
@@ -329,6 +406,24 @@ fn is_tmp(path: &Path) -> bool {
         .is_some_and(|n| n.to_string_lossy().starts_with(".tmp-"))
 }
 
+fn host_entry(ret: MirType) -> Result<&'static [u8], LlvmError> {
+    match ret {
+        MirType::Unit => Ok(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/main-unit.",
+            env!("TROUT_ENTRY_EXT")
+        ))),
+        MirType::I64 | MirType::Bool => Ok(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/main-i64.",
+            env!("TROUT_ENTRY_EXT")
+        ))),
+        _ => Err(LlvmError {
+            message: "main must return unit or an integer exit code".into(),
+        }),
+    }
+}
+
 pub fn link_program(
     ret: MirType,
     obj: &[u8],
@@ -338,15 +433,7 @@ pub fn link_program(
     bin: &Path,
     dir: &Path,
 ) -> Result<(), LlvmError> {
-    let entry: &[u8] = match ret {
-        MirType::Unit => include_bytes!(concat!(env!("OUT_DIR"), "/main-unit.o")),
-        MirType::I64 | MirType::Bool => include_bytes!(concat!(env!("OUT_DIR"), "/main-i64.o")),
-        _ => {
-            return Err(LlvmError {
-                message: "main must return unit or an integer exit code".into(),
-            });
-        }
-    };
+    let entry = host_entry(ret)?;
     link(NativeEntry::Object(entry), obj, lto, opt, strip, bin, dir)
 }
 
@@ -366,7 +453,9 @@ pub fn link_program_for_target(
         return link_program(ret, obj, lto, opt, strip, bin, dir);
     };
     let entry_obj;
-    let entry = if target.is_freestanding_wasm() {
+    let entry = if target == TargetProfile::WINDOWS_X64 {
+        NativeEntry::Object(host_entry(ret)?)
+    } else if target.is_freestanding_wasm() {
         NativeEntry::None
     } else {
         let unit_main = match ret {
@@ -396,6 +485,65 @@ pub fn link_entry_for_target(
     dir: &Path,
     cfg: &ResolvedTargetLink,
 ) -> Result<(), LlvmError> {
+    if target == TargetProfile::WINDOWS_X64 {
+        use std::{io::Write, time::Instant};
+        use trout_core::JsonVal;
+        let start = Instant::now();
+        let cached = if cfg.runtime_archive.is_none() {
+            cached_runtime_archive(
+                EMBEDDED,
+                env!("TROUT_RUNTIME_SHA256"),
+                &trout_check::pkg::global_cache_dir(None),
+            )
+            .ok()
+        } else {
+            None
+        };
+        let bytes = if cfg.runtime_archive.is_some() {
+            &[][..]
+        } else {
+            EMBEDDED
+        };
+        let inputs = LinkInputs {
+            entry,
+            object: obj,
+            runtime: Some((bytes, &cfg.link_libs)),
+            runtime_archive: cfg.runtime_archive.as_deref().or(cached.as_deref()),
+            strip,
+        };
+        let archive_us = start.elapsed().as_micros();
+        let report = trout_llvm::windows::link(inputs, lto, bin, dir, &cfg.cross)?;
+        if let Some(trace) = env::var_os("TROUT_LINK_TRACE").filter(|p| !p.is_empty()) {
+            let row = JsonVal::Object(
+                [
+                    (
+                        "linker".into(),
+                        JsonVal::Str(report.linker.display().to_string()),
+                    ),
+                    (
+                        "args".into(),
+                        JsonVal::Array(report.args.into_iter().map(JsonVal::Str).collect()),
+                    ),
+                    ("archive_us".into(), JsonVal::Int(archive_us as i128)),
+                    (
+                        "link_us".into(),
+                        JsonVal::Int(report.elapsed.as_micros() as i128),
+                    ),
+                ]
+                .into(),
+            );
+            let line = row.to_pretty_string().replace('\n', "") + "\n";
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(trace)
+                .and_then(|mut file| file.write_all(line.as_bytes()))
+                .map_err(|e| LlvmError {
+                    message: format!("cannot record TROUT_LINK_TRACE: {e}"),
+                })?;
+        }
+        return Ok(());
+    }
     // A runtime archive from `--runtime-archive` or a sysroot is linked in place.
     let inputs = LinkInputs {
         entry,
@@ -419,7 +567,13 @@ pub fn link(
     bin: &Path,
     dir: &Path,
 ) -> Result<(), LlvmError> {
-    let runtime: &[u8] = include_bytes!(env!("TROUT_RUNTIME_ARCHIVE"));
+    if cfg!(windows) {
+        let target = TargetProfile::WINDOWS_X64;
+        let cfg = resolve_cross_target_link(target, &CrossBuildOptions::default(), true)
+            .map_err(|message| LlvmError { message })?;
+        return link_entry_for_target(entry, target, object, lto, opt, strip, bin, dir, &cfg);
+    }
+    let runtime = EMBEDDED;
     // Fall back to a per-build copy in the scratch directory if the cache is unusable.
     let cached = cached_runtime_archive(
         runtime,
@@ -468,7 +622,7 @@ mod tests {
     fn cached_archive_is_written_once_and_replaced_when_truncated() {
         let root = temp("write");
         let path = cached_runtime_archive(b"archive bytes", "abc123", &root).unwrap();
-        assert_eq!(path, root.join("runtime/abc123/libtrout_rt.a"));
+        assert_eq!(path, root.join("runtime/abc123").join(HOST_ARCHIVE));
         assert_eq!(fs::read(&path).unwrap(), b"archive bytes");
         let modified = fs::metadata(&path).unwrap().modified().unwrap();
         assert_eq!(

@@ -51,5 +51,4 @@ plus the listener) against one pair on the same machine. Sampled private bytes
 per extra pair include both endpoints and runtime state. Peak process handles
 are sampled at 100 ms intervals. The job prints the host TCP dynamic port
 range, tool versions and executable hash. These samples are diagnostics.
-Controlled native compiler comparisons follow #244 once both Windows
-backends can produce linked executables.
+For controlled native compiler comparisons, follow the regression policy in #244.
