@@ -22,6 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Prepare MSVC Rust and NASM for aws-lc-sys
+        id: tools
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -43,8 +44,10 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           nasm -v
-          cargo test --locked -p trout-runtime
+          cargo test --locked --no-fail-fast -p trout-runtime
       - name: Run portable std tests with the MIR interpreter
+        if: "!cancelled() && steps.tools.outcome == 'success'"
         run: cargo run --locked -p trout-mir --example host_std
       - name: Lint native runtime including test helpers
+        if: "!cancelled() && steps.tools.outcome == 'success'"
         run: cargo clippy --locked -p trout-runtime --all-targets -- -D warnings

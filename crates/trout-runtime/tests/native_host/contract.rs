@@ -191,8 +191,14 @@ impl Host {
             .share_mode(1)
             .open(path)
             .unwrap();
+        assert_eq!(self.input(Op::FileOpenWith, bytes(path), 2), -13);
         let id = self.input(Op::TempCreate, bytes(tmp), 0);
-        assert_eq!(self.input(Op::TempPersist, bytes(path), id), -13);
+        // A denied replace can surface ERROR_ACCESS_DENIED (5) or
+        // ERROR_SHARING_VIOLATION (32) depending on the filesystem.
+        assert!(matches!(
+            self.input(Op::TempPersist, bytes(path), id),
+            -11 | -13
+        ));
         assert!(!tmp.exists());
         drop(reader);
         let link = path.with_extension("link");

@@ -795,21 +795,23 @@ impl Services {
 fn unix_parts(time: std::time::SystemTime) -> Option<(i64, u32)> {
     match time.duration_since(std::time::UNIX_EPOCH) {
         Ok(d) => Some((i64::try_from(d.as_secs()).ok()?, d.subsec_nanos())),
-        Err(before) => {
-            let d = before.duration();
-            let fraction = d.subsec_nanos();
-            // Floor toward negative infinity; nanos is always nonnegative.
-            let secs = -i128::from(d.as_secs()) - i128::from(fraction != 0);
-            Some((
-                secs.try_into().ok()?,
-                if fraction == 0 {
-                    0
-                } else {
-                    1_000_000_000 - fraction
-                },
-            ))
-        }
+        Err(before) => before_epoch(before.duration()),
     }
+}
+
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+fn before_epoch(d: Duration) -> Option<(i64, u32)> {
+    let fraction = d.subsec_nanos();
+    // Floor toward negative infinity, keeping nanos nonnegative.
+    let secs = -i128::from(d.as_secs()) - i128::from(fraction != 0);
+    Some((
+        secs.try_into().ok()?,
+        if fraction == 0 {
+            0
+        } else {
+            1_000_000_000 - fraction
+        },
+    ))
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -825,7 +827,12 @@ mod clock_tests {
             Some((-1, 0))
         );
         assert_eq!(
-            unix_parts(UNIX_EPOCH - Duration::from_nanos(1)),
+            // Windows SystemTime uses 100 ns ticks. Test 1 ns directly too.
+            unix_parts(UNIX_EPOCH - Duration::from_nanos(100)),
+            Some((-1, 999_999_900))
+        );
+        assert_eq!(
+            before_epoch(Duration::from_nanos(1)),
             Some((-1, 999_999_999))
         );
         let mut clock = Services::default();

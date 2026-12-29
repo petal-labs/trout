@@ -267,6 +267,26 @@ fn host_symlink(target: &Path, link: &Path) -> io::Result<()> {
 }
 
 impl VirtualFs {
+    // The virtual namespace and its serialized paths use '/' on every host.
+    // Both operands have already been resolved into normal components.
+    fn append(path: &mut PathBuf, suffix: &Path) {
+        #[cfg(windows)]
+        {
+            if path != Path::new("/") {
+                path.as_mut_os_string().push("/");
+            }
+            path.as_mut_os_string().push(suffix);
+        }
+        #[cfg(not(windows))]
+        path.push(suffix);
+    }
+
+    fn rebase(base: &Path, suffix: &Path) -> PathBuf {
+        let mut path = base.to_owned();
+        Self::append(&mut path, suffix);
+        path
+    }
+
     fn data(&mut self, location: &FileLocation) -> Option<&mut Vec<u8>> {
         match location {
             FileLocation::Linked(path) => self.files.get_mut(path),
@@ -314,7 +334,7 @@ impl VirtualFs {
                     if self.files.contains_key(&cur) {
                         return Err(ErrorKind::NotADirectory.into());
                     }
-                    cur.push(seg);
+                    Self::append(&mut cur, Path::new(seg));
                     if let Some(target) = self.symlinks.get(&cur)
                         && (!pending.is_empty() || follow_final)
                     {
@@ -581,7 +601,7 @@ impl VirtualFs {
             let suffix = old
                 .strip_prefix(from)
                 .map_err(|_| ErrorKind::InvalidInput)?;
-            let new_path = to.join(suffix);
+            let new_path = Self::rebase(to, suffix);
             self.files.insert(new_path.clone(), data);
             if let Some(ino) = self.inodes.remove(&old) {
                 self.inodes.insert(new_path.clone(), ino);
@@ -601,7 +621,7 @@ impl VirtualFs {
             let suffix = old
                 .strip_prefix(from)
                 .map_err(|_| ErrorKind::InvalidInput)?;
-            let new_path = to.join(suffix);
+            let new_path = Self::rebase(to, suffix);
             self.symlinks.insert(new_path.clone(), target);
             if let Some(mt) = self.mtimes.remove(&old) {
                 self.mtimes.insert(new_path, mt);
@@ -618,7 +638,7 @@ impl VirtualFs {
             let suffix = old
                 .strip_prefix(from)
                 .map_err(|_| ErrorKind::InvalidInput)?;
-            let new_path = to.join(suffix);
+            let new_path = Self::rebase(to, suffix);
             self.directories.insert(new_path.clone());
             if let Some(mt) = self.mtimes.remove(&old) {
                 self.mtimes.insert(new_path, mt);
@@ -631,7 +651,7 @@ impl VirtualFs {
             } = handle
                 && let Ok(suffix) = path.strip_prefix(from)
             {
-                *path = to.join(suffix);
+                *path = Self::rebase(to, suffix);
             }
         }
         Ok(())
