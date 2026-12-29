@@ -59,3 +59,22 @@ jobs:
             target/win64/*.txt
             target/win64/*.asm
             target/win64/*.map
+      - name: Verify native measurement, compiler caches and async checksums
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & (Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          cargo build --locked --profile runtime -p trout-rt-abi
+          $env:TROUT_BIN = (Resolve-Path target/debug/trout.exe).Path
+          $env:TROUT_RT_ARCHIVE = (Resolve-Path target/runtime/trout_rt.lib).Path
+          $env:PYTHONUTF8 = '1'
+          python -m unittest -v benchmarks/test_measurement.py benchmarks.test_concurrency.ToolchainDiscoveryTests benchmarks.test_concurrency.RegressionGateAndCompatibilityTests
+          python benchmarks/run.py --langs trout --only noop,hello --runs 1 --warmup 0 --out target/benchmarks/controls.json
+          python ci/nightly.py bench target/benchmarks/nightly.json
+          python benchmarks/windows_baseline.py --out target/benchmarks/smoke.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: win64-benchmarks
+          path: target/benchmarks/*.json

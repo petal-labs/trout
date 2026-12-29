@@ -30,6 +30,11 @@ import time
 from pathlib import Path
 from typing import Callable
 
+if __package__:
+    from . import windows_host
+else:
+    import windows_host
+
 ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parent
 OUT = ROOT / "out"
@@ -115,25 +120,51 @@ def _pick_newest(candidates: list[Path]) -> Path | None:
     return max(existing, key=lambda p: p.stat().st_mtime)
 
 
+def executable(name: str) -> str:
+    return name + ".exe" if sys.platform == "win32" else name
+
+
+def archive_name() -> str:
+    return "trout_rt.lib" if sys.platform == "win32" else "libtrout_rt.a"
+
+
+def clang_driver() -> str:
+    if sys.platform == "win32":
+        return windows_host.clang()
+    return os.environ.get("TROUT_CC") or shutil.which("clang") or "clang"
+
+
+def native_flags(archive: str | Path | None) -> list[str]:
+    if sys.platform != "win32":
+        return []
+    flags = ["--linker", windows_host.linker()]
+    if archive:
+        flags.extend(["--runtime-archive", str(archive)])
+    return flags
+
+
 def discover_trout(repo: Path = REPO) -> Path | None:
     if env := os.environ.get("TROUT_BIN"):
         p = Path(env)
-        return p if p.is_file() else None
-    picked = _pick_newest([repo / "target/release/trout", repo / "target/debug/trout"])
+        return p.resolve() if p.is_file() else None
+    picked = _pick_newest([repo / "target" / profile / executable("trout") for profile in ("release", "debug")])
     if picked is not None:
         return picked
-    found = shutil.which("trout")
+    found = shutil.which(executable("trout"))
     return Path(found) if found else None
 
 
 def discover_trout_rt_archive(repo: Path = REPO) -> Path | None:
-    if env := os.environ.get("TROUT_RT_ARCHIVE"):
+    env = os.environ.get("TROUT_RT_ARCHIVE")
+    if not env and sys.platform == "win32":
+        env = os.getenv("TROUT_RUNTIME_ARCHIVE_X86_64_PC_WINDOWS_MSVC") or os.getenv("TROUT_RUNTIME_ARCHIVE")
+    if env:
         p = Path(env)
-        return p if p.is_file() else None
+        if not p.is_file():
+            raise SystemExit(f"error: TROUT_RT_ARCHIVE does not exist: {p}")
+        return p.resolve()
     return _pick_newest([
-        repo / "target/runtime/libtrout_rt.a",
-        repo / "target/release/libtrout_rt.a",
-        repo / "target/debug/libtrout_rt.a",
+        repo / "target" / profile / archive_name() for profile in ("runtime", "release", "debug")
     ])
 
 
@@ -166,10 +197,19 @@ _LAUNCHER_TRIED = False
 
 
 def ensure_launcher() -> Path | None:
-    """Compile benchmarks/measure_rss.c once per run; None if that is not possible."""
+    """Compile the native launcher once. Only Unix has a wait4 fallback."""
     global _LAUNCHER, _LAUNCHER_TRIED
     if _LAUNCHER_TRIED:
         return _LAUNCHER
+    if sys.platform == "win32":
+        OUT.mkdir(parents=True, exist_ok=True)
+        src = ROOT / "measure_windows.c"
+        exe = OUT / "measure_windows.exe"
+        subprocess.run([clang_driver(), *windows_host.LAUNCHER_FLAGS, "-o", str(exe), str(src), "-lpsapi"],
+                       check=True)
+        _LAUNCHER = exe
+        _LAUNCHER_TRIED = True
+        return exe
     _LAUNCHER_TRIED = True
     src = ROOT / "measure_rss.c"
     exe = OUT / f"measure_rss-{sys.platform}-{platform.machine()}"
@@ -190,10 +230,31 @@ def ensure_launcher() -> Path | None:
     return exe
 
 
+def rss_source() -> str:
+    if ensure_launcher() is None:
+        return "python-wait4"
+    return "win32-peak-working-set" if sys.platform == "win32" else "launcher"
+
+
+def launcher_command(launcher: Path, stats: Path, cmd: list[str], timeout_s: float = 300) -> list[str]:
+    prefix = [str(launcher), "--rusage", str(stats)]
+    if sys.platform == "win32":
+        return [*prefix, str(int(timeout_s * 1000)), subprocess.list2cmdline(cmd)]
+    return [*prefix, *cmd]
+
+
+def read_usage(path: Path) -> tuple[int, float, int, float, float]:
+    if not path.is_file():
+        raise RuntimeError("missing child counters")
+    rc, ns, kib, user_us, sys_us = map(int, path.read_text().split())
+    return rc, ns / 1e9, kib, user_us / 1000, sys_us / 1000
+
+
 def run_timed_child_rusage(
     cmd: list[str],
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
+    timeout_s: float = 300,
 ) -> tuple[int, str, float, int, float, float]:
     """Run a child process and return (returncode, stdout, elapsed_s, maxrss_kib, user_ms, sys_ms)."""
     launcher = ensure_launcher()
@@ -201,7 +262,7 @@ def run_timed_child_rusage(
         with tempfile.TemporaryDirectory() as tmp:
             stats_path = Path(tmp) / "stats"
             proc = subprocess.run(
-                [str(launcher), "--rusage", str(stats_path), *cmd],
+                launcher_command(launcher, stats_path, cmd, timeout_s),
                 cwd=str(cwd) if cwd else None,
                 env=env,
                 capture_output=True,
@@ -209,24 +270,20 @@ def run_timed_child_rusage(
             )
             if proc.returncode != 0:
                 raise RuntimeError(f"Command failed ({proc.returncode}): {' '.join(cmd)}\nstderr: {proc.stderr}")
-            parts = stats_path.read_text().split()
-            rc_s, ns_s, rss_s = parts[0], parts[1], parts[2]
-            user_us = int(parts[3]) if len(parts) > 3 else 0
-            sys_us = int(parts[4]) if len(parts) > 4 else 0
-        return int(rc_s), proc.stdout.strip(), int(ns_s) / 1e9, int(rss_s), user_us / 1000.0, sys_us / 1000.0
+            rc, wall, rss, user, system = read_usage(stats_path)
+            if rc != proc.returncode:
+                raise RuntimeError(f"inconsistent child exit status: {rc} != {proc.returncode}")
+        return rc, proc.stdout.strip(), wall, rss, user, system
     t0 = time.perf_counter()
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(cwd) if cwd else None,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    assert proc.stdout is not None and proc.stderr is not None
-    out_text = proc.stdout.read()
-    err_text = proc.stderr.read()
-    _, status, rusage = os.wait4(proc.pid, 0)
+    # wait4 must reap the process itself. Spool both streams so neither
+    # pipe can block the child while we wait.
+    with tempfile.TemporaryFile(mode="w+") as out, tempfile.TemporaryFile(mode="w+") as err:
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=out, stderr=err)
+        _, status, rusage = os.wait4(proc.pid, 0)
+        proc.returncode = os.waitstatus_to_exitcode(status)
+        out.seek(0)
+        err.seek(0)
+        out_text, err_text = out.read(), err.read()
     elapsed = time.perf_counter() - t0
     rc = os.waitstatus_to_exitcode(status)
     if rc != 0:
@@ -273,7 +330,21 @@ def file_size(path: Path) -> int:
 
 
 def stripped_size(path: Path, scratch: Path) -> int:
-    strip_bin = shutil.which("strip")
+    if sys.platform == "win32":
+        # lld-link normally emits no COFF symbol table in executable images.
+        with path.open("rb") as image:
+            if image.read(2) != b"MZ":
+                raise ValueError(f"expected PE: {path}")
+            image.seek(0x3c)
+            image.seek(int.from_bytes(image.read(4), "little"))
+            header = image.read(24)
+            if len(header) != 24 or header[:6] != b"PE\0\0\x64\x86":
+                raise ValueError(f"expected x64 PE: {path}")
+            if not int.from_bytes(header[16:20], "little"):
+                return file_size(path)
+        strip_bin = windows_host.tool("llvm-strip.exe", None)
+    else:
+        strip_bin = shutil.which("strip")
     if not strip_bin:
         return file_size(path)
     copy_path = scratch / (path.name + ".stripped")
@@ -329,6 +400,8 @@ def build_trout_v3(
 
 
 def elf_sections(path: Path) -> dict[str, int] | None:
+    if sys.platform == "win32":
+        return None
     readelf = shutil.which("readelf")
     if not readelf:
         return None
@@ -364,6 +437,20 @@ def elf_sections(path: Path) -> dict[str, int] | None:
 def compare_reports(base_path: Path, cand_path: Path) -> None:
     base = json.loads(base_path.read_text())
     cand = json.loads(cand_path.read_text())
+    bm, cm = base["meta"], cand["meta"]
+    if bm.get("platform") != cm.get("platform"):
+        raise ValueError("incompatible platform")
+    if bm.get("platform", "").startswith("Windows"):
+        errors = windows_host.compatibility(bm, cm)
+        if bm.get("rss_source") != cm.get("rss_source"):
+            errors.append("measurement source mismatch")
+        if any(m.get("trout_bin_stale") or m.get("trout_rt_stale") for m in (bm, cm)):
+            errors.append("stale toolchain")
+        if errors:
+            raise ValueError(", ".join(errors))
+    for bench in base["benchmarks"].keys() & cand["benchmarks"].keys():
+        if base["benchmarks"][bench].get("checksum") != cand["benchmarks"][bench].get("checksum"):
+            raise ValueError(f"{bench} checksum mismatch")
     print(f"Baseline:  {base_path} ({base['meta'].get('trout_version', 'unknown')})")
     print(f"Candidate: {cand_path} ({cand['meta'].get('trout_version', 'unknown')})\n")
     base_rss = base["meta"].get("rss_source", "python-wait4")
@@ -425,7 +512,8 @@ def main() -> None:
     trout_rt = discover_trout_rt_archive()
     rustc_bin = discover_rustc() if "rust" in requested_langs else None
     blood_bin = discover_blood() if "blood" in requested_langs else None
-    clang_bin = os.environ.get("TROUT_CC") or shutil.which("clang") or "clang"
+    clang_bin = clang_driver()
+    flags = native_flags(trout_rt) if trout_bin else []
 
     if "trout" in requested_langs and trout_bin is None:
         sys.exit("error: trout binary not found; build with `cargo build --release -p trout-cli && cargo build --profile runtime -p trout-rt-abi` or set TROUT_BIN")
@@ -434,7 +522,7 @@ def main() -> None:
     if "blood" in requested_langs and blood_bin is None:
         print("warning: blood not found (install from https://github.com/anomalyco/blood or set BLOOD_BIN); skipping Blood benchmarks", file=sys.stderr)
 
-    x64 = is_x86_64()
+    x64 = is_x86_64() and sys.platform != "win32"
     scratch = OUT / "scratch"
     scratch.mkdir(parents=True, exist_ok=True)
 
@@ -443,8 +531,15 @@ def main() -> None:
         "clang_version": subprocess.check_output([clang_bin, "--version"], text=True).splitlines()[0],
         "runs": args.runs,
         "warmup": args.warmup,
-        "rss_source": "launcher" if ensure_launcher() else "python-wait4",
+        "rss_source": rss_source(),
     }
+    if sys.platform == "win32":
+        meta["windows"] = windows_host.provenance(sha256_file)
+        skipped = {"x86-64-v3": "Unix IR relink requires ELF/Mach-O startup and link flags"}
+        for lang, binary in (("rust", rustc_bin), ("blood", blood_bin)):
+            if lang in requested_langs and not binary:
+                skipped[lang] = "optional compiler unavailable"
+        meta["skipped"] = skipped
     if trout_bin:
         print(f"trout: {trout_bin} (built {format_mtime(trout_bin.stat().st_mtime)})", flush=True)
         stale, newest_src = check_artifact_staleness(trout_bin)
@@ -482,6 +577,7 @@ def main() -> None:
     for bench in selected:
         print(f"\n=== Benchmark: {bench} ===", flush=True)
         entry: dict[str, object] = {"builds": {}, "runs": {}}
+        binary = executable(bench)
         tr_src = ROOT / "trout" / f"{bench}.tr"
         rs_src = ROOT / "rust" / f"{bench}.rs"
         bl_entry = f"bench.{bench}.main"
@@ -492,25 +588,25 @@ def main() -> None:
             build_plan.extend([
                 (
                     "trout_cranelift",
-                    OUT / "trout_cranelift" / bench,
-                    lambda p=OUT / "trout_cranelift" / bench: build_cmd(
-                        [str(trout_bin), "build", "--bin", "--backend", "cranelift", "-o", str(p), str(tr_src)],
+                    OUT / "trout_cranelift" / binary,
+                    lambda p=OUT / "trout_cranelift" / binary: build_cmd(
+                        [str(trout_bin), "build", "--bin", *flags, "--backend", "cranelift", "-o", str(p), str(tr_src)],
                         cwd=REPO,
                     ),
                 ),
                 (
                     "trout_llvm",
-                    OUT / "trout_llvm" / bench,
-                    lambda p=OUT / "trout_llvm" / bench: build_cmd(
-                        [str(trout_bin), "build", "--bin", "--release", "-o", str(p), str(tr_src)],
+                    OUT / "trout_llvm" / binary,
+                    lambda p=OUT / "trout_llvm" / binary: build_cmd(
+                        [str(trout_bin), "build", "--bin", *flags, "--release", "-o", str(p), str(tr_src)],
                         cwd=REPO,
                     ),
                 ),
                 (
                     "trout_llvm_thinlto",
-                    OUT / "trout_llvm_thinlto" / bench,
-                    lambda p=OUT / "trout_llvm_thinlto" / bench: build_cmd(
-                        [str(trout_bin), "build", "--bin", "--release", "--lto=thin", "-o", str(p), str(tr_src)],
+                    OUT / "trout_llvm_thinlto" / binary,
+                    lambda p=OUT / "trout_llvm_thinlto" / binary: build_cmd(
+                        [str(trout_bin), "build", "--bin", *flags, "--release", "--lto=thin", "-o", str(p), str(tr_src)],
                         cwd=REPO,
                     ),
                 ),
@@ -518,8 +614,8 @@ def main() -> None:
             if x64 and trout_rt is not None:
                 build_plan.append((
                     "trout_llvm_v3",
-                    OUT / "trout_llvm_v3" / bench,
-                    lambda p=OUT / "trout_llvm_v3" / bench: build_trout_v3(
+                    OUT / "trout_llvm_v3" / binary,
+                    lambda p=OUT / "trout_llvm_v3" / binary: build_trout_v3(
                         trout_bin, trout_rt, clang_bin, tr_src, p, scratch
                     ),
                 ))
@@ -527,9 +623,9 @@ def main() -> None:
                 rt_tr = ROOT / "trout" / "sha256_rt_4mb.tr"
                 build_plan.append((
                     "trout_rt_crypto",
-                    OUT / "trout_rt_crypto" / bench,
-                    lambda p=OUT / "trout_rt_crypto" / bench: build_cmd(
-                        [str(trout_bin), "build", "--bin", "--release", "-o", str(p), str(rt_tr)],
+                    OUT / "trout_rt_crypto" / binary,
+                    lambda p=OUT / "trout_rt_crypto" / binary: build_cmd(
+                        [str(trout_bin), "build", "--bin", *flags, "--release", "-o", str(p), str(rt_tr)],
                         cwd=REPO,
                     ),
                 ))
@@ -537,8 +633,8 @@ def main() -> None:
         if rustc_bin:
             build_plan.append((
                 "rust_o3",
-                OUT / "rust_o3" / bench,
-                lambda p=OUT / "rust_o3" / bench: build_cmd(
+                OUT / "rust_o3" / binary,
+                lambda p=OUT / "rust_o3" / binary: build_cmd(
                     [str(rustc_bin), "-C", "opt-level=3", str(rs_src), "-o", str(p)],
                     cwd=REPO,
                 ),
@@ -546,8 +642,8 @@ def main() -> None:
             if x64:
                 build_plan.append((
                     "rust_o3_v3",
-                    OUT / "rust_o3_v3" / bench,
-                    lambda p=OUT / "rust_o3_v3" / bench: build_cmd(
+                    OUT / "rust_o3_v3" / binary,
+                    lambda p=OUT / "rust_o3_v3" / binary: build_cmd(
                         [str(rustc_bin), "-C", "opt-level=3", "-C", "target-cpu=x86-64-v3", str(rs_src), "-o", str(p)],
                         cwd=REPO,
                     ),
@@ -555,8 +651,8 @@ def main() -> None:
             build_plan.extend([
                 (
                     "rust_o3_lean",
-                    OUT / "rust_o3_lean" / bench,
-                    lambda p=OUT / "rust_o3_lean" / bench: build_cmd(
+                    OUT / "rust_o3_lean" / binary,
+                    lambda p=OUT / "rust_o3_lean" / binary: build_cmd(
                         [
                             str(rustc_bin), "-C", "opt-level=3", "-C", "lto=fat",
                             "-C", "panic=abort", "-C", "codegen-units=1", "-C", "strip=symbols",
@@ -567,8 +663,8 @@ def main() -> None:
                 ),
                 (
                     "rust_optz",
-                    OUT / "rust_optz" / bench,
-                    lambda p=OUT / "rust_optz" / bench: build_cmd(
+                    OUT / "rust_optz" / binary,
+                    lambda p=OUT / "rust_optz" / binary: build_cmd(
                         [
                             str(rustc_bin), "-C", "opt-level=z", "-C", "lto=fat",
                             "-C", "panic=abort", "-C", "codegen-units=1", "-C", "strip=symbols",
@@ -583,8 +679,8 @@ def main() -> None:
             build_plan.extend([
                 (
                     "blood_rel",
-                    OUT / "blood_rel" / bench,
-                    lambda p=OUT / "blood_rel" / bench: build_cmd(
+                    OUT / "blood_rel" / binary,
+                    lambda p=OUT / "blood_rel" / binary: build_cmd(
                         [str(blood_bin), "build", bl_entry, "-o", str(p)],
                         cwd=ROOT / "blood",
                         env=base_env,
@@ -592,8 +688,8 @@ def main() -> None:
                 ),
                 (
                     "blood_generic",
-                    OUT / "blood_generic" / bench,
-                    lambda p=OUT / "blood_generic" / bench: build_cmd(
+                    OUT / "blood_generic" / binary,
+                    lambda p=OUT / "blood_generic" / binary: build_cmd(
                         [str(blood_bin), "build", bl_entry, "-o", str(p)],
                         cwd=ROOT / "blood",
                         env=generic_env,
@@ -601,8 +697,8 @@ def main() -> None:
                 ),
                 (
                     "blood_optz",
-                    OUT / "blood_optz" / bench,
-                    lambda p=OUT / "blood_optz" / bench: build_cmd(
+                    OUT / "blood_optz" / binary,
+                    lambda p=OUT / "blood_optz" / binary: build_cmd(
                         [str(blood_bin), "build", "--opt", "z", bl_entry, "-o", str(p)],
                         cwd=ROOT / "blood",
                         env=base_env,
@@ -666,10 +762,14 @@ def main() -> None:
 
         samples: dict[str, list[float]] = {v: [] for v, _ in timed_variants}
         rss_samples: dict[str, list[int]] = {v: [] for v, _ in timed_variants}
+        cpu_user = {v: [] for v, _ in timed_variants}
+        cpu_system = {v: [] for v, _ in timed_variants}
         for run_idx in range(args.runs):
             order = timed_variants if (run_idx % 2 == 0) else list(reversed(timed_variants))
             for vname, bin_path in order:
-                _, out_text, elapsed, maxrss = run_timed_child([str(bin_path)])
+                _, out_text, elapsed, maxrss, user, system = run_timed_child_rusage([str(bin_path)])
+                cpu_user[vname].append(user)
+                cpu_system[vname].append(system)
                 assert out_text == expected_out
                 samples[vname].append(elapsed * 1000.0)
                 rss_samples[vname].append(maxrss)
@@ -686,6 +786,9 @@ def main() -> None:
                 "stdev_ms": round(statistics.stdev(s), 3) if len(s) > 1 else 0.0,
                 "maxrss_kib": max(rss_samples[vname]),
                 "samples_ms": [round(x, 3) for x in samples[vname]],
+                "samples_maxrss_kib": rss_samples[vname],
+                "samples_cpu_user_ms": cpu_user[vname],
+                "samples_cpu_sys_ms": cpu_system[vname],
             }
             print(
                 f"  {vname:20s}  median={med:8.2f} ms  min={s[0]:8.2f} ms  "
