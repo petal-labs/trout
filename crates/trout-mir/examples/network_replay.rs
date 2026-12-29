@@ -74,6 +74,19 @@ fn replay(path: &str, run_main: bool) {
 }
 
 fn main() {
+    // Debug builds recursively lower the standard library. Give the fixture
+    // driver the same stack budget on Windows and Unix, independent of the
+    // executable's platform-specific initial stack.
+    std::thread::Builder::new()
+        .name("network-replay".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(run)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn run() {
     if let Ok(workload) = env::var("TROUT_NETWORK_WORKLOAD") {
         let path = match workload.as_str() {
             "spawn_completions" | "channel_pingpong" | "timers_loop" | "cancel_teardown"
