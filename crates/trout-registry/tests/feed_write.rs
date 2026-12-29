@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use trout_registry::ErrorKind;
-use trout_registry::admin;
 use trout_registry::client::RegistryClient;
 use trout_registry::encoding::{FixedClock, UnixTime};
 use trout_registry::feed::{
@@ -537,7 +536,6 @@ fn stale_staging_directories_are_removed_without_following_links() {
     assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
 }
 
-#[cfg(unix)]
 #[test]
 fn changes_file_paths_stay_inside_its_directory() {
     let mut env = Env::new("changes-file");
@@ -587,12 +585,14 @@ fn changes_file_paths_stay_inside_its_directory() {
     let report = apply(&env.feed, &changes, &index_key(), 1, now()).unwrap();
     assert_eq!(report.listed, vec![pair("trout-new", "0.1.0")]);
 
+    #[cfg(unix)]
     std::os::unix::fs::symlink(dir.join("rel/r.json"), dir.join("link.json")).unwrap();
     let outside = env.dir.join("outside.json");
     fs::write(&outside, &c.record).unwrap();
     for bad in [
         release("../outside.json"),
-        release(outside.to_str().unwrap()),
+        release(&outside.to_string_lossy().replace('\\', "/")),
+        #[cfg(unix)]
         release("link.json"),
         release("./rel/r.json"),
         release("rel/missing.json"),
@@ -1326,6 +1326,7 @@ fn init_takes_the_feed_lock() {
 #[test]
 fn init_key_file_must_be_private() {
     use std::os::unix::fs::PermissionsExt as _;
+    use trout_registry::admin;
     let env = bare_feed("init-key-mode", Fixture::new());
     let path = env.dir.join("index.key");
     admin::generate_key_file(&path).unwrap();

@@ -24,7 +24,7 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
 const FULL_FS_EXERCISE: &str = r#"use std::fs
 use std::io
 
-fn exercise_fs_full() -> i64 ! FS {
+fn exercise_fs_full(windows_host: bool) -> i64 ! FS {
     pool p = StackPool::fixed(8192)
     match fs::create_dir_all("tree/nested") {
         Ok(true) => {},
@@ -144,7 +144,7 @@ fn exercise_fs_full() -> i64 ! FS {
             if m.len != 8 || m.file_type != fs::FileType::RegularFile || m.readonly {
                 return 21
             }
-            if m.mode == (0 as u32) {
+            if (m.mode == (0 as u32)) != windows_host {
                 return 22
             }
         },
@@ -191,7 +191,7 @@ fn exercise_fs_full() -> i64 ! FS {
         Err(_) => return 36,
     }
     match fs::read_link(mut p, "tree/rec.link", 128) {
-        Ok(t) => if t != "nested/record.bin" { return 37 },
+        Ok(t) => if t != "nested/record.bin" && !(windows_host && t == "nested\\record.bin") { return 37 },
         Err(_) => return 38,
     }
     match fs::canonicalize(mut p, "tree/./rec.link", 512) {
@@ -313,7 +313,7 @@ fn open_options_random_access_sync_metadata_symlinks_copy_and_streaming_dir_host
     let main_src = dir.join("main.tr");
     fs::write(
         &main_src,
-        format!("{FULL_FS_EXERCISE}\nfn main() -> i64 ! FS {{ exercise_fs_full() }}\n"),
+        format!("{FULL_FS_EXERCISE}\nfn main() -> i64 ! FS {{ exercise_fs_full(false) }}\n"),
     )
     .unwrap();
     fs::write(
@@ -333,12 +333,22 @@ fn open_options_random_access_sync_metadata_symlinks_copy_and_streaming_dir_host
     assert_eq!(sim.files_mut().active(), 0);
     assert!(sim.files_mut().simulated_files().unwrap().is_empty());
 
+    // The Windows host reports zero POSIX mode bits. The virtual FS above
+    // and replay below use simulated Unix permissions on all hosts.
+    #[cfg(windows)]
+    fs::write(
+        &main_src,
+        format!("{FULL_FS_EXERCISE}\nfn main() -> i64 ! FS {{ exercise_fs_full(true) }}\n"),
+    )
+    .unwrap();
     // 2. Native host OS binaries (Cranelift and LLVM --release).
     let cli = env!("CARGO_BIN_EXE_trout");
     for backend in ["cranelift", "llvm"] {
         let sandbox = dir.join(backend);
         fs::create_dir_all(&sandbox).unwrap();
-        let exe = sandbox.join("fs_full_bin");
+        let exe = sandbox
+            .join("fs_full_bin")
+            .with_extension(std::env::consts::EXE_EXTENSION);
         let mut cmd = Command::new(cli);
         cmd.args(["build", "--bin", "--backend", backend]);
         if backend == "llvm" {
@@ -360,7 +370,7 @@ fn open_options_random_access_sync_metadata_symlinks_copy_and_streaming_dir_host
     fs::write(
         &sim_src,
         format!(
-            "{FULL_FS_EXERCISE}\n@sim_test\nfn fs_full_sim() ! FS {{ assert_eq(exercise_fs_full(), 0) }}\n"
+            "{FULL_FS_EXERCISE}\n@sim_test\nfn fs_full_sim() ! FS {{ assert_eq(exercise_fs_full(false), 0) }}\n"
         ),
     )
     .unwrap();
@@ -530,7 +540,7 @@ fn wasi_preview1_llvm_ir_and_optional_live_execution() {
     fs::write(
         &src,
         format!(
-            "{FULL_FS_EXERCISE}\n@sim_test\nfn wasi_fs_sim() ! FS {{ assert_eq(exercise_fs_full(), 0) }}\nfn main() -> i64 ! FS {{ exercise_fs_full() }}\n"
+            "{FULL_FS_EXERCISE}\n@sim_test\nfn wasi_fs_sim() ! FS {{ assert_eq(exercise_fs_full(false), 0) }}\nfn main() -> i64 ! FS {{ exercise_fs_full(false) }}\n"
         ),
     )
     .unwrap();

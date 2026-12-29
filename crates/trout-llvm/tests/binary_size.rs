@@ -2,7 +2,7 @@
 //!
 //! Verifies that standalone executables linked via `trout_llvm::link_native` enable
 //! section dead-stripping (`-Wl,--gc-sections` on Linux ELF, `-Wl,-dead_strip` on macOS
-//! Mach-O) across Cranelift, LLVM `-O3`, and LLVM ThinLTO:
+//! Mach-O, /OPT:REF on Windows COFF) across Cranelift, LLVM `-O3`, and LLVM ThinLTO:
 //! 1. A minimal `IO`-only `println(9)` binary runs cleanly (exit 0, stdout `9\n`).
 //! 2. Unused simulator/async runtime symbols (`trout_rt_sim_run`, `trout_rt_drive_sim`,
 //!    `trout_rt_drive_os`, `trout_rt_print_sim_trace`, `SimRuntime`) are stripped out.
@@ -95,13 +95,17 @@ fn build_release_runtime_archive(scratch: &Path) -> (Vec<u8>, String) {
         .expect("invoke cargo rustc for trout-rt-abi");
     assert!(
         out.status.success(),
-        "failed building libtrout_rt.a:\nstdout:\n{}\nstderr:\n{}",
+        "failed building runtime archive:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let archive =
-        fs::read(rt_target.join("runtime/libtrout_rt.a")).expect("read runtime/libtrout_rt.a");
+    let archive = fs::read(rt_target.join("runtime").join(if cfg!(windows) {
+        "trout_rt.lib"
+    } else {
+        "libtrout_rt.a"
+    }))
+    .expect("read runtime archive");
     let link_libs = fs::read_to_string(&libs_file)
         .expect("read native-static-libs")
         .trim()
@@ -110,7 +114,7 @@ fn build_release_runtime_archive(scratch: &Path) -> (Vec<u8>, String) {
 }
 
 fn read_nm_symbols(bin: &Path) -> String {
-    let out = Command::new("nm")
+    let out = Command::new(if cfg!(windows) { "llvm-nm" } else { "nm" })
         .arg(bin)
         .output()
         .expect("invoke `nm` on linked binary");
@@ -134,7 +138,7 @@ fn has_symbol(nm_output: &str, name: &str) -> bool {
 
 fn stripped_size(bin: &Path, stripped_copy: &Path) -> u64 {
     fs::copy(bin, stripped_copy).expect("copy binary before stripping");
-    let out = Command::new("strip")
+    let out = Command::new(if cfg!(windows) { "llvm-strip" } else { "strip" })
         .arg(stripped_copy)
         .output()
         .expect("invoke `strip` on binary copy");
@@ -182,7 +186,7 @@ fn standalone_println_binary_dead_strips_unused_runtime_and_preserves_sim_when_r
     ];
 
     for (label, obj, lto, opt) in modes {
-        let bin = scratch.join(format!("print9_{label}"));
+        let bin = scratch.join(format!("print9_{label}{}", env::consts::EXE_SUFFIX));
         let link_dir = scratch.join(format!("link_{label}"));
         link_native(
             LinkInputs {
@@ -252,7 +256,7 @@ fn standalone_println_binary_dead_strips_unused_runtime_and_preserves_sim_when_r
     }
 
     // Confirm a `@sim_test`-style C runner referencing `trout_rt_sim_run` keeps simulator hooks intact.
-    let sim_bin = scratch.join("sim_runner");
+    let sim_bin = scratch.join(format!("sim_runner{}", env::consts::EXE_SUFFIX));
     link_native(
         LinkInputs {
             entry: NativeEntry::C(SIM_RUNNER_C),

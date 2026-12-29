@@ -4,13 +4,14 @@
 //! 2. `trout-cranelift` native machine code
 //! 3. `trout-llvm` (`clang -O3`, strict IEEE-754, zero `-ffast-math`)
 
+mod driver;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::process::Command;
 use trout_check::layout_of_slice;
 use trout_cranelift::compile_mir_to_object;
 use trout_lir::{ExecContext, StackPoolRuntime, Val};
-use trout_llvm::compile_mir_to_o3_object;
+use trout_llvm::{LtoMode, compile_mir_to_o3_object};
 use trout_mir::lower_to_mir;
 use trout_syntax::parse_source;
 
@@ -117,44 +118,13 @@ fn three_way_differential_moving_avg_binary64_is_bit_exact() {
     assert!(!ll_art.llvm_ir.contains("fadd fast"));
     assert!(!ll_art.llvm_ir.contains("fdiv fast"));
 
-    let harness_c = tmp.join("harness_f64.c");
-    let cl_o = tmp.join("cl_f64.o");
-    let ll_o = tmp.join("ll_f64.o");
-    let cl_bin = tmp.join("run_cl_f64");
-    let ll_bin = tmp.join("run_ll_f64");
-    std::fs::write(&harness_c, MOVING_AVG_HARNESS_C).unwrap();
-    std::fs::write(&cl_o, &cl_art.object_bytes).unwrap();
-    std::fs::write(&ll_o, &ll_art.object_bytes).unwrap();
-
-    assert!(
-        Command::new("clang")
-            .args([
-                "-O0",
-                harness_c.to_str().unwrap(),
-                cl_o.to_str().unwrap(),
-                "-o",
-                cl_bin.to_str().unwrap()
-            ])
-            .status()
-            .unwrap()
-            .success()
+    let (cl_out, ll_out) = driver::run_pair(
+        &tmp,
+        MOVING_AVG_HARNESS_C,
+        &cl_art.object_bytes,
+        &ll_art.object_bytes,
+        LtoMode::None,
     );
-    assert!(
-        Command::new("clang")
-            .args([
-                "-O3",
-                harness_c.to_str().unwrap(),
-                ll_o.to_str().unwrap(),
-                "-o",
-                ll_bin.to_str().unwrap()
-            ])
-            .status()
-            .unwrap()
-            .success()
-    );
-
-    let cl_out = String::from_utf8(Command::new(&cl_bin).output().unwrap().stdout).unwrap();
-    let ll_out = String::from_utf8(Command::new(&ll_bin).output().unwrap().stdout).unwrap();
     let lir_out = run_lir_moving_avg(&files);
 
     assert_eq!(cl_out, ll_out, "Cranelift vs LLVM O3 binary64 mismatch");

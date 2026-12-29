@@ -2,6 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+const STRIP: &str = if cfg!(windows) { "llvm-strip" } else { "strip" };
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -15,7 +17,9 @@ fn repo_root() -> PathBuf {
 fn stripped_size(name: &str) -> u64 {
     let dir = std::env::temp_dir().join(format!("trout_rt_size_149_{}_{name}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
-    let exe = dir.join(name);
+    let exe = dir
+        .join(name)
+        .with_extension(std::env::consts::EXE_EXTENSION);
     let build = Command::new(env!("CARGO_BIN_EXE_trout"))
         .env("TROUT_CACHE_DIR", dir.join("cache"))
         .args(["build", "--bin", "--release", "-o"])
@@ -28,7 +32,7 @@ fn stripped_size(name: &str) -> u64 {
         "{}",
         String::from_utf8_lossy(&build.stderr)
     );
-    let strip = Command::new("strip").arg(&exe).output().unwrap();
+    let strip = Command::new(STRIP).arg(&exe).output().unwrap();
     assert!(
         strip.status.success(),
         "{}",
@@ -41,7 +45,7 @@ fn stripped_size(name: &str) -> u64 {
 
 #[test]
 fn hello_and_pure_pool_binaries_are_small() {
-    if Command::new("strip").arg("--version").output().is_err() {
+    if Command::new(STRIP).arg("--version").output().is_err() {
         assert!(
             std::env::var_os("CI").is_none(),
             "strip is required in CI to measure binary sizes"

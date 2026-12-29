@@ -9,6 +9,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+const NM: &str = if cfg!(windows) { "llvm-nm" } else { "nm" };
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -19,7 +21,7 @@ fn repo_root() -> PathBuf {
 }
 
 fn has_nm() -> bool {
-    if Command::new("nm").arg("--version").output().is_ok() {
+    if Command::new(NM).arg("--version").output().is_ok() {
         return true;
     }
     assert!(
@@ -32,7 +34,9 @@ fn has_nm() -> bool {
 
 /// Builds `source` with `--bin --release`, plus `--symbols` when asked, into `dir`.
 fn build(dir: &Path, source: &Path, symbols: bool) -> PathBuf {
-    let exe = dir.join(if symbols { "with_symbols" } else { "stripped" });
+    let exe = dir
+        .join(if symbols { "with_symbols" } else { "stripped" })
+        .with_extension(std::env::consts::EXE_EXTENSION);
     let mut args = vec!["build", "--bin", "--release"];
     if symbols {
         args.push("--symbols");
@@ -119,7 +123,7 @@ impl Linked {
             std::env::temp_dir().join(format!("trout_split_169_{}_{program}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let exe = build(&dir, source, true);
-        let mut nm = Command::new("nm");
+        let mut nm = Command::new(NM);
         nm.args(["-C", "--defined-only"]);
         if cfg!(target_os = "linux") {
             nm.arg("-S");
@@ -247,7 +251,7 @@ const FORBIDDEN: &[&str] = &[
 /// runtime members naming them, which is any program that calls a host-op pair; see the #169
 /// follow-up, #216: "macOS ld64 keeps aws-lc via dead-atom member loading". The Rust crates are
 /// still checked, and the aws-lc residue is printed instead of asserted.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 const FORBIDDEN: &[&str] = &[
     "rustls",
     "webpki",
@@ -263,7 +267,7 @@ const FORBIDDEN: &[&str] = &[
     "aes_gcm",
 ];
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 const FORBIDDEN: &[&str] = &[];
 
 fn assert_aws_lc(linked: &Linked) {

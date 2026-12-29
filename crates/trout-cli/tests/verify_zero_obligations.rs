@@ -420,11 +420,11 @@ pub fn budgeted(x: i64) -> i64
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_string(),
         format!(
             r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"trout_verify","arguments":{{"files":["{}"]}}}}}}"#,
-            mixed_path.display()
+            trout_check::paths::file_uri(&mixed_path)
         ),
         format!(
             r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"trout_verify","arguments":{{"files":["{}"],"rlimit":0}}}}}}"#,
-            clean_path.display()
+            trout_check::paths::file_uri(&clean_path)
         ),
     ]
     .join("\n")

@@ -147,7 +147,9 @@ fn large_native_stack_pool_matches_interpreter_including_thin_lto() {
     let mir = lower_to_mir("pool", &[ast], &BTreeMap::new()).unwrap();
     let reference = run_mir_main(&mir, 500_000).unwrap();
     assert_eq!(reference.stdout, ["234", "ok"]);
-    let bin = dir.join("large");
+    let bin = dir
+        .join("large")
+        .with_extension(std::env::consts::EXE_EXTENSION);
     for flags in [vec![], vec!["--release"], vec!["--release", "--lto=thin"]] {
         success(
             trout()

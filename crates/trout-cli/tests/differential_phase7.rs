@@ -8,6 +8,8 @@
 //!    Cranelift `.o` and LLVM `-O3` `.o` to verify compiler-synthesized `trusted extern "C"`
 //!    `req` (exit 101 BEFORE C runs) and `ens` (exit 102 AFTER buggy C returns) runtime guards.
 
+mod native_support;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
@@ -25,7 +27,14 @@ const RUNTIME_DRIVER_C: &str = r#"
 
 extern int64_t trout_main(void);
 
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 int main(void) {
+#ifdef _WIN32
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
     int64_t ret = trout_main();
     printf("RET=%lld\n", (long long)ret);
     return 0;
@@ -86,8 +95,10 @@ fn three_way_differential_pool_stdlib_str_bytes_arena_slice_slot_and_dyn_spec() 
 
     // Cranelift native object + execute
     let cl_art = compile_mir_to_object(&mir).unwrap();
-    let cl_obj = scratch.join("cl.o");
-    let cl_bin = scratch.join("cl_bin");
+    let cl_obj = scratch.join("cl").with_extension(env!("TROUT_ENTRY_EXT"));
+    let cl_bin = scratch
+        .join("cl_bin")
+        .with_extension(std::env::consts::EXE_EXTENSION);
     std::fs::write(&cl_obj, &cl_art.object_bytes).unwrap();
     let st = Command::new("clang")
         .args([
@@ -97,8 +108,7 @@ fn three_way_differential_pool_stdlib_str_bytes_arena_slice_slot_and_dyn_spec() 
             "-o",
             cl_bin.to_str().unwrap(),
         ])
-        .arg(env!("TROUT_RUNTIME_ARCHIVE"))
-        .args(env!("TROUT_RUNTIME_LINK_LIBS").split_whitespace())
+        .args(native_support::runtime_link_args())
         .output()
         .unwrap();
     assert!(
@@ -112,8 +122,10 @@ fn three_way_differential_pool_stdlib_str_bytes_arena_slice_slot_and_dyn_spec() 
 
     // LLVM -O3 native object + execute
     let ll_art = compile_mir_to_o3_object(&mir, &scratch).unwrap();
-    let ll_obj = scratch.join("ll.o");
-    let ll_bin = scratch.join("ll_bin");
+    let ll_obj = scratch.join("ll").with_extension(env!("TROUT_ENTRY_EXT"));
+    let ll_bin = scratch
+        .join("ll_bin")
+        .with_extension(std::env::consts::EXE_EXTENSION);
     std::fs::write(&ll_obj, &ll_art.object_bytes).unwrap();
     let st = Command::new("clang")
         .args([
@@ -123,8 +135,7 @@ fn three_way_differential_pool_stdlib_str_bytes_arena_slice_slot_and_dyn_spec() 
             "-o",
             ll_bin.to_str().unwrap(),
         ])
-        .arg(env!("TROUT_RUNTIME_ARCHIVE"))
-        .args(env!("TROUT_RUNTIME_LINK_LIBS").split_whitespace())
+        .args(native_support::runtime_link_args())
         .output()
         .unwrap();
     assert!(
@@ -256,7 +267,14 @@ extern int64_t trout_call_ok(void);
 extern int64_t trout_call_bad_req(void);
 extern int64_t trout_call_bad_ens(void);
 
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
     if (argc < 2) return 2;
     int mode = atoi(argv[1]);
     if (mode == 0) {
@@ -272,7 +290,9 @@ int main(int argc, char **argv) {
 }
 "#;
     let c_lib_path = scratch.join("ffi_lib.c");
-    let c_lib_obj = scratch.join("ffi_lib.o");
+    let c_lib_obj = scratch
+        .join("ffi_lib")
+        .with_extension(env!("TROUT_ENTRY_EXT"));
     let driver_path = scratch.join("ffi_driver.c");
     std::fs::write(&c_lib_path, c_lib_src).unwrap();
     std::fs::write(&driver_path, driver_src).unwrap();
@@ -285,8 +305,6 @@ int main(int argc, char **argv) {
             "-o",
             c_lib_obj.to_str().unwrap(),
         ])
-        .arg(env!("TROUT_RUNTIME_ARCHIVE"))
-        .args(env!("TROUT_RUNTIME_LINK_LIBS").split_whitespace())
         .output()
         .unwrap();
     assert!(
@@ -295,8 +313,12 @@ int main(int argc, char **argv) {
         String::from_utf8_lossy(&cc_lib.stderr)
     );
 
-    let cl_obj = scratch.join("ffi_cl.o");
-    let ll_obj = scratch.join("ffi_ll.o");
+    let cl_obj = scratch
+        .join("ffi_cl")
+        .with_extension(env!("TROUT_ENTRY_EXT"));
+    let ll_obj = scratch
+        .join("ffi_ll")
+        .with_extension(env!("TROUT_ENTRY_EXT"));
     std::fs::write(&cl_obj, &compile_mir_to_object(&mir).unwrap().object_bytes).unwrap();
     std::fs::write(
         &ll_obj,
@@ -308,7 +330,9 @@ int main(int argc, char **argv) {
 
     for (label, opt_flag, trout_obj) in [("cranelift", "-O0", &cl_obj), ("llvm-o3", "-O3", &ll_obj)]
     {
-        let bin = scratch.join(format!("ffi_bin_{label}"));
+        let bin = scratch
+            .join(format!("ffi_bin_{label}"))
+            .with_extension(std::env::consts::EXE_EXTENSION);
         let link = Command::new("clang")
             .args([
                 opt_flag,
@@ -318,8 +342,7 @@ int main(int argc, char **argv) {
                 "-o",
                 bin.to_str().unwrap(),
             ])
-            .arg(env!("TROUT_RUNTIME_ARCHIVE"))
-            .args(env!("TROUT_RUNTIME_LINK_LIBS").split_whitespace())
+            .args(native_support::runtime_link_args())
             .output()
             .unwrap();
         assert!(

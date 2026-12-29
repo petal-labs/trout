@@ -31,17 +31,12 @@ use std::fs
 use std::net
 use std::tls
 
-fn run_native(lo_iface: Str, ca_path: Str, cert_path: Str, key_path: Str) -> Result[i64, net::NetError] ! Async, Net, Rand, Clock, FS {
+fn run_native(lo_iface: Str, zone_str: Str, ca_path: Str, cert_path: Str, key_path: Str) -> Result[i64, net::NetError] ! Async, Net, Rand, Clock, FS {
     pool p = StackPool::fixed(65536)
 
-    // 1. Typed IPv6 RFC 4291/5952 + scope_id resolution via OS if_nametoindex
+    // 1. Typed IPv6 RFC 4291/5952 + scope_id resolution via the OS interface name
     let zone_id = net::resolve_scope_id(lo_iface)?
     assert(zone_id > (0 as u32))
-    let zone_str = if lo_iface.eq("lo0") {
-        "[fe80::1%lo0]:8080"
-    } else {
-        "[fe80::1%lo]:8080"
-    }
     let parsed_ll = net::parse_socket_addr(zone_str)?
     assert(parsed_ll.is_ipv6())
     assert_eq(parsed_ll.port() as i64, 8080)
@@ -296,14 +291,14 @@ fn tls_server_task(mut listener: tls::TlsListener) -> Result[bool, i64] ! Async,
 
 fn main() -> i64 ! Async, Net, Rand, Clock, FS, Env {
     pool ep = StackPool::fixed(8192)
-    let argv = match env::args(mut ep, 512) {
+    let argv = match env::args(mut ep, 2048) {
         Ok(a) => a,
         Err(_) => return 1,
     }
-    if argv.len < 5 {
+    if argv.len < 6 {
         return 2
     }
-    match run_native(argv[1], argv[2], argv[3], argv[4]).await {
+    match run_native(argv[1], argv[2], argv[3], argv[4], argv[5]).await {
         Ok(v) => v,
         Err(_) => 9,
     }
@@ -418,15 +413,28 @@ fn native_ipv6_tcp_udp_tls_dual_stack_dns_and_multikb_read_until_on_both_backend
     fs::write(&ca_path, ca_der.as_ref()).unwrap();
     let cert_path = fixtures.join("server.der");
     let key_path = fixtures.join("server-key.der");
+    // Windows uses a localized interface name. Keep Unix independent of
+    // interface enumeration, which can be blocked inside containers.
+    #[cfg(not(windows))]
     let lo_iface = if cfg!(target_os = "macos") {
         "lo0"
     } else {
         "lo"
     };
+    #[cfg(windows)]
+    let lo_iface = &if_addrs::get_if_addrs()
+        .unwrap()
+        .into_iter()
+        .find(|iface| iface.ip() == std::net::Ipv6Addr::LOCALHOST)
+        .expect("IPv6 loopback interface")
+        .name;
+    let zone = format!("[fe80::1%{lo_iface}]:8080");
 
     let cli = env!("CARGO_BIN_EXE_trout");
     for backend in ["cranelift", "llvm"] {
-        let exe = dir.join(format!("net_{backend}"));
+        let exe = dir
+            .join(format!("net_{backend}"))
+            .with_extension(std::env::consts::EXE_EXTENSION);
         let mut cmd = Command::new(cli);
         cmd.args(["build", "--bin", "--backend", backend]);
         if backend == "llvm" {
@@ -442,6 +450,7 @@ fn native_ipv6_tcp_udp_tls_dual_stack_dns_and_multikb_read_until_on_both_backend
         let run = Command::new(&exe)
             .args([
                 lo_iface,
+                &zone,
                 ca_path.to_str().unwrap(),
                 cert_path.to_str().unwrap(),
                 key_path.to_str().unwrap(),

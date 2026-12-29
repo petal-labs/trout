@@ -51,7 +51,9 @@ fn run_native_with_telemetry(
 ) -> (String, BTreeMap<String, JsonVal>) {
     let file = dir.join(format!("{name}.tr"));
     fs::write(&file, src).unwrap();
-    let exe = dir.join(format!("{name}_{backend}_bin"));
+    let exe = dir
+        .join(format!("{name}_{backend}_bin"))
+        .with_extension(std::env::consts::EXE_EXTENSION);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_trout"));
     cmd.env("TROUT_CACHE_DIR", dir.join("cache"));
     if backend == "llvm" {
@@ -849,7 +851,9 @@ fn main() -> i64 ! Async, Net, IO {
     let dir = NativeScratch::create().unwrap();
     let file = dir.join("tcp_handoff.tr");
     fs::write(&file, src).unwrap();
-    let exe = dir.join("tcp_handoff_bin");
+    let exe = dir
+        .join("tcp_handoff_bin")
+        .with_extension(std::env::consts::EXE_EXTENSION);
     let build = Command::new(env!("CARGO_BIN_EXE_trout"))
         .env("TROUT_CACHE_DIR", dir.join("cache"))
         .args(["build", "--bin", "--backend", "cranelift", "-o"])

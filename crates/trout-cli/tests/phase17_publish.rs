@@ -1091,11 +1091,9 @@ fn run_pin_step(dir: &Path, script: &str, toolchain: &str) -> Output {
     }
     let runner_temp = dir.join("runner-temp");
     fs::create_dir_all(&runner_temp).unwrap();
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&inherited)))
+        .unwrap();
     Command::new("bash")
         .args(["-e", "-c", script])
         .env("PATH", path)

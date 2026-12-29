@@ -11,10 +11,12 @@ use trout_mir::{interp::run_mir_main, lower_to_mir};
 fn toml_1_0_conformance_and_writer_round_trip() {
     let dir = NativeScratch::create().unwrap();
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/toml");
-    let mut reference = Command::new("python3");
+    let mut reference = Command::new(if cfg!(windows) { "python" } else { "python3" });
     reference.arg(fixtures.join("conformance.py"));
     for backend in ["cranelift", "llvm"] {
-        let binary = dir.join(backend);
+        let binary = dir
+            .join(backend)
+            .with_extension(std::env::consts::EXE_EXTENSION);
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_trout"));
         cmd.args(["build", "--bin", "--backend", backend]);
         if backend == "llvm" {

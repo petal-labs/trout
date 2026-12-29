@@ -6,10 +6,12 @@ use trout_llvm::NativeScratch;
 fn deflate_zlib_gzip_interoperate_with_independent_encoders_and_decoders() {
     let scratch = NativeScratch::create().unwrap();
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let mut reference = Command::new("python3");
+    let mut reference = Command::new(if cfg!(windows) { "python" } else { "python3" });
     reference.arg(fixtures.join("deflate_reference.py"));
     for backend in ["cranelift", "llvm"] {
-        let binary = scratch.join(backend);
+        let binary = scratch
+            .join(backend)
+            .with_extension(std::env::consts::EXE_EXTENSION);
         let mut build = Command::new(env!("CARGO_BIN_EXE_trout"));
         build.args(["build", "--bin", "--backend", backend]);
         if backend == "llvm" {
