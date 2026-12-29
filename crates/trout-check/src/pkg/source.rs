@@ -69,22 +69,46 @@ pub fn compute_tree_merkle_hash_with_manifest(
     pkg_dir: &Path,
     manifest: Option<&[u8]>,
 ) -> Result<String, ManifestError> {
-    let root = pkg_dir.canonicalize().map_err(|e| ManifestError {
-        code: "E0150",
-        message: format!(
-            "failed canonicalizing package dir `{}`: {e}",
-            pkg_dir.display()
-        ),
-    })?;
-    let mut leaves: BTreeMap<String, String> = BTreeMap::new();
-    collect_source_files(&root, &root, &mut leaves)?;
-    if let Some(bytes) = manifest {
-        leaves.insert(
-            "trout.toml".to_string(),
-            file_leaf_hash("trout.toml", bytes),
-        );
-    }
+    hash_tree(&source_files(pkg_dir)?, manifest, false)
+}
 
+/// Only editable checkouts canonicalize line endings. Authenticated registry
+/// trees and Git pins keep the v1 byte-exact leaf algorithm.
+pub(super) fn hash_tree(
+    files: &BTreeMap<String, PathBuf>,
+    manifest: Option<&[u8]>,
+    checkout: bool,
+) -> Result<String, ManifestError> {
+    let hash = |path: &str, bytes: &[u8]| {
+        // Neither Trout nor the manifest grammar permits a physical newline
+        // inside a string. Escapes, standalone CR and binary bytes stay intact.
+        let manifest = path.rsplit('/').next() == Some("trout.toml");
+        if checkout
+            && (manifest || bytes.contains(&b'\r'))
+            && !bytes.contains(&0)
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            let text = text.replace("\r\n", "\n");
+            let text = if manifest {
+                crate::manifest::checkout_manifest(&text)
+            } else {
+                text
+            };
+            return file_leaf_hash(path, text.as_bytes());
+        }
+        file_leaf_hash(path, bytes)
+    };
+    let mut leaves = BTreeMap::new();
+    for (rel, path) in files {
+        let bytes = fs::read(path).map_err(|e| ManifestError {
+            code: "E0150",
+            message: format!("failed reading {}: {e}", path.display()),
+        })?;
+        leaves.insert(rel.as_str(), hash(rel, &bytes));
+    }
+    if let Some(bytes) = manifest {
+        leaves.insert("trout.toml", hash("trout.toml", bytes));
+    }
     let mut merkle = Sha256::new();
     merkle.update(b"trout-tree-merkle-v1\0");
     for (rel_path, leaf_hash) in &leaves {
@@ -96,10 +120,21 @@ pub fn compute_tree_merkle_hash_with_manifest(
     Ok(format!("sha256:{}", merkle.finalize_hex()))
 }
 
+/// Hashing, spec closures and vendor copies must see the same contained files.
+pub(super) fn source_files(dir: &Path) -> Result<BTreeMap<String, PathBuf>, ManifestError> {
+    let root = dir.canonicalize().map_err(|e| ManifestError {
+        code: "E0150",
+        message: format!("failed canonicalizing {}: {e}", dir.display()),
+    })?;
+    let mut files = BTreeMap::new();
+    collect_source_files(&root, &root, &mut files)?;
+    Ok(files)
+}
+
 fn collect_source_files(
     root: &Path,
     dir: &Path,
-    leaves: &mut BTreeMap<String, String>,
+    files: &mut BTreeMap<String, PathBuf>,
 ) -> Result<(), ManifestError> {
     let entries = fs::read_dir(dir).map_err(|e| ManifestError {
         code: "E0150",
@@ -115,8 +150,12 @@ fn collect_source_files(
     }
     paths.sort();
 
+    let mut seen = std::collections::BTreeSet::new();
     for path in paths {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| crate::paths::invalid(&path))?;
         if matches!(
             name,
             ".git"
@@ -133,32 +172,42 @@ fn collect_source_files(
             code: "E0150",
             message: format!("failed inspecting `{}`: {e}", path.display()),
         })?;
-        if meta.file_type().is_symlink() {
+        if crate::paths::is_link(&meta) {
             let resolved = path.canonicalize().map_err(|e| ManifestError {
                 code: "E0164",
                 message: format!("broken symlink `{}`: {e}", path.display()),
             })?;
-            if !resolved.starts_with(root) {
+            if !resolved.starts_with(root) || !resolved.is_file() {
                 return Err(ManifestError {
                     code: "E0164",
                     message: format!(
-                        "symlink `{}` escapes package root `{}`",
+                        "symlink `{}` is not a file inside package root `{}`",
                         path.display(),
                         root.display()
                     ),
                 });
             }
         }
-        if path.is_dir() {
-            collect_source_files(root, &path, leaves)?;
-        } else if name == "trout.toml" || name.ends_with(".tr") {
-            let rel = relative_posix(root, &path)?;
-            let bytes = fs::read(&path).map_err(|e| ManifestError {
-                code: "E0150",
-                message: format!("failed reading `{}`: {e}", path.display()),
-            })?;
-            let leaf = file_leaf_hash(&rel, &bytes);
-            leaves.insert(rel, leaf);
+        let directory = meta.is_dir();
+        if !directory && name != "trout.toml" && !name.ends_with(".tr") {
+            continue;
+        }
+        if !seen.insert(name.to_lowercase()) || !crate::paths::component(name) {
+            return Err(crate::paths::invalid(&path));
+        }
+        if directory {
+            collect_source_files(root, &path, files)?;
+        } else if path.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|_| crate::paths::invalid(&path))?;
+            let rel = rel
+                .to_str()
+                .ok_or_else(|| crate::paths::invalid(rel))?
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            files.insert(rel, path);
+        } else {
+            return Err(crate::paths::invalid(&path));
         }
     }
     Ok(())
@@ -179,10 +228,7 @@ fn file_leaf_hash(rel: &str, bytes: &[u8]) -> String {
 /// same directories [`compute_tree_merkle_hash`] skips) into `dest_dir` cleanly (removing
 /// stale files first).
 pub fn copy_package_tree(src_dir: &Path, dest_dir: &Path) -> Result<(), ManifestError> {
-    let root = src_dir.canonicalize().map_err(|e| ManifestError {
-        code: "E0150",
-        message: format!("failed canonicalizing `{}`: {e}", src_dir.display()),
-    })?;
+    let files = source_files(src_dir)?;
     if dest_dir.exists() {
         fs::remove_dir_all(dest_dir).map_err(|e| ManifestError {
             code: "E0150",
@@ -193,75 +239,24 @@ pub fn copy_package_tree(src_dir: &Path, dest_dir: &Path) -> Result<(), Manifest
         code: "E0150",
         message: format!("failed creating vendor dir `{}`: {e}", dest_dir.display()),
     })?;
-    copy_dir_filtered(&root, &root, dest_dir)
-}
-
-fn copy_dir_filtered(root: &Path, cur: &Path, dest_root: &Path) -> Result<(), ManifestError> {
-    let entries = fs::read_dir(cur).map_err(|e| ManifestError {
-        code: "E0150",
-        message: format!("failed reading `{}`: {e}", cur.display()),
-    })?;
-    for entry in entries {
-        let path = entry
-            .map_err(|e| ManifestError {
+    for (rel, path) in files {
+        let target = dest_dir.join(rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| ManifestError {
                 code: "E0150",
-                message: format!("failed reading dir entry: {e}"),
-            })?
-            .path();
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if matches!(
-            name,
-            ".git"
-                | "target"
-                | ".trout-cache"
-                | "vendor"
-                | "proofs"
-                | "trout.lock"
-                | "trout.lock.spec"
-        ) {
-            continue;
+                message: format!("failed creating `{}`: {e}", parent.display()),
+            })?;
         }
-        let rel = path.strip_prefix(root).map_err(|e| ManifestError {
+        fs::copy(&path, &target).map_err(|e| ManifestError {
             code: "E0150",
-            message: format!("relative path error: {e}"),
+            message: format!(
+                "failed copying `{}` to `{}`: {e}",
+                path.display(),
+                target.display()
+            ),
         })?;
-        let target = dest_root.join(rel);
-        if path.is_dir() {
-            fs::create_dir_all(&target).map_err(|e| ManifestError {
-                code: "E0150",
-                message: format!("failed creating `{}`: {e}", target.display()),
-            })?;
-            copy_dir_filtered(root, &path, dest_root)?;
-        } else if name == "trout.toml" || name.ends_with(".tr") {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|e| ManifestError {
-                    code: "E0150",
-                    message: format!("failed creating `{}`: {e}", parent.display()),
-                })?;
-            }
-            fs::copy(&path, &target).map_err(|e| ManifestError {
-                code: "E0150",
-                message: format!(
-                    "failed copying `{}` to `{}`: {e}",
-                    path.display(),
-                    target.display()
-                ),
-            })?;
-        }
     }
     Ok(())
-}
-
-fn relative_posix(root: &Path, path: &Path) -> Result<String, ManifestError> {
-    let rel = path.strip_prefix(root).map_err(|e| ManifestError {
-        code: "E0150",
-        message: format!("failed computing relative path: {e}"),
-    })?;
-    let mut parts = Vec::new();
-    for comp in rel.components() {
-        parts.push(comp.as_os_str().to_string_lossy().into_owned());
-    }
-    Ok(parts.join("/"))
 }
 
 /// Safe, zero-hook git fetcher backed by a content-addressed cache directory.
@@ -308,8 +303,10 @@ impl GitCache {
                         "core.hooksPath=/dev/null",
                         "-c",
                         "core.symlinks=false",
+                        "-c",
+                        "core.autocrlf=false",
                         "--git-dir",
-                        bare.to_str().unwrap_or(""),
+                        git_path(&bare)?,
                         "fetch",
                         "--tags",
                         "--force",
@@ -331,12 +328,7 @@ impl GitCache {
                 ),
             });
         }
-        if let Some(parent) = bare.parent() {
-            fs::create_dir_all(parent).map_err(|e| ManifestError {
-                code: "E0161",
-                message: format!("failed creating git cache dir: {e}"),
-            })?;
-        }
+        let stage = GitStage::new(&bare)?;
         run_git(
             &[
                 "-c",
@@ -345,11 +337,13 @@ impl GitCache {
                 "core.symlinks=false",
                 "clone",
                 "--bare",
+                "--",
                 url,
-                bare.to_str().unwrap_or(""),
+                git_path(&stage.0)?,
             ],
             None,
         )?;
+        stage.publish(&bare, "HEAD")?;
         Ok(bare)
     }
 
@@ -367,7 +361,7 @@ impl GitCache {
                 "-c",
                 "core.hooksPath=/dev/null",
                 "--git-dir",
-                bare.to_str().unwrap_or(""),
+                git_path(&bare)?,
                 "rev-parse",
                 "--verify",
                 &rev_expr,
@@ -383,7 +377,7 @@ impl GitCache {
                         "-c",
                         "core.hooksPath=/dev/null",
                         "--git-dir",
-                        bare.to_str().unwrap_or(""),
+                        git_path(&bare)?,
                         "rev-parse",
                         "--verify",
                         &rev_expr,
@@ -408,7 +402,7 @@ impl GitCache {
                 "-c",
                 "core.hooksPath=/dev/null",
                 "--git-dir",
-                bare.to_str().unwrap_or(""),
+                git_path(&bare)?,
                 "tag",
                 "-l",
             ],
@@ -437,68 +431,89 @@ impl GitCache {
             return Ok(dest);
         }
         let bare = self.ensure_repo(url, false)?;
-        let staging = self.cache_dir.join("git").join("checkouts").join(format!(
-            ".staging-{}-{}-{}",
-            Self::url_hash(url),
-            commit,
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&staging);
-        fs::create_dir_all(&staging).map_err(|e| ManifestError {
-            code: "E0161",
-            message: format!("failed creating git checkout dir: {e}"),
-        })?;
-        let index_file = staging.with_extension("idx");
-        let _ = fs::remove_file(&index_file);
-
+        let stage = GitStage::new(&dest)?;
+        let index_file = stage.0.with_extension("idx");
         let res = run_git(
             &[
                 "-c",
                 "core.hooksPath=/dev/null",
                 "-c",
                 "core.symlinks=false",
+                "-c",
+                "core.autocrlf=false",
                 "--git-dir",
-                bare.to_str().unwrap_or(""),
+                git_path(&bare)?,
                 "--work-tree",
-                staging.to_str().unwrap_or(""),
+                git_path(&stage.0)?,
                 "checkout",
                 "--force",
                 commit,
                 "--",
                 ".",
             ],
-            Some(("GIT_INDEX_FILE", index_file.to_str().unwrap_or(""))),
+            Some(("GIT_INDEX_FILE", git_path(&index_file)?)),
         );
         let _ = fs::remove_file(&index_file);
-        if let Err(e) = res {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(e);
-        }
-
-        fs::write(staging.join(".trout-checkout-complete"), commit.as_bytes()).map_err(|e| {
+        res?;
+        fs::write(stage.0.join(".trout-checkout-complete"), commit.as_bytes()).map_err(|e| {
             ManifestError {
                 code: "E0161",
                 message: format!("failed writing checkout marker: {e}"),
             }
         })?;
-
-        if dest.exists() {
-            let _ = fs::remove_dir_all(&staging);
-            return Ok(dest);
-        }
-        if let Err(e) = fs::rename(&staging, &dest) {
-            // Concurrent process may have populated `dest` simultaneously
-            if dest.join(".trout-checkout-complete").is_file() {
-                let _ = fs::remove_dir_all(&staging);
-                return Ok(dest);
-            }
-            let _ = fs::remove_dir_all(&staging);
-            return Err(ManifestError {
-                code: "E0161",
-                message: format!("failed finalizing git checkout `{}`: {e}", dest.display()),
-            });
-        }
+        stage.publish(&dest, ".trout-checkout-complete")?;
         Ok(dest)
+    }
+}
+
+fn git_path(path: &Path) -> Result<&str, ManifestError> {
+    path.to_str().ok_or_else(|| crate::paths::invalid(path))
+}
+
+/// A private directory on the destination volume per clone or checkout.
+struct GitStage(PathBuf);
+
+impl GitStage {
+    fn new(dest: &Path) -> Result<Self, ManifestError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let failed = |e| ManifestError {
+            code: "E0161",
+            message: format!("creating Git cache stage: {e}"),
+        };
+        let parent = dest.parent().ok_or_else(|| crate::paths::invalid(dest))?;
+        fs::create_dir_all(parent).map_err(failed)?;
+        loop {
+            let path = parent.join(format!(
+                ".stage-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                result => {
+                    result.map_err(failed)?;
+                    return Ok(Self(path));
+                }
+            }
+        }
+    }
+
+    fn publish(self, dest: &Path, marker: &str) -> Result<(), ManifestError> {
+        match fs::rename(&self.0, dest) {
+            Ok(()) => Ok(()),
+            Err(_) if dest.join(marker).is_file() => Ok(()),
+            Err(e) => Err(ManifestError {
+                code: "E0161",
+                message: format!("failed publishing Git cache {}: {e}", dest.display()),
+            }),
+        }
+    }
+}
+
+impl Drop for GitStage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 

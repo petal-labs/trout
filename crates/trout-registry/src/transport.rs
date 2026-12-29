@@ -139,12 +139,14 @@ impl PrivateDir {
             let seed = format!("{}-{n}-{nanos}", std::process::id());
             let tag = &trout_core::sha256_hex(seed.as_bytes())[..20];
             let path = base.join(format!("trout-registry-{tag}"));
-            let mut builder = std::fs::DirBuilder::new();
+            let builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
-            {
+            let builder = {
                 use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
+                let mut private = builder;
+                private.mode(0o700);
+                private
+            };
             match builder.create(&path) {
                 Ok(()) => return Ok(Self { path }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,

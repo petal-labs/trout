@@ -332,7 +332,7 @@ fn collect_sources(dir: &Path, rel: &str, out: &mut Vec<ArchiveEntry>) -> Result
         };
         let meta = fs::symlink_metadata(&path)
             .or_else(|e| publish_err(format!("cannot inspect `{}`: {e}", path.display())))?;
-        if meta.file_type().is_symlink() {
+        if trout_check::paths::is_link(&meta) {
             return publish_err(format!(
                 "`{child}` is a symlink; symlinks cannot be published"
             ));

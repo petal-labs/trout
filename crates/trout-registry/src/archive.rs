@@ -480,6 +480,11 @@ pub fn extract_tar(
     dest: &Path,
 ) -> Result<()> {
     let entries = read_tar(bytes, expected_root, limits)?;
+    let meta = std::fs::symlink_metadata(dest)
+        .map_err(|e| io_err("cannot inspect extraction directory", e))?;
+    if trout_check::paths::is_link(&meta) || !meta.is_dir() {
+        return err(ErrorKind::Archive, "expected a real extraction directory");
+    }
     let mut listing = std::fs::read_dir(dest)
         .map_err(|e| io_err(&format!("cannot read destination `{}`", dest.display()), e))?;
     if listing.next().is_some() {
@@ -751,5 +756,30 @@ mod tests {
         let e = extract_tar(&bytes, ROOT, &ArchiveLimits::DEFAULT, &dir).unwrap_err();
         assert_eq!(e.kind, ErrorKind::Archive);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn redirected_extraction_root_is_refused_before_writing_bytes() {
+        let base = std::env::temp_dir().join(format!("archive-links-{}", std::process::id()));
+        let real = base.join("real");
+        let link = base.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&real)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let bytes = write_tar(ROOT, &sample()).unwrap();
+        let e = extract_tar(&bytes, ROOT, &ArchiveLimits::DEFAULT, &link).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Archive);
+        assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+        std::fs::remove_dir_all(base).unwrap();
     }
 }

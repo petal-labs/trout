@@ -1,0 +1,5 @@
+pub fn value() -> i64
+  ens ret == 41
+{
+    41
+}

@@ -258,7 +258,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
             while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
-            pending_comments.push(src[start..i].to_string());
+            let comment = &src[start..i];
+            pending_comments.push(comment.strip_suffix('\r').unwrap_or(comment).to_string());
             continue;
         }
 

@@ -278,6 +278,14 @@ fn collect_project_tr_files(root: &Path) -> Result<Vec<PathBuf>, String> {
             let ft = entry
                 .file_type()
                 .map_err(|e| format!("failed inspecting `{}`: {e}", path.display()))?;
+            #[cfg(windows)]
+            if trout_check::paths::is_link(
+                &entry
+                    .metadata()
+                    .map_err(|e| format!("failed inspecting `{}`: {e}", path.display()))?,
+            ) {
+                continue;
+            }
             if ft.is_dir() {
                 if let Some(name) = entry.file_name().to_str()
                     && SKIP_DIRS.contains(&name)
@@ -374,7 +382,9 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
             if check_only {
                 eprintln!("unformatted: {}", p.display());
                 needs_fmt = true;
-            } else if let Err(e) = fs::write(p, formatted) {
+            } else if let Err(e) =
+                trout_check::pkg::atomic::write_formatted(p, formatted.as_bytes())
+            {
                 eprintln!("error writing `{}`: {e}", p.display());
                 return ExitCode::FAILURE;
             }
@@ -2791,7 +2801,7 @@ fn cmd_spec(args: &[String]) -> ExitCode {
     let manifest = compute_spec_lock(&files, &db.trust_modules, &db.policy);
     let text = manifest.to_lockfile_text();
     if let Some(p) = out_path {
-        if let Err(e) = fs::write(&p, text) {
+        if let Err(e) = trout_check::pkg::write_atomic(Path::new(&p), text.as_bytes()) {
             eprintln!("error writing `{p}`: {e}");
             return ExitCode::FAILURE;
         }

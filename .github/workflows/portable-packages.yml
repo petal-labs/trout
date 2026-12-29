@@ -1,0 +1,60 @@
+name: Portable packages
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    name: Locks, extraction and caches (${{ matrix.host }})
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [ubuntu-latest, macos-15, windows-latest]
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      RUST_MIN_STACK: 16777216
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Prepare AWS-LC on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (!(Get-Command nasm.exe -ErrorAction Ignore)) {
+            $dir = Join-Path $env:ProgramFiles NASM
+            if (!(Test-Path (Join-Path $dir nasm.exe))) {
+              choco install nasm --yes --no-progress
+            }
+            $dir >> $env:GITHUB_PATH
+          }
+      - name: Build and test portable package inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc -vV
+          cargo --version
+          git --version
+          cargo build --locked -p trout-cli
+          cargo test --locked -p trout-check --test portable_packages --test paths
+          cargo test --locked -p trout-check --lib -- native_paths pkg::atomic::tests
+          cargo test --locked -p trout-db --lib atomic::tests
+          cargo test --locked -p trout-registry --lib archive::tests
+          cargo test --locked -p trout-registry --test consume concurrent_materialize_shares_cache
+          cargo test --locked -p trout-cli --test phase19_registry -- fetch_resolves_fixture_registry_dep_and_writes_lock_v2 build_locked_uses_lock_pins locked_build_with_dead_origin_and_warm_cache vendored_offline_clean_machine vendored_tampered_archive_fails_offline update_failure_keeps_old_lock
+      - name: Compare LF and CRLF checkouts, verify, link and run
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} ci/test_portable_packages.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable-packages-${{ matrix.host }}
+          path: target/portable-packages/*.json
+          if-no-files-found: error

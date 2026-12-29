@@ -1,0 +1,4 @@
+spec portable.client {
+    pub fn result() -> i64
+      ens ret == 0
+}

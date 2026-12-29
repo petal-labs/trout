@@ -6,7 +6,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-pub(super) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Atomically replace a cache entry without following the destination symlink.
+pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     loop {
@@ -39,6 +40,18 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let path = dir.join("record");
         replace(&path, &[0; 8192]).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _reader = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&path)
+                .unwrap();
+            assert!(replace(&path, b"blocked").is_err());
+            assert_eq!(fs::read(&path).unwrap(), [0; 8192]);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        }
         let barrier = Barrier::new(5);
         thread::scope(|s| {
             for byte in 1..=4 {

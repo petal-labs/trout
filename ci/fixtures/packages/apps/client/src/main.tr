@@ -1,0 +1,7 @@
+use dep
+
+// A "quoted" comment with a backslash \ and café.
+fn main() -> i64 {
+    let _literal = "first\r\nsecond"
+    dep::value() - 41
+}
