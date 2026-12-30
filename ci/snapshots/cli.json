@@ -412,6 +412,278 @@
     "toolchain": "string",
     "topic": "string"
   },
+  "describe_types": {
+    "kind": "string",
+    "results": {
+      "pool_slice_overhead_bytes": "integer",
+      "target_word_comparison": [
+        {
+          "c_long_bytes": "integer",
+          "c_pointer_bytes": "integer",
+          "triple": "string",
+          "trout_str_bytes": "integer",
+          "trout_usize_bytes": "integer"
+        }
+      ],
+      "types": [
+        {
+          "aliases": [
+            "string"
+          ],
+          "availability": "string",
+          "category": "string",
+          "generic_params": [
+            "string"
+          ],
+          "id": "string",
+          "is_builtin_receiver": "boolean",
+          "is_parser_primitive": "boolean",
+          "layout": {
+            "align_bytes": "integer",
+            "kind": "string",
+            "note": "null",
+            "size_bytes": "integer",
+            "target_uniform": "boolean"
+          },
+          "notes": [
+            "string"
+          ],
+          "numeric_range": "null",
+          "region_rule": "string",
+          "status": "string",
+          "summary": "string"
+        },
+        {
+          "aliases": [
+            "string"
+          ],
+          "availability": "string",
+          "category": "string",
+          "generic_params": [
+            "string"
+          ],
+          "id": "string",
+          "is_builtin_receiver": "boolean",
+          "is_parser_primitive": "boolean",
+          "layout": {
+            "align_bytes": "null",
+            "kind": "string",
+            "note": "string",
+            "size_bytes": "null",
+            "target_uniform": "boolean"
+          },
+          "notes": [
+            "string"
+          ],
+          "numeric_range": "null",
+          "region_rule": "string",
+          "status": "string",
+          "summary": "string"
+        },
+        {
+          "aliases": [
+            "string"
+          ],
+          "availability": "string",
+          "category": "string",
+          "generic_params": [],
+          "id": "string",
+          "is_builtin_receiver": "boolean",
+          "is_parser_primitive": "boolean",
+          "layout": {
+            "align_bytes": "integer",
+            "kind": "string",
+            "note": "null",
+            "size_bytes": "integer",
+            "target_uniform": "boolean"
+          },
+          "notes": [
+            "string"
+          ],
+          "numeric_range": "null",
+          "region_rule": "string",
+          "status": "string",
+          "summary": "string"
+        },
+        {
+          "aliases": [
+            "string"
+          ],
+          "availability": "string",
+          "category": "string",
+          "generic_params": [],
+          "id": "string",
+          "is_builtin_receiver": "boolean",
+          "is_parser_primitive": "boolean",
+          "layout": {
+            "align_bytes": "integer",
+            "kind": "string",
+            "note": "null",
+            "size_bytes": "integer",
+            "target_uniform": "boolean"
+          },
+          "notes": [
+            "string"
+          ],
+          "numeric_range": {
+            "max": "string",
+            "min": "string",
+            "representation": "string"
+          },
+          "region_rule": "string",
+          "status": "string",
+          "summary": "string"
+        },
+        {
+          "aliases": [
+            "string"
+          ],
+          "availability": "string",
+          "category": "string",
+          "generic_params": [],
+          "id": "string",
+          "is_builtin_receiver": "boolean",
+          "is_parser_primitive": "boolean",
+          "layout": {
+            "align_bytes": "null",
+            "kind": "string",
+            "note": "string",
+            "size_bytes": "null",
+            "target_uniform": "boolean"
+          },
+          "notes": [
+            "string"
+          ],
+          "numeric_range": "null",
+          "region_rule": "string",
+          "status": "string",
+          "summary": "string"
+        },
+        {
+          "aliases": [
+            "string"
+          ],
+          "availability": "string",
+          "category": "string",
+          "generic_params": [],
+          "id": "string",
+          "is_builtin_receiver": "boolean",
+          "is_parser_primitive": "boolean",
+          "layout": {
+            "align_bytes": "null",
+            "kind": "string",
+            "note": "string",
+            "size_bytes": "null",
+            "target_uniform": "boolean"
+          },
+          "notes": [
+            "string"
+          ],
+          "numeric_range": {
+            "max": "string",
+            "min": "string",
+            "representation": "string"
+          },
+          "region_rule": "string",
+          "status": "string",
+          "summary": "string"
+        },
+        {
+          "aliases": [],
+          "availability": "string",
+          "category": "string",
+          "generic_params": [],
+          "id": "string",
+          "is_builtin_receiver": "boolean",
+          "is_parser_primitive": "boolean",
+          "layout": {
+            "align_bytes": "integer",
+            "kind": "string",
+            "note": "null",
+            "size_bytes": "integer",
+            "target_uniform": "boolean"
+          },
+          "notes": [
+            "string"
+          ],
+          "numeric_range": {
+            "max": "string",
+            "min": "string",
+            "representation": "string"
+          },
+          "region_rule": "string",
+          "status": "string",
+          "summary": "string"
+        },
+        {
+          "aliases": [],
+          "availability": "string",
+          "category": "string",
+          "generic_params": [],
+          "id": "string",
+          "is_builtin_receiver": "boolean",
+          "is_parser_primitive": "boolean",
+          "layout": {
+            "align_bytes": "null",
+            "kind": "string",
+            "note": "string",
+            "size_bytes": "null",
+            "target_uniform": "boolean"
+          },
+          "notes": [
+            "string"
+          ],
+          "numeric_range": "null",
+          "region_rule": "string",
+          "status": "string",
+          "summary": "string"
+        }
+      ]
+    },
+    "schema_version": "integer",
+    "selector": "null",
+    "toolchain": "string",
+    "topic": "string"
+  },
+  "describe_types_item": {
+    "kind": "string",
+    "results": {
+      "entry_kind": "string",
+      "type": {
+        "aliases": [
+          "string"
+        ],
+        "availability": "string",
+        "category": "string",
+        "generic_params": [],
+        "id": "string",
+        "is_builtin_receiver": "boolean",
+        "is_parser_primitive": "boolean",
+        "layout": {
+          "align_bytes": "integer",
+          "kind": "string",
+          "note": "null",
+          "size_bytes": "integer",
+          "target_uniform": "boolean"
+        },
+        "notes": [
+          "string"
+        ],
+        "numeric_range": {
+          "max": "string",
+          "min": "string",
+          "representation": "string"
+        },
+        "region_rule": "string",
+        "status": "string",
+        "summary": "string"
+      }
+    },
+    "schema_version": "integer",
+    "selector": "string",
+    "toolchain": "string",
+    "topic": "string"
+  },
   "describe_unknown_topic": {
     "error": {
       "available_topics": [

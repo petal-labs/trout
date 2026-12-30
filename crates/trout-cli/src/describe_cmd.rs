@@ -207,6 +207,7 @@ struct CommandOutput {
 const REGISTERED_TOPICS: &[TopicHandler] = &[
     crate::describe_features::TOPIC_HANDLER,
     crate::describe_syntax::TOPIC_HANDLER,
+    crate::describe_types::TOPIC_HANDLER,
 ];
 
 /// Sorted canonical IDs of every currently registered `trout describe` topic.

@@ -64,6 +64,8 @@ class CliContracts(unittest.TestCase):
             "describe_syntax_construct": invoke("describe", "syntax", "match", cwd=self.tmp),
             "describe_syntax_keyword": invoke("describe", "syntax", "while", cwd=self.tmp),
             "describe_syntax_operator": invoke("describe", "syntax", "+%", cwd=self.tmp),
+            "describe_types": invoke("describe", "types", cwd=self.tmp),
+            "describe_types_item": invoke("describe", "types", "i64", cwd=self.tmp),
             "describe_unknown_topic": invoke("describe", "__nonexistent__", cwd=self.tmp, status=1),
             "verify": invoke("verify", SPEC, IMPL),
             "verify_refuted": invoke("verify", SPEC, MUTANTS / "prefix_sums_wrong_len.tr", status=1),

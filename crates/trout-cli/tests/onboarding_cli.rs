@@ -793,3 +793,89 @@ fn trout_describe_syntax_exposes_keywords_precedence_and_ambiguous_minus() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn trout_describe_types_reports_layouts_128bit_bounds_and_spec_only_types() {
+    let dir = fresh_temp_dir("describe_types");
+
+    let list_1 = run_in(&dir, &["describe", "types", "--json"]);
+    let list_2 = run_in(&dir, &["describe", "--json", "types"]);
+    assert!(list_1.status.success());
+    assert!(list_1.stderr.is_empty());
+    assert_eq!(list_1.stdout, list_2.stdout);
+
+    let doc = parse_json(std::str::from_utf8(&list_1.stdout).unwrap()).unwrap();
+    let results = json_obj_get(&doc, "results").unwrap();
+    assert_eq!(
+        json_obj_get(results, "pool_slice_overhead_bytes"),
+        Some(&JsonVal::Int(16))
+    );
+    assert!(matches!(
+        json_obj_get(results, "target_word_comparison"),
+        Some(JsonVal::Array(rows)) if rows.len() == 6
+    ));
+    assert!(matches!(
+        json_obj_get(results, "types"),
+        Some(JsonVal::Array(ts)) if ts.len() >= 30
+    ));
+
+    // Check fixed-size, zero-size, abstract, and unknown layouts cleanly.
+    for (selector, expected_kind, expected_size) in [
+        ("i64", "fixed", Some(8i128)),
+        ("usize", "fixed", Some(8)),
+        ("unit", "fixed", Some(0)),
+        ("Str", "fixed", Some(16)),
+        ("StackPool", "fixed", Some(32)),
+        ("int", "abstract", None),
+        ("real", "abstract", None),
+        ("isize", "unknown", None),
+        ("Option", "parameter_dependent", None),
+    ] {
+        let out = run_in(&dir, &["describe", "types", selector, "--json"]);
+        assert!(out.status.success(), "describe types {selector} failed");
+        assert!(out.stderr.is_empty());
+        let d = parse_json(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+        let ty = json_obj_get(json_obj_get(&d, "results").unwrap(), "type").unwrap();
+        let layout = json_obj_get(ty, "layout").unwrap();
+        assert_eq!(
+            json_obj_get(layout, "kind").and_then(json_str),
+            Some(expected_kind),
+            "layout kind mismatch for {selector}"
+        );
+        match expected_size {
+            Some(sz) => assert_eq!(json_obj_get(layout, "size_bytes"), Some(&JsonVal::Int(sz))),
+            None => assert_eq!(json_obj_get(layout, "size_bytes"), Some(&JsonVal::Null)),
+        }
+    }
+
+    // Exact 128-bit decimal bounds encoded as strings.
+    let i128_out = run_in(&dir, &["describe", "types", "i128", "--json"]);
+    assert!(i128_out.status.success());
+    let i128_doc = parse_json(std::str::from_utf8(&i128_out.stdout).unwrap()).unwrap();
+    let range = json_obj_get(
+        json_obj_get(json_obj_get(&i128_doc, "results").unwrap(), "type").unwrap(),
+        "numeric_range",
+    )
+    .unwrap();
+    assert_eq!(
+        json_obj_get(range, "min").and_then(json_str),
+        Some("-170141183460469231731687303715884105728")
+    );
+    assert_eq!(
+        json_obj_get(range, "max").and_then(json_str),
+        Some("170141183460469231731687303715884105727")
+    );
+
+    // Unknown type fails cleanly with `unknown_item`.
+    let unk = run_in(&dir, &["describe", "types", "NoSuchType", "--json"]);
+    assert!(!unk.status.success());
+    assert!(unk.stderr.is_empty());
+    let unk_doc = parse_json(std::str::from_utf8(&unk.stdout).unwrap()).unwrap();
+    let err = json_obj_get(&unk_doc, "error").unwrap();
+    assert_eq!(
+        json_obj_get(err, "code").and_then(json_str),
+        Some("unknown_item")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

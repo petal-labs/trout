@@ -368,6 +368,72 @@ def _validate_describe_syntax_item(expected_id: str, expected_kind: str) -> Call
     return _val
 
 
+def _validate_describe_types_text(run_res: dict[str, Any]) -> tuple[bool, str, str]:
+    ok = (
+        run_res["returncode"] == 0
+        and run_res["stderr"] == ""
+        and "TROUT TYPES" in run_res["stdout"]
+        and "TROUT WORDS VS PLATFORM C ABI:" in run_res["stdout"]
+    )
+    return ok, sha256_text(run_res["stdout"]), "ok" if ok else "types text mismatch"
+
+
+def _validate_describe_types_json(run_res: dict[str, Any]) -> tuple[bool, str, str]:
+    if run_res["returncode"] != 0 or run_res["stderr"] != "":
+        return False, "", f"rc={run_res['returncode']} stderr={run_res['stderr']!r}"
+    try:
+        doc = json.loads(run_res["stdout"])
+    except json.JSONDecodeError as exc:
+        return False, "", f"invalid JSON: {exc}"
+    res = doc.get("results") if isinstance(doc, dict) else None
+    ok = (
+        isinstance(doc, dict)
+        and doc.get("schema_version") == 1
+        and doc.get("kind") == "topic"
+        and doc.get("topic") == "types"
+        and isinstance(res, dict)
+        and isinstance(res.get("types"), list)
+        and len(res["types"]) >= 30
+    )
+    norm = {k: v for k, v in doc.items() if k != "toolchain"} if isinstance(doc, dict) else doc
+    return ok, sha256_text(json.dumps(norm, sort_keys=True)), "ok" if ok else "types JSON mismatch"
+
+
+def _validate_describe_type_item(expected_id: str) -> Callable[[dict[str, Any]], tuple[bool, str, str]]:
+    def _val(run_res: dict[str, Any]) -> tuple[bool, str, str]:
+        if run_res["returncode"] != 0 or run_res["stderr"] != "":
+            return False, "", f"rc={run_res['returncode']} stderr={run_res['stderr']!r}"
+        try:
+            doc = json.loads(run_res["stdout"])
+        except json.JSONDecodeError as exc:
+            return False, "", f"invalid JSON: {exc}"
+        res = doc.get("results") if isinstance(doc, dict) else None
+        ok = (
+            isinstance(doc, dict)
+            and doc.get("schema_version") == 1
+            and doc.get("kind") == "item"
+            and doc.get("topic") == "types"
+            and doc.get("selector") == expected_id
+            and isinstance(res, dict)
+            and res.get("entry_kind") == "type"
+        )
+        norm = {k: v for k, v in doc.items() if k != "toolchain"} if isinstance(doc, dict) else doc
+        return ok, sha256_text(json.dumps(norm, sort_keys=True)), "ok" if ok else f"types item {expected_id} mismatch"
+
+    return _val
+
+
+def _validate_query_layout(run_res: dict[str, Any]) -> tuple[bool, str, str]:
+    if run_res["returncode"] != 0:
+        return False, "", f"rc={run_res['returncode']}"
+    try:
+        doc = json.loads(run_res["stdout"])
+    except json.JSONDecodeError as exc:
+        return False, "", f"invalid JSON: {exc}"
+    ok = isinstance(doc, dict) and "structs" in doc
+    return ok, sha256_text(json.dumps(doc, sort_keys=True)), "ok" if ok else "query layout mismatch"
+
+
 DESCRIBE_CASES: list[DescribeCase] = [
     DescribeCase(
         case_id="describe_index_text",
@@ -485,6 +551,51 @@ DESCRIBE_CASES: list[DescribeCase] = [
         expected_exit=0,
         budget_p95_ms=10.0,
         validator=_validate_describe_syntax_item("op.add_wrap", "operator"),
+    ),
+    DescribeCase(
+        case_id="describe_types_text",
+        args=("describe", "types"),
+        fmt="text",
+        kind="list",
+        expected_exit=0,
+        budget_p95_ms=25.0,
+        validator=_validate_describe_types_text,
+    ),
+    DescribeCase(
+        case_id="describe_types_json",
+        args=("describe", "types", "--json"),
+        fmt="json",
+        kind="list",
+        expected_exit=0,
+        budget_p95_ms=25.0,
+        validator=_validate_describe_types_json,
+    ),
+    DescribeCase(
+        case_id="describe_types_i64_json",
+        args=("describe", "types", "i64", "--json"),
+        fmt="json",
+        kind="lookup",
+        expected_exit=0,
+        budget_p95_ms=10.0,
+        validator=_validate_describe_type_item("i64"),
+    ),
+    DescribeCase(
+        case_id="describe_types_str_json",
+        args=("describe", "types", "Str", "--json"),
+        fmt="json",
+        kind="lookup",
+        expected_exit=0,
+        budget_p95_ms=10.0,
+        validator=_validate_describe_type_item("Str"),
+    ),
+    DescribeCase(
+        case_id="describe_types_int_json",
+        args=("describe", "types", "int", "--json"),
+        fmt="json",
+        kind="lookup",
+        expected_exit=0,
+        budget_p95_ms=10.0,
+        validator=_validate_describe_type_item("int"),
     ),
 ]
 
@@ -1307,6 +1418,7 @@ def run_ab_capture(
         for key, args, val in [
             ("fmt_check_prefix_sums", ["fmt", "--check", str(PREFIX_SPEC), str(PREFIX_IMPL)], _validate_fmt_check),
             ("check_prefix_sums", ["check", "--json", str(PREFIX_SPEC), str(PREFIX_IMPL)], _validate_check_prefix),
+            ("query_layout_demo", ["query", "layout", "--json", "--manifest", str(PROJECT_DEMO)], _validate_query_layout),
             ("verify_prefix_sums", ["verify", "--json", str(PREFIX_SPEC), str(PREFIX_IMPL)], _validate_verify_prefix_ok),
             ("verify_prefix_sums_mutant", ["verify", "--json", str(PREFIX_SPEC), str(PREFIX_MUTANT)], _validate_verify_prefix_mutant),
         ]:
