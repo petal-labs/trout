@@ -1525,6 +1525,7 @@ dependencies = [
 name = "trout-db"
 version = "0.2.0"
 dependencies = [
+ "getrandom 0.4.4",
  "trout-check",
  "trout-core",
  "trout-kernel",

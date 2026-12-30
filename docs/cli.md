@@ -63,7 +63,7 @@ The Windows x64 MSVC profile supports analysis and object generation. For exampl
 
 Linux, macOS and both Wasm targets retain `lp64-ieee754-strict-v0.1`. Windows uses `llp64-ieee754-strict-v0.3`. Identical inputs under the same policy produce the same `trout.lock.spec` bytes on any host. Changing policy requires reviewing a separate baseline. A mismatch reports `L0101`. The local `trout.lock.spec`, when present, must still match the approved baseline. Dependency pins in `trout.lock` keep their portable v1 policy.
 
-Proof, layout and object cache keys are versioned. Old entries become cold misses and need no manual migration. Proofs share an arithmetic policy across LP64 and Wasm. Frame and object caches distinguish concrete target triples even when arithmetic agrees.
+Proof, layout and object cache keys are versioned. Old entries become cold misses and need no manual migration. Proofs share an arithmetic policy across LP64 and Wasm. Frame and object caches distinguish concrete target triples even when arithmetic agrees. Native object entries are authenticated with a per-user key under `~/.trout/object-cache-keys`, outside the selected cache; if private key storage is unavailable, builds safely recompile instead of accepting disk objects.
 
 ### Windows executable builds
 

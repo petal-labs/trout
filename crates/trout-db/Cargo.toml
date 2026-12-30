@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+getrandom = "0.4.4"
 trout-check = { path = "../trout-check" }
 trout-core = { path = "../trout-core" }
 trout-kernel = { path = "../trout-kernel" }
