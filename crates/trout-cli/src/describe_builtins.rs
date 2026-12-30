@@ -1280,7 +1280,7 @@ pub(crate) const BUILTINS: &[BuiltinDescriptor] = &[
                 kind: "standalone_run",
                 expected: "ok",
                 expected_code: None,
-                code: "pub fn main() -> i64 {\n    let a: u32 = 0xB4 as u32\n    let c1: i64 = a.count_ones()\n    let c2: i64 = core::count_ones(a)\n    assert_eq(c1, 4)\n    assert_eq(c2, 4)\n    let b: u128 = 0xFF as u128\n    assert_eq(b.count_ones(), 8)\n    c1 + c2\n}\n",
+                code: "pub fn main() -> i64 {\n    let a: u32 = 0xB4 as u32\n    let c1: i64 = a.count_ones()\n    let c2: i64 = core::count_ones(a)\n    assert_eq(c1, 4)\n    assert_eq(c2, 4)\n    let b: u128 = 0xFF as u128\n    assert_eq(b.count_ones(), 8)\n    0\n}\n",
             },
             BuiltinExample {
                 title: "Invalid non-integer operand rejected (E0216)",
@@ -1457,7 +1457,7 @@ pub(crate) const BUILTINS: &[BuiltinDescriptor] = &[
             kind: "standalone_run",
             expected: "ok",
             expected_code: None,
-            code: "pub fn main() -> i64 {\n    let x: u32 = 16 as u32\n    assert_eq(x.leading_zeros(), 27)\n    assert_eq(core::leading_zeros(x), 27)\n    assert_eq((0 as u8).leading_zeros(), 8)\n    x.leading_zeros()\n}\n",
+            code: "pub fn main() -> i64 {\n    let x: u32 = 16 as u32\n    assert_eq(x.leading_zeros(), 27)\n    assert_eq(core::leading_zeros(x), 27)\n    assert_eq((0 as u8).leading_zeros(), 8)\n    0\n}\n",
         }],
     },
     BuiltinDescriptor {
@@ -1632,7 +1632,7 @@ pub(crate) const BUILTINS: &[BuiltinDescriptor] = &[
                 kind: "standalone_run",
                 expected: "ok",
                 expected_code: None,
-                code: "pub fn main() -> i64 {\n    let x: u32 = 0x12345678 as u32\n    let r1: u32 = x.rotate_left(8)\n    let r2: u32 = core::rotate_left(x, 8)\n    assert_eq(r1, 0x34567812 as u32)\n    assert_eq(r2, r1)\n    r1 as i64\n}\n",
+                code: "pub fn main() -> i64 {\n    let x: u32 = 0x12345678 as u32\n    let r1: u32 = x.rotate_left(8)\n    let r2: u32 = core::rotate_left(x, 8)\n    assert_eq(r1, 0x34567812 as u32)\n    assert_eq(r2, r1)\n    0\n}\n",
             },
             BuiltinExample {
                 title: "Wrong arity on core::rotate_left rejected (E0216)",
@@ -1714,7 +1714,7 @@ pub(crate) const BUILTINS: &[BuiltinDescriptor] = &[
             kind: "standalone_run",
             expected: "ok",
             expected_code: None,
-            code: "pub fn main() -> i64 {\n    let x: u32 = 0x12345678 as u32\n    let r1: u32 = x.rotate_right(8)\n    let r2: u32 = core::rotate_right(x, 8)\n    assert_eq(r1, 0x78123456 as u32)\n    assert_eq(r2, r1)\n    r1 as i64\n}\n",
+            code: "pub fn main() -> i64 {\n    let x: u32 = 0x12345678 as u32\n    let r1: u32 = x.rotate_right(8)\n    let r2: u32 = core::rotate_right(x, 8)\n    assert_eq(r1, 0x78123456 as u32)\n    assert_eq(r2, r1)\n    0\n}\n",
         }],
     },
     BuiltinDescriptor {
@@ -1768,7 +1768,7 @@ pub(crate) const BUILTINS: &[BuiltinDescriptor] = &[
             kind: "standalone_run",
             expected: "ok",
             expected_code: None,
-            code: "pub fn main() -> i64 {\n    let x: u32 = 0x12345678 as u32\n    let s1: u32 = x.swap_bytes()\n    let s2: u32 = core::swap_bytes(x)\n    assert_eq(s1, 0x78563412 as u32)\n    assert_eq(s2, s1)\n    assert_eq((0xAB as u8).swap_bytes(), 0xAB as u8)\n    s1 as i64\n}\n",
+            code: "pub fn main() -> i64 {\n    let x: u32 = 0x12345678 as u32\n    let s1: u32 = x.swap_bytes()\n    let s2: u32 = core::swap_bytes(x)\n    assert_eq(s1, 0x78563412 as u32)\n    assert_eq(s2, s1)\n    assert_eq((0xAB as u8).swap_bytes(), 0xAB as u8)\n    0\n}\n",
         }],
     },
     BuiltinDescriptor {
@@ -1822,7 +1822,7 @@ pub(crate) const BUILTINS: &[BuiltinDescriptor] = &[
             kind: "standalone_run",
             expected: "ok",
             expected_code: None,
-            code: "pub fn main() -> i64 {\n    let x: u32 = 40 as u32\n    assert_eq(x.trailing_zeros(), 3)\n    assert_eq(core::trailing_zeros(x), 3)\n    assert_eq((0 as u32).trailing_zeros(), 32)\n    x.trailing_zeros()\n}\n",
+            code: "pub fn main() -> i64 {\n    let x: u32 = 40 as u32\n    assert_eq(x.trailing_zeros(), 3)\n    assert_eq(core::trailing_zeros(x), 3)\n    assert_eq((0 as u32).trailing_zeros(), 32)\n    0\n}\n",
         }],
     },
 ];

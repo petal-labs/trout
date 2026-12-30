@@ -221,10 +221,18 @@ trout describe diagnostics V0104 --json
 trout describe builtins rotate_left --json
 trout describe builtins core::rotate_left --json
 
-# Run the offline CLI contract matrix against the built binary (or set TROUT_BIN)
+# Run the offline CLI contract matrix and catalog drift check (or set TROUT_BIN)
 cargo build --locked -p trout-cli
 python3 ci/test_cli.py
+python3 ci/check_describe_catalog.py
+python3 -m unittest -v ci/test_describe_catalog.py
 ```
+
+### Extending catalogs, exclusions, and snapshots
+
+- **Adding compiler syntax, types, targets, diagnostics, or builtins:** Update the corresponding `crates/trout-cli/src/describe_*.rs` catalog alongside the compiler change; `ci/check_describe_catalog.py` compares live `trout describe --json` output directly against `ALL_KEYWORDS`, `bin_op_binding_power`, `TargetProfile::ALL`, `primitive_layout`, `ErrorKind::ALL`, non-test `E*/V*/L*` source emissions, and public builtins, and executes catalog examples.
+- **Reviewing exclusions:** Retired diagnostic codes live in `RETIRED_DIAGNOSTIC_ALLOWLIST` (`ci/check_describe_catalog.py`) and `RETIRED_EXCLUSIONS` (`describe_diagnostics.rs`) with explicit reasons; internal runtime/stdlib bridges stay in `EXCLUDED_INTERNAL_CATEGORIES` (`describe_builtins.rs`) and must never publish private ABI symbols.
+- **Updating JSON snapshots:** Additive v1 fields or new `describe_*` topics update only the new/changed keys in `ci/snapshots/cli.json` (never alter unrelated CLI schemas); verify with `python3 ci/test_cli.py` and `python3 ci/check_describe_catalog.py`.
 
 ## Editor and agent protocols
 

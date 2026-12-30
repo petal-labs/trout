@@ -119,6 +119,11 @@ jobs:
       - name: CLI JSON schemas and negative lock and verifier mutations
         run: python3 ci/test_cli.py
 
+      - name: Describe catalog drift detection and mutation tests
+        run: |
+          python3 ci/check_describe_catalog.py
+          python3 -m unittest -v ci/test_describe_catalog.py
+
       - name: Concurrency benchmark fixture tests and deterministic smoke correctness
         run: |
           target/debug/trout fmt --check benchmarks/concurrency/*.tr
@@ -128,6 +133,14 @@ jobs:
         run: |
           python3 -m unittest -v benchmarks/test_describe_bench.py
           python3 benchmarks/describe_bench.py capture --trout-bin "$PWD/target/debug/trout" --trout-rt "$PWD/target/debug/libtrout_rt.a" --suite smoke --out "$RUNNER_TEMP/describe-smoke.json"
+
+      - name: Upload describe benchmark smoke report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: describe-smoke-${{ matrix.os }}
+          path: ${{ runner.temp }}/describe-smoke.json
+          if-no-files-found: ignore
 
       - name: Verify transitive spec lock against the approved base
         env:
