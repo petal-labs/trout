@@ -191,5 +191,307 @@ class CliContracts(unittest.TestCase):
         self.assertEqual(q_by_sym["helper"]["obligation_count"], 0)
 
 
+# Extensible topic matrix for `trout describe`. P1 topics (such as `builtins`) register here.
+DESCRIBE_TOPIC_MATRIX = (
+    {
+        "topic": "features",
+        "text_marker": "TARGETS:",
+        "list_keys": ("compiler", "language_specs", "advertised_topics", "features", "targets"),
+        "item": "contracts",
+        "item_entry_kind": "feature",
+        "alias": "wasm",
+        "unknown": "__no_such_feature__",
+    },
+    {
+        "topic": "syntax",
+        "text_marker": "RESERVED KEYWORDS",
+        "list_keys": ("keywords", "contextual_forms", "operators", "constructs"),
+        "item": "match",
+        "item_entry_kind": "construct",
+        "alias": "contracts",
+        "unknown": "__no_such_syntax__",
+    },
+    {
+        "topic": "types",
+        "text_marker": "TROUT TYPES",
+        "list_keys": ("types", "target_word_comparison", "pool_slice_overhead_bytes"),
+        "item": "i64",
+        "item_entry_kind": "type",
+        "alias": "str",
+        "unknown": "__no_such_type__",
+    },
+    {
+        "topic": "diagnostics",
+        "text_marker": "ACTIVE DIAGNOSTIC CODES",
+        "list_keys": ("diagnostics", "retired_exclusions"),
+        "item": "V0104",
+        "item_entry_kind": "diagnostic",
+        "alias": "E0305",
+        "unknown": "E9999",
+    },
+)
+
+
+def _minimal_isolated_env(missing_root: Path) -> dict:
+    """Build an offline, tool-free environment while preserving required OS loader variables."""
+    env = {
+        "PATH": "",
+        "HOME": str(missing_root / "home"),
+        "TROUT_HOME": str(missing_root / "trout_home"),
+        "TROUT_CACHE_DIR": str(missing_root / "cache"),
+        "TROUT_STD_PATH": str(missing_root / "missing_std"),
+        "TROUT_RT_ARCHIVE": str(missing_root / "missing_rt.a"),
+        "HTTP_PROXY": "http://127.0.0.1:1",
+        "HTTPS_PROXY": "http://127.0.0.1:1",
+        "NO_PROXY": "",
+    }
+    if os.name == "nt":
+        for key in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+    else:
+        for key in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+    return env
+
+
+def _snapshot_tree(root: Path) -> dict:
+    entries = {}
+    for p in sorted(root.rglob("*")):
+        rel = str(p.relative_to(root))
+        st = p.lstat()
+        entries[rel] = (p.is_dir(), st.st_size, st.st_mtime_ns)
+    return entries
+
+
+class DescribeOfflineContract(unittest.TestCase):
+    """P0/P1 offline CLI contract matrix for `trout describe` (reuses TROUT_BIN)."""
+
+    def _exec(self, binary: Path, args, cwd: Path, env=None):
+        return subprocess.run(
+            [str(binary), *args],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+
+    def _assert_v1_json(self, proc, expected_rc: int):
+        self.assertEqual(
+            proc.returncode,
+            expected_rc,
+            f"unexpected rc={proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}",
+        )
+        self.assertEqual(proc.stderr, "", f"stderr must be empty in --json mode: {proc.stderr!r}")
+        doc = json.loads(proc.stdout)
+        self.assertIsInstance(doc, dict)
+        self.assertEqual(doc.get("schema_version"), 1)
+        self.assertIsInstance(doc.get("toolchain"), str)
+        self.assertTrue(doc["toolchain"].startswith("trout "))
+        return doc
+
+    def test_isolated_binary_unicode_space_broken_manifest_and_zero_writes(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            bin_dir = base / "trout テスト bin"
+            work_parent = base / "parent テスト manifest"
+            work_child = work_parent / "leaf dir"
+            bin_dir.mkdir(parents=True)
+            work_child.mkdir(parents=True)
+            (work_parent / "trout.toml").write_text("[[[ malformed toml !!!\n", encoding="utf-8")
+
+            iso_bin = bin_dir / TROUT.name
+            shutil.copy2(TROUT, iso_bin)
+            env = _minimal_isolated_env(base / "nonexistent")
+            before = _snapshot_tree(base)
+
+            commands = [
+                (["describe"], 0, False),
+                (["describe", "--json"], 0, True),
+                (["describe", "--help"], 0, False),
+                (["describe", "--help", "--json"], 0, True),
+                (["describe", "__nonexistent__", "--json"], 1, True),
+            ]
+            for spec in DESCRIBE_TOPIC_MATRIX:
+                topic = spec["topic"]
+                commands.extend([
+                    (["describe", topic], 0, False),
+                    (["describe", topic, "--json"], 0, True),
+                    (["describe", topic, spec["item"], "--json"], 0, True),
+                    (["describe", topic, spec["alias"], "--json"], 0, True),
+                    (["describe", topic, spec["unknown"], "--json"], 1, True),
+                ])
+
+            for args, expected_rc, is_json in commands:
+                with self.subTest(args=args):
+                    repo_proc = self._exec(TROUT, args, cwd=ROOT)
+                    iso_proc = self._exec(iso_bin, args, cwd=work_child, env=env)
+                    self.assertEqual(iso_proc.returncode, expected_rc)
+                    self.assertEqual(iso_proc.returncode, repo_proc.returncode)
+                    self.assertEqual(iso_proc.stdout, repo_proc.stdout)
+                    self.assertEqual(iso_proc.stderr, repo_proc.stderr)
+                    if is_json:
+                        self._assert_v1_json(iso_proc, expected_rc)
+
+            after = _snapshot_tree(base)
+            self.assertEqual(before, after, "isolated describe execution must not write to disk")
+
+    def test_flag_order_errors_escaping_and_repeatability(self):
+        with tempfile.TemporaryDirectory() as td:
+            cwd = Path(td)
+            # Flag order invariance across all registered topics and item lookups.
+            for args_a, args_b in [
+                (["describe", "--json"], ["describe", "--json"]),
+                (["describe", "--json", "features"], ["describe", "features", "--json"]),
+                (
+                    ["describe", "--json", "features", "contracts"],
+                    ["describe", "features", "contracts", "--json"],
+                ),
+                (
+                    ["describe", "features", "--json", "contracts"],
+                    ["describe", "features", "contracts", "--json"],
+                ),
+                (["describe", "--help", "--json"], ["describe", "--json", "--help"]),
+            ]:
+                p1 = self._exec(TROUT, args_a, cwd=cwd)
+                p2 = self._exec(TROUT, args_b, cwd=cwd)
+                self._assert_v1_json(p1, 0)
+                self.assertEqual(p1.stdout, p2.stdout)
+
+            # Help shorthand -h works.
+            help_short = self._exec(TROUT, ["describe", "-h"], cwd=cwd)
+            self.assertEqual(help_short.returncode, 0)
+            self.assertIn("USAGE:", help_short.stdout)
+
+            # Unknown flag -> exit 1, error.code == unknown_flag.
+            bad_flag = self._assert_v1_json(
+                self._exec(TROUT, ["describe", "--no-such-flag", "--json"], cwd=cwd), 1
+            )
+            self.assertEqual(bad_flag["error"]["code"], "unknown_flag")
+
+            # Extra positional argument -> exit 1, error.code == unexpected_argument.
+            extra_arg = self._assert_v1_json(
+                self._exec(TROUT, ["describe", "features", "contracts", "extra", "--json"], cwd=cwd),
+                1,
+            )
+            self.assertEqual(extra_arg["error"]["code"], "unexpected_argument")
+
+            # Escaped content (quotes, backslashes, newlines, Unicode) survives JSON encoding intact.
+            tricky = 'bad"quote\\slash\nline テスト'
+            esc_doc = self._assert_v1_json(
+                self._exec(TROUT, ["describe", tricky, "--json"], cwd=cwd), 1
+            )
+            self.assertEqual(esc_doc["error"]["code"], "unknown_topic")
+            self.assertEqual(esc_doc["error"]["topic"], tricky)
+
+            # Ambiguous operator lookup (`-` is both unary and binary) returns deterministic candidates.
+            ambig = self._assert_v1_json(
+                self._exec(TROUT, ["describe", "syntax", "--json", "--", "-"], cwd=cwd), 1
+            )
+            self.assertEqual(ambig["error"]["code"], "ambiguous_alias")
+            self.assertEqual(ambig["error"]["candidates"], ["op.neg", "op.sub"])
+
+            # Repeatability check across every registered topic.
+            for spec in DESCRIBE_TOPIC_MATRIX:
+                topic = spec["topic"]
+                r1 = self._exec(TROUT, ["describe", topic, "--json"], cwd=cwd)
+                r2 = self._exec(TROUT, ["describe", topic, "--json"], cwd=cwd)
+                doc = self._assert_v1_json(r1, 0)
+                self.assertEqual(r1.stdout, r2.stdout)
+                self.assertEqual(doc["kind"], "topic")
+                self.assertEqual(doc["topic"], topic)
+                for key in spec["list_keys"]:
+                    self.assertIn(key, doc["results"])
+                item_doc = self._assert_v1_json(
+                    self._exec(TROUT, ["describe", topic, spec["item"], "--json"], cwd=cwd), 0
+                )
+                self.assertEqual(item_doc["kind"], "item")
+                self.assertEqual(item_doc["results"]["entry_kind"], spec["item_entry_kind"])
+                txt = self._exec(TROUT, ["describe", topic], cwd=cwd)
+                self.assertEqual(txt.returncode, 0)
+                self.assertIn(spec["text_marker"], txt.stdout)
+
+    def test_advertised_topics_and_cross_links(self):
+        index_doc = self._assert_v1_json(self._exec(TROUT, ["describe", "--json"], cwd=ROOT), 0)
+        index_topics = [t["id"] for t in index_doc["results"]["topics"]]
+        expected_matrix_topics = sorted(spec["topic"] for spec in DESCRIBE_TOPIC_MATRIX)
+        self.assertEqual(index_topics, expected_matrix_topics)
+
+        features_doc = self._assert_v1_json(
+            self._exec(TROUT, ["describe", "features", "--json"], cwd=ROOT), 0
+        )
+        self.assertEqual(features_doc["results"]["advertised_topics"], index_topics)
+        for feat in features_doc["results"]["features"]:
+            for rel in feat["related_topics"]:
+                self.assertIn(rel, index_topics, f"feature {feat['id']} references unknown topic {rel}")
+
+        diag_doc = self._assert_v1_json(
+            self._exec(TROUT, ["describe", "diagnostics", "--json"], cwd=ROOT), 0
+        )
+        active_codes = {d["code"] for d in diag_doc["results"]["diagnostics"]}
+        retired_codes = {r["code"] for r in diag_doc["results"]["retired_exclusions"]}
+        self.assertGreaterEqual(len(active_codes), 88)
+        self.assertTrue(active_codes.isdisjoint(retired_codes))
+        for d in diag_doc["results"]["diagnostics"]:
+            for rel in d["related_codes"]:
+                self.assertIn(rel, active_codes, f"diagnostic {d['code']} references unknown {rel}")
+
+        syntax_doc = self._assert_v1_json(
+            self._exec(TROUT, ["describe", "syntax", "--json"], cwd=ROOT), 0
+        )
+        self.assertEqual(len(syntax_doc["results"]["keywords"]), 40)
+        for construct in syntax_doc["results"]["constructs"]:
+            for rel in construct["related_ids"]:
+                res = self._exec(TROUT, ["describe", "syntax", rel, "--json"], cwd=ROOT)
+                self._assert_v1_json(res, 0)
+
+    def test_live_check_and_verify_diagnostics_round_trip(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bad_check = tmp / "bad_check.tr"
+            bad_check.write_text(
+                "pub ghost fn positive(x: i64) -> bool { x > 0 }\n"
+                "@unverified\nfn raw(x: i64) -> i64 ens positive(ret) { x }\n"
+                "fn caller(x: i64) -> i64 { raw(x) }\n",
+                encoding="utf-8",
+            )
+            check_diags = invoke("check", bad_check, status=1)
+            self.assertGreaterEqual(len(check_diags), 1)
+            for diag in check_diags:
+                code = diag["code"]
+                lookup = self._assert_v1_json(
+                    self._exec(TROUT, ["describe", "diagnostics", code, "--json"], cwd=tmp), 0
+                )
+                self.assertEqual(lookup["results"]["diagnostic"]["code"], code)
+                self.assertTrue(lookup["results"]["diagnostic"]["guidance"])
+
+            # Proven obligations (`prefix_sums`) and refuted obligations (`prefix_sums_wrong_len`).
+            proven_rep = invoke("verify", SPEC, IMPL, status=0)
+            refuted_rep = invoke("verify", SPEC, MUTANTS / "prefix_sums_wrong_len.tr", status=1)
+            observed = set()
+            for rep in (proven_rep, refuted_rep):
+                for r in rep["reports"]:
+                    for ob in r["obligations"]:
+                        observed.add((ob["code"], ob["status"]))
+            self.assertIn(("V0104", "proven"), observed)
+            self.assertIn(("V0104", "refuted"), observed)
+
+            for code, status in sorted(observed):
+                lookup = self._assert_v1_json(
+                    self._exec(TROUT, ["describe", "diagnostics", code, "--json"], cwd=tmp), 0
+                )
+                entry = lookup["results"]["diagnostic"]
+                self.assertEqual(entry["code"], code)
+                variant_statuses = {v["status"] for v in entry["variants"] if v["status"] is not None}
+                self.assertIn(
+                    status,
+                    variant_statuses,
+                    f"diagnostic {code} missing variant status {status!r}: {entry['variants']}",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

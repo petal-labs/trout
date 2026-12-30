@@ -526,10 +526,10 @@ fn trout_describe_index_errors_flag_order_and_escaping() {
 #[test]
 fn trout_describe_works_as_isolated_binary_without_manifest_std_or_tools() {
     let base = fresh_temp_dir("describe_isolated");
-    let bin_dir = base.join("bin only");
-    let work_parent = base.join("parent_bad_manifest");
-    let work_child = work_parent.join("empty_leaf");
-    let empty_home = base.join("empty_home");
+    let bin_dir = base.join("trout テスト bin");
+    let work_parent = base.join("parent テスト manifest");
+    let work_child = work_parent.join("empty leaf dir");
+    let empty_home = base.join("empty home");
     fs::create_dir_all(&bin_dir).unwrap();
     fs::create_dir_all(&work_child).unwrap();
     fs::create_dir_all(&empty_home).unwrap();
@@ -542,32 +542,44 @@ fn trout_describe_works_as_isolated_binary_without_manifest_std_or_tools() {
     fs::copy(trout_bin(), &isolated_bin).unwrap();
 
     // Compare output of the isolated binary against the original binary with no PATH/std/tools.
-    let expected_json = run_in(&base, &["describe", "--json"]);
-    assert!(expected_json.status.success());
+    for args in [
+        &["describe", "--json"][..],
+        &["describe", "features", "--json"][..],
+        &["describe", "syntax", "--json"][..],
+        &["describe", "types", "--json"][..],
+        &["describe", "diagnostics", "--json"][..],
+    ] {
+        let expected_json = run_in(&base, args);
+        assert!(expected_json.status.success());
 
-    let mut cmd = Command::new(&isolated_bin);
-    cmd.current_dir(&work_child)
-        .env("HOME", &empty_home)
-        .env_remove("USERPROFILE")
-        .env_remove("TROUT_STD_PATH")
-        .env_remove("TROUT_RT_ARCHIVE")
-        .env_remove("TROUT_CC")
-        .env_remove("TROUT_LINKER")
-        .env("PATH", "")
-        .args(["describe", "--json"]);
-    let isolated_json = cmd.output().unwrap();
-    assert!(
-        isolated_json.status.success(),
-        "isolated describe --json failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&isolated_json.stdout),
-        String::from_utf8_lossy(&isolated_json.stderr)
-    );
-    assert!(isolated_json.stderr.is_empty());
-    assert_eq!(isolated_json.stdout, expected_json.stdout);
+        let mut cmd = Command::new(&isolated_bin);
+        cmd.current_dir(&work_child)
+            .env("HOME", &empty_home)
+            .env("TROUT_HOME", base.join("missing_trout_home"))
+            .env("TROUT_CACHE_DIR", base.join("missing_cache"))
+            .env("TROUT_STD_PATH", base.join("missing_std"))
+            .env("TROUT_RT_ARCHIVE", base.join("missing_rt.a"))
+            .env_remove("USERPROFILE")
+            .env_remove("TROUT_CC")
+            .env_remove("TROUT_LINKER")
+            .env("PATH", "")
+            .args(args);
+        let isolated_json = cmd.output().unwrap();
+        assert!(
+            isolated_json.status.success(),
+            "isolated {args:?} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&isolated_json.stdout),
+            String::from_utf8_lossy(&isolated_json.stderr)
+        );
+        assert!(isolated_json.stderr.is_empty());
+        assert_eq!(isolated_json.stdout, expected_json.stdout);
+    }
 
     // Verify no files or cache directories were written inside `work_child` or `empty_home`.
     assert_eq!(fs::read_dir(&work_child).unwrap().count(), 0);
     assert_eq!(fs::read_dir(&empty_home).unwrap().count(), 0);
+    assert!(!base.join("missing_trout_home").exists());
+    assert!(!base.join("missing_cache").exists());
 
     let _ = fs::remove_dir_all(&base);
 }

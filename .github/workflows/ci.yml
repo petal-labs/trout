@@ -124,6 +124,11 @@ jobs:
           target/debug/trout fmt --check benchmarks/concurrency/*.tr
           TROUT_BIN="$PWD/target/debug/trout" python3 -m unittest -v benchmarks/test_concurrency.py benchmarks/test_measurement.py
 
+      - name: Describe benchmark harness tests and correctness smoke run
+        run: |
+          python3 -m unittest -v benchmarks/test_describe_bench.py
+          python3 benchmarks/describe_bench.py capture --trout-bin "$PWD/target/debug/trout" --trout-rt "$PWD/target/debug/libtrout_rt.a" --suite smoke --out "$RUNNER_TEMP/describe-smoke.json"
+
       - name: Verify transitive spec lock against the approved base
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}

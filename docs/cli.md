@@ -178,7 +178,18 @@ See the [manifest example](book/src/packages-and-workspaces.md) and [registry pr
 
 ## Inspect the compiler offline (`trout describe`)
 
-`trout describe [topic [item]] [--json]` reports compiler-owned language and target reference data offline from any directory, without reading `trout.toml`, `std/`, `PATH`, installed sysroots, or external tools. Use `trout doctor` to inspect local host installations (`clang`, `lld`, sysroots, Wasm runners) and `trout guide` for tutorials.
+`trout describe [topic [item]] [--json]` reports compiler-owned language, type, diagnostic, and target reference data completely offline from any directory. It never reads `trout.toml`, `std/`, `PATH`, installed sysroots, caches, or external tools, never spawns subprocesses or makes network requests, and never writes to disk.
+
+### Command boundary
+
+| Command | Scope |
+| --- | --- |
+| `trout describe [topic [item]] [--json]` | Compiled-in compiler support, language syntax, primitive/built-in types, active diagnostics, and target profiles. Environment- and project-independent. |
+| `trout doctor [--json]` | Local host environment probe (`clang`, `lld`, managed sysroots, runtime archives, Wasm runners). |
+| `trout guide [topic] [--json]` | Narrative onboarding walkthroughs and conceptual guides. |
+| `trout query <kind> --json` | Semantic analysis of a specific Trout project or file set. |
+
+### Topics
 
 - `trout describe [--json]` lists every registered reference topic.
 - `trout describe features [--json]` reports compiler identity (`compiler.toolchain`, `compiler.version`, `compiler.kernel_version`) separately from supported `language_specs`, `advertised_topics`, audited `features` (`status`: `supported`, `restricted`, or `unsupported`; `maturity`: `stable`, `beta`, or `planned`; `restrictions`, `backends`, `targets`, `related_topics`, and `evidence`), and recognized `targets` (`pointer_bytes`, `c_long_bytes`, `stack_align`, `backends`, `object_emission`, `binary_linking`, `direct_execution`, `sim_test`, and `restrictions`).
@@ -187,15 +198,29 @@ See the [manifest example](book/src/packages-and-workspaces.md) and [registry pr
 - `trout describe types [id] [--json]` reports built-in scalars, verification-only `int`/`real`, region-tagged views (`Str`, `Bytes`, `Slice`, `MutSlice`), `Option`/`Result`, pools, concurrency types, exact decimal bounds (including 128-bit extremes), and compiler-derived layouts across all target profiles.
 - `trout describe diagnostics [code] [--json]` lists all active `E*`, `V*`, and `L*` diagnostic codes, retired exclusions, multi-variant meanings (such as `E0316`), conditional proof obligation verdicts (such as `V0104` proven vs refuted vs runtime trap), corrective guidance, and failing/fixed examples.
 
-In `--json` mode, `trout describe` always writes one versioned JSON object (`schema_version: 1`) to stdout and nothing to stderr, returning exit status `0` on success and `1` on error (`error.code` is one of `unknown_flag`, `unexpected_argument`, `unknown_topic`, `unknown_item`, or `ambiguous_alias`).
+### Exit codes and JSON schema evolution
 
-Agent discovery example:
+- **Exit codes:** `0` on success (index, topic list, item lookup, or `--help`); `1` on any error (unknown flag, extra argument, unknown topic, unknown item, or ambiguous alias).
+- **JSON contract (`--json`):** Always writes exactly one parseable UTF-8 JSON object to `stdout` and nothing to `stderr`, regardless of `--json` flag position.
+  - Success envelope: `{ "schema_version": 1, "toolchain": "...", "kind": "index|topic|item|help", "topic": ... , "selector": ..., "results": { ... } }`.
+  - Error envelope: `{ "schema_version": 1, "toolchain": "...", "error": { "code": "...", "message": "...", "topic": ..., "selector": ..., "available_topics": [...], "candidates": [...] } }`, where `error.code` is one of `unknown_flag`, `unexpected_argument`, `unknown_topic`, `unknown_item`, or `ambiguous_alias`.
+- **Schema evolution:** Within `schema_version: 1`, existing envelope fields, error codes, and entry shapes remain stable; new topics or fields are additive only. Breaking structural changes require bumping `schema_version`.
+
+### Copyable discovery and verification commands
 
 ```sh
+# Discover topics and inspect compiler capabilities offline
+trout describe --json
 trout describe features --json
 trout describe syntax match --json
+trout describe syntax --json -- -
 trout describe types i64 --json
 trout describe diagnostics E0305 --json
+trout describe diagnostics V0104 --json
+
+# Run the offline CLI contract matrix against the built binary (or set TROUT_BIN)
+cargo build --locked -p trout-cli
+python3 ci/test_cli.py
 ```
 
 ## Editor and agent protocols

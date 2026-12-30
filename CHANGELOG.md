@@ -2,6 +2,8 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- Added offline compiler self-description via [`trout describe [topic [item]] [--json]`](docs/cli.md#inspect-the-compiler-offline-trout-describe) with a versioned `schema_version: 1` JSON envelope (`stdout`-only, deterministic exit codes `0`/`1`, environment- and manifest-independent). Implemented `features` (compiler/spec/target capabilities and restrictions across all 6 `TargetProfile`s), `syntax` (40 reserved keywords, contextual forms, compiler-derived Pratt operator precedence, constructs, and checked examples), `types` (built-in scalars, exact 128-bit decimal bounds, verification-only `int`/`real`, restricted `isize`, and compiler-derived layouts), and `diagnostics` (all 88 active `E*`/`V*`/`L*` codes, retired exclusions, multi-variant entries, conditional obligation verdicts, and failing/fixed examples), backed by an isolated binary-only CLI contract matrix in `ci/test_cli.py` and the `benchmarks/describe_bench.py` performance harness. (#269, #270, #271, #272, #273, #274, #275)
+
 - Fixed [LSP and MCP file identity](docs/cli.md#editor-and-agent-protocols) on Windows and Unix. LSP uses UTF-16 positions and refreshes diagnostics after saves, renames, closes and target changes. (#253)
 
 - Added [Windows x64 MSVC executable builds](docs/cli.md#windows-executable-builds) with Cranelift, LLVM O3 and ThinLTO, native run, test and bench commands, and an executable toolchain probe in doctor. (#251)
