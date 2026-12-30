@@ -952,7 +952,9 @@ pub fn ln_1p(x: f64) -> f64 {
     let mut k: i64 = 0
     let mut f = x
     let mut c = 0.0
-    if ax >= 0.2928932188134524 {
+    // fdlibm window: no reduction for -0.2929 < x < 0.41421 (reducing earlier on the positive
+    // side cancels in `f = u/2 - 1` and loses more than one ULP).
+    if x >= 0.4142136573791504 || x <= -0.2928932188134524 {
         let mut u_val = x
         if ax < TWO54 {
             u_val = 1.0 + x
@@ -2322,4 +2324,11 @@ fn powf_range_reduction_and_specials() {
     assert_eq(powf(10.0, 308.0), 1e308)
     assert_eq(powf(10.0, -323.0), 1e-323)
     assert_eq(powf(4.0, 0.5), 2.0)
+}
+
+@test
+fn ln_1p_reduction_threshold() {
+    // 0.4084... sits below sqrt(2) - 1; reducing it cancelled and was 1.65 ULP off.
+    let x = core::from_bits(4601015563750733658)
+    assert_eq(core::bits(ln_1p(x)), 4599831398619502293)
 }

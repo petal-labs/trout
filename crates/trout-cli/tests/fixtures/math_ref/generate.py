@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""Generate reference vectors for the existing `std::math` f64 API (issue #285).
+
+Row format: `fn arg_bits... expected_bits` (hex); constants are `NAME bits`. Predicates expect 0 or 1.
+Approximate functions use MPFR (gmpy2) evaluated directly in binary64 (with subnormals), so the
+reference is correctly rounded for the exact binary64 inputs. Exact functions (rounding, sign,
+min/max, clamp, fused multiply-add) use exact rules. NaN results are the canonical quiet NaN
+0x7ff8000000000000 (the documented Trout policy); min/max return the non-NaN operand.
+
+    python3 generate.py              # write vectors.txt
+    python3 generate.py --check      # verify the checked-in file is current
+    python3 generate.py --precision  # also confirm MPFR references at 200-bit precision
+
+Regeneration needs `pip install gmpy2` and Python >= 3.13 (math.fma); tests only read the file.
+"""
+import math
+import random
+import struct
+from fractions import Fraction
+import sys
+from pathlib import Path
+
+import gmpy2
+
+SEED = 285
+OUT = Path(__file__).resolve().parent / "vectors.txt"
+NAN = 0x7FF8000000000000
+CTX = gmpy2.context(precision=53, emin=-1073, emax=1024, subnormalize=True, round=gmpy2.RoundToNearest)
+WIDE = gmpy2.context(precision=200, emin=-1100, emax=1100)
+
+PREDICATES = ["is_nan", "is_finite", "is_infinite", "is_normal", "is_subnormal"]
+MPFR_UNARY = {
+    "sqrt": gmpy2.sqrt, "cbrt": gmpy2.cbrt, "exp": gmpy2.exp, "exp2": gmpy2.exp2,
+    "expm1": gmpy2.expm1, "ln": gmpy2.log, "log2": gmpy2.log2, "log10": gmpy2.log10,
+    "ln_1p": gmpy2.log1p, "sin": gmpy2.sin, "cos": gmpy2.cos, "tan": gmpy2.tan,
+    "asin": gmpy2.asin, "acos": gmpy2.acos, "atan": gmpy2.atan, "sinh": gmpy2.sinh,
+    "cosh": gmpy2.cosh, "tanh": gmpy2.tanh,
+}
+EXACT_UNARY = ["abs", "canonical", "trunc", "floor", "ceil", "round", "signum"]
+BINARY = ["copysign", "min", "max", "hypot", "atan2"]
+CONSTANTS = {
+    "PI": math.pi, "TAU": math.tau, "FRAC_PI_2": math.pi / 2, "FRAC_PI_4": math.pi / 4,
+    "E": math.e, "LN_2": math.log(2), "LN_10": math.log(10), "SQRT_2": math.sqrt(2),
+    "INFINITY": math.inf, "NEG_INFINITY": -math.inf, "NAN": None, "EPSILON": 2.0**-52,
+}
+
+NAN_F = float("nan")
+MIN_SUB = 5e-324
+MAX_SUB = struct.unpack("<d", struct.pack("<Q", 0x000FFFFFFFFFFFFF))[0]
+MIN_NORM = 2.2250738585072014e-308
+MAX = 1.7976931348623157e308
+NANS = [0x7FF8000000000000, 0x7FF0000000000001, 0xFFF8000000000001, 0x7FFFFFFFFFFFFFFF, 0xFFF0000000000001]
+
+
+def bits(x):
+    return struct.unpack("<Q", struct.pack("<d", x))[0]
+
+
+def val(b):
+    return struct.unpack("<d", struct.pack("<Q", b))[0]
+
+
+def canon(x):
+    return NAN if x != x else bits(x)
+
+
+def mpfr(fn, *args, ctx=CTX):
+    with gmpy2.context(ctx):
+        return float(fn(*[gmpy2.mpfr(a) for a in args]))
+
+
+def exact_unary(name, x):
+    if name == "abs":
+        return abs(x)
+    if name == "canonical":
+        return x
+    if name == "signum":
+        return NAN_F if x != x else math.copysign(1.0, x)
+    if x != x or math.isinf(x) or x == 0:
+        return x
+    if name == "round":
+        r = math.copysign(float(math.floor(Fraction(abs(x)) + Fraction(1, 2))), x)
+    else:
+        f = {"trunc": math.trunc, "floor": math.floor, "ceil": math.ceil}[name]
+        r = float(f(x))
+    return math.copysign(0.0, x) if r == 0 else r
+
+
+def fmin(x, y):
+    if x != x:
+        return y if y == y else x
+    if y != y or x < y:
+        return x
+    if x == y:
+        return x if math.copysign(1, x) < 0 else y
+    return y
+
+
+def fmax(x, y):
+    if x != x:
+        return y if y == y else x
+    if y != y or x > y:
+        return x
+    if x == y:
+        return x if math.copysign(1, x) > 0 else y
+    return y
+
+
+def reference(name, args):
+    x = val(args[0])
+    if name in PREDICATES:
+        b = args[0] & 0x7FFFFFFFFFFFFFFF
+        exp = b >> 52
+        return int({
+            "is_nan": b > 0x7FF0000000000000,
+            "is_finite": b < 0x7FF0000000000000,
+            "is_infinite": b == 0x7FF0000000000000,
+            "is_normal": 0 < exp < 2047,
+            "is_subnormal": b != 0 and exp == 0,
+        }[name])
+    if name in EXACT_UNARY:
+        return canon(exact_unary(name, x))
+    if name in MPFR_UNARY:
+        return canon(mpfr(MPFR_UNARY[name], x))
+    y = val(args[1])
+    if name == "copysign":
+        return canon(math.copysign(x, y)) if x == x else NAN
+    if name == "min":
+        return canon(fmin(x, y))
+    if name == "max":
+        return canon(fmax(x, y))
+    if name == "hypot":
+        return canon(mpfr(gmpy2.hypot, x, y))
+    if name == "atan2":
+        return canon(mpfr(gmpy2.atan2, x, y))
+    z = val(args[2])
+    if name == "mul_add":
+        try:
+            return canon(math.fma(x, y, z))
+        except ValueError:
+            return NAN
+        except OverflowError:
+            exact = Fraction(x) * Fraction(y) + Fraction(z)
+            return bits(math.inf if exact > 0 else -math.inf)
+    if name == "clamp":
+        if x != x or y != y or z != z:
+            return NAN
+        return canon(fmin(fmax(x, y), z))
+    raise KeyError(name)
+
+
+def nb(xs):
+    out = []
+    for x in xs:
+        out += [x, math.nextafter(x, math.inf), math.nextafter(x, -math.inf)]
+    return out
+
+
+def specials():
+    base = [0.0, MIN_SUB, MAX_SUB, MIN_NORM, MAX, 1.0, 0.5, 2.0, 1e-10, 1e10, 3.0, 10.0,
+            2.0**-27, 2.0**-54, 2.0**-28, 2.0**53, 2.0**52 + 1, 0.4999999999999999]
+    out = []
+    for x in nb(base):
+        out += [x, -x]
+    out += [math.inf, -math.inf] + [val(n) for n in NANS]
+    out.append(-0.0)
+    return out
+
+
+def trig_points():
+    pts = [7.450580596923828e-09, 823549.6645826428, math.pi / 4, 2**20 * math.pi / 2]
+    pts += [k * math.pi / 4 for k in range(1, 40)]
+    pts += [1e5, 1e6, 1e9, 1e15, 1e22, 1e100, 1e300, 2.0**1023, 2.0**120, 2.0**-30]
+    return nb(pts) + [-p for p in nb(pts)]
+
+
+def domain_points(name):
+    if name in ("asin", "acos"):
+        return nb([1.0, 0.5, 1e-9, 2.0**-27, math.sqrt(0.5), 2.0, -1.0, -0.5])
+    if name in ("ln", "log2", "log10"):
+        return nb([1.0, 2.0, 10.0, 0.5, MIN_NORM, MAX, MIN_SUB, 1 + 2.0**-20, math.e, 1000.0, 1e-3])
+    if name == "ln_1p":
+        return nb([-1.0, -0.5, 2.0**-54, 2.0**-30, 1e-10, 0.4142135623730951, 1.0, 1e300, -1 + 2.0**-52])
+    if name in ("exp", "exp2", "expm1", "sinh", "cosh", "tanh"):
+        pts = [709.782712893384, 710.4758600739439, -745.1332191019411, -745.2, -708.3964185322641,
+               2.0**-28, 2.0**-54, 1.0, 22.0, 20.0, 0.5, 0.34657359027997264, 1.0397207708399179,
+               56.0, 36.7, 38.0, 1024.0, -1074.0, -1075.0, -1022.0, 0.6931471805599453, 1e-300]
+        return nb(pts) + [-p for p in nb(pts)]
+    if name in ("sin", "cos", "tan"):
+        return trig_points()
+    if name == "atan":
+        return nb([0.4375, 0.6875, 1.1875, 2.4375, 2.0**66, 2.0**-27, 1.0, 1e300])
+    if name in ("sqrt", "cbrt"):
+        return nb([4.0, 8.0, 27.0, 2.0, 0.125, MIN_NORM, MAX, MIN_SUB, 1e-320])
+    return []
+
+
+def sample(rng, name):
+    if name in ("sin", "cos", "tan"):
+        gens = [lambda: rng.uniform(-10, 10), lambda: rng.uniform(-1e6, 1e6),
+                lambda: math.exp(rng.uniform(math.log(1e6), math.log(1e300))) * rng.choice((-1, 1))]
+    elif name in ("asin", "acos"):
+        gens = [lambda: rng.uniform(-1, 1)]
+    elif name in ("ln", "log2", "log10", "sqrt", "cbrt"):
+        gens = [lambda: math.exp(rng.uniform(-700, 700)), lambda: rng.uniform(0.5, 2.0)]
+    elif name == "ln_1p":
+        gens = [lambda: rng.uniform(-0.9, 5.0), lambda: rng.uniform(-1e-5, 1e-5)]
+    elif name in ("exp", "exp2", "expm1"):
+        gens = [lambda: rng.uniform(-40, 40), lambda: rng.uniform(-745, 710), lambda: rng.uniform(-1e-4, 1e-4)]
+    elif name in ("sinh", "cosh", "tanh"):
+        gens = [lambda: rng.uniform(-30, 30), lambda: rng.uniform(-710, 710), lambda: rng.uniform(-1e-3, 1e-3)]
+    else:
+        gens = [lambda: rng.uniform(-100, 100), lambda: math.exp(rng.uniform(-30, 30)) * rng.choice((-1, 1))]
+    return [rng.choice(gens)() for _ in range(80)]
+
+
+def binary_inputs(rng, name):
+    sp = [0.0, -0.0, 1.0, -1.0, MIN_SUB, -MIN_SUB, MAX, -MAX, MIN_NORM, math.inf, -math.inf,
+          val(NAN), val(NANS[1]), 3.0, -3.0, 0.5]
+    pairs = [(a, b) for a in sp for b in sp]
+    pairs += [(rng.uniform(-10, 10), rng.uniform(-10, 10)) for _ in range(150)]
+    wide = lambda: math.exp(rng.uniform(-700, 700)) * rng.choice((-1, 1))
+    if name == "hypot":
+        pairs += [(wide(), wide()) for _ in range(150)]
+        pairs += [(3e200, 4e200), (3e-200, 4e-200), (MAX, MAX), (MIN_SUB, MIN_SUB), (1e300, 1e-300), (3.0, 4.0)]
+    if name == "atan2":
+        w = lambda: math.exp(rng.uniform(-40, 40)) * rng.choice((-1, 1))
+        pairs += [(w(), w()) for _ in range(150)]
+        pairs += [(1e300, 1e-300), (1e-300, 1e300), (1e-320, 1e-320)]
+    return pairs
+
+
+def fma_inputs(rng):
+    e = 2.0**-52
+    rows = [(1 + e, 1 - e, -1.0), (1 + 2.0**-27, 1 - 2.0**-27, -1.0), (0.1, 10.0, -1.0),
+            (1e308, 10.0, -1e308), (MIN_SUB, 0.5, MIN_SUB), (MIN_SUB, 0.5, 0.0), (MAX, 2.0, -MAX),
+            (math.inf, 0.0, 1.0), (0.0, math.inf, math.nan), (math.inf, 1.0, -math.inf),
+            (-0.0, 1.0, -0.0), (0.0, -1.0, 0.0), (3.0, 5.0, val(NANS[1]))]
+    for _ in range(200):
+        a, b = rng.uniform(0.5, 2.0), rng.uniform(0.5, 2.0)
+        rows.append((a, b, -(a * b) + rng.choice((0, 2.0**-53, -2.0**-53, 2.0**-60))))
+    return rows
+
+
+def rows():
+    rng = random.Random(SEED)
+    out = []
+    for name in PREDICATES + EXACT_UNARY:
+        for x in specials() + [rng.uniform(-100, 100) for _ in range(40)]:
+            out.append((name, (bits(x),)))
+    for x in [v + 0.5 for v in range(-6, 7)] + [0.49999999999999994, 4503599627370496.5, 2.0**52 - 0.5]:
+        for name in ("round", "trunc", "floor", "ceil"):
+            out.append((name, (bits(x),)))
+    for name in MPFR_UNARY:
+        for x in specials() + domain_points(name) + sample(rng, name):
+            out.append((name, (bits(x),)))
+    for name in BINARY:
+        out += [(name, (bits(a), bits(b))) for a, b in binary_inputs(rng, name)]
+    out += [("mul_add", (bits(a), bits(b), bits(c))) for a, b, c in fma_inputs(rng)]
+    vals = [0.0, -0.0, 1.0, -1.0, 5.0, math.inf, -math.inf, math.nan, 2.0]
+    out += [("clamp", (bits(a), bits(b), bits(c))) for a in vals for b in vals for c in vals]
+    seen, uniq = set(), []
+    for r in out:
+        if r not in seen:
+            seen.add(r)
+            uniq.append(r)
+    return uniq
+
+
+def render(precision_check=False):
+    lines = ["# trout std::math reference vectors v1: fn arg_bits... expected_bits (see generate.py)\n"]
+    for name, args in rows():
+        exp = reference(name, args)
+        if precision_check and name in MPFR_UNARY and val(args[0]) == val(args[0]):
+            wide = mpfr(MPFR_UNARY[name], val(args[0]), ctx=WIDE)
+            assert abs(bits(wide) - exp) <= 1 or canon(wide) == exp, f"unstable reference {name} {args}"
+        lines.append(f"{name} " + " ".join(f"{a:016x}" for a in args) + f" {exp:016x}\n")
+    for name, v in CONSTANTS.items():
+        lines.append(f"{name} {NAN if v is None else bits(v):016x}\n")
+    return "".join(lines)
+
+
+def main():
+    text = render("--precision" in sys.argv)
+    if "--check" in sys.argv:
+        if OUT.read_text() != text:
+            print("vectors.txt is stale", file=sys.stderr)
+            return 1
+    else:
+        OUT.write_text(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
