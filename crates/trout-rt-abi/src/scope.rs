@@ -55,3 +55,12 @@ pub extern "C" fn trout_rt_thread_pair(
 ) -> i64 {
     trout_runtime::threads::pair(a, x.expose_provenance(), b, y.expose_provenance())
 }
+#[unsafe(no_mangle)]
+pub extern "C" fn trout_rt_executor_submit(
+    exec_id: i64,
+    slot_id: i64,
+    func: Option<extern "C" fn(*mut i64, i64) -> i64>,
+    frame: *mut i64,
+) -> i64 {
+    trout_runtime::threads::executor_submit(exec_id, slot_id, func, frame.expose_provenance())
+}

@@ -276,6 +276,14 @@ pub enum MirStmt {
         frames: [String; 2],
         words: [usize; 2],
     },
+    /// Submit one TaskGroup slot frame to a persistent multithreaded executor.
+    ExecutorSubmit {
+        dst: String,
+        exec_id: MirOperand,
+        slot_id: MirOperand,
+        worker_fn: String,
+        frame: String,
+    },
     /// General direct function call supporting scalars, aggregates (via `PtrI64`), and recursion.
     Call {
         dst: Option<String>,

@@ -189,6 +189,7 @@ impl NetSlot for Network {
         #[cfg(unix)] signals: &[(usize, std::os::fd::RawFd)],
         end: Option<Instant>,
         ready_out: Option<&mut Vec<usize>>,
+        wake_sinks: &[std::sync::Arc<dyn crate::services::WakeSink>],
     ) -> io::Result<crate::telemetry::ReactorWaitStats> {
         let mut interests = BTreeMap::<i64, Interest>::new();
         for &(id, write) in sources {
@@ -213,6 +214,7 @@ impl NetSlot for Network {
                 &interests,
                 end,
                 ready_out,
+                wake_sinks,
             )
         }
         #[cfg(unix)]
@@ -224,7 +226,28 @@ impl NetSlot for Network {
             for (id, interest) in interests {
                 self.register(&reactor, id, interest)?;
             }
-            reactor.poll_until(end)?;
+            let mut armed = 0usize;
+            if !wake_sinks.is_empty() {
+                let waker = std::sync::Arc::new(reactor.waker()?);
+                let trigger: std::sync::Arc<dyn Fn() + Send + Sync> =
+                    std::sync::Arc::new(move || {
+                        let _ = waker.wake();
+                    });
+                for sink in wake_sinks {
+                    if sink.arm(std::sync::Arc::clone(&trigger)) {
+                        for prev in &wake_sinks[..armed] {
+                            prev.disarm();
+                        }
+                        return Ok(reactor.stats());
+                    }
+                    armed += 1;
+                }
+            }
+            let poll_res = reactor.poll_until(end);
+            for sink in &wake_sinks[..armed] {
+                sink.disarm();
+            }
+            poll_res?;
             if let Some(out) = ready_out {
                 reactor.ready_tokens(out);
             }
@@ -946,6 +969,7 @@ mod tests {
                 &[(7, false)],
                 Some(Instant::now() + Duration::from_secs(5)),
                 Some(&mut ready),
+                &[],
             )
             .unwrap();
             assert!(ready.contains(&7));

@@ -38,7 +38,7 @@ fn simulated_probe(n: &str) -> Option<&'static str> {
 }
 pub(super) fn host_effects(n: &str) -> &'static [&'static str] {
     match n {
-        n if n.starts_with("core::thread_") => &["Thread"],
+        n if n.starts_with("core::thread_") || n.starts_with("core::executor_") => &["Thread"],
         "core::env_set_dir" => &["Env", "FS"],
         "core::net_readv" | "core::net_writev" => &["Async", "Net"],
         "core::fs_mmap_open" => &["FS", "Mem"],

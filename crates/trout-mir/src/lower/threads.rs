@@ -38,6 +38,11 @@ impl FnLowerer<'_> {
             [p, buf] if threads::creates(op) => {
                 (Some(buf), MirOperand::ConstI64(0), self.resource_owner(p)?)
             }
+            [p, workers, buf] if op == Op::ExecutorNew => (
+                Some(buf),
+                self.int_expr(&workers.expr)?,
+                self.resource_owner(p)?,
+            ),
             [id, buf] => (Some(buf), self.int_expr(&id.expr)?, MirOperand::ConstI64(0)),
             _ => return Err(err("invalid synchronization operation")),
         };
@@ -163,8 +168,14 @@ pub(super) fn check_worker_calls(
         .flat_map(|f| &f.blocks)
         .flat_map(|b| &b.stmts)
     {
-        if let MirStmt::ThreadPair { workers, .. } = stmt {
-            pending.extend(workers.iter().map(String::as_str));
+        match stmt {
+            MirStmt::ThreadPair { workers, .. } => {
+                pending.extend(workers.iter().map(String::as_str));
+            }
+            MirStmt::ExecutorSubmit { worker_fn, .. } => {
+                pending.push(worker_fn.as_str());
+            }
+            _ => {}
         }
     }
     let mut seen = BTreeSet::new();

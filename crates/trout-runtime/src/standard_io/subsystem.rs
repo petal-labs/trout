@@ -454,7 +454,14 @@ impl Op {
             | Self::ThreadRelease
             | Self::ThreadBarrierNew
             | Self::ThreadWait
-            | Self::ThreadYield => Thread,
+            | Self::ThreadYield
+            | Self::ExecutorNew
+            | Self::ExecutorWarmUp
+            | Self::ExecutorShutdown
+            | Self::ExecutorQuery
+            | Self::ExecutorGroupAttach
+            | Self::ExecutorGroupPoll
+            | Self::ExecutorGroupCancel => Thread,
         }
     }
 }

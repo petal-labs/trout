@@ -116,6 +116,10 @@ pub struct TelemetrySnapshot {
     pub thread_scopes_completed: u64,
     pub thread_yields: u64,
     pub thread_parks: u64,
+    pub executor_jobs_submitted: u64,
+    pub executor_jobs_completed: u64,
+    pub executor_queue_full: u64,
+    pub executor_wakeups: u64,
     pub handles_acquired: u64,
     pub handles_released: u64,
     pub handles_live: u64,
@@ -138,7 +142,7 @@ impl TelemetrySnapshot {
 
     /// Formats the snapshot as compact, self-contained JSON without external dependencies.
     pub fn to_json_string(&self) -> String {
-        let mut s = String::with_capacity(1152);
+        let mut s = String::with_capacity(1280);
         let domain = if self.is_sim { "sim" } else { "native" };
         let _ = write!(
             s,
@@ -159,6 +163,8 @@ impl TelemetrySnapshot {
                 "\"threads_spawned\":{},\"threads_live\":{},\"threads_peak\":{},",
                 "\"thread_scopes_started\":{},\"thread_scopes_completed\":{},",
                 "\"thread_yields\":{},\"thread_parks\":{},",
+                "\"executor_jobs_submitted\":{},\"executor_jobs_completed\":{},",
+                "\"executor_queue_full\":{},\"executor_wakeups\":{},",
                 "\"handles_acquired\":{},\"handles_released\":{},\"handles_live\":{},\"handles_peak\":{},",
                 "\"sim_time\":"
             ),
@@ -207,6 +213,10 @@ impl TelemetrySnapshot {
             self.thread_scopes_completed,
             self.thread_yields,
             self.thread_parks,
+            self.executor_jobs_submitted,
+            self.executor_jobs_completed,
+            self.executor_queue_full,
+            self.executor_wakeups,
             self.handles_acquired,
             self.handles_released,
             self.handles_live,
@@ -305,6 +315,10 @@ impl SchedulerTelemetry {
                 thread_scopes_completed: 0,
                 thread_yields: 0,
                 thread_parks: 0,
+                executor_jobs_submitted: 0,
+                executor_jobs_completed: 0,
+                executor_queue_full: 0,
+                executor_wakeups: 0,
                 handles_acquired: 0,
                 handles_released: 0,
                 handles_live: 0,
@@ -714,6 +728,56 @@ impl SchedulerTelemetry {
         }
         s.thread_yields = s.thread_yields.saturating_add(stats.yields);
         s.thread_parks = s.thread_parks.saturating_add(stats.parks);
+    }
+
+    #[inline]
+    pub(crate) fn on_executor_started(&mut self, workers: u64) {
+        if !self.enabled || workers == 0 {
+            return;
+        }
+        let s = &mut self.snapshot;
+        s.threads_spawned = s.threads_spawned.saturating_add(workers);
+        s.threads_live = s.threads_live.saturating_add(workers);
+        if s.threads_live > s.threads_peak {
+            s.threads_peak = s.threads_live;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn on_executor_shutdown(&mut self, workers: u64) {
+        if !self.enabled || workers == 0 {
+            return;
+        }
+        self.snapshot.threads_live = self.snapshot.threads_live.saturating_sub(workers);
+    }
+
+    #[inline]
+    pub(crate) fn on_executor_job_submitted(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        self.snapshot.executor_jobs_submitted =
+            self.snapshot.executor_jobs_submitted.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn on_executor_job_completed(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        let s = &mut self.snapshot;
+        s.executor_jobs_completed = s.executor_jobs_completed.saturating_add(1);
+        s.executor_wakeups = s.executor_wakeups.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn on_executor_queue_full(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        let s = &mut self.snapshot;
+        s.executor_queue_full = s.executor_queue_full.saturating_add(1);
+        s.admission_stalls = s.admission_stalls.saturating_add(1);
     }
 
     #[inline]

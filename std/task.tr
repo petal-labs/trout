@@ -13,6 +13,142 @@ pub const MAX_GROUP_CAPACITY: i64 = 65536
 /// Maximum per-slot frame reservation accepted by `checked_frame_bytes` (64 MiB).
 pub const MAX_SLOT_BYTES: i64 = 67108864
 
+/// Platform-enforced upper bound on persistent OS worker threads per executor.
+pub const MAX_EXECUTOR_WORKERS: i64 = 256
+
+/// Platform-enforced upper bound on total queued jobs across a persistent executor.
+pub const MAX_EXECUTOR_QUEUE: i64 = 65536
+
+/// Explicit native OS stack size per persistent worker thread (2 MiB).
+pub const EXECUTOR_WORKER_STACK_BYTES: i64 = 2097152
+
+/// Explicit configuration for an opt-in persistent multithreaded executor.
+pub struct ExecutorConfig {
+    pub workers: i64,
+    pub queue_capacity: i64,
+}
+
+/// Conservative default configuration (2 persistent workers, 256 bounded queue slots).
+pub fn default_executor_config() -> ExecutorConfig {
+    ExecutorConfig { workers: 2, queue_capacity: 256 }
+}
+
+/// Errors returned by persistent executor creation, warm-up, and shutdown.
+pub enum ExecutorError {
+    ExecUnsupported,
+    ExecInvalidConfig,
+    ExecSpawnFailed,
+    ExecQueueFull,
+    ExecClosed,
+}
+
+fn executor_error(code: i64) -> ExecutorError {
+    match code {
+        -4 => ExecUnsupported,
+        -5 => ExecQueueFull,
+        -6 => ExecClosed,
+        -7 => ExecSpawnFailed,
+        _ => ExecInvalidConfig,
+    }
+}
+
+struct ExecWord {
+    value: i64,
+}
+
+/// Opt-in persistent multithreaded executor owned by a caller's stack pool.
+///
+/// Workers are created lazily on first submission or explicit `warm_up()` (0 OS threads before
+/// first use). Calling `shutdown()` stops admission, joins every worker thread, and consumes
+/// the linear handle.
+pub struct Executor @p {
+    handle: i64,
+}
+
+/// Creates a bounded persistent executor owned by pool `p`.
+/// Spawns 0 OS threads until the first task is submitted or `warm_up()` is called.
+pub fn executor_start(mut p: @stack, cfg: ExecutorConfig) -> Result[Executor, ExecutorError] @p ! Thread, Alloc(p) {
+    let q: ExecWord = ExecWord { value: cfg.queue_capacity }
+    let id = core::executor_new(mut p, cfg.workers, q)
+    if id < 0 {
+        Err(executor_error(id))
+    } else {
+        Ok(Executor { handle: id })
+    }
+}
+
+impl Executor {
+    /// Configured persistent worker thread count.
+    pub fn workers(self) -> i64 ! Thread {
+        let sel: ExecWord = ExecWord { value: 0 }
+        core::executor_query(self.handle, sel)
+    }
+
+    /// Number of currently live persistent OS worker threads (0 before lazy start or after shutdown).
+    pub fn active_workers(self) -> i64 ! Thread {
+        let sel: ExecWord = ExecWord { value: 1 }
+        core::executor_query(self.handle, sel)
+    }
+
+    /// Configured maximum bounded queued job capacity.
+    pub fn queue_capacity(self) -> i64 ! Thread {
+        let sel: ExecWord = ExecWord { value: 2 }
+        core::executor_query(self.handle, sel)
+    }
+
+    /// Number of jobs currently queued waiting for a persistent worker.
+    pub fn queued(self) -> i64 ! Thread {
+        let sel: ExecWord = ExecWord { value: 3 }
+        core::executor_query(self.handle, sel)
+    }
+
+    /// Number of jobs currently executing on persistent worker threads.
+    pub fn inflight(self) -> i64 ! Thread {
+        let sel: ExecWord = ExecWord { value: 4 }
+        core::executor_query(self.handle, sel)
+    }
+
+    /// Whether the executor has been shut down.
+    pub fn is_closed(self) -> bool ! Thread {
+        let sel: ExecWord = ExecWord { value: 5 }
+        core::executor_query(self.handle, sel) != 0
+    }
+
+    /// Total jobs completed on this executor.
+    pub fn completed(self) -> i64 ! Thread {
+        let sel: ExecWord = ExecWord { value: 6 }
+        core::executor_query(self.handle, sel)
+    }
+
+    /// Total submissions rejected because bounded queues were full.
+    pub fn queue_full_count(self) -> i64 ! Thread {
+        let sel: ExecWord = ExecWord { value: 7 }
+        core::executor_query(self.handle, sel)
+    }
+
+    /// Eagerly spawns all configured persistent worker threads (idempotent if already started).
+    /// Rolls back and joins any partially started workers if OS thread creation fails.
+    pub fn warm_up(self) -> Result[bool, ExecutorError] ! Thread {
+        let code = core::executor_warm_up(self.handle)
+        if code < 0 {
+            Err(executor_error(code))
+        } else {
+            Ok(true)
+        }
+    }
+
+    /// Stops admission, cancels unstarted queued jobs, joins every worker thread, and consumes
+    /// this linear handle.
+    pub fn shutdown(move self) -> Result[bool, ExecutorError] ! Thread {
+        let code = core::executor_shutdown(self.handle)
+        if code < 0 {
+            Err(executor_error(code))
+        } else {
+            Ok(true)
+        }
+    }
+}
+
 /// Errors returned by dynamic task-group creation, reservation, and capacity queries.
 pub enum GroupError {
     InvalidCapacity,
@@ -263,4 +399,14 @@ fn checked_frame_bytes_bounds() {
         None => true,
         Some(_) => false,
     })
+}
+
+@test
+fn default_executor_config_bounds() {
+    let cfg = default_executor_config()
+    assert(cfg.workers == 2)
+    assert(cfg.queue_capacity == 256)
+    assert(cfg.workers > 0 && cfg.workers <= MAX_EXECUTOR_WORKERS)
+    assert(cfg.queue_capacity > 0 && cfg.queue_capacity <= MAX_EXECUTOR_QUEUE)
+    assert(EXECUTOR_WORKER_STACK_BYTES == 2097152)
 }

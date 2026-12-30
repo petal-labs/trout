@@ -978,6 +978,37 @@ impl CallableSigs {
         }
     }
 
+    /// Whether a receiver method call `.name(args...)` consumes its receiver (`move self`),
+    /// disambiguating same-name methods on distinct types by argument count when possible.
+    pub(crate) fn receiver_moves(&self, name: &str, arg_count: usize) -> bool {
+        if let Some(methods) = self.receiver_methods.get(name) {
+            let matching: Vec<_> = methods
+                .iter()
+                .filter(|m| m.sig.params.len().saturating_sub(1) == arg_count)
+                .collect();
+            if !matching.is_empty() {
+                return matching.iter().any(|m| {
+                    matches!(
+                        m.sig.params.first(),
+                        Some(Param::Receiver {
+                            mode: ParamMode::Move,
+                            ..
+                        })
+                    )
+                });
+            }
+        }
+        self.unknown_receiver.get(name).is_some_and(|s| {
+            matches!(
+                s.params.first(),
+                Some(Param::Receiver {
+                    mode: ParamMode::Move,
+                    ..
+                })
+            )
+        })
+    }
+
     /// The method `key` (`Type::name`, named `name`) if it is `@unverified`: its key, and
     /// whether the root trusts it.
     pub(crate) fn unverified_method(&self, key: &str, name: &str) -> Option<(String, bool)> {
@@ -2082,7 +2113,14 @@ impl CallChecker<'_> {
             && matches!(&recv.kind, ExprKind::Ident(s) if Some(s) == self.scope_var.as_ref())
             && matches!(
                 name.as_str(),
-                "group" | "group_with" | "group_budgeted" | "group_with_budget"
+                "group"
+                    | "group_with"
+                    | "group_budgeted"
+                    | "group_with_budget"
+                    | "group_on"
+                    | "group_with_on"
+                    | "group_budgeted_on"
+                    | "group_with_budget_on"
             )
         {
             return self.check_task_group_call(call_span, name, explicit, args);

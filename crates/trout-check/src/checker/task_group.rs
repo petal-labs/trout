@@ -279,9 +279,20 @@ impl CallChecker<'_> {
         explicit: &[BracketItem],
         args: &[CallArg],
     ) -> Result<Option<ValueType>, TaskGroupErr> {
-        let with_ctx = matches!(method, "group_with" | "group_with_budget");
-        let with_budget = matches!(method, "group_budgeted" | "group_with_budget");
-        let expected_args = 3 + usize::from(with_ctx) + usize::from(with_budget);
+        let with_ctx = matches!(
+            method,
+            "group_with" | "group_with_budget" | "group_with_on" | "group_with_budget_on"
+        );
+        let with_budget = matches!(
+            method,
+            "group_budgeted" | "group_with_budget" | "group_budgeted_on" | "group_with_budget_on"
+        );
+        let on_executor = matches!(
+            method,
+            "group_on" | "group_with_on" | "group_budgeted_on" | "group_with_budget_on"
+        );
+        let expected_args =
+            3 + usize::from(with_ctx) + usize::from(with_budget) + usize::from(on_executor);
         if args.len() != expected_args {
             return Err(TaskGroupErr::call(format!(
                 "scope.{method} expects {expected_args} arguments, got {}",
@@ -327,6 +338,24 @@ impl CallChecker<'_> {
             }
             next_idx += 1;
         }
+        // Optional borrowed persistent Executor handle
+        if on_executor {
+            let exec_arg = &args[next_idx];
+            if exec_arg.mode == ParamMode::Move {
+                return Err(TaskGroupErr::call(format!(
+                    "scope.{method} borrows the persistent `Executor`; do not pass `move`"
+                )));
+            }
+            if let Some(et) = self.types.get(&exec_arg.expr.span)
+                && et.name != "std__task__Executor"
+            {
+                return Err(TaskGroupErr::call(format!(
+                    "scope.{method} requires a `std::task::Executor` handle, got `{}`",
+                    et.name
+                )));
+            }
+            next_idx += 1;
+        }
         // Optional pure by-value context
         let ctx_ty = if with_ctx {
             let ct = self.types.get(&args[next_idx].expr.span).cloned();
@@ -357,8 +386,26 @@ impl CallChecker<'_> {
             })
             .collect();
 
-        let (in_ty, out_ty, err_ty, worker_effects) =
-            self.check_group_worker(&worker_arg.expr, with_ctx, ctx_ty.as_ref(), &explicit_types)?;
+        let (in_ty, out_ty, err_ty, mut worker_effects) = self.check_group_worker(
+            &worker_arg.expr,
+            with_ctx,
+            on_executor,
+            ctx_ty.as_ref(),
+            &explicit_types,
+        )?;
+
+        if on_executor {
+            for eff in &worker_effects {
+                if !matches!(eff.as_str(), "Mem" | "Alloc" | "Thread") {
+                    return Err(TaskGroupErr::transfer(format!(
+                        "persistent executor worker cannot use effect `{eff}`; executor workers may only run independently owned compute, worker-local pools, and `std::thread` synchronization"
+                    )));
+                }
+            }
+            if !worker_effects.iter().any(|e| e == "Thread") {
+                worker_effects.push("Thread".to_string());
+            }
+        }
 
         // Register a ResolvedCall carrying the worker's effects so the enclosing function's
         // effect and capability checkers enforce every effect the worker uses.
@@ -384,6 +431,7 @@ impl CallChecker<'_> {
         &self,
         worker: &Expr,
         with_ctx: bool,
+        on_executor: bool,
         ctx_ty: Option<&ValueType>,
         explicit_types: &[ValueType],
     ) -> Result<(ValueType, ValueType, ValueType, Vec<String>), TaskGroupErr> {
@@ -416,7 +464,13 @@ impl CallChecker<'_> {
                 let decl = self.index.functions.get(n).ok_or_else(|| {
                     TaskGroupErr::call(format!("unknown task group worker `{n}`"))
                 })?;
-                self.check_named_group_worker(decl.sig, with_ctx, ctx_ty, merged_explicit)
+                self.check_named_group_worker(
+                    decl.sig,
+                    with_ctx,
+                    on_executor,
+                    ctx_ty,
+                    merged_explicit,
+                )
             }
             ExprKind::Path(p) => {
                 let path = p.display_str().replace('.', "::");
@@ -433,7 +487,13 @@ impl CallChecker<'_> {
                     .ok_or_else(|| {
                         TaskGroupErr::call(format!("unknown task group worker `{path}`"))
                     })?;
-                self.check_named_group_worker(decl.sig, with_ctx, ctx_ty, merged_explicit)
+                self.check_named_group_worker(
+                    decl.sig,
+                    with_ctx,
+                    on_executor,
+                    ctx_ty,
+                    merged_explicit,
+                )
             }
             ExprKind::Closure { params, body } => {
                 let expected_params = if with_ctx { 2 } else { 1 };
@@ -456,7 +516,14 @@ impl CallChecker<'_> {
                     .cloned()
                     .unwrap_or_else(|| ValueType::named("i64"));
                 let in_class = self.classify_transfer_type(&in_ty, 0);
-                if !matches!(
+                if on_executor {
+                    if !in_class.is_worker_transferable() {
+                        return Err(TaskGroupErr::transfer(format!(
+                            "persistent executor worker input `{}` must be a copied value (not a scheduler-pinned socket, pool, or borrowed view)",
+                            in_ty.name
+                        )));
+                    }
+                } else if !matches!(
                     in_class,
                     TransferClass::CopiedValue | TransferClass::ExclusiveConnectionMove
                 ) {
@@ -584,6 +651,7 @@ impl CallChecker<'_> {
         &self,
         sig: &FnSig,
         with_ctx: bool,
+        on_executor: bool,
         ctx_ty: Option<&ValueType>,
         worker_explicit: &[ValueType],
     ) -> Result<(ValueType, ValueType, ValueType, Vec<String>), TaskGroupErr> {
@@ -669,7 +737,14 @@ impl CallChecker<'_> {
         let in_ty = ValueType::from_ast(in_pt, &bindings)
             .ok_or_else(|| TaskGroupErr::call("cannot resolve task group worker input type"))?;
         let in_class = self.classify_transfer_type(&in_ty, 0);
-        if !matches!(
+        if on_executor {
+            if !in_class.is_worker_transferable() {
+                return Err(TaskGroupErr::transfer(format!(
+                    "persistent executor worker input `{}` must be a copied value (not a scheduler-pinned socket, pool, or borrowed view)",
+                    in_ty.name
+                )));
+            }
+        } else if !matches!(
             in_class,
             TransferClass::CopiedValue | TransferClass::ExclusiveConnectionMove
         ) {
@@ -677,7 +752,10 @@ impl CallChecker<'_> {
                 "input", &in_ty, in_class,
             )));
         }
-        if in_class == TransferClass::ExclusiveConnectionMove && *mode != ParamMode::Move {
+        if !on_executor
+            && in_class == TransferClass::ExclusiveConnectionMove
+            && *mode != ParamMode::Move
+        {
             return Err(TaskGroupErr::transfer(format!(
                 "task group worker receiving connection `{}` must declare `move` parameter ownership",
                 in_ty.name
@@ -1563,5 +1641,244 @@ fn main() -> i64 ! Async {
 }
 "#;
         assert_eq!(check_src(src), Ok(()));
+    }
+
+    #[test]
+    fn persistent_executor_group_on_passes_valid_and_enforces_effects_transfer_and_linearity() {
+        let valid = r#"
+use std::task
+use std::thread
+
+struct Ctx {
+    counter: thread::AtomicI64,
+    scale: i64,
+}
+
+fn compute(ctx: Ctx, x: i64) -> Result[i64, i64] ! Thread {
+    let _ = ctx.counter.fetch_add(1)
+    Ok(x * ctx.scale)
+}
+
+fn main() -> i64 ! Async, Thread {
+    pool ep = StackPool::fixed(4096)
+    let cfg = task::ExecutorConfig { workers: 2, queue_capacity: 16 }
+    let exec = match task::executor_start(mut ep, cfg) {
+        Ok(e) => e,
+        Err(_) => return -1,
+    }
+    let counter = match thread::atomic_i64(mut ep, 0) {
+        Ok(a) => a,
+        Err(_) => {
+            let _ = exec.shutdown()
+            return -2
+        }
+    }
+    let ctx = Ctx { counter: counter, scale: 3 }
+    let mut tasks = TaskPool::fixed(8)
+    pool frames = StackPool::fixed(16384)
+    let r1 = async scope(mut tasks) |s| {
+        let mut g = match s.group_with_on(mut frames, 4, exec, ctx, compute) {
+            Ok(gr) => gr,
+            Err(_) => return -3,
+        }
+        let _ = g.try_spawn(7)
+        let _ = g.drain().await
+        0
+    }
+    let r2 = async scope(mut tasks) |s| {
+        let mut g = match s.group_budgeted_on[i64, i64, i64](mut frames, 4, 16384, exec, |x| {
+            Ok(x + 1)
+        }) {
+            Ok(gr) => gr,
+            Err(_) => return -4,
+        }
+        let _ = g.try_spawn(9)
+        let _ = g.drain().await
+        0
+    }
+    let r3 = async scope(mut tasks) |s| {
+        let mut g = match s.group_with_budget_on(mut frames, 4, 16384, exec, ctx, compute) {
+            Ok(gr) => gr,
+            Err(_) => return -5,
+        }
+        let _ = g.try_spawn(11)
+        let _ = g.drain().await
+        0
+    }
+    let _ = exec.workers()
+    let _ = exec.active_workers()
+    let _ = exec.queue_capacity()
+    let _ = exec.queued()
+    let _ = exec.inflight()
+    let _ = exec.is_closed()
+    let _ = exec.completed()
+    let _ = exec.queue_full_count()
+    let _ = exec.warm_up()
+    let _ = exec.shutdown()
+    r1 + r2 + r3
+}
+"#;
+        assert_eq!(check_src(valid), Ok(()));
+
+        let invalid_cases = [
+            (
+                "missing ! Thread capability on enclosing function",
+                "E0316",
+                r#"
+use std::task
+
+fn pure_work(x: i64) -> Result[i64, i64] {
+    Ok(x)
+}
+
+fn main(exec: task::Executor) -> i64 ! Async {
+    let mut tasks = TaskPool::fixed(4)
+    pool frames = StackPool::fixed(8192)
+    async scope(mut tasks) |s| {
+        let mut g = match s.group_on(mut frames, 2, exec, pure_work) {
+            Ok(gr) => gr,
+            Err(_) => return -1,
+        }
+        let _ = g.drain().await
+        0
+    }
+}
+"#,
+            ),
+            (
+                "Async effect forbidden on executor worker",
+                "E0321",
+                r#"
+use std::task
+use std::clock
+
+fn async_work(x: i64) -> Result[i64, i64] ! Async, Clock {
+    let _ = clock::sleep_ms(1).await
+    Ok(x)
+}
+
+fn main() -> i64 ! Async, Thread, Clock {
+    pool ep = StackPool::fixed(4096)
+    let exec = match task::executor_start(mut ep, task::default_executor_config()) {
+        Ok(e) => e,
+        Err(_) => return -1,
+    }
+    let mut tasks = TaskPool::fixed(4)
+    pool frames = StackPool::fixed(8192)
+    let r = async scope(mut tasks) |s| {
+        let mut g = match s.group_on(mut frames, 2, exec, async_work) {
+            Ok(gr) => gr,
+            Err(_) => return -2,
+        }
+        let _ = g.drain().await
+        0
+    }
+    let _ = exec.shutdown()
+    r
+}
+"#,
+            ),
+            (
+                "TcpStream connection handle rejected as executor worker input",
+                "E0321",
+                r#"
+use std::task
+use std::net
+
+fn conn_work(move c: net::TcpStream) -> Result[i64, i64] ! Net {
+    let _ = c.close()
+    Ok(0)
+}
+
+fn main() -> i64 ! Async, Thread, Net {
+    pool ep = StackPool::fixed(4096)
+    let exec = match task::executor_start(mut ep, task::default_executor_config()) {
+        Ok(e) => e,
+        Err(_) => return -1,
+    }
+    let mut tasks = TaskPool::fixed(4)
+    pool frames = StackPool::fixed(8192)
+    let r = async scope(mut tasks) |s| {
+        let mut g = match s.group_on(mut frames, 2, exec, conn_work) {
+            Ok(gr) => gr,
+            Err(_) => return -2,
+        }
+        let _ = g.drain().await
+        0
+    }
+    let _ = exec.shutdown()
+    r
+}
+"#,
+            ),
+            (
+                "double shutdown of linear Executor handle",
+                "E0320",
+                r#"
+use std::task
+
+fn main() -> i64 ! Thread {
+    pool ep = StackPool::fixed(4096)
+    let exec = match task::executor_start(mut ep, task::default_executor_config()) {
+        Ok(e) => e,
+        Err(_) => return -1,
+    }
+    let _ = exec.shutdown()
+    let _ = exec.shutdown()
+    0
+}
+"#,
+            ),
+            (
+                "use Executor in group_on after shutdown",
+                "E0320",
+                r#"
+use std::task
+
+fn work(x: i64) -> Result[i64, i64] {
+    Ok(x)
+}
+
+fn main() -> i64 ! Async, Thread {
+    pool ep = StackPool::fixed(4096)
+    let exec = match task::executor_start(mut ep, task::default_executor_config()) {
+        Ok(e) => e,
+        Err(_) => return -1,
+    }
+    let _ = exec.shutdown()
+    let mut tasks = TaskPool::fixed(4)
+    pool frames = StackPool::fixed(8192)
+    async scope(mut tasks) |s| {
+        let mut g = match s.group_on(mut frames, 2, exec, work) {
+            Ok(gr) => gr,
+            Err(_) => return -2,
+        }
+        let _ = g.drain().await
+        0
+    }
+}
+"#,
+            ),
+            (
+                "direct core::executor_new outside std::task rejected",
+                "E0320",
+                r#"
+struct W { value: i64 }
+
+fn main() -> i64 ! Thread {
+    pool ep = StackPool::fixed(4096)
+    let w = W { value: 8 }
+    core::executor_new(mut ep, 2, w)
+}
+"#,
+            ),
+        ];
+        for (label, expected_code, src) in invalid_cases {
+            let err = check_src(src).expect_err(&format!("expected error for `{label}`"));
+            assert!(
+                err.contains(expected_code),
+                "case `{label}` expected `{expected_code}`, got:\n{err}"
+            );
+        }
     }
 }

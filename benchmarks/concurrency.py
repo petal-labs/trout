@@ -51,14 +51,8 @@ import run as bench_run  # noqa: E402
 
 SCHEMA_VERSION = 1
 
-# Pending dynamic workloads reserved for downstream issues (#234).
-PENDING_WORKLOADS: dict[str, dict[str, str]] = {
-    "multithreaded_executor_matmul": {
-        "blocked_by": "#234",
-        "reason": "persistent multithreaded executor not yet implemented on main",
-        "kind": "cpu",
-    },
-}
+# Pending dynamic workloads reserved for downstream issues (all P0/P1 workloads active).
+PENDING_WORKLOADS: dict[str, dict[str, str]] = {}
 
 ACTIVE_WORKLOAD_ORDER = [
     "spawn_completions",
@@ -75,6 +69,7 @@ ACTIVE_WORKLOAD_ORDER = [
     "tls_concurrent_mixed_peers",
     "cancel_teardown_exhaustion",
     "scoped_cpu_matmul",
+    "multithreaded_executor_matmul",
     "multifile_build",
 ]
 
@@ -126,6 +121,17 @@ TIER_PRESETS: dict[str, dict[str, dict[str, int]]] = {
         },
         "cancel_teardown_exhaustion": {"rounds": 40},
         "scoped_cpu_matmul": {"n": 96, "rounds": 1, "workers": 2},
+        "multithreaded_executor_matmul": {
+            "n": 96,
+            "rounds": 2,
+            "chunks": 4,
+            "workers": 2,
+            "max_workers": 4,
+            "queue_capacity": 64,
+            "short_jobs": 2_000,
+            "uneven_jobs": 128,
+            "lifecycle_rounds": 4,
+        },
         "multifile_build": {"files": 3},
     },
     "standard": {
@@ -175,6 +181,17 @@ TIER_PRESETS: dict[str, dict[str, dict[str, int]]] = {
         },
         "cancel_teardown_exhaustion": {"rounds": 200},
         "scoped_cpu_matmul": {"n": 192, "rounds": 2, "workers": 2},
+        "multithreaded_executor_matmul": {
+            "n": 256,
+            "rounds": 4,
+            "chunks": 4,
+            "workers": 2,
+            "max_workers": 4,
+            "queue_capacity": 64,
+            "short_jobs": 20_000,
+            "uneven_jobs": 256,
+            "lifecycle_rounds": 8,
+        },
         "multifile_build": {"files": 3},
     },
     "full": {
@@ -224,6 +241,17 @@ TIER_PRESETS: dict[str, dict[str, dict[str, int]]] = {
         },
         "cancel_teardown_exhaustion": {"rounds": 1000},
         "scoped_cpu_matmul": {"n": 256, "rounds": 4, "workers": 2},
+        "multithreaded_executor_matmul": {
+            "n": 256,
+            "rounds": 8,
+            "chunks": 8,
+            "workers": 2,
+            "max_workers": 4,
+            "queue_capacity": 128,
+            "short_jobs": 100_000,
+            "uneven_jobs": 512,
+            "lifecycle_rounds": 16,
+        },
         "multifile_build": {"files": 3},
     },
 }
@@ -2312,6 +2340,201 @@ def run_suite(
                 "serial_cpu_user_ms": serial_res["cpu_user_ms"],
             },
             "telemetry": scoped_res["telemetry"],
+        }
+
+    # 6b. Persistent multithreaded executor matmul & scheduling matrix (#234)
+    if _selected("multithreaded_executor_matmul"):
+        cfg = preset["multithreaded_executor_matmul"]
+        n = cfg["n"]
+        rounds = cfg["rounds"]
+        chunks = cfg["chunks"]
+        w2 = cfg["workers"]
+        wn = cfg["max_workers"]
+        qcap = cfg["queue_capacity"]
+        short_jobs = cfg["short_jobs"]
+        uneven_jobs = cfg["uneven_jobs"]
+        lifecycle_rounds = cfg["lifecycle_rounds"]
+        capacities["multithreaded_executor_matmul"] = {
+            "workers": w2,
+            "max_workers": wn,
+            "queue_capacity": qcap,
+            "chunks": chunks,
+        }
+        loads["multithreaded_executor_matmul"] = {
+            "n": n,
+            "rounds": rounds,
+            "short_jobs": short_jobs,
+            "uneven_jobs": uneven_jobs,
+            "lifecycle_rounds": lifecycle_rounds,
+        }
+        src = CONC_DIR / "executor_matmul.tr"
+        exe = bin_dir / bench_run.executable("executor_matmul")
+        build = build_trout_binary(toolchain, src, exe, profile, cache_root / "exec_matmul", scratch)
+        sim = run_sim_test_check(toolchain, src, profile, seed, cache_root / "exec_matmul_sim", telemetry_enabled)
+
+        def _val_exec(mode: str, exp_p1: int, exp_p2: int | None = None):
+            def _v(out: str) -> dict[str, str]:
+                kv = parse_kv_line(out)
+                if kv.get("mode") != mode or int(kv.get("p1", "-1")) != exp_p1:
+                    raise RuntimeError(f"multithreaded_executor_matmul ({mode}) unexpected output: {out!r}")
+                if exp_p2 is not None and int(kv.get("p2", "-1")) != exp_p2:
+                    raise RuntimeError(f"multithreaded_executor_matmul ({mode}) p2 mismatch: {out!r}")
+                return kv
+            return _v
+
+        single_res = run_binary_trials(
+            [str(exe), "matmul_single", str(n), str(rounds), str(chunks)],
+            warmup=warmup,
+            runs=runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_exec("matmul_single", n, rounds),
+        )
+        exec_1w_res = run_binary_trials(
+            [str(exe), "matmul_exec", str(n), str(rounds), str(chunks), "1", str(qcap)],
+            warmup=warmup,
+            runs=runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_exec("matmul_exec", n, rounds),
+        )
+        exec_2w_res = run_binary_trials(
+            [str(exe), "matmul_exec", str(n), str(rounds), str(chunks), str(w2), str(qcap)],
+            warmup=warmup,
+            runs=runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_exec("matmul_exec", n, rounds),
+        )
+        exec_nw_res = run_binary_trials(
+            [str(exe), "matmul_exec", str(n), str(rounds), str(chunks), str(wn), str(qcap)],
+            warmup=warmup,
+            runs=runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_exec("matmul_exec", n, rounds),
+        )
+        scoped_res = run_binary_trials(
+            [str(exe), "matmul_scoped", str(n), str(rounds)],
+            warmup=warmup,
+            runs=runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_exec("matmul_scoped", n, rounds),
+        )
+        short_single_res = run_binary_trials(
+            [str(exe), "short_single", str(short_jobs)],
+            warmup=min(warmup, 1),
+            runs=max(1, min(runs, 3)),
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_exec("short_single", short_jobs),
+        )
+        short_exec_res = run_binary_trials(
+            [str(exe), "short_exec", str(short_jobs), str(w2), str(qcap)],
+            warmup=min(warmup, 1),
+            runs=max(1, min(runs, 3)),
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_exec("short_exec", short_jobs),
+        )
+        uneven_1w_res = run_binary_trials(
+            [str(exe), "uneven_exec", str(uneven_jobs), "1", str(qcap)],
+            warmup=min(warmup, 1),
+            runs=max(1, min(runs, 3)),
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_exec("uneven_exec", uneven_jobs),
+        )
+        uneven_nw_res = run_binary_trials(
+            [str(exe), "uneven_exec", str(uneven_jobs), str(wn), str(qcap)],
+            warmup=min(warmup, 1),
+            runs=max(1, min(runs, 3)),
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_exec("uneven_exec", uneven_jobs),
+        )
+        lifecycle_res = run_binary_trials(
+            [str(exe), "lifecycle", str(lifecycle_rounds), str(w2), str(qcap)],
+            warmup=min(warmup, 1),
+            runs=max(1, min(runs, 3)),
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_exec("lifecycle", lifecycle_rounds),
+        )
+
+        chk_single = single_res["parsed"][0]["checksum"]
+        chk_1w = exec_1w_res["parsed"][0]["checksum"]
+        chk_2w = exec_2w_res["parsed"][0]["checksum"]
+        chk_nw = exec_nw_res["parsed"][0]["checksum"]
+        chk_scoped = scoped_res["parsed"][0]["checksum"]
+        if not (chk_single == chk_1w == chk_2w == chk_nw == chk_scoped):
+            raise RuntimeError(
+                "executor matmul parity mismatch: "
+                f"single={chk_single} w1={chk_1w} w2={chk_2w} wN={chk_nw} scoped={chk_scoped}"
+            )
+        if short_single_res["parsed"][0]["checksum"] != short_exec_res["parsed"][0]["checksum"]:
+            raise RuntimeError(
+                "executor short-job parity mismatch: "
+                f"single={short_single_res['parsed'][0]['checksum']} "
+                f"exec={short_exec_res['parsed'][0]['checksum']}"
+            )
+        if uneven_1w_res["parsed"][0]["checksum"] != uneven_nw_res["parsed"][0]["checksum"]:
+            raise RuntimeError(
+                "executor uneven-job parity mismatch: "
+                f"w1={uneven_1w_res['parsed'][0]['checksum']} "
+                f"wN={uneven_nw_res['parsed'][0]['checksum']}"
+            )
+
+        def _ratio(num: float, den: float) -> float:
+            return round(num / den, 3) if den > 0 else 0.0
+
+        single_med = single_res["wall_ms"]["median"]
+        w1_med = exec_1w_res["wall_ms"]["median"]
+        w2_med = exec_2w_res["wall_ms"]["median"]
+        wn_med = exec_nw_res["wall_ms"]["median"]
+        scoped_med = scoped_res["wall_ms"]["median"]
+        workloads["multithreaded_executor_matmul"] = {
+            "status": "ok",
+            "kind": "cpu",
+            "config": {
+                "n": n,
+                "rounds": rounds,
+                "chunks": chunks,
+                "workers": w2,
+                "max_workers": wn,
+                "queue_capacity": qcap,
+                "short_jobs": short_jobs,
+                "uneven_jobs": uneven_jobs,
+                "lifecycle_rounds": lifecycle_rounds,
+            },
+            "build": build,
+            "correctness": {
+                "checksum": chk_nw,
+                "expected_checksum": chk_single,
+                "single_1w_2w_nw_scoped_parity": True,
+                "short_job_parity": True,
+                "uneven_job_parity": True,
+                "verified": True,
+                "sim_test": sim,
+            },
+            "metrics": {
+                "wall_ms": exec_nw_res["wall_ms"],
+                "single_wall_ms": single_res["wall_ms"],
+                "exec_1w_wall_ms": exec_1w_res["wall_ms"],
+                "exec_2w_wall_ms": exec_2w_res["wall_ms"],
+                "exec_nw_wall_ms": exec_nw_res["wall_ms"],
+                "scoped_wall_ms": scoped_res["wall_ms"],
+                "speedup_2w_vs_single": _ratio(single_med, w2_med),
+                "speedup_nw_vs_single": _ratio(single_med, wn_med),
+                "speedup_2w_vs_1w": _ratio(w1_med, w2_med),
+                "speedup_nw_vs_1w": _ratio(w1_med, wn_med),
+                "speedup_2w_vs_scoped": _ratio(scoped_med, w2_med),
+                "speedup_nw_vs_scoped": _ratio(scoped_med, wn_med),
+                "short_single_wall_ms": short_single_res["wall_ms"],
+                "short_exec_2w_wall_ms": short_exec_res["wall_ms"],
+                "uneven_1w_wall_ms": uneven_1w_res["wall_ms"],
+                "uneven_nw_wall_ms": uneven_nw_res["wall_ms"],
+                "uneven_speedup_nw_vs_1w": _ratio(
+                    uneven_1w_res["wall_ms"]["median"],
+                    uneven_nw_res["wall_ms"]["median"],
+                ),
+                "lifecycle_wall_ms": lifecycle_res["wall_ms"],
+                "maxrss_kib": exec_nw_res["maxrss_kib"],
+                "cpu_user_ms": exec_nw_res["cpu_user_ms"],
+                "cpu_sys_ms": exec_nw_res["cpu_sys_ms"],
+            },
+            "telemetry": exec_nw_res["telemetry"],
         }
 
     # 7. Multi-file build control (examples/project_demo/trout.toml)

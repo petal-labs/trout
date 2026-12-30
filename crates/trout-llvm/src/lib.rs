@@ -791,6 +791,27 @@ fn emit_fn(
                         let _ = writeln!(out, "  store i64 {code}, ptr %{dst}.slot, align 8");
                     }
                 }
+                MirStmt::ExecutorSubmit {
+                    dst,
+                    exec_id,
+                    slot_id,
+                    worker_fn,
+                    frame,
+                } => {
+                    if target.triple.starts_with("wasm32") {
+                        let _ = writeln!(out, "  store i64 -4, ptr %{dst}.slot, align 8");
+                    } else {
+                        let eid = load_operand(out, exec_id, &mfn.locals, &mut next_tmp);
+                        let sid = load_operand(out, slot_id, &mfn.locals, &mut next_tmp);
+                        let fptr = load_ptr(out, frame, &mfn.locals, &mut next_tmp);
+                        let code = next_tmp();
+                        let _ = writeln!(
+                            out,
+                            "  {code} = call i64 @trout_rt_executor_submit(i64 {eid}, i64 {sid}, ptr @{worker_fn}, ptr {fptr})"
+                        );
+                        let _ = writeln!(out, "  store i64 {code}, ptr %{dst}.slot, align 8");
+                    }
+                }
                 MirStmt::Call { dst, callee, args } => {
                     let io_symbol = Subsystem::from_symbol(callee);
                     if target.triple.starts_with("wasm32")
