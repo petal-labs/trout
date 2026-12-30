@@ -122,9 +122,28 @@ fn judge(actual: u64, expected: u64, max_ulp: u64) -> Verdict {
 /// `MAX_ULP`; everything else (predicates, rounding, sign, scaling, stepping, `sqrt`, `mul_add`)
 /// must match bit-for-bit.
 fn tolerance(name: &str) -> u64 {
-    const APPROXIMATE: [&str; 17] = [
-        "cbrt", "hypot", "exp", "exp2", "expm1", "ln", "log2", "log10", "ln_1p", "sin", "cos",
-        "tan", "asin", "acos", "atan", "atan2", "sinh",
+    const APPROXIMATE: [&str; 21] = [
+        "sin_cos",
+        "sin_cos_cos",
+        "to_radians",
+        "to_degrees",
+        "cbrt",
+        "hypot",
+        "exp",
+        "exp2",
+        "expm1",
+        "ln",
+        "log2",
+        "log10",
+        "ln_1p",
+        "sin",
+        "cos",
+        "tan",
+        "asin",
+        "acos",
+        "atan",
+        "atan2",
+        "sinh",
     ];
     if APPROXIMATE.contains(&name) || matches!(name, "cosh" | "tanh") {
         MAX_ULP
@@ -139,6 +158,8 @@ fn expression(row: &Row) -> String {
     }
     let x = format!("core::from_bits({})", row.args[0] as i64);
     match row.name.as_str() {
+        "sin_cos" => return format!("core::bits(sin_of_pair({x}))"),
+        "sin_cos_cos" => return format!("core::bits(cos_of_pair({x}))"),
         "frexp" => return format!("core::bits(frexp_fraction({x}))"),
         "frexp_exp" => return format!("frexp_exponent({x})"),
         "ldexp" => return format!("core::bits(math::ldexp({x}, {}))", row.args[1] as i64),
@@ -159,7 +180,7 @@ fn expression(row: &Row) -> String {
 
 fn program(rows: &[Row]) -> String {
     let mut s = String::from(
-        "use std::math\n\nfn frexp_fraction(x: f64) -> f64 {\n    let (f, _e) = math::frexp(x)\n    f\n}\n\nfn frexp_exponent(x: f64) -> i64 {\n    let (_f, e) = math::frexp(x)\n    e\n}\n\nfn main() -> i64 ! IO {\n",
+        "use std::math\n\nfn frexp_fraction(x: f64) -> f64 {\n    let (f, _e) = math::frexp(x)\n    f\n}\n\nfn frexp_exponent(x: f64) -> i64 {\n    let (_f, e) = math::frexp(x)\n    e\n}\n\nfn sin_of_pair(x: f64) -> f64 {\n    let (s, _c) = math::sin_cos(x)\n    s\n}\n\nfn cos_of_pair(x: f64) -> f64 {\n    let (_s, c) = math::sin_cos(x)\n    c\n}\n\nfn main() -> i64 ! IO {\n",
     );
     for r in rows {
         s += &format!("    println({})\n", expression(r));

@@ -36,6 +36,13 @@ MPFR_UNARY = {
     "asin": gmpy2.asin, "acos": gmpy2.acos, "atan": gmpy2.atan, "sinh": gmpy2.sinh,
     "cosh": gmpy2.cosh, "tanh": gmpy2.tanh,
 }
+with gmpy2.context(precision=400):
+    RAD_PER_DEG = gmpy2.const_pi() / 180
+    DEG_PER_RAD = 180 / gmpy2.const_pi()
+MPFR_UNARY["sin_cos"] = gmpy2.sin  # sine component of the pair
+MPFR_UNARY["sin_cos_cos"] = gmpy2.cos  # cosine component of the pair
+MPFR_UNARY["to_radians"] = lambda x: x * RAD_PER_DEG
+MPFR_UNARY["to_degrees"] = lambda x: x * DEG_PER_RAD
 EXACT_UNARY = ["abs", "canonical", "trunc", "floor", "ceil", "round", "signum", "round_ties_even", "next_up", "next_down"]
 BINARY = ["copysign", "min", "max", "hypot", "atan2", "fmod", "remainder"]
 CONSTANTS = {
@@ -237,8 +244,14 @@ def domain_points(name):
                2.0**-28, 2.0**-54, 1.0, 22.0, 20.0, 0.5, 0.34657359027997264, 1.0397207708399179,
                56.0, 36.7, 38.0, 1024.0, -1074.0, -1075.0, -1022.0, 0.6931471805599453, 1e-300]
         return nb(pts) + [-p for p in nb(pts)]
-    if name in ("sin", "cos", "tan"):
+    if name in ("sin", "cos", "tan", "sin_cos", "sin_cos_cos"):
         return trig_points()
+    if name in ("to_radians", "to_degrees"):
+        k = 180.0 / math.pi if name == "to_degrees" else math.pi / 180.0
+        pts = [180.0, 90.0, 360.0, 45.0, 1.0, 1e-5, math.pi, math.pi / 2, 2 * math.pi, 1e-270, 1e-300, 1e-310,
+               MIN_SUB, MAX_SUB, MIN_NORM, MAX, MAX / k, MAX / 57.29577951308232, MAX / 0.017453292519943295,
+               1e300, 1e301, 1e302, 3e306, 2.0**1000, 2.0**1023, 2.0**-1000, 2.0**-969, 1e-280]
+        return nb(pts) + [-p for p in nb(pts)]
     if name == "atan":
         return nb([0.4375, 0.6875, 1.1875, 2.4375, 2.0**66, 2.0**-27, 1.0, 1e300])
     if name in ("sqrt", "cbrt"):
@@ -247,7 +260,10 @@ def domain_points(name):
 
 
 def sample(rng, name):
-    if name in ("sin", "cos", "tan"):
+    if name in ("to_radians", "to_degrees"):
+        gens = [lambda: rng.uniform(-720, 720), lambda: math.exp(rng.uniform(-745, 709)) * rng.choice((-1, 1)),
+                lambda: rng.uniform(-10, 10)]
+    elif name in ("sin", "cos", "tan", "sin_cos", "sin_cos_cos"):
         gens = [lambda: rng.uniform(-10, 10), lambda: rng.uniform(-1e6, 1e6),
                 lambda: math.exp(rng.uniform(math.log(1e6), math.log(1e300))) * rng.choice((-1, 1))]
     elif name in ("asin", "acos"):

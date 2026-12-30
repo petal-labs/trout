@@ -1644,6 +1644,99 @@ pub fn cos(x: f64) -> f64 {
     kernel_sin(rem.y0, rem.y1)
 }
 
+/// Sine and cosine of `x` in that order from a single argument reduction. Both components are
+/// bit-identical to `sin(x)` and `cos(x)`; infinities and NaN give canonical NaN for both.
+///
+/// ```
+/// let (s, c) = sin_cos(0.0)  // (0.0, 1.0)
+/// ```
+pub fn sin_cos(x: f64) -> (f64, f64) {
+    if !is_finite(x) {
+        let n = core::from_bits(NAN_BITS)
+        return (n, n)
+    }
+    if abs(x) < 7.450580596923828e-09 {
+        return (x, 1.0)
+    }
+    let rem = rem_pio2(x)
+    let s = kernel_sin(rem.y0, rem.y1)
+    let c = kernel_cos(rem.y0, rem.y1)
+    if rem.q == 0 {
+        return (s, c)
+    }
+    if rem.q == 1 {
+        return (c, -s)
+    }
+    if rem.q == 2 {
+        return (-s, -c)
+    }
+    (-c, s)
+}
+
+// pi / 180 and 180 / pi as unevaluated sums of two binary64 values (hi + lo), each rounded from a
+// 300-bit reference; `hi` is the nearest binary64 and `lo` the nearest to the remainder.
+const RAD_PER_DEG_HI: f64 = 0.017453292519943295
+
+const RAD_PER_DEG_LO: f64 = 2.9486522708701687e-19
+
+const DEG_PER_RAD_HI: f64 = 57.29577951308232
+
+const DEG_PER_RAD_LO: f64 = -1.9878495670576283e-15
+
+// x * (hi + lo) with one fused step for the rounding error of the leading product.
+fn scale_by_dd(x: f64, hi: f64, lo: f64) -> f64 {
+    let p = x * hi
+    if is_infinite(p) {
+        return p
+    }
+    let e = mul_add(x, hi, -p) + x * lo
+    p + e
+}
+
+/// Converts degrees to radians: `x * pi / 180` using a double-double `pi / 180`, so the result is
+/// within 1 ULP and never overflows an intermediate. Zeros and infinities keep their sign; NaN is
+/// canonical.
+///
+/// ```
+/// to_radians(180.0) == PI
+/// ```
+pub fn to_radians(x: f64) -> f64 {
+    if is_nan(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    if x == 0.0 || is_infinite(x) {
+        return x
+    }
+    if abs(x) < 1.0e-270 {
+        return ldexp(scale_by_dd(ldexp(x, 100), RAD_PER_DEG_HI, RAD_PER_DEG_LO), -100)
+    }
+    scale_by_dd(x, RAD_PER_DEG_HI, RAD_PER_DEG_LO)
+}
+
+/// Converts radians to degrees: `x * 180 / pi` using a double-double `180 / pi`. Results too large
+/// for binary64 are infinite with the sign of `x`; zeros and infinities keep their sign; NaN is
+/// canonical.
+///
+/// ```
+/// to_degrees(PI) == 180.0
+/// ```
+pub fn to_degrees(x: f64) -> f64 {
+    if is_nan(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    if x == 0.0 || is_infinite(x) {
+        return x
+    }
+    let ax = abs(x)
+    if ax > 1.0e300 {
+        return scale_by_dd(x * 0.015625, DEG_PER_RAD_HI, DEG_PER_RAD_LO) * 64.0
+    }
+    if ax < 1.0e-270 {
+        return ldexp(scale_by_dd(ldexp(x, 100), DEG_PER_RAD_HI, DEG_PER_RAD_LO), -100)
+    }
+    scale_by_dd(x, DEG_PER_RAD_HI, DEG_PER_RAD_LO)
+}
+
 pub fn tan(x: f64) -> f64 {
     if !is_finite(x) {
         return core::from_bits(NAN_BITS)
@@ -2751,4 +2844,71 @@ fn fmod_and_remainder_semantics() {
     // quotients far beyond 2^53
     assert_eq(fmod(1e22, 3.0), 1.0)
     assert_eq(remainder(1e22, 3.0), 1.0)
+}
+
+fn assert_pair_matches(x: f64) {
+    let (s, c) = sin_cos(x)
+    assert_eq(core::bits(s), core::bits(sin(x)))
+    assert_eq(core::bits(c), core::bits(cos(x)))
+}
+
+@test
+fn sin_cos_matches_sin_and_cos_bitwise() {
+    assert_pair_matches(0.0)
+    assert_pair_matches(-0.0)
+    assert_pair_matches(5e-324)
+    assert_pair_matches(-1e-9)
+    assert_pair_matches(7.450580596923828e-09)
+    assert_pair_matches(7.450580596923829e-09)
+    assert_pair_matches(0.5)
+    assert_pair_matches(-0.5)
+    assert_pair_matches(0.7853981633974483)
+    assert_pair_matches(0.7853981633974484)
+    assert_pair_matches(1.5707963267948966)
+    assert_pair_matches(3.141592653589793)
+    assert_pair_matches(-3.141592653589793)
+    assert_pair_matches(4.71238898038469)
+    assert_pair_matches(6.283185307179586)
+    assert_pair_matches(100.0)
+    assert_pair_matches(823549.6645826428)
+    assert_pair_matches(823549.6645826429)
+    assert_pair_matches(1.0e6)
+    assert_pair_matches(1.0e22)
+    assert_pair_matches(-1.0e22)
+    assert_pair_matches(1.0e300)
+    assert_pair_matches(1.7976931348623157e308)
+    let (s0, c0) = sin_cos(-0.0)
+    assert_eq(core::bits(s0), core::bits(-0.0))
+    assert_eq(c0, 1.0)
+    let (sn, cn) = sin_cos(INFINITY)
+    assert_eq(core::bits(sn), NAN_BITS)
+    assert_eq(core::bits(cn), NAN_BITS)
+    let (sm, cm) = sin_cos(NAN)
+    assert_eq(core::bits(sm), NAN_BITS)
+    assert_eq(core::bits(cm), NAN_BITS)
+}
+
+@test
+fn degree_radian_conversions() {
+    assert_eq(to_radians(180.0), PI)
+    assert_eq(to_radians(90.0), FRAC_PI_2)
+    assert_eq(to_radians(45.0), FRAC_PI_4)
+    assert_eq(to_radians(360.0), TAU)
+    assert_eq(to_degrees(PI), 180.0)
+    assert_eq(to_degrees(FRAC_PI_2), 90.0)
+    assert_eq(to_degrees(TAU), 360.0)
+    assert_eq(core::bits(to_radians(-0.0)), core::bits(-0.0))
+    assert_eq(core::bits(to_degrees(-0.0)), core::bits(-0.0))
+    assert_eq(to_radians(INFINITY), INFINITY)
+    assert_eq(to_degrees(NEG_INFINITY), NEG_INFINITY)
+    assert_eq(core::bits(to_radians(NAN)), NAN_BITS)
+    assert_eq(core::bits(to_degrees(core::from_bits(9218868437227405313))), NAN_BITS)
+    // overflow only where the true result exceeds the largest finite value
+    assert_eq(to_degrees(1.7976931348623157e308), INFINITY)
+    assert_eq(to_degrees(-1.7976931348623157e308), NEG_INFINITY)
+    assert_eq(to_degrees(3.0e306), 1.7188733853924698e308)
+    assert_eq(to_radians(1.7976931348623157e308), 3.137566414384587e306)
+    assert_eq(core::bits(to_radians(5e-324)), 0)
+    assert_eq(core::bits(to_radians(-5e-324)), core::bits(-0.0))
+    assert_eq(core::bits(to_degrees(5e-324)), 57)
 }

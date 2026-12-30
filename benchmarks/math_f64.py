@@ -85,6 +85,11 @@ fn frexp_mix(x: f64) -> f64 {
     f + (e as f64)
 }
 
+fn pair_sum(x: f64) -> f64 {
+    let (s, c) = math::sin_cos(x)
+    s + c
+}
+
 fn exc_y(k: i64) -> f64 {
     let m = (k / 8) % 8
     if m == 0 { return 0.0 }
@@ -126,6 +131,18 @@ WORKLOADS: list[Workload] = [
     Workload("powf_subnormal", "powf", "math::powf(1.0e-103 * (1.0 + u), 3.0 + u)"),
     Workload("powf_exceptional", "powf", "math::powf(exc_x(k), exc_y(k))", needs_prelude=True),
     Workload("powf_mixed", "powf", "math::powf(0.1 + 9.9 * u, ((k % 41) as f64) * 0.25 - 5.0)"),
+    Workload("sincos_pair_tiny", "trig", "pair_sum(1.0e-9 * u)", needs_prelude=True),
+    Workload("sincos_sep_tiny", "trig", "math::sin(1.0e-9 * u) + math::cos(1.0e-9 * u)"),
+    Workload("sincos_pair_common", "trig", "pair_sum(40.0 * u - 20.0)", needs_prelude=True),
+    Workload("sincos_sep_common", "trig", "math::sin(40.0 * u - 20.0) + math::cos(40.0 * u - 20.0)"),
+    Workload("sincos_pair_huge", "trig", "pair_sum(1.0e22 * (1.0 + u))", needs_prelude=True),
+    Workload("sincos_sep_huge", "trig", "math::sin(1.0e22 * (1.0 + u)) + math::cos(1.0e22 * (1.0 + u))"),
+    Workload("sincos_pair_mixed", "trig", "pair_sum(math::ldexp(u - 0.5, (k % 40) * 3 - 20))", needs_prelude=True),
+    Workload("sincos_sep_mixed", "trig", "math::sin(math::ldexp(u - 0.5, (k % 40) * 3 - 20)) + math::cos(math::ldexp(u - 0.5, (k % 40) * 3 - 20))"),
+    Workload("to_radians", "trig", "math::to_radians(720.0 * u - 360.0)"),
+    Workload("to_radians_direct", "trig", "(720.0 * u - 360.0) * 0.017453292519943295"),
+    Workload("to_degrees", "trig", "math::to_degrees(12.0 * u - 6.0)"),
+    Workload("to_degrees_direct", "trig", "(12.0 * u - 6.0) * 57.29577951308232"),
     Workload("fmod_smaller", "remainder", "math::fmod(1.0 + u, 3.0 + u)"),
     Workload("fmod_near_equal", "remainder", "math::fmod(1.0 + u, 1.0 + u * 0.5)"),
     Workload("fmod_exact_multiple", "remainder", "math::fmod(((k % 64) + 1) as f64 * 0.75, 0.75)"),
