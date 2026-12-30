@@ -695,9 +695,7 @@ fn object_cache_auth_root() -> io::Result<PathBuf> {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|path| !path.is_empty())
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "user home is unavailable"))?;
-    Ok(PathBuf::from(home)
-        .join(".trout")
-        .join("object-cache-keys"))
+    Ok(PathBuf::from(home).join(".trout").join("object-cache-keys"))
 }
 
 fn load_or_create_object_cache_auth_key(cache_dir: &Path) -> io::Result<ObjectCacheAuthKey> {
@@ -1286,10 +1284,7 @@ mod tests {
         let forged_mac = format!("sha256:{}", public_digest.finalize_hex());
         let object_dir = cache_dir.join("objects");
         fs::write(
-            object_dir.join(format!(
-                "{}.o",
-                forged_mac.strip_prefix("sha256:").unwrap()
-            )),
+            object_dir.join(format!("{}.o", forged_mac.strip_prefix("sha256:").unwrap())),
             forged,
         )
         .unwrap();
@@ -1325,8 +1320,7 @@ mod tests {
 
     #[test]
     fn object_cache_auth_key_is_private_external_and_stable() {
-        let base =
-            std::env::temp_dir().join(format!("trout_db_object_key_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("trout_db_object_key_{}", std::process::id()));
         let cache_dir = base.join("cache");
         let auth_dir = base.join("auth");
         let _ = fs::remove_dir_all(&base);
