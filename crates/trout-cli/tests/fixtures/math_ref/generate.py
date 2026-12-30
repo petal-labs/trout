@@ -39,12 +39,15 @@ MPFR_UNARY = {
 with gmpy2.context(precision=400):
     RAD_PER_DEG = gmpy2.const_pi() / 180
     DEG_PER_RAD = 180 / gmpy2.const_pi()
+MPFR_UNARY["asinh"] = gmpy2.asinh
+MPFR_UNARY["acosh"] = gmpy2.acosh
+MPFR_UNARY["atanh"] = gmpy2.atanh
 MPFR_UNARY["sin_cos"] = gmpy2.sin  # sine component of the pair
 MPFR_UNARY["sin_cos_cos"] = gmpy2.cos  # cosine component of the pair
 MPFR_UNARY["to_radians"] = lambda x: x * RAD_PER_DEG
 MPFR_UNARY["to_degrees"] = lambda x: x * DEG_PER_RAD
 EXACT_UNARY = ["abs", "canonical", "trunc", "floor", "ceil", "round", "signum", "round_ties_even", "next_up", "next_down"]
-BINARY = ["copysign", "min", "max", "hypot", "atan2", "fmod", "remainder"]
+BINARY = ["copysign", "min", "max", "hypot", "atan2", "fmod", "remainder", "log"]
 CONSTANTS = {
     "PI": math.pi, "TAU": math.tau, "FRAC_PI_2": math.pi / 2, "FRAC_PI_4": math.pi / 4,
     "E": math.e, "LN_2": math.log(2), "LN_10": math.log(10), "SQRT_2": math.sqrt(2),
@@ -141,6 +144,22 @@ def ldexp_exact(x, n_bits):
         return bits(math.copysign(math.inf, x))
 
 
+def log_ref(x, b):
+    """ln(x)/ln(b) at 400 bits, rounded once; IEEE special cases follow the documented policy."""
+    if x != x or b != b or b <= 0 or b == 1 or math.isinf(b) or x < 0:
+        return NAN
+    up = b > 1
+    if x == 0:
+        return bits(-math.inf if up else math.inf)
+    if math.isinf(x):
+        return bits(math.inf if up else -math.inf)
+    if x == 1:
+        return bits(0.0 if up else -0.0)
+    with gmpy2.context(precision=400, emin=-5000, emax=5000):
+        q = gmpy2.log(gmpy2.mpfr(x)) / gmpy2.log(gmpy2.mpfr(b))
+    return bits(float(q))
+
+
 def rem_exact(name, x, y):
     """Exact rational quotient: truncated for fmod, nearest-even for remainder (never a binary64 division)."""
     if x != x or y != y or math.isinf(x) or y == 0:
@@ -185,6 +204,8 @@ def reference(name, args):
         return canon(fmin(x, y))
     if name == "max":
         return canon(fmax(x, y))
+    if name == "log":
+        return log_ref(x, y)
     if name in ("fmod", "remainder"):
         return rem_exact(name, x, y)
     if name == "hypot":
@@ -246,6 +267,11 @@ def domain_points(name):
         return nb(pts) + [-p for p in nb(pts)]
     if name in ("sin", "cos", "tan", "sin_cos", "sin_cos_cos"):
         return trig_points()
+    if name in ("asinh", "acosh", "atanh"):
+        pts = [3.725290298461914e-09, 2.0**-28, 2.0**-27, 0.5, 1.0, 2.0, 2.0**28, 2.0**27, 2.0**29, 1e150, 1e154,
+               1e300, MAX, 1.0000001, 1.5, 3.0, 10.0, 0.9999999999999999, 1 - 2.0**-53, 1 + 2.0**-52,
+               0.4999999999999999, 0.3, 0.75, 1e-5, 1e-300, MIN_SUB, MIN_NORM]
+        return nb(pts) + [-p for p in nb(pts)]
     if name in ("to_radians", "to_degrees"):
         k = 180.0 / math.pi if name == "to_degrees" else math.pi / 180.0
         pts = [180.0, 90.0, 360.0, 45.0, 1.0, 1e-5, math.pi, math.pi / 2, 2 * math.pi, 1e-270, 1e-300, 1e-310,
@@ -260,7 +286,11 @@ def domain_points(name):
 
 
 def sample(rng, name):
-    if name in ("to_radians", "to_degrees"):
+    if name in ("asinh", "acosh", "atanh"):
+        gens = [lambda: rng.uniform(-3, 3), lambda: math.exp(rng.uniform(-30, 30)) * rng.choice((-1, 1)),
+                lambda: 1 + math.exp(rng.uniform(-36, 3)), lambda: rng.uniform(-1, 1),
+                lambda: 1 - math.exp(rng.uniform(-36, -0.1))]
+    elif name in ("to_radians", "to_degrees"):
         gens = [lambda: rng.uniform(-720, 720), lambda: math.exp(rng.uniform(-745, 709)) * rng.choice((-1, 1)),
                 lambda: rng.uniform(-10, 10)]
     elif name in ("sin", "cos", "tan", "sin_cos", "sin_cos_cos"):
@@ -294,6 +324,15 @@ def binary_inputs(rng, name):
         w = lambda: math.exp(rng.uniform(-40, 40)) * rng.choice((-1, 1))
         pairs += [(w(), w()) for _ in range(150)]
         pairs += [(1e300, 1e-300), (1e-300, 1e300), (1e-320, 1e-320)]
+    if name == "log":
+        bases = [2.0, 10.0, 0.5, 0.1, 3.0, math.e, 1 + 2.0**-52, 1 - 2.0**-53, 1 + 2.0**-30, 1e-300, 1e300,
+                 MAX, MIN_SUB, MIN_NORM, 1.5, 0.9999999999999999, 7.0, 16.0, 1000.0, 0.25]
+        xs = [0.5, 0.25, 1.0, 2.0, 8.0, 100.0, 0.001, 1 + 2.0**-52, 1 - 2.0**-53, MAX, MIN_SUB, MIN_NORM,
+              1e-300, 1e300, 3.0, 16.0, 1024.0, 0.1, 10.0, math.e]
+        pairs += [(x, b) for x in xs for b in bases]
+        pairs += [(b ** k, b) for b in (3.0, 5.0, 7.0, 0.5, 0.1, 12.0) for k in range(-8, 9)]
+        pairs += [(math.exp(rng.uniform(-700, 700)), math.exp(rng.uniform(-30, 30))) for _ in range(250)]
+        pairs += [(rng.uniform(0.01, 100), 1 + math.exp(rng.uniform(-36, -3))) for _ in range(100)]
     if name in ("fmod", "remainder"):
         e = 2.0**-52
         pairs += [(7.0, 2.0), (-7.0, 2.0), (7.0, -2.0), (-7.0, -2.0), (5.0, 2.0), (-5.0, 2.0), (5.0, -2.0),

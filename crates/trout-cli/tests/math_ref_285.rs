@@ -122,7 +122,11 @@ fn judge(actual: u64, expected: u64, max_ulp: u64) -> Verdict {
 /// `MAX_ULP`; everything else (predicates, rounding, sign, scaling, stepping, `sqrt`, `mul_add`)
 /// must match bit-for-bit.
 fn tolerance(name: &str) -> u64 {
-    const APPROXIMATE: [&str; 21] = [
+    const APPROXIMATE: [&str; 25] = [
+        "asinh",
+        "acosh",
+        "atanh",
+        "log",
         "sin_cos",
         "sin_cos_cos",
         "to_radians",

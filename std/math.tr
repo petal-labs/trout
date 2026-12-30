@@ -1981,6 +1981,183 @@ pub fn atan2(y: f64, x: f64) -> f64 {
     }
 }
 
+const ASINH_TINY: f64 = 3.725290298461914e-09
+
+const ASINH_HUGE: f64 = 268435456.0
+
+/// Inverse hyperbolic sine, odd and defined for every finite input. Tiny arguments return `x`
+/// (keeping the sign of zero), huge ones use `ln(|x|) + ln(2)` so `x * x` is never formed, and the
+/// middle range uses `ln_1p` to avoid cancellation. Infinities map to themselves; NaN is canonical.
+///
+/// ```
+/// asinh(0.0) == 0.0
+/// ```
+pub fn asinh(x: f64) -> f64 {
+    if is_nan(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    if is_infinite(x) {
+        return x
+    }
+    let ax = abs(x)
+    if ax < ASINH_TINY {
+        return x
+    }
+    let r = if ax > ASINH_HUGE {
+        ln(ax) + LN_2
+    } else if ax > 2.0 {
+        ln(2.0 * ax + 1.0 / (sqrt(x * x + 1.0) + ax))
+    } else {
+        let t = x * x
+        ln_1p(ax + t / (1.0 + sqrt(1.0 + t)))
+    }
+    if x < 0.0 {
+        -r
+    } else {
+        r
+    }
+}
+
+/// Inverse hyperbolic cosine for `x >= 1`. `acosh(1)` is `+0`, `acosh(+inf)` is `+inf`, and every
+/// `x < 1` (including `-inf`) and NaN return canonical NaN. Near 1 it factors `x * x - 1` as
+/// `t * (t + 2)` so there is no cancellation, and huge arguments use `ln(x) + ln(2)`.
+///
+/// ```
+/// acosh(1.0) == 0.0
+/// ```
+pub fn acosh(x: f64) -> f64 {
+    if is_nan(x) || x < 1.0 {
+        return core::from_bits(NAN_BITS)
+    }
+    if x == 1.0 {
+        return 0.0
+    }
+    if x > ASINH_HUGE {
+        return ln(x) + LN_2
+    }
+    if x > 2.0 {
+        let t = x * x
+        return ln(2.0 * x - 1.0 / (x + sqrt(t - 1.0)))
+    }
+    let t = x - 1.0
+    ln_1p(t + sqrt(2.0 * t + t * t))
+}
+
+/// Inverse hyperbolic tangent on `[-1, 1]`: odd, `atanh(+-0) = +-0`, `atanh(+-1) = +-inf`, and any
+/// `|x| > 1`, infinity or NaN returns canonical NaN. Uses `ln_1p` of the ratio `2x / (1 - x)` so
+/// both tiny and near-one arguments avoid cancellation.
+///
+/// ```
+/// atanh(0.5) == 0.5493061443340548
+/// ```
+pub fn atanh(x: f64) -> f64 {
+    if is_nan(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    let ax = abs(x)
+    if ax > 1.0 {
+        return core::from_bits(NAN_BITS)
+    }
+    if ax == 1.0 {
+        return if x < 0.0 {
+            NEG_INFINITY
+        } else {
+            INFINITY
+        }
+    }
+    if ax < ASINH_TINY {
+        return x
+    }
+    let r = if ax < 0.5 {
+        let t = ax + ax
+        0.5 * ln_1p(t + t * ax / (1.0 - ax))
+    } else {
+        0.5 * ln_1p((ax + ax) / (1.0 - ax))
+    }
+    if x < 0.0 {
+        -r
+    } else {
+        r
+    }
+}
+
+// ln(ax) for positive finite ax as a double-double: n * ln(2) + ln(m) with m in about [0.707, 1.414].
+fn ln_dd(ax_in: f64) -> Dd {
+    let mut ax = ax_in
+    let mut n: i64 = 0
+    if ax < 2.2250738585072014e-308 {
+        n = n -% 53
+        ax = ax * TWO53
+    }
+    let u = core::bits(ax) as u64
+    let hx = u >> 32
+    let lx = u & 4294967295
+    n = n +% (((hx >> 20) as i64) -% 1023)
+    let j = hx & 1048575
+    let hx_n = if j > 434334 {
+        n = n +% 1
+        j | 1071644672
+    } else {
+        j | 1072693248
+    }
+    let m = core::from_bits(((hx_n << 32) | lx) as i64)
+    let ln = powf_log_dd(m)
+    let nf = n as f64
+    let nl = dd_two_prod(nf, LN2_DD_HI)
+    let sum = dd_two_sum(nl.hi, ln.hi)
+    dd_quick_sum(sum.hi, sum.lo + (nl.lo + nf * LN2_DD_LO + ln.lo))
+}
+
+/// Logarithm of `x` in `base`, computed as a double-double quotient of two double-double natural
+/// logarithms (bases 2 and 10 dispatch to `log2`/`log10`), so the result is within 1 ULP even for
+/// bases adjacent to one. Valid bases are positive, finite and not 1; any other base, a negative
+/// `x`, or a NaN operand returns canonical NaN. `log(0, b)` is `-inf` for `b > 1` and `+inf` for
+/// `b < 1`, `log(+inf, b)` the opposite, and `log(1, b)` is `+0` for `b > 1` and `-0` for `b < 1`.
+///
+/// ```
+/// log(8.0, 2.0) == 3.0
+/// log(0.25, 0.5) == 2.0
+/// ```
+pub fn log(x: f64, base: f64) -> f64 {
+    if is_nan(x) || is_nan(base) || base <= 0.0 || base == 1.0 || is_infinite(base) || x < 0.0 {
+        return core::from_bits(NAN_BITS)
+    }
+    if base == 2.0 {
+        return log2(x)
+    }
+    if base == 10.0 {
+        return log10(x)
+    }
+    let base_gt_one = base > 1.0
+    if x == 0.0 {
+        return if base_gt_one {
+            NEG_INFINITY
+        } else {
+            INFINITY
+        }
+    }
+    if is_infinite(x) {
+        return if base_gt_one {
+            INFINITY
+        } else {
+            NEG_INFINITY
+        }
+    }
+    if x == 1.0 {
+        return if base_gt_one {
+            0.0
+        } else {
+            core::from_bits(i64::MIN)
+        }
+    }
+    let a = ln_dd(x)
+    let b = ln_dd(base)
+    let q1 = a.hi / b.hi
+    let p = dd_two_prod(q1, b.hi)
+    let r = ((a.hi - p.hi) - p.lo) + (a.lo - q1 * b.lo)
+    q1 + r / b.hi
+}
+
 pub fn sinh(x: f64) -> f64 {
     if is_nan(x) {
         return core::from_bits(NAN_BITS)
@@ -2911,4 +3088,72 @@ fn degree_radian_conversions() {
     assert_eq(core::bits(to_radians(5e-324)), 0)
     assert_eq(core::bits(to_radians(-5e-324)), core::bits(-0.0))
     assert_eq(core::bits(to_degrees(5e-324)), 57)
+}
+
+@test
+fn inverse_hyperbolic_special_values() {
+    assert_eq(core::bits(asinh(0.0)), 0)
+    assert_eq(core::bits(asinh(-0.0)), core::bits(-0.0))
+    assert_eq(core::bits(asinh(-3.0)), core::bits(-asinh(3.0)))
+    assert(asinh(1e300) > 691.0)
+    assert(asinh(1e300) < 692.0)
+    assert(is_finite(asinh(1.7976931348623157e308)))
+    assert_eq(asinh(INFINITY), INFINITY)
+    assert_eq(asinh(NEG_INFINITY), NEG_INFINITY)
+    assert(is_nan(asinh(NAN)))
+    assert_eq(core::bits(acosh(1.0)), 0)
+    assert(is_nan(acosh(0.9999999999999999)))
+    assert(is_nan(acosh(NEG_INFINITY)))
+    assert_eq(acosh(INFINITY), INFINITY)
+    assert(is_finite(acosh(1.7976931348623157e308)))
+    assert_eq(core::bits(atanh(-0.0)), core::bits(-0.0))
+    assert_eq(atanh(1.0), INFINITY)
+    assert_eq(atanh(-1.0), NEG_INFINITY)
+    assert(is_nan(atanh(1.0000000000000002)))
+    assert(is_nan(atanh(INFINITY)))
+    assert(is_nan(atanh(NAN)))
+    assert_eq(core::bits(atanh(-0.25)), core::bits(-atanh(0.25)))
+}
+
+@test
+fn inverse_hyperbolic_monotonic_across_branches() {
+    let mut prev = asinh(0.0)
+    let mut pa = acosh(1.0)
+    let mut pt = atanh(0.0)
+    let mut i = 1
+    while i < 2000 {
+        let f = i as f64
+        let a = asinh(f * 0.0025)
+        let c = acosh(1.0 + f * 0.0025)
+        let t = atanh(f * 0.0005)
+        assert(a >= prev)
+        assert(c >= pa)
+        assert(t >= pt)
+        prev = a
+        pa = c
+        pt = t
+        i = i + 1
+    }
+}
+
+@test
+fn log_with_arbitrary_base() {
+    assert_eq(log(8.0, 2.0), 3.0)
+    assert_eq(log(1000.0, 10.0), 3.0)
+    assert_eq(log(0.25, 0.5), 2.0)
+    assert_eq(log(81.0, 3.0), 4.0)
+    assert_eq(log(0.0, 3.0), NEG_INFINITY)
+    assert_eq(log(0.0, 0.5), INFINITY)
+    assert_eq(log(INFINITY, 3.0), INFINITY)
+    assert_eq(log(INFINITY, 0.5), NEG_INFINITY)
+    assert_eq(core::bits(log(1.0, 3.0)), 0)
+    assert_eq(core::bits(log(1.0, 0.5)), core::bits(-0.0))
+    assert(is_nan(log(-1.0, 3.0)))
+    assert(is_nan(log(2.0, 1.0)))
+    assert(is_nan(log(2.0, 0.0)))
+    assert(is_nan(log(2.0, -2.0)))
+    assert(is_nan(log(2.0, INFINITY)))
+    assert(is_nan(log(NAN, 3.0)))
+    assert(is_nan(log(2.0, NAN)))
+    assert(is_finite(log(2.0, 1.0000000000000002)))
 }
