@@ -37,7 +37,7 @@ MPFR_UNARY = {
     "cosh": gmpy2.cosh, "tanh": gmpy2.tanh,
 }
 EXACT_UNARY = ["abs", "canonical", "trunc", "floor", "ceil", "round", "signum", "round_ties_even", "next_up", "next_down"]
-BINARY = ["copysign", "min", "max", "hypot", "atan2"]
+BINARY = ["copysign", "min", "max", "hypot", "atan2", "fmod", "remainder"]
 CONSTANTS = {
     "PI": math.pi, "TAU": math.tau, "FRAC_PI_2": math.pi / 2, "FRAC_PI_4": math.pi / 4,
     "E": math.e, "LN_2": math.log(2), "LN_10": math.log(10), "SQRT_2": math.sqrt(2),
@@ -134,6 +134,21 @@ def ldexp_exact(x, n_bits):
         return bits(math.copysign(math.inf, x))
 
 
+def rem_exact(name, x, y):
+    """Exact rational quotient: truncated for fmod, nearest-even for remainder (never a binary64 division)."""
+    if x != x or y != y or math.isinf(x) or y == 0:
+        return NAN
+    if x == 0 or math.isinf(y):
+        return bits(x)
+    fx, fy = Fraction(x), Fraction(y)
+    q = fx / fy
+    n = int(q) if name == "fmod" else round(q)  # int() truncates; round() is half-even on Fractions
+    r = fx - n * fy
+    if r == 0:
+        return bits(math.copysign(0.0, x))
+    return bits(float(r))
+
+
 def reference(name, args):
     x = val(args[0])
     if name in PREDICATES:
@@ -163,6 +178,8 @@ def reference(name, args):
         return canon(fmin(x, y))
     if name == "max":
         return canon(fmax(x, y))
+    if name in ("fmod", "remainder"):
+        return rem_exact(name, x, y)
     if name == "hypot":
         return canon(mpfr(gmpy2.hypot, x, y))
     if name == "atan2":
@@ -261,6 +278,27 @@ def binary_inputs(rng, name):
         w = lambda: math.exp(rng.uniform(-40, 40)) * rng.choice((-1, 1))
         pairs += [(w(), w()) for _ in range(150)]
         pairs += [(1e300, 1e-300), (1e-300, 1e300), (1e-320, 1e-320)]
+    if name in ("fmod", "remainder"):
+        e = 2.0**-52
+        pairs += [(7.0, 2.0), (-7.0, 2.0), (7.0, -2.0), (-7.0, -2.0), (5.0, 2.0), (-5.0, 2.0), (5.0, -2.0),
+                  (6.0, 4.0), (10.0, 4.0), (2.5, 1.0), (3.5, 1.0), (1.5, 1.0), (0.5, 1.0), (-0.5, 1.0)]
+        for k in range(-12, 13):  # ties and their neighbors, in both directions
+            t = (k + 0.5) * 3.0
+            for a in (t, math.nextafter(t, math.inf), math.nextafter(t, -math.inf)):
+                pairs += [(a, 3.0), (a, -3.0)]
+        pairs += [(2.0**60 + 2.0**8, 3.0), (-(2.0**80), 7.0), (1e22, 3.0), (1e300, 7.0), (1e300, 1e-5),
+                  (MAX, MIN_SUB), (-MAX, MIN_SUB), (MAX, MIN_NORM), (MAX, 3.0), (MAX, 1.0), (MAX, MAX / 2),
+                  (MAX, math.nextafter(MAX, 0.0)), (MAX / 2, MAX), (MAX, -MIN_SUB), (MIN_SUB, MAX),
+                  (MIN_SUB * 3, MIN_SUB * 2), (MIN_SUB * 7, MIN_SUB * 2), (MAX_SUB, MIN_SUB), (MAX_SUB, MIN_NORM),
+                  (MIN_NORM, MAX_SUB), (1.0, 1.0 + e), (1.0 + e, 1.0), (1.0, 1.0 - e / 2), (2.0**1023, 3.0),
+                  (2.0**-1022, 2.0**-1074 * 3), (5.0, math.inf), (-5.0, -math.inf), (-0.0, 3.0)]
+        for _ in range(250):
+            a = rng.choice((-1, 1)) * math.exp(rng.uniform(-745, 709))
+            b = rng.choice((-1, 1)) * math.exp(rng.uniform(-745, 709))
+            pairs.append((a, b))
+            pairs.append((a, a * rng.uniform(0.3, 3.0)))
+            m = rng.randint(1, 40)
+            pairs.append((m * b + b * rng.choice((0.5, 0.25, -0.5, 0.0)), b))
     return pairs
 
 

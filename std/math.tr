@@ -753,6 +753,140 @@ pub fn ldexp(x: f64, n: i64) -> f64 {
     core::from_bits((sign | q) as i64)
 }
 
+// Significand with the hidden bit restored: the finite magnitude is `sig * 2^(exp_field(bits) - 1075)`.
+fn raw_significand(mag: i64) -> i64 {
+    let field = mag >> 52
+    let frac = mag & 4503599627370495
+    if field == 0 {
+        frac
+    } else {
+        frac | 4503599627370496
+    }
+}
+
+fn raw_exponent(mag: i64) -> i64 {
+    let field = mag >> 52
+    if field == 0 {
+        -1074
+    } else {
+        field - 1075
+    }
+}
+
+// Shared exact reduction for `fmod` and `remainder` over finite, nonzero `x` and `y` whose
+// exponent gap is non-negative. Returns `(r, q_odd)` with `X = Q * Y + r`, `0 <= r < Y`, where
+// `X`/`Y` are the integer significands aligned to the divisor's exponent. Each step shifts at most
+// 10 bits, so the residue stays below 2^63; the gap is at most 2045, so there are at most 205 steps.
+fn reduce_significands(sx: i64, ex: i64, sy: i64, ey: i64) -> (i64, bool) {
+    let mut r = sx
+    let mut e = ex
+    let mut odd = false
+    while true {
+        let gap = e - ey
+        let s = if gap > 10 {
+            10
+        } else {
+            gap
+        }
+        let t = r << s
+        odd = (t / sy) & 1 == 1
+        r = t % sy
+        e = e - s
+        if e <= ey || r == 0 {
+            if e > ey {
+                // Remaining shifts only append zero bits to the quotient, so Q is even.
+                odd = false
+            }
+            return (r, odd)
+        }
+    }
+    (r, odd)
+}
+
+/// IEEE-754 `fmod`: `x - trunc(x / y) * y`, computed exactly. The result has the sign of `x` and
+/// `|result| < |y|`; an exact zero keeps the sign of `x`. `fmod(x, 0)`, `fmod(inf, y)` and NaN
+/// operands return canonical NaN; `fmod(x, inf)` is `x` for finite `x`.
+///
+/// ```
+/// fmod(7.0, 2.0) == 1.0
+/// fmod(-7.0, 2.0) == -1.0
+/// ```
+pub fn fmod(x: f64, y: f64) -> f64 {
+    if is_nan(x) || is_nan(y) || is_infinite(x) || y == 0.0 {
+        return core::from_bits(NAN_BITS)
+    }
+    if x == 0.0 || is_infinite(y) {
+        return x
+    }
+    let bx = core::bits(x)
+    let mx = magnitude(bx)
+    let my = magnitude(core::bits(y))
+    if mx < my {
+        return x
+    }
+    let (r, odd) = reduce_significands(raw_significand(mx), raw_exponent(mx), raw_significand(my), raw_exponent(my))
+    let m = ldexp(r as f64, raw_exponent(my))
+    if bx < 0 {
+        -m
+    } else {
+        m
+    }
+}
+
+/// IEEE-754 `remainder`: `x - n * y` where `n` is `x / y` rounded to the nearest integer, ties to
+/// even. The result is exact with `|result| <= |y| / 2`; an exact zero keeps the sign of `x`.
+/// Invalid operands behave as in `fmod`.
+///
+/// ```
+/// remainder(7.0, 2.0) == -1.0
+/// remainder(5.0, 2.0) == 1.0
+/// ```
+pub fn remainder(x: f64, y: f64) -> f64 {
+    if is_nan(x) || is_nan(y) || is_infinite(x) || y == 0.0 {
+        return core::from_bits(NAN_BITS)
+    }
+    if x == 0.0 || is_infinite(y) {
+        return x
+    }
+    let bx = core::bits(x)
+    let mx = magnitude(bx)
+    let my = magnitude(core::bits(y))
+    let ey = raw_exponent(my)
+    let ex = raw_exponent(mx)
+    let sy = raw_significand(my)
+    if ex < ey {
+        // |x| < |y| and y is normal, so y / 2 is exact.
+        let ax = abs(x)
+        let ay = abs(y)
+        if ax > ay * 0.5 {
+            return if bx < 0 {
+                ay - ax
+            } else {
+                ax - ay
+            }
+        }
+        return x
+    }
+    let (r, odd) = reduce_significands(raw_significand(mx), ex, sy, ey)
+    let twice = r * 2
+    let up = twice > sy || (twice == sy && odd)
+    let negative = bx < 0
+    if up {
+        let m = ldexp((sy - r) as f64, ey)
+        return if negative {
+            m
+        } else {
+            -m
+        }
+    }
+    let m = ldexp(r as f64, ey)
+    if negative {
+        -m
+    } else {
+        m
+    }
+}
+
 pub fn cbrt(x: f64) -> f64 {
     if is_nan(x) {
         return core::from_bits(NAN_BITS)
@@ -2576,4 +2710,45 @@ fn round_ties_even_and_neighbors() {
     assert_eq(core::bits(next_up(core::from_bits(4503599627370495))), 4503599627370496)
     assert_eq(core::bits(next_up(core::from_bits(9218868437227405313))), NAN_BITS)
     assert_eq(core::bits(next_down(core::from_bits(9218868437227405313))), NAN_BITS)
+}
+
+@test
+fn fmod_and_remainder_semantics() {
+    assert_eq(fmod(7.0, 2.0), 1.0)
+    assert_eq(remainder(7.0, 2.0), -1.0)
+    assert_eq(remainder(5.0, 2.0), 1.0)
+    assert_eq(remainder(3.0, 2.0), -1.0)
+    assert_eq(fmod(-7.0, 2.0), -1.0)
+    assert_eq(fmod(7.0, -2.0), 1.0)
+    assert_eq(remainder(-7.0, 2.0), 1.0)
+    assert_eq(remainder(7.0, -2.0), -1.0)
+    assert_eq(remainder(2.5, 1.0), 0.5)
+    assert_eq(remainder(3.5, 1.0), -0.5)
+    assert_eq(remainder(0.5, 1.0), 0.5)
+    assert_eq(remainder(0.5000000000000001, 1.0), -0.4999999999999999)
+    assert_eq(remainder(1.5, 1.0), -0.5)
+    // exact zeros keep the dividend's sign
+    assert_eq(core::bits(fmod(-6.0, 3.0)), core::bits(-0.0))
+    assert_eq(core::bits(remainder(-6.0, 3.0)), core::bits(-0.0))
+    assert_eq(core::bits(remainder(6.0, -3.0)), 0)
+    assert_eq(core::bits(fmod(-0.0, 3.0)), core::bits(-0.0))
+    // invalid operands
+    assert_eq(core::bits(fmod(1.0, 0.0)), NAN_BITS)
+    assert_eq(core::bits(remainder(1.0, -0.0)), NAN_BITS)
+    assert_eq(core::bits(fmod(INFINITY, 2.0)), NAN_BITS)
+    assert_eq(core::bits(remainder(NEG_INFINITY, 2.0)), NAN_BITS)
+    assert_eq(core::bits(fmod(NAN, 2.0)), NAN_BITS)
+    assert_eq(core::bits(remainder(1.0, core::from_bits(9218868437227405313))), NAN_BITS)
+    assert_eq(fmod(5.0, INFINITY), 5.0)
+    assert_eq(remainder(-5.0, NEG_INFINITY), -5.0)
+    // extreme gaps and subnormal results
+    assert_eq(core::bits(fmod(1.7976931348623157e308, 5e-324)), 0)
+    assert_eq(core::bits(remainder(-1.7976931348623157e308, 5e-324)), core::bits(-0.0))
+    assert_eq(fmod(1.7976931348623157e308, 3.0), 2.0)
+    assert_eq(fmod(1.5e-323, 1e-323), 5e-324)
+    assert_eq(remainder(1.5e-323, 1e-323), -5e-324)
+    assert_eq(remainder(2.5e-323, 1e-323), 5e-324)
+    // quotients far beyond 2^53
+    assert_eq(fmod(1e22, 3.0), 1.0)
+    assert_eq(remainder(1e22, 3.0), 1.0)
 }
