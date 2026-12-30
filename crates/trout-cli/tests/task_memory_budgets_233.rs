@@ -571,8 +571,39 @@ pub fn run_wasm() -> i64 ! Async {
 
     let scratch = NativeScratch::create().unwrap();
     let file = scratch.join("wasm_budget.tr");
-    let out_wasm = scratch.join("wasm_budget.wasm");
     fs::write(&file, src).unwrap();
+
+    for target in ["wasm32-wasip1", "wasm32-unknown-unknown"] {
+        let emit = Command::new(env!("CARGO_BIN_EXE_trout"))
+            .env("TROUT_CACHE_DIR", scratch.join("cache"))
+            .args(["build", "--target", target, "--emit-ir"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(
+            emit.status.success(),
+            "wasm emit-ir ({target}) failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&emit.stdout),
+            String::from_utf8_lossy(&emit.stderr),
+        );
+        let ir = String::from_utf8(emit.stdout).unwrap();
+        assert!(
+            ir.contains(&format!("target triple = \"{target}\"")),
+            "expected target triple `{target}` in emitted IR"
+        );
+        assert!(
+            ir.contains("define internal i64 @__trout_tg_poll_0"),
+            "expected single reusable poll helper in emitted IR for `{target}`"
+        );
+        // Op::GroupBegin (809) must pass non-null frame_bytes via inttoptr, never null.
+        assert!(
+            ir.contains("inttoptr i64 "),
+            "expected inttoptr frame_bytes in emitted IR for `{target}`"
+        );
+    }
+
+    // When host clang includes the wasm32 target (Linux/Windows/WASI CI), also emit a Wasm object.
+    let out_wasm = scratch.join("wasm_budget.wasm");
     let build = Command::new(env!("CARGO_BIN_EXE_trout"))
         .env("TROUT_CACHE_DIR", scratch.join("cache"))
         .args(["build", "--target", "wasm32-wasip1", "-o"])
@@ -580,13 +611,16 @@ pub fn run_wasm() -> i64 ! Async {
         .arg(&file)
         .output()
         .unwrap();
-    assert!(
-        build.status.success(),
-        "wasm32-wasip1 build failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&build.stdout),
-        String::from_utf8_lossy(&build.stderr),
-    );
-    assert!(out_wasm.exists(), "expected wasm output artifact");
+    if build.status.success() {
+        assert!(out_wasm.exists(), "expected wasm output artifact");
+    } else {
+        let stderr = String::from_utf8_lossy(&build.stderr);
+        assert!(
+            stderr.contains("No available targets are compatible with triple"),
+            "unexpected wasm32-wasip1 build failure:\nstdout: {}\nstderr: {stderr}",
+            String::from_utf8_lossy(&build.stdout),
+        );
+    }
 }
 
 #[test]
