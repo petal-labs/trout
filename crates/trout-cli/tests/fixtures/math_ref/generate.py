@@ -106,6 +106,27 @@ def fmax(x, y):
     return y
 
 
+MASK64 = (1 << 64) - 1
+
+
+def ldexp_exact(x, n_bits):
+    """x * 2^n via exact rational arithmetic; float(Fraction) rounds once, to nearest even."""
+    n = n_bits - (1 << 64) if n_bits >> 63 else n_bits
+    if x != x:
+        return NAN
+    if x == 0 or math.isinf(x):
+        return bits(x)
+    if n > 5000:
+        return bits(math.copysign(math.inf, x))
+    if n < -5000:
+        return bits(math.copysign(0.0, x))
+    q = Fraction(x) * (Fraction(2) ** n)
+    try:
+        return bits(float(q))
+    except OverflowError:
+        return bits(math.copysign(math.inf, x))
+
+
 def reference(name, args):
     x = val(args[0])
     if name in PREDICATES:
@@ -122,6 +143,12 @@ def reference(name, args):
         return canon(exact_unary(name, x))
     if name in MPFR_UNARY:
         return canon(mpfr(MPFR_UNARY[name], x))
+    if name == "frexp":
+        return NAN if x != x else bits(math.frexp(x)[0]) if math.isfinite(x) else args[0]
+    if name == "frexp_exp":
+        return 0 if not math.isfinite(x) else math.frexp(x)[1] & MASK64
+    if name == "ldexp":
+        return ldexp_exact(x, args[1])
     y = val(args[1])
     if name == "copysign":
         return canon(math.copysign(x, y)) if x == x else NAN
@@ -242,9 +269,38 @@ def fma_inputs(rng):
     return rows
 
 
+def scaling_rows(rng):
+    xs = [v for v in specials() if v == v]
+    xs += [math.ldexp(rng.uniform(1, 2) * rng.choice((-1, 1)), rng.randint(-1074, 1023)) for _ in range(120)]
+    xs += [val(rng.getrandbits(63) | (rng.getrandbits(1) << 63)) for _ in range(40)]
+    xs = [x for x in xs if x == x]
+    out = [("frexp", (bits(x),)) for x in xs] + [("frexp_exp", (bits(x),)) for x in xs]
+    out += [("frexp", (n,)) for n in NANS] + [("frexp_exp", (n,)) for n in NANS]
+    ns = [0, 1, -1, 52, 53, 54, 1023, 1024, 1025, -1022, -1023, -1074, -1075, -1076, -1077, 2046, -2046,
+          2098, -2098, 2**31, -(2**31), 2**62, -(2**62), 2**63 - 1, -(2**63), 2**63 - 2, -(2**63) + 1]
+    for x in xs[:150]:
+        for n in rng.sample(ns, 6) + [rng.randint(-2200, 2200)]:
+            out.append(("ldexp", (bits(x), n & MASK64)))
+    # every encoded exponent class and halfway cases at the subnormal boundary
+    for e in range(-1074, 1024, 13):
+        for frac in (1.0, 1.5, 1 + 2.0**-52, 2 - 2.0**-52, rng.uniform(1, 2)):
+            x = math.ldexp(frac, e)
+            for n in (-1, 1, -1022 - e, -1074 - e, -1075 - e, -1076 - e, 1023 - e, 1024 - e):
+                out.append(("ldexp", (bits(x), n & MASK64)))
+    for k in range(-1080, -1060):
+        for m in (1, 3, 2**52 - 1, 2**52, 2**52 + 1, 2**53 - 1):
+            x = float(m)
+            out.append(("ldexp", (bits(x), (k) & MASK64)))
+            out.append(("ldexp", (bits(-x), (k) & MASK64)))
+    out.append(("ldexp", (bits(MIN_SUB), 1)))
+    out.append(("ldexp", (bits(MIN_SUB), 2**63 - 1 & MASK64)))
+    out.append(("ldexp", (bits(MAX), (-(2**63)) & MASK64)))
+    return out
+
+
 def rows():
     rng = random.Random(SEED)
-    out = []
+    out = scaling_rows(random.Random(SEED + 1))
     for name in PREDICATES + EXACT_UNARY:
         for x in specials() + [rng.uniform(-100, 100) for _ in range(40)]:
             out.append((name, (bits(x),)))

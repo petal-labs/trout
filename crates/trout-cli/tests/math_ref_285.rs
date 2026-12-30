@@ -150,6 +150,13 @@ fn expression(row: &Row) -> String {
     if is_const(&row.name) {
         return format!("core::bits(math::{})", row.name);
     }
+    let x = format!("core::from_bits({})", row.args[0] as i64);
+    match row.name.as_str() {
+        "frexp" => return format!("core::bits(frexp_fraction({x}))"),
+        "frexp_exp" => return format!("frexp_exponent({x})"),
+        "ldexp" => return format!("core::bits(math::ldexp({x}, {}))", row.args[1] as i64),
+        _ => {}
+    }
     let args: Vec<String> = row
         .args
         .iter()
@@ -164,7 +171,9 @@ fn expression(row: &Row) -> String {
 }
 
 fn program(rows: &[Row]) -> String {
-    let mut s = String::from("use std::math\n\nfn main() -> i64 ! IO {\n");
+    let mut s = String::from(
+        "use std::math\n\nfn frexp_fraction(x: f64) -> f64 {\n    let (f, _e) = math::frexp(x)\n    f\n}\n\nfn frexp_exponent(x: f64) -> i64 {\n    let (_f, e) = math::frexp(x)\n    e\n}\n\nfn main() -> i64 ! IO {\n",
+    );
     for r in rows {
         s += &format!("    println({})\n", expression(r));
     }
@@ -323,7 +332,7 @@ fn fixture_is_dense_enough_per_function() {
             assert!(*n >= 100, "{name} has only {n} vectors");
         }
     }
-    assert!(rows.len() > 9000);
+    assert!(rows.len() > 18000);
 }
 
 #[test]

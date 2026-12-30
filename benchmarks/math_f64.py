@@ -80,6 +80,11 @@ fn exc_x(k: i64) -> f64 {
     2.0
 }
 
+fn frexp_mix(x: f64) -> f64 {
+    let (f, e) = math::frexp(x)
+    f + (e as f64)
+}
+
 fn exc_y(k: i64) -> f64 {
     let m = (k / 8) % 8
     if m == 0 { return 0.0 }
@@ -121,6 +126,11 @@ WORKLOADS: list[Workload] = [
     Workload("powf_subnormal", "powf", "math::powf(1.0e-103 * (1.0 + u), 3.0 + u)"),
     Workload("powf_exceptional", "powf", "math::powf(exc_x(k), exc_y(k))", needs_prelude=True),
     Workload("powf_mixed", "powf", "math::powf(0.1 + 9.9 * u, ((k % 41) as f64) * 0.25 - 5.0)"),
+    Workload("ldexp_shift", "scaling", "math::ldexp(0.5 + u, k % 64 - 32)"),
+    Workload("ldexp_subnormal", "scaling", "math::ldexp(1.0 + u, k % 60 - 1080)"),
+    Workload("ldexp_extreme", "scaling", "math::ldexp(1.0 + u, i64::MAX - k % 4 - (k % 2) * 4611686018427387904)"),
+    Workload("frexp_normal", "scaling", "frexp_mix(1.0e10 * (1.0 + u))", needs_prelude=True),
+    Workload("frexp_subnormal", "scaling", "frexp_mix(1.0e-310 * (1.0 + u))", needs_prelude=True),
     Workload("sin", "trig", "math::sin(40.0 * u - 20.0)"),
     Workload("cos", "trig", "math::cos(40.0 * u - 20.0)"),
     Workload("tan", "trig", "math::tan(3.0 * u - 1.5)"),

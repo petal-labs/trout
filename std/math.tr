@@ -585,6 +585,86 @@ fn ldexp_pow2(x: f64, exp_in: i64) -> f64 {
     v * scale
 }
 
+/// Splits a finite nonzero `x` into `(fraction, exponent)` with `x == fraction * 2^exponent` and
+/// `0.5 <= |fraction| < 1`. Zeros and infinities return `(x, 0)`; NaN returns `(NAN, 0)`.
+///
+/// ```
+/// frexp(8.0)   == (0.5, 4)
+/// frexp(-0.75) == (-0.75, 0)
+/// ```
+pub fn frexp(x: f64) -> (f64, i64) {
+    if is_nan(x) {
+        return (core::from_bits(NAN_BITS), 0)
+    }
+    if x == 0.0 || is_infinite(x) {
+        return (x, 0)
+    }
+    let mut v = x
+    let mut bias: i64 = 0
+    if is_subnormal(x) {
+        v = x * TWO54
+        bias = -54
+    }
+    let b = core::bits(v) as u64
+    let e = ((b >> 52) & 2047) as i64
+    let frac_bits = (b & 4503599627370495) | (1022 << 52)
+    let sign = b & 9223372036854775808
+    (core::from_bits((sign | frac_bits) as i64), e -% 1022 +% bias)
+}
+
+/// Computes `x * 2^n` with a single round-to-nearest-even at the subnormal boundary. Signed zeros,
+/// infinities and the sign of overflow or underflow are preserved; NaN returns canonical NaN. Any
+/// `i64` exponent is accepted; the work is constant-time.
+///
+/// ```
+/// ldexp(0.5, 4)     == 8.0
+/// ldexp(1.0, -1074) == 5e-324
+/// ```
+pub fn ldexp(x: f64, n: i64) -> f64 {
+    if is_nan(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    if x == 0.0 || is_infinite(x) || n == 0 {
+        return x
+    }
+    let mut v = x
+    let mut bias: i64 = 0
+    if is_subnormal(x) {
+        v = x * TWO54
+        bias = -54
+    }
+    // |x| < 2^1024 and the smallest nonzero result is 2^-1074, so +-4000 already saturates.
+    let nc = if n > 4000 {
+        4000
+    } else if n < -4000 {
+        -4000
+    } else {
+        n
+    }
+    let b = core::bits(v) as u64
+    let sign = b & 9223372036854775808
+    let m = (b & 4503599627370495) | 4503599627370496
+    let e = ((b >> 52) & 2047) as i64 +% bias +% nc
+    if e >= 2047 {
+        return core::from_bits((sign | 9218868437227405312) as i64)
+    }
+    if e >= 1 {
+        return core::from_bits((sign | ((e as u64) << 52) | (m & 4503599627370495)) as i64)
+    }
+    let s = 1 -% e
+    if s > 54 {
+        return core::from_bits(sign as i64)
+    }
+    let su = s as u64
+    let mut q = m >> su
+    let rem = m & ((1 << su) - 1)
+    let half = 1 << (su - 1)
+    if rem > half || (rem == half && (q & 1) == 1) {
+        q = q + 1
+    }
+    core::from_bits((sign | q) as i64)
+}
+
 pub fn cbrt(x: f64) -> f64 {
     if is_nan(x) {
         return core::from_bits(NAN_BITS)
@@ -2331,4 +2411,39 @@ fn ln_1p_reduction_threshold() {
     // 0.4084... sits below sqrt(2) - 1; reducing it cancelled and was 1.65 ULP off.
     let x = core::from_bits(4601015563750733658)
     assert_eq(core::bits(ln_1p(x)), 4599831398619502293)
+}
+
+@test
+fn frexp_ldexp_boundaries_and_recomposition() {
+    let (f, e) = frexp(8.0)
+    assert_eq(f, 0.5)
+    assert_eq(e, 4)
+    let (fs, es) = frexp(core::from_bits(1))
+    assert_eq(core::bits(fs), core::bits(0.5))
+    assert_eq(es, -1073)
+    let (fm, em) = frexp(1.7976931348623157e308)
+    assert_eq(core::bits(fm), 4607182418800017407)
+    assert_eq(em, 1024)
+    let (fz, ez) = frexp(-0.0)
+    assert_eq(core::bits(fz), core::bits(-0.0))
+    assert_eq(ez, 0)
+    let (fi, ei) = frexp(NEG_INFINITY)
+    assert_eq(fi, NEG_INFINITY)
+    assert_eq(ei, 0)
+    let (fnan, enan) = frexp(core::from_bits(9218868437227405313))
+    assert_eq(core::bits(fnan), NAN_BITS)
+    assert_eq(enan, 0)
+    assert_eq(core::bits(ldexp(fm, em)), core::bits(1.7976931348623157e308))
+    assert_eq(core::bits(ldexp(1.0, -1074)), 1)
+    // halfway to the smallest subnormal rounds to even (zero); just above rounds up
+    assert_eq(core::bits(ldexp(1.0, -1075)), 0)
+    assert_eq(core::bits(ldexp(-1.0, -1075)), core::bits(-0.0))
+    assert_eq(core::bits(ldexp(1.5, -1075)), 1)
+    assert_eq(core::bits(ldexp(1.5, -1074)), 2)
+    assert_eq(ldexp(1.0, 1024), INFINITY)
+    assert_eq(ldexp(-1.0, 9223372036854775807), NEG_INFINITY)
+    assert_eq(core::bits(ldexp(-1.0, -9223372036854775807 - 1)), core::bits(-0.0))
+    assert_eq(core::bits(ldexp(core::from_bits(1), 9223372036854775807)), core::bits(INFINITY))
+    assert_eq(core::bits(ldexp(NAN, 3)), NAN_BITS)
+    assert_eq(core::bits(ldexp(-0.0, 5)), core::bits(-0.0))
 }
