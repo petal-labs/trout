@@ -3097,6 +3097,12 @@ fn report_to_json(r: &VerificationReport) -> JsonVal {
         "obligation_count".into(),
         JsonVal::Int(r.total_obligations() as i128),
     );
+    if r.runtime_checked_obligations() > 0 {
+        obj.insert(
+            "runtime_checked_count".into(),
+            JsonVal::Int(r.runtime_checked_obligations() as i128),
+        );
+    }
     obj.insert("has_obligations".into(), JsonVal::Bool(r.has_obligations()));
     obj.insert(
         "spec_closure_hash".into(),

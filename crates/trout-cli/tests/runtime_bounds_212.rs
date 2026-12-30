@@ -124,6 +124,43 @@ fn json_marks_runtime_checked() {
     assert_eq!(table.matches("\"runtime_checked\":true").count(), 1);
     let local = symbol_json(&json, "sum_local");
     assert!(!local.contains("runtime_checked"));
+    // Report-level count, present only when positive (matches MCP and `doc --json`).
+    assert!(table.contains("\"runtime_checked_count\":1"), "{table}");
+    assert!(!local.contains("runtime_checked_count"), "{local}");
+}
+
+#[test]
+fn doc_json_reports_runtime_checked_count() {
+    let d = Dir::new("docjson");
+    let f = d.write(REPRO);
+    let out = trout(
+        &d.cache(),
+        &["doc", "--json", "-o", d.0.join("out").to_str().unwrap()],
+        &f,
+    );
+    let so = stdout(&out);
+    assert!(
+        out.status.success(),
+        "{so}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = compact(&so);
+    // Items serialize with sorted keys, ending with their own `signature`.
+    let item = |name: &str| -> String {
+        let key = format!("\"name\":\"{name}\"");
+        let start = json
+            .find(&key)
+            .unwrap_or_else(|| panic!("no item {name}: {json}"));
+        let rest = &json[start..];
+        let end = rest[key.len()..]
+            .find("\"name\":")
+            .map_or(rest.len(), |e| e + key.len());
+        rest[..end].to_string()
+    };
+    let table = item("sum_table");
+    assert!(table.contains("\"runtime_checked_count\":1"), "{table}");
+    let local = item("sum_local");
+    assert!(!local.contains("runtime_checked_count"), "{local}");
 }
 
 #[test]

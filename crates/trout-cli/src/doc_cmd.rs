@@ -1000,6 +1000,12 @@ fn module_to_json(m: &DocModule) -> JsonVal {
                     if let Some(cnt) = it.obligation_count {
                         io.insert("obligation_count".into(), JsonVal::Int(cnt as i128));
                     }
+                    if it.runtime_checked > 0 {
+                        io.insert(
+                            "runtime_checked_count".into(),
+                            JsonVal::Int(it.runtime_checked as i128),
+                        );
+                    }
                     if let Some(has_obs) = it.has_obligations {
                         io.insert("has_obligations".into(), JsonVal::Bool(has_obs));
                     }
