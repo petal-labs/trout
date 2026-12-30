@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A family is enforced once its correction lands: powi in #283, powf in #284.
 const ENFORCE_POWI: bool = true;
-const ENFORCE_POWF: bool = false;
+const ENFORCE_POWF: bool = true;
 const MAX_ULP: u64 = 1;
 const STEP_LIMIT: usize = 4_000_000_000;
 
@@ -416,4 +416,82 @@ fn powi_edge_vectors_are_exact_on_all_backends() {
     let edges = parse_vectors(EDGE_FIXTURE);
     assert!(edges.len() > 4000);
     check_backends(&edges, true, false);
+}
+
+const POWF_FRACTIONAL: &str = include_str!("fixtures/math_pow/powf_fractional.txt");
+
+/// MPFR-referenced `powf` rows with fractional, huge and boundary exponents (#284).
+#[test]
+fn powf_fractional_vectors_match_reference_on_all_backends() {
+    let rows: Vec<(u64, u64, u64)> = POWF_FRACTIONAL
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(|l| {
+            let mut it = l
+                .split_whitespace()
+                .map(|t| u64::from_str_radix(t, 16).unwrap());
+            (it.next().unwrap(), it.next().unwrap(), it.next().unwrap())
+        })
+        .collect();
+    assert!(rows.len() > 1500);
+    let mut src = String::from("use std::math\n\nfn main() -> i64 ! IO {\n");
+    for (b, e, _) in &rows {
+        src += &format!(
+            "    println(core::bits(math::powf(core::from_bits({}), core::from_bits({}))))\n",
+            *b as i64, *e as i64
+        );
+    }
+    src += "    0\n}\n";
+    let p = Project::new();
+    fs::write(p.0.join("src/main.tr"), src).unwrap();
+    let n = rows.len();
+    let cl = run_native(
+        &p,
+        "cranelift",
+        &[
+            "build",
+            "--bin",
+            "--backend",
+            "cranelift",
+            "-o",
+            "app_cl",
+            "src/main.tr",
+        ],
+        "app_cl",
+        n,
+    );
+    let ll = run_native(
+        &p,
+        "llvm-O3",
+        &["build", "--bin", "--release", "-o", "app_ll", "src/main.tr"],
+        "app_ll",
+        n,
+    );
+    let mir = run_mir(&p, n);
+    assert_eq!(mir, cl, "cranelift disagrees with mir");
+    assert_eq!(mir, ll, "llvm-O3 disagrees with mir");
+    let (mut max, mut inexact, mut bad) = (0, 0, Vec::new());
+    for ((b, e, want), got) in rows.iter().zip(&mir) {
+        let got = got.expect("missing result row");
+        match judge(got, *want, MAX_ULP) {
+            Verdict::Ok { ulp } => {
+                max = max.max(ulp);
+                inexact += usize::from(ulp > 0);
+            }
+            v => bad.push((
+                format!("{b:016x}"),
+                format!("{e:016x}"),
+                format!("{want:016x}"),
+                format!("{got:016x}"),
+                v,
+            )),
+        }
+    }
+    eprintln!("powf fractional: max {max} ulp, {inexact}/{n} not correctly rounded");
+    assert!(
+        bad.is_empty(),
+        "{} rows outside contract, first: {:?}",
+        bad.len(),
+        bad.first()
+    );
 }

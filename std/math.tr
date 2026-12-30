@@ -351,6 +351,11 @@ const IVLN2_H: f64 = 1.4426946640014648
 
 const IVLN2_L: f64 = 3.768874985636099e-07
 
+// log2(e) split with a 23-bit head so head products stay exact; the tail carries the bits past binary64.
+const POW_IVLN2_H: f64 = 1.4426950216293335
+
+const POW_IVLN2_L: f64 = 1.9259629911266175e-08
+
 const IVLN10_H: f64 = 0.4342944622039795
 
 const IVLN10_L: f64 = 1.9699272335463627e-08
@@ -1700,6 +1705,30 @@ fn int_parity(y: f64) -> i64 {
     }
 }
 
+const LN2_DD_HI: f64 = 0.6931471805599453
+
+const LN2_DD_LO: f64 = 2.3190468138462996e-17
+
+// ln(ax) for ax in [0.7, 1.42] as a double-double: 2s(1 + s^2/3 + s^4/5 + ...) with s = (ax - 1) / (ax + 1)
+// carried as a pair, so the error stays far below the final rounding even when scaled by large exponents.
+fn powf_log_dd(ax: f64) -> Dd {
+    let un = ax - 1.0
+    let v = ax + 1.0
+    let verr = ax - (v - 1.0)
+    let s0 = un / v
+    let p = dd_two_prod(s0, v)
+    let sl = (((un - p.hi) - p.lo) - s0 * verr) / v
+    let w = dd_mul(s0, sl, s0, sl)
+    let q = w.hi / 3.0
+    let qp = dd_two_prod(q, 3.0)
+    let ql = (((w.hi - qp.hi) - qp.lo) + w.lo) / 3.0
+    let w2 = w.hi * w.hi
+    let tail = w2 * (0.2 + w.hi * (0.14285714285714285 + w.hi * (0.1111111111111111 + w.hi * (0.09090909090909091 + w.hi * (0.07692307692307693 + w.hi * (0.06666666666666667 + w.hi * (0.058823529411764705 + w.hi * (0.05263157894736842 + w.hi * (0.047619047619047616 + w.hi * (0.043478260869565216 + w.hi * (0.04 + w.hi * 0.037037037037037035)))))))))))
+    let u = dd_two_sum(1.0, q)
+    let bb = dd_quick_sum(u.hi, u.lo + ql + tail)
+    dd_mul(2.0 * s0, 2.0 * sl, bb.hi, bb.lo)
+}
+
 pub fn powf(x: f64, y: f64) -> f64 {
     if y == 0.0 {
         return 1.0
@@ -1843,64 +1872,27 @@ pub fn powf(x: f64, y: f64) -> f64 {
             }
         }
     }
-    let u_num = ax - 1.0
-    let v_den = ax + 1.0
-    let s = u_num / v_den
-    let s2 = s * s
-    let s_h = trunc_lo32(s)
-    let v_h = trunc_lo32(v_den)
-    let v_l = v_den - v_h
-    let s_l = (u_num - s_h * v_h - s_h * v_l) / v_den
-    let r = s2 * (LG1 + s2 * (LG2 + s2 * (LG3 + s2 * (LG4 + s2 * (LG5 + s2 * (LG6 + s2 * LG7))))))
-    let a_h = 2.0 * s_h
-    let a_l = 2.0 * s_l + s * r
-    let p_h = a_h * IVLN2_H
-    let p_l = a_l * IVLN2_H + (a_h + a_l) * IVLN2_L
-    let fn_val = n as f64
-    let t1 = fn_val + p_h
-    let t2 = if abs(fn_val) >= abs(p_h) {
-        ((fn_val - t1) + p_h) + p_l
-    } else {
-        ((p_h - t1) + fn_val) + p_l
-    }
-    let t_hi = trunc_lo32(t1)
-    let t_lo = (t1 - t_hi) + t2
-    let y_hi = trunc_lo32(y)
-    let y_lo = y - y_hi
-    let z_hi = t_hi * y_hi
-    let z_lo = t_lo * y_hi + (t_hi + t_lo) * y_lo
-    let z = z_hi + z_lo
-    if z >= 1024.0 {
-        return if neg_res {
-            NEG_INFINITY
-        } else {
-            INFINITY
-        }
-    }
-    if z <= -1075.0 {
-        return if neg_res {
+    let ln = powf_log_dd(ax)
+    let nf = n as f64
+    let nl = dd_two_prod(nf, LN2_DD_HI)
+    let sum = dd_two_sum(nl.hi, ln.hi)
+    let t = dd_quick_sum(sum.hi, sum.lo + (nl.lo + nf * LN2_DD_LO + ln.lo))
+    if abs(y * t.hi) > 800.0 {
+        let grows = (y * t.hi) > 0.0
+        return if grows {
+            if neg_res {
+                NEG_INFINITY
+            } else {
+                INFINITY
+            }
+        } else if neg_res {
             core::from_bits(i64::MIN)
         } else {
             0.0
         }
     }
-    let k = floor(z + 0.5) as i64
-    let f_hi = z_hi - (k as f64)
-    let f_sum = f_hi + z_lo
-    let f_err = if abs(f_hi) >= abs(z_lo) {
-        (f_hi - f_sum) + z_lo
-    } else {
-        (z_lo - f_sum) + f_hi
-    }
-    let fh = trunc_lo27(f_sum)
-    let fl = (f_sum - fh) + f_err
-    let ehi = fh * LN2_HI
-    let elo = -(fl * LN2_HI + (f_sum + f_err) * LN2_LO)
-    let et = ehi - elo
-    let et2 = et * et
-    let ec = et - et2 * (EXP_P1 + et2 * (EXP_P2 + et2 * (EXP_P3 + et2 * (EXP_P4 + et2 * EXP_P5))))
-    let ey = 1.0 - ((elo - (et * ec) / (2.0 - ec)) - ehi)
-    let res = canonical(ldexp_pow2(ey, k))
+    let z = dd_mul(t.hi, t.lo, y, 0.0)
+    let res = canonical(powi_exp_dd(z.hi, z.lo))
     if neg_res {
         -res
     } else {
@@ -2310,4 +2302,24 @@ fn powi_integer_exponent_range() {
     assert_eq(powi(-2.0, 3), -8.0)
     assert_eq(powi(-2.0, -3), -0.125)
     assert_eq(powi(10.0, 22), 1e22)
+}
+
+@test
+fn powf_range_reduction_and_specials() {
+    assert_eq(core::bits(powf(0.3, 11.0)), 0x3ebdb867dcfe5e3f)
+    assert_eq(core::bits(powf(core::from_bits(0x3ff3333333333333), 190.0)), 0x430f7bd95cf9e225)
+    assert_eq(core::bits(powf(-8.0, 1.0 / 3.0)), NAN_BITS)
+    assert_eq(core::bits(powf(-2.0, 3.0)), core::bits(-8.0))
+    assert_eq(core::bits(powf(-2.0, 9007199254740994.0)), core::bits(INFINITY))
+    assert_eq(core::bits(powf(-0.0, 3.0)), core::bits(-0.0))
+    assert_eq(powf(-0.0, -3.0), NEG_INFINITY)
+    assert_eq(powf(1.0, NAN), 1.0)
+    assert_eq(powf(NAN, 0.0), 1.0)
+    assert_eq(powf(-1.0, INFINITY), 1.0)
+    assert_eq(powf(2.0, 1024.0), INFINITY)
+    assert_eq(core::bits(powf(2.0, -1074.0)), 1)
+    assert_eq(powf(2.0, -1076.0), 0.0)
+    assert_eq(powf(10.0, 308.0), 1e308)
+    assert_eq(powf(10.0, -323.0), 1e-323)
+    assert_eq(powf(4.0, 0.5), 2.0)
 }
