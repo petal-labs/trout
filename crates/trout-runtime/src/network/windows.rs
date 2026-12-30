@@ -8,6 +8,7 @@ use std::{collections::BTreeMap, io, time::Instant};
 #[derive(Debug)]
 pub(super) struct Selector {
     reactor: Reactor,
+    waker: std::sync::Arc<mio::Waker>,
     // None means an edge was delivered and the next wait must rearm it.
     registered: BTreeMap<i64, Option<Interest>>,
     tokens: Vec<usize>,
@@ -25,8 +26,11 @@ fn source(entry: &mut Entry) -> io::Result<&mut dyn Source> {
 
 impl Selector {
     pub(super) fn new(capacity: usize) -> io::Result<Self> {
+        let reactor = Reactor::with_capacity(capacity)?;
+        let waker = std::sync::Arc::new(reactor.waker()?);
         Ok(Self {
-            reactor: Reactor::with_capacity(capacity)?,
+            reactor,
+            waker,
             registered: BTreeMap::new(),
             tokens: Vec::new(),
         })
@@ -43,6 +47,7 @@ impl Selector {
         interests: &BTreeMap<i64, Interest>,
         end: Option<Instant>,
         mut ready_out: Option<&mut Vec<usize>>,
+        wake_sinks: &[std::sync::Arc<dyn crate::services::WakeSink>],
     ) -> io::Result<ReactorWaitStats> {
         // A cancelled waiter can leave its socket open. Remove its interest
         // before polling for another task. Closed sockets deregister on drop.
@@ -71,11 +76,29 @@ impl Selector {
             }
             self.registered.insert(id, Some(interest));
         }
-        loop {
-            self.reactor.poll_until(end)?;
+        let mut armed = 0usize;
+        if !wake_sinks.is_empty() {
+            let waker = std::sync::Arc::clone(&self.waker);
+            let trigger: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
+                let _ = waker.wake();
+            });
+            for sink in wake_sinks {
+                if sink.arm(std::sync::Arc::clone(&trigger)) {
+                    for prev in &wake_sinks[..armed] {
+                        prev.disarm();
+                    }
+                    return Ok(self.reactor.take_stats());
+                }
+                armed += 1;
+            }
+        }
+        let loop_res = loop {
+            if let Err(e) = self.reactor.poll_until(end) {
+                break Err(e);
+            }
             self.tokens.clear();
             self.reactor.ready_tokens(&mut self.tokens);
-            let mut ready = false;
+            let mut ready = self.reactor.has_waker() || wake_sinks.iter().any(|s| s.has_pending());
             for &token in &self.tokens {
                 // Tokens are monotone resource IDs, never raw socket values
                 // or task slots that Windows/the scheduler can reuse.
@@ -88,9 +111,13 @@ impl Selector {
                 }
             }
             if ready || end.is_some_and(|deadline| Instant::now() >= deadline) {
-                return Ok(self.reactor.take_stats());
+                break Ok(self.reactor.take_stats());
             }
+        };
+        for sink in &wake_sinks[..armed] {
+            sink.disarm();
         }
+        loop_res
     }
 }
 
@@ -114,7 +141,12 @@ mod tests {
         let all: Vec<_> = (1..=64).map(|id| (id, false)).collect();
         for expected in [64, 0] {
             let stats = net
-                .wait(&all, Some(Instant::now() + Duration::from_millis(10)), None)
+                .wait(
+                    &all,
+                    Some(Instant::now() + Duration::from_millis(10)),
+                    None,
+                    &[],
+                )
                 .unwrap();
             assert_eq!(stats.registrations, expected);
             assert_eq!(stats.events, 0);
@@ -129,6 +161,7 @@ mod tests {
             &[(64, false)],
             Some(Instant::now() + Duration::from_secs(5)),
             Some(&mut tokens),
+            &[],
         )
         .unwrap();
         assert_eq!(tokens, [64]);

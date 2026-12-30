@@ -909,7 +909,7 @@ impl FileTable {
             self.services.close(id);
         }
     }
-    fn group_operation(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
+    pub(crate) fn group_operation(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
         if op == Op::GroupReownHandle as i64 {
             let Ok(bytes) = <[u8; 8]>::try_from(buf) else {
                 self.services.on_transfer_failed();
@@ -1604,6 +1604,13 @@ ops! {
     ThreadBarrierNew,
     ThreadWait,
     ThreadYield,
+    ExecutorNew,
+    ExecutorWarmUp,
+    ExecutorShutdown,
+    ExecutorQuery,
+    ExecutorGroupAttach,
+    ExecutorGroupPoll,
+    ExecutorGroupCancel,
     TempCreate = 780,
     TempPersist,
     DirIdentity,
@@ -2898,6 +2905,9 @@ impl FileTable {
             return UNKNOWN_OP;
         }
         match crate::threads::operation(op) {
+            Some(op) if crate::threads::is_executor_op(op) => {
+                crate::threads::executor_input(self, op, buf, arg, owner)
+            }
             Some(op) => {
                 let result = self
                     .slot_mut::<crate::threads::Resources>()

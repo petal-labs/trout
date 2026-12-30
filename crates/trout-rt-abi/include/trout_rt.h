@@ -54,6 +54,9 @@ typedef struct {
 } TroutReplayResult;
 /* Workers get separate frame addresses, retained only until both workers finish. */
 int64_t trout_rt_thread_pair(void (*a)(int64_t *), int64_t *x, void (*b)(int64_t *), int64_t *y);
+/* Submits one TaskGroup frame to a persistent executor; frame remains valid until completion/cancel. */
+int64_t trout_rt_executor_submit(int64_t exec_id, int64_t slot_id,
+                                 int64_t (*func)(int64_t *, int64_t), int64_t *frame);
 void trout_rt_print_sim_trace(void);
 TroutReplayResult trout_rt_sim_run(uint64_t seed, int64_t (*test)(void));
 int64_t trout_rt_utf8(const uint8_t *data, int64_t length);

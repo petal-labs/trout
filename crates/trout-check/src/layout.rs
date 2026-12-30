@@ -117,7 +117,7 @@ pub fn runtime_slot_bytes_for_target(target: crate::TargetProfile) -> u64 {
 /// Fixed shared per-group runtime overhead (`TaskGroupRuntime` header + producer `Task` + queue headers)
 /// independent of slot capacity, parameterized by `target` pointer width.
 pub fn shared_group_bytes_for_target(target: crate::TargetProfile) -> u64 {
-    if target.pointer.size <= 4 { 520 } else { 848 }
+    if target.pointer.size <= 4 { 528 } else { 864 }
 }
 
 /// Computes the complete, overflow-checked `TaskMemoryBudget` for a task group with `capacity`

@@ -591,6 +591,24 @@ fn lower_fn_to_clif(
                     let code = builder.inst_results(call)[0];
                     builder.def_var(vars[dst], code);
                 }
+                MirStmt::ExecutorSubmit {
+                    dst,
+                    exec_id,
+                    slot_id,
+                    worker_fn,
+                    frame,
+                } => {
+                    let rt = module
+                        .declare_func_in_func(func_ids["trout_rt_executor_submit"], builder.func);
+                    let eid = eval_operand(exec_id, &vars, &mut builder)?;
+                    let sid = eval_operand(slot_id, &vars, &mut builder)?;
+                    let f = module.declare_func_in_func(func_ids[worker_fn], builder.func);
+                    let fn_ptr = builder.ins().func_addr(ptr_ty, f);
+                    let frame_ptr = builder.use_var(vars[frame]);
+                    let call = builder.ins().call(rt, &[eid, sid, fn_ptr, frame_ptr]);
+                    let code = builder.inst_results(call)[0];
+                    builder.def_var(vars[dst], code);
+                }
                 MirStmt::Call { dst, callee, args } => {
                     let callee_id = *func_ids
                         .get(callee)

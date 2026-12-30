@@ -1,0 +1,119 @@
+//! Runnable example using an opt-in persistent multithreaded executor (`std::task`).
+//!
+//! Demonstrates lazy worker startup (zero OS threads until first submission),
+//! bounded queue backpressure, reusing a fixed pool of persistent workers across
+//! multiple task groups, orderly shutdown, and deterministic zero-thread `@sim_test`
+//! replay.
+use std::task
+
+struct BatchCtx {
+    scale: i64,
+    iters: i64,
+}
+
+fn compute_chunk(ctx: BatchCtx, id: i64) -> Result[i64, i64] {
+    let mut acc: i64 = (id + 1) * ctx.scale
+    let mut i: i64 = 0
+    while i < ctx.iters {
+        acc = (acc * 1103515245 + 12345) % 2147483647
+        i = i + 1
+    }
+    Ok(acc % 10000)
+}
+
+fn run_executor_batches(workers: i64, queue_cap: i64, total: i64, iters: i64) -> Result[i64, i64] ! Async, Thread {
+    pool exec_pool = StackPool::fixed(4096)
+    let cfg = task::ExecutorConfig { workers: workers, queue_capacity: queue_cap }
+    let exec = match task::executor_start(mut exec_pool, cfg) {
+        Ok(e) => e,
+        Err(_) => return Err(-1),
+    }
+    // Lazy startup: workers are not spawned until warm_up() or first submission.
+    if exec.active_workers() != 0 {
+        let _ = exec.shutdown()
+        return Err(-2)
+    }
+    let ctx = BatchCtx { scale: 17, iters: iters }
+    let mut tasks = TaskPool::fixed(16)
+    pool frames = StackPool::fixed(32768)
+    let total_sum = async scope(mut tasks) |s| {
+        let mut g = match s.group_with_on(mut frames, 8, exec, ctx, compute_chunk) {
+            Ok(group) => group,
+            Err(_) => return Err(-3),
+        }
+        let mut submitted: i64 = 0
+        let mut completed: i64 = 0
+        let mut checksum: i64 = 0
+        while submitted < total {
+            match g.try_spawn(submitted) {
+                Ok(_) => {
+                    submitted += 1
+                },
+                Err(task::SpawnFull(_)) => {
+                    match g.next().await {
+                        Ok(Some(v)) => {
+                            checksum += v
+                            completed += 1
+                        },
+                        Ok(None) => break,
+                        Err(e) => return Err(e),
+                    }
+                },
+                Err(task::SpawnDrainRequired(_)) => {
+                    match g.next().await {
+                        Ok(Some(v)) => {
+                            checksum += v
+                            completed += 1
+                        },
+                        Ok(None) => break,
+                        Err(e) => return Err(e),
+                    }
+                },
+                Err(_) => return Err(-4),
+            }
+        }
+        let _ = g.close()
+        while true {
+            match g.next().await {
+                Ok(Some(v)) => {
+                    checksum += v
+                    completed += 1
+                },
+                Ok(None) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        if completed != total {
+            return Err(-5)
+        }
+        Ok(checksum)
+    }
+    let _ = exec.shutdown()
+    total_sum
+}
+
+@sim_test(42)
+fn persistent_executor_replays_without_os_threads() ! Async, Thread {
+    let a = run_executor_batches(2, 16, 16, 32).await
+    let b = run_executor_batches(2, 16, 16, 32).await
+    match a {
+        Ok(va) => match b {
+            Ok(vb) => {
+                assert(va > 0)
+                assert_eq(va, vb)
+            },
+            Err(_) => assert(false),
+        },
+        Err(_) => assert(false),
+    }
+}
+
+fn main() -> i64 ! Async, Thread, IO {
+    match run_executor_batches(2, 32, 64, 500).await {
+        Ok(sum) => {
+            println(sum)
+            0
+        },
+        Err(code) => code,
+    }
+}

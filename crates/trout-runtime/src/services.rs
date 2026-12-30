@@ -7,6 +7,33 @@ use crate::{
 };
 use std::{io, time::Duration};
 
+/// Coalesced owner-thread wakeup sink armed before blocking on an OS reactor or condvar.
+/// Reached through dynamic dispatch so programs without an executor link zero executor code.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) trait WakeSink: Send + Sync + std::fmt::Debug {
+    /// Arms `trigger` to fire on the next wakeup. Returns `true` if a completion/notification
+    /// is already pending (so the caller must skip blocking and drain immediately).
+    fn arm(&self, trigger: std::sync::Arc<dyn Fn() + Send + Sync>) -> bool;
+    /// Disarms any previously installed reactor trigger.
+    fn disarm(&self);
+    /// Parks until a completion/notification arrives or `deadline` elapses.
+    fn wait_until(&self, deadline: Option<std::time::Instant>);
+    /// Returns `true` if completions are already queued.
+    fn has_pending(&self) -> bool;
+}
+
+/// Bridges a `TaskGroupRuntime` (Core) to a `PersistentExecutor` (Thread) via dynamic dispatch,
+/// preserving binary dead-stripping for single-threaded programs.
+pub(crate) trait ExecBridge: Send + Sync + std::any::Any + std::fmt::Debug {
+    fn has_live_jobs(&self) -> bool;
+    fn has_completions(&self) -> bool;
+    fn drain_completions(&self, out: &mut Vec<(i64, i64)>);
+    fn cancel_and_wait_all(&self);
+    #[cfg(not(target_family = "wasm"))]
+    fn wake_sink(&self) -> std::sync::Arc<dyn WakeSink>;
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+
 /// The network's state, created by the first Net or Tls op. Core code (the scheduler, close
 /// and pool release) reaches it only through this trait, so a program that never calls the
 /// network links none of its code.
@@ -21,8 +48,8 @@ pub(crate) trait NetSlot: std::any::Any + std::fmt::Debug {
     /// Whether a simulated wait on `id` can make progress. Unknown ids are ready.
     fn ready(&self, id: i64, write: bool) -> bool;
     /// Blocks until a socket in `sources` (id, wants write) or a signal descriptor in
-    /// `signals` (token, fd) is ready, or `end` passes. If `ready_out` is `Some`, appends
-    /// ready socket/signal tokens reported by the OS reactor.
+    /// `signals` (token, fd) is ready, an armed `WakeSink` fires, or `end` passes. If `ready_out`
+    /// is `Some`, appends ready socket/signal tokens reported by the OS reactor.
     #[cfg(not(target_family = "wasm"))]
     fn wait(
         &mut self,
@@ -30,6 +57,7 @@ pub(crate) trait NetSlot: std::any::Any + std::fmt::Debug {
         #[cfg(unix)] signals: &[(usize, std::os::fd::RawFd)],
         end: Option<std::time::Instant>,
         ready_out: Option<&mut Vec<usize>>,
+        wake_sinks: &[std::sync::Arc<dyn WakeSink>],
     ) -> io::Result<ReactorWaitStats>;
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
 }

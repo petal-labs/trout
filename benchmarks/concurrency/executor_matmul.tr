@@ -1,0 +1,550 @@
+use std::env
+
+use std::fmt
+
+use std::task
+
+use std::thread
+
+struct MatCtx {
+    n: i64,
+    chunks: i64,
+}
+
+struct MatRange {
+    n: i64,
+    row_start: i64,
+    row_end: i64,
+}
+
+fn matmul_band(n: i64, row_start: i64, row_end: i64) -> i64 ! Mem {
+    let rows = row_end - row_start
+    if rows <= 0 {
+        return 0
+    }
+    let total_b = n * n
+    let total_a = rows * n
+    pool p = StackPool::virtual((total_a * 2 + total_b) * 8 + 8192)
+    let mut a = match p.try_alloc_slice[f64](total_a, 0.0) {
+        Ok(s) => s,
+        Err(_) => return -1,
+    }
+    let mut b = match p.try_alloc_slice[f64](total_b, 0.0) {
+        Ok(s) => s,
+        Err(_) => return -1,
+    }
+    let mut c = match p.try_alloc_slice[f64](total_a, 0.0) {
+        Ok(s) => s,
+        Err(_) => return -1,
+    }
+    for i in 0..n {
+        let row = i * n
+        for j in 0..n {
+            b[row + j] = (((i * 11 + j * 5 + 1) % 89) as f64) * 0.01
+        }
+    }
+    for local_i in 0..rows {
+        let i = row_start + local_i
+        let row = local_i * n
+        for j in 0..n {
+            a[row + j] = (((i * 7 + j * 13 + 3) % 97) as f64) * 0.01
+        }
+    }
+    for local_i in 0..rows {
+        let i_row = local_i * n
+        for k in 0..n {
+            let aik = a[i_row + k]
+            let k_row = k * n
+            for j in 0..n {
+                c[i_row + j] = c[i_row + j] + aik * b[k_row + j]
+            }
+        }
+    }
+    let mut acc: i64 = 0
+    for local_i in 0..rows {
+        let i_row = local_i * n
+        let mut row_sum: f64 = 0.0
+        for j in 0..n {
+            row_sum += c[i_row + j]
+        }
+        acc += (row_sum * 1000.0) as i64
+    }
+    acc
+}
+
+fn matmul_chunk(ctx: MatCtx, chunk_idx: i64) -> Result[i64, i64] ! Mem {
+    let row_start = (chunk_idx * ctx.n) / ctx.chunks
+    let row_end = ((chunk_idx + 1) * ctx.n) / ctx.chunks
+    let v = matmul_band(ctx.n, row_start, row_end)
+    if v < 0 {
+        return Err(-1)
+    }
+    Ok(v)
+}
+
+fn matmul_range_worker(r: MatRange) -> i64 ! Mem {
+    matmul_band(r.n, r.row_start, r.row_end)
+}
+
+fn short_job(id: i64) -> Result[i64, i64] {
+    let mut x: i64 = id + 1
+    x = (x * 1103515245 + 12345) % 2147483647
+    x = (x * 1103515245 + 12345) % 2147483647
+    Ok(x % 10007)
+}
+
+fn uneven_job(id: i64) -> Result[i64, i64] {
+    // Every 8th job is ~20x heavier than the fast jobs to stress worker balance.
+    let iters: i64 = if (id % 8) == 0 {
+        40000
+    } else {
+        2000
+    }
+    let mut acc: i64 = id + 7
+    let mut i: i64 = 0
+    while i < iters {
+        acc = (acc * 1103515245 + 12345) % 2147483647
+        i = i + 1
+    }
+    Ok(acc % 100003)
+}
+
+fn run_matmul_single(n: i64, rounds: i64, chunks: i64) -> Result[i64, i64] ! Async, Mem {
+    let ctx = MatCtx { n: n, chunks: chunks }
+    let mut total: i64 = 0
+    for _r in 0..rounds {
+        let mut tasks = TaskPool::fixed(chunks + 2)
+        pool frames = StackPool::fixed(65536)
+        let round_sum = async scope(mut tasks) |s| {
+            let mut g = match s.group_with(mut frames, chunks, ctx, matmul_chunk) {
+                Ok(gr) => gr,
+                Err(_) => return Err(-10),
+            }
+            let mut c: i64 = 0
+            while c < chunks {
+                match g.try_spawn(c) {
+                    Ok(_) => {
+                        c += 1
+                    },
+                    Err(_) => return Err(-11),
+                }
+            }
+            let _ = g.close()
+            let mut acc: i64 = 0
+            while true {
+                match g.next().await {
+                    Ok(Some(v)) => {
+                        acc += v
+                    },
+                    Ok(None) => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(acc)
+        }
+        match round_sum {
+            Ok(v) => {
+                total += v
+            },
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
+fn run_matmul_exec(n: i64, rounds: i64, chunks: i64, workers: i64, queue_cap: i64) -> Result[i64, i64] ! Async, Mem, Thread {
+    pool ep = StackPool::fixed(4096)
+    let exec = match task::executor_start(mut ep, task::ExecutorConfig { workers: workers, queue_capacity: queue_cap }) {
+        Ok(e) => e,
+        Err(_) => return Err(-20),
+    }
+    let ctx = MatCtx { n: n, chunks: chunks }
+    let mut total: i64 = 0
+    for _r in 0..rounds {
+        let mut tasks = TaskPool::fixed(chunks + 2)
+        pool frames = StackPool::fixed(65536)
+        let round_sum = async scope(mut tasks) |s| {
+            let mut g = match s.group_with_on(mut frames, chunks, exec, ctx, matmul_chunk) {
+                Ok(gr) => gr,
+                Err(_) => return Err(-21),
+            }
+            let mut c: i64 = 0
+            let mut acc: i64 = 0
+            while c < chunks {
+                match g.try_spawn(c) {
+                    Ok(_) => {
+                        c += 1
+                    },
+                    Err(task::SpawnFull(_)) => {
+                        match g.next().await {
+                            Ok(Some(v)) => {
+                                acc += v
+                            },
+                            Ok(None) => break,
+                            Err(e) => return Err(e),
+                        }
+                    },
+                    Err(task::SpawnDrainRequired(_)) => {
+                        match g.next().await {
+                            Ok(Some(v)) => {
+                                acc += v
+                            },
+                            Ok(None) => break,
+                            Err(e) => return Err(e),
+                        }
+                    },
+                    Err(_) => return Err(-22),
+                }
+            }
+            let _ = g.close()
+            while true {
+                match g.next().await {
+                    Ok(Some(v)) => {
+                        acc += v
+                    },
+                    Ok(None) => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(acc)
+        }
+        match round_sum {
+            Ok(v) => {
+                total += v
+            },
+            Err(e) => {
+                let _ = exec.shutdown()
+                return Err(e)
+            },
+        }
+    }
+    let _ = exec.shutdown()
+    Ok(total)
+}
+
+fn run_matmul_scoped(n: i64, rounds: i64) -> Result[i64, i64] ! Mem, Thread {
+    let mid = n / 2
+    let top = MatRange { n: n, row_start: 0, row_end: mid }
+    let bot = MatRange { n: n, row_start: mid, row_end: n }
+    let mut acc: i64 = 0
+    for _r in 0..rounds {
+        match thread::scope(matmul_range_worker, top, matmul_range_worker, bot) {
+            Ok((x, y)) => {
+                if x < 0 || y < 0 {
+                    return Err(-30)
+                }
+                acc += x + y
+            },
+            Err(_) => return Err(-31),
+        }
+    }
+    Ok(acc)
+}
+
+fn run_short_single(jobs: i64) -> Result[i64, i64] ! Async {
+    let cap: i64 = 64
+    let mut tasks = TaskPool::fixed(cap + 2)
+    pool frames = StackPool::fixed(65536)
+    async scope(mut tasks) |s| {
+        let mut g = match s.group(mut frames, cap, short_job) {
+            Ok(gr) => gr,
+            Err(_) => return Err(-40),
+        }
+        let mut i: i64 = 0
+        let mut acc: i64 = 0
+        while i < jobs {
+            match g.try_spawn(i) {
+                Ok(_) => {
+                    i += 1
+                },
+                Err(task::SpawnFull(_)) => {
+                    match g.next().await {
+                        Ok(Some(v)) => {
+                            acc += v
+                        },
+                        Ok(None) => break,
+                        Err(e) => return Err(e),
+                    }
+                },
+                Err(task::SpawnDrainRequired(_)) => {
+                    match g.next().await {
+                        Ok(Some(v)) => {
+                            acc += v
+                        },
+                        Ok(None) => break,
+                        Err(e) => return Err(e),
+                    }
+                },
+                Err(_) => return Err(-41),
+            }
+        }
+        let _ = g.close()
+        while true {
+            match g.next().await {
+                Ok(Some(v)) => {
+                    acc += v
+                },
+                Ok(None) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(acc)
+    }
+}
+
+fn run_short_exec(jobs: i64, workers: i64, queue_cap: i64) -> Result[i64, i64] ! Async, Thread {
+    pool ep = StackPool::fixed(4096)
+    let exec = match task::executor_start(mut ep, task::ExecutorConfig { workers: workers, queue_capacity: queue_cap }) {
+        Ok(e) => e,
+        Err(_) => return Err(-50),
+    }
+    let cap: i64 = 64
+    let mut tasks = TaskPool::fixed(cap + 2)
+    pool frames = StackPool::fixed(65536)
+    let res = async scope(mut tasks) |s| {
+        let mut g = match s.group_on(mut frames, cap, exec, short_job) {
+            Ok(gr) => gr,
+            Err(_) => return Err(-51),
+        }
+        let mut i: i64 = 0
+        let mut acc: i64 = 0
+        while i < jobs {
+            match g.try_spawn(i) {
+                Ok(_) => {
+                    i += 1
+                },
+                Err(task::SpawnFull(_)) => {
+                    match g.next().await {
+                        Ok(Some(v)) => {
+                            acc += v
+                        },
+                        Ok(None) => break,
+                        Err(e) => return Err(e),
+                    }
+                },
+                Err(task::SpawnDrainRequired(_)) => {
+                    match g.next().await {
+                        Ok(Some(v)) => {
+                            acc += v
+                        },
+                        Ok(None) => break,
+                        Err(e) => return Err(e),
+                    }
+                },
+                Err(_) => return Err(-52),
+            }
+        }
+        let _ = g.close()
+        while true {
+            match g.next().await {
+                Ok(Some(v)) => {
+                    acc += v
+                },
+                Ok(None) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(acc)
+    }
+    let _ = exec.shutdown()
+    res
+}
+
+fn run_uneven_exec(jobs: i64, workers: i64, queue_cap: i64) -> Result[i64, i64] ! Async, Thread {
+    pool ep = StackPool::fixed(4096)
+    let exec = match task::executor_start(mut ep, task::ExecutorConfig { workers: workers, queue_capacity: queue_cap }) {
+        Ok(e) => e,
+        Err(_) => return Err(-60),
+    }
+    let cap: i64 = 32
+    let mut tasks = TaskPool::fixed(cap + 2)
+    pool frames = StackPool::fixed(65536)
+    let res = async scope(mut tasks) |s| {
+        let mut g = match s.group_on(mut frames, cap, exec, uneven_job) {
+            Ok(gr) => gr,
+            Err(_) => return Err(-61),
+        }
+        let mut i: i64 = 0
+        let mut acc: i64 = 0
+        while i < jobs {
+            match g.try_spawn(i) {
+                Ok(_) => {
+                    i += 1
+                },
+                Err(task::SpawnFull(_)) => {
+                    match g.next().await {
+                        Ok(Some(v)) => {
+                            acc += v
+                        },
+                        Ok(None) => break,
+                        Err(e) => return Err(e),
+                    }
+                },
+                Err(task::SpawnDrainRequired(_)) => {
+                    match g.next().await {
+                        Ok(Some(v)) => {
+                            acc += v
+                        },
+                        Ok(None) => break,
+                        Err(e) => return Err(e),
+                    }
+                },
+                Err(_) => return Err(-62),
+            }
+        }
+        let _ = g.close()
+        while true {
+            match g.next().await {
+                Ok(Some(v)) => {
+                    acc += v
+                },
+                Ok(None) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(acc)
+    }
+    let _ = exec.shutdown()
+    res
+}
+
+fn run_lifecycle(rounds: i64, workers: i64, queue_cap: i64) -> Result[i64, i64] ! Async, Thread {
+    let mut acc: i64 = 0
+    for r in 0..rounds {
+        pool ep = StackPool::fixed(4096)
+        let exec = match task::executor_start(mut ep, task::ExecutorConfig { workers: workers, queue_capacity: queue_cap }) {
+            Ok(e) => e,
+            Err(_) => return Err(-70),
+        }
+        let mut tasks = TaskPool::fixed(16)
+        pool frames = StackPool::fixed(16384)
+        let batch = async scope(mut tasks) |s| {
+            let mut g = match s.group_on(mut frames, 8, exec, short_job) {
+                Ok(gr) => gr,
+                Err(_) => return Err(-71),
+            }
+            for i in 0..8 {
+                let _ = g.try_spawn(r * 8 + i)
+            }
+            let _ = g.close()
+            let mut sum: i64 = 0
+            while true {
+                match g.next().await {
+                    Ok(Some(v)) => {
+                        sum += v
+                    },
+                    Ok(None) => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(sum)
+        }
+        let _ = exec.shutdown()
+        match batch {
+            Ok(v) => {
+                acc += v
+            },
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(acc)
+}
+
+@sim_test(42)
+fn deterministic_executor_matmul_parity() ! Async, Mem, Thread {
+    let single = match run_matmul_single(32, 1, 4).await {
+        Ok(v) => v,
+        Err(_) => -1,
+    }
+    let exec2 = match run_matmul_exec(32, 1, 4, 2, 16).await {
+        Ok(v) => v,
+        Err(_) => -2,
+    }
+    let scoped = match run_matmul_scoped(32, 1) {
+        Ok(v) => v,
+        Err(_) => -3,
+    }
+    assert(single > 0)
+    assert_eq(single, exec2)
+    assert_eq(single, scoped)
+}
+
+fn parse_arg_i64(s: Str, fallback: i64) -> i64 {
+    match fmt::parse_i64(s) {
+        Some(v) => if v > 0 {
+            v
+        } else {
+            fallback
+        },
+        None => fallback,
+    }
+}
+
+pub fn main() -> i64 ! Async, Env, IO, Mem, Thread {
+    pool arg_pool = StackPool::fixed(4096)
+    let mut mode = "matmul_exec"
+    let mut p1: i64 = 192
+    let mut p2: i64 = 2
+    let mut p3: i64 = 8
+    let mut p4: i64 = 2
+    let mut p5: i64 = 64
+    match env::args(mut arg_pool, 128) {
+        Ok(args) => {
+            if args.len > 1 {
+                mode = args[1]
+            }
+            if args.len > 2 {
+                p1 = parse_arg_i64(args[2], p1)
+            }
+            if args.len > 3 {
+                p2 = parse_arg_i64(args[3], p2)
+            }
+            if args.len > 4 {
+                p3 = parse_arg_i64(args[4], p3)
+            }
+            if args.len > 5 {
+                p4 = parse_arg_i64(args[5], p4)
+            }
+            if args.len > 6 {
+                p5 = parse_arg_i64(args[6], p5)
+            }
+        },
+        Err(_) => {
+        },
+    }
+    let res = if mode.eq("matmul_single") {
+        run_matmul_single(p1, p2, p3).await
+    } else if mode.eq("matmul_exec") {
+        run_matmul_exec(p1, p2, p3, p4, p5).await
+    } else if mode.eq("matmul_scoped") {
+        run_matmul_scoped(p1, p2)
+    } else if mode.eq("short_single") {
+        run_short_single(p1).await
+    } else if mode.eq("short_exec") {
+        run_short_exec(p1, p2, p3).await
+    } else if mode.eq("uneven_exec") {
+        run_uneven_exec(p1, p2, p3).await
+    } else if mode.eq("lifecycle") {
+        run_lifecycle(p1, p2, p3).await
+    } else {
+        return 2
+    }
+    let checksum = match res {
+        Ok(v) => v,
+        Err(_) => return 1,
+    }
+    let mut w = match fmt::writer(mut arg_pool, 256) {
+        Ok(w) => w,
+        Err(_) => return 3,
+    }
+    let _ = w.write_str("mode=")
+    let _ = w.write_str(mode)
+    let _ = w.write_str(" p1=")
+    let _ = w.write_i64(p1)
+    let _ = w.write_str(" p2=")
+    let _ = w.write_i64(p2)
+    let _ = w.write_str(" checksum=")
+    let _ = w.write_i64(checksum)
+    println(fmt::finish_view(w))
+    0
+}

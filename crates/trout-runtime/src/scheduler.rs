@@ -1,7 +1,9 @@
 //! Readiness, cancellation and completion guards for structured task scopes.
+#[cfg(not(target_family = "wasm"))]
+use crate::services::WakeSink;
 use crate::{
     TaskPool,
-    services::{NetSlot, Services},
+    services::{ExecBridge, NetSlot, Services},
     standard_io::Op,
     task_pool::{
         GROUP_ERR_BUDGET_EXCEEDED, GROUP_ERR_CANCELLED, GROUP_ERR_CLOSED, GROUP_ERR_DRAIN_REQUIRED,
@@ -14,7 +16,7 @@ use crate::{
         RingBuf, SlotId, SlotState, TaskGroupBudgetSpec,
     },
 };
-use std::{collections::BTreeSet, io, time::Duration};
+use std::{collections::BTreeSet, io, sync::Arc, time::Duration};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Wait {
@@ -99,6 +101,7 @@ pub(crate) struct TaskGroupRuntime {
     cancel_queue: RingBuf<SlotId>,
     pool: TaskPool,
     budget: TaskGroupBudgetSpec,
+    exec_bridge: Option<Arc<dyn ExecBridge>>,
     closed: bool,
     cancelled: bool,
     failed: bool,
@@ -158,6 +161,7 @@ impl TaskGroupRuntime {
             cancel_queue,
             pool: TaskPool::with_budget(capacity, budget.per_slot_bytes, slot_budget_cap),
             budget,
+            exec_bridge: None,
             closed: false,
             cancelled: false,
             failed: false,
@@ -304,6 +308,50 @@ impl TaskGroupRuntime {
         }
     }
 
+    fn collect_exec_bridges(&self, out: &mut Vec<Arc<dyn ExecBridge>>) {
+        if let Some(b) = &self.exec_bridge
+            && (b.has_live_jobs() || b.has_completions())
+        {
+            out.push(Arc::clone(b));
+        }
+        if let Some(s) = &self.producer.nested {
+            s.collect_exec_bridges(out);
+        }
+        for slot in &self.slots {
+            if slot.state == SlotState::Running
+                && let Some(s) = &slot.task.nested
+            {
+                s.collect_exec_bridges(out);
+            }
+        }
+    }
+
+    fn has_exec_completions(&self) -> bool {
+        if self
+            .exec_bridge
+            .as_ref()
+            .is_some_and(|b| b.has_completions())
+        {
+            return true;
+        }
+        if self
+            .producer
+            .nested
+            .as_ref()
+            .is_some_and(Scope::has_exec_completions)
+        {
+            return true;
+        }
+        self.slots.iter().any(|slot| {
+            slot.state == SlotState::Running
+                && slot
+                    .task
+                    .nested
+                    .as_ref()
+                    .is_some_and(Scope::has_exec_completions)
+        })
+    }
+
     fn first_waiter(&self, id: i64, op: Option<Op>) -> Option<u64> {
         let prod = if let Some(s) = &self.producer.nested {
             s.first_waiter(id, op)
@@ -404,7 +452,13 @@ impl TaskGroupRuntime {
         };
         let mut woken = 0u64;
         if let Some(s) = &mut self.producer.nested {
+            let nested_ready = s.has_exec_completions();
             woken = woken.saturating_add(s.mark_ready_after_wait(now, is_sim, net, ready_tokens));
+            if nested_ready && !self.producer.ready {
+                self.producer.ready = true;
+                self.producer.woken_at = now;
+                woken = woken.saturating_add(1);
+            }
         } else if let Some(w) = self.producer.wait
             && wait_is_ready(w)
             && !self.producer.ready
@@ -554,6 +608,28 @@ impl Scope {
         }
     }
 
+    fn collect_exec_bridges(&self, out: &mut Vec<Arc<dyn ExecBridge>>) {
+        match &self.kind {
+            ScopeKind::Static { tasks, .. } => {
+                for t in tasks {
+                    if let Some(s) = &t.nested {
+                        s.collect_exec_bridges(out);
+                    }
+                }
+            }
+            ScopeKind::Group(g) => g.collect_exec_bridges(out),
+        }
+    }
+
+    fn has_exec_completions(&self) -> bool {
+        match &self.kind {
+            ScopeKind::Static { tasks, .. } => tasks
+                .iter()
+                .any(|t| t.nested.as_ref().is_some_and(Scope::has_exec_completions)),
+            ScopeKind::Group(g) => g.has_exec_completions(),
+        }
+    }
+
     fn first_waiter(&self, id: i64, op: Option<Op>) -> Option<u64> {
         match &self.kind {
             ScopeKind::Static { tasks, .. } => tasks
@@ -612,14 +688,15 @@ impl Scope {
                 let mut woken = 0u64;
                 for t in tasks {
                     if let Some(s) = &mut t.nested {
+                        let nested_exec_ready = s.has_exec_completions();
                         woken = woken.saturating_add(s.mark_ready_after_wait(
                             now,
                             is_sim,
                             net,
                             ready_tokens,
                         ));
-                        if let Some(w) = t.wait
-                            && now.is_some_and(|n| w.deadline <= n)
+                        if (nested_exec_ready
+                            || (t.wait.is_some_and(|w| now.is_some_and(|n| w.deadline <= n))))
                             && !t.ready
                         {
                             t.ready = true;
@@ -745,21 +822,68 @@ impl Services {
         }
     }
 
-    pub(super) fn wait_for(&mut self, waits: &[Wait]) -> io::Result<()> {
-        self.wait_for_ready(waits, None)
+    pub(crate) fn attach_exec_bridge(&mut self, bridge: Arc<dyn ExecBridge>) -> bool {
+        let Some(Scope {
+            kind: ScopeKind::Group(g),
+        }) = self.scope.as_mut()
+        else {
+            return false;
+        };
+        if g.exec_bridge.is_some() {
+            return false;
+        }
+        g.exec_bridge = Some(bridge);
+        true
     }
 
-    fn wait_for_ready(
+    pub(crate) fn active_exec_bridge(&self) -> Option<Arc<dyn ExecBridge>> {
+        let Some(Scope {
+            kind: ScopeKind::Group(g),
+        }) = self.scope.as_ref()
+        else {
+            return None;
+        };
+        g.exec_bridge.clone()
+    }
+
+    pub(crate) fn active_group_failed_or_cancelled(&self) -> bool {
+        matches!(
+            self.scope.as_ref(),
+            Some(Scope {
+                kind: ScopeKind::Group(g),
+            }) if g.failed || g.cancelled
+        )
+    }
+
+    pub(super) fn wait_for(&mut self, waits: &[Wait]) -> io::Result<()> {
+        self.wait_for_ready_with_wakes(
+            waits,
+            None,
+            #[cfg(not(target_family = "wasm"))]
+            &[],
+        )
+    }
+
+    fn wait_for_ready_with_wakes(
         &mut self,
         waits: &[Wait],
         ready_out: Option<&mut Vec<usize>>,
+        #[cfg(not(target_family = "wasm"))] wake_sinks: &[Arc<dyn WakeSink>],
     ) -> io::Result<()> {
-        let Some(deadline) = waits.iter().map(|w| w.deadline).min() else {
-            return Ok(());
+        #[cfg(not(target_family = "wasm"))]
+        let has_wake_sinks = !wake_sinks.is_empty();
+        #[cfg(target_family = "wasm")]
+        let has_wake_sinks = false;
+
+        let deadline = match waits.iter().map(|w| w.deadline).min() {
+            Some(d) => d,
+            None if has_wake_sinks => Duration::MAX,
+            None => return Ok(()),
         };
-        if waits
-            .iter()
-            .all(|w| matches!(w.op, Op::ChannelWaitRecv | Op::ChannelWaitSend))
+        if !has_wake_sinks
+            && waits
+                .iter()
+                .all(|w| matches!(w.op, Op::ChannelWaitRecv | Op::ChannelWaitSend))
         {
             // Only a sibling can make channel progress. All runnable notifications
             // have a zero deadline; without one the closed scope is deadlocked.
@@ -773,6 +897,17 @@ impl Services {
             return Ok(());
         }
         if self.is_sim() {
+            if has_wake_sinks {
+                // In simulation mode executor jobs run inline during submit; any remaining
+                // wait advances virtual time only if there is a real deadline.
+                if deadline != Duration::MAX {
+                    let before = self.virtual_time;
+                    self.virtual_time = self.virtual_time.max(deadline);
+                    self.telemetry
+                        .on_wait(true, self.virtual_time.saturating_sub(before));
+                }
+                return Ok(());
+            }
             // Without a network slot no wait has a socket to become ready.
             let net = self.net.as_deref();
             if !waits
@@ -795,7 +930,7 @@ impl Services {
         #[cfg(not(target_family = "wasm"))]
         {
             let started = self.telemetry.enabled.then(std::time::Instant::now);
-            let stats = self.wait_for_host(waits, deadline, ready_out)?;
+            let stats = self.wait_for_host(waits, deadline, ready_out, wake_sinks)?;
             if let Some(t0) = started {
                 self.telemetry.on_wait(false, t0.elapsed());
                 if stats.polls > 0 || stats.registrations > 0 || stats.events > 0 {
@@ -812,13 +947,19 @@ impl Services {
         waits: &[Wait],
         deadline: Duration,
         ready_out: Option<&mut Vec<usize>>,
+        wake_sinks: &[Arc<dyn WakeSink>],
     ) -> io::Result<crate::telemetry::ReactorWaitStats> {
         use std::time::Instant;
+        if wake_sinks.iter().any(|s| s.has_pending()) {
+            return Ok(crate::telemetry::ReactorWaitStats::default());
+        }
         let remaining =
             deadline.saturating_sub(self.monotonic().ok_or(io::ErrorKind::Unsupported)?);
-        if waits
-            .iter()
-            .all(|w| matches!(w.op, Op::ClockSleep | Op::ClockSleepNs))
+        if wake_sinks.is_empty()
+            && !waits.is_empty()
+            && waits
+                .iter()
+                .all(|w| matches!(w.op, Op::ClockSleep | Op::ClockSleepNs))
         {
             // A timer-only wait need not round up to the OS poller's millisecond timeout.
             std::thread::sleep(remaining);
@@ -843,6 +984,14 @@ impl Services {
                     .ok_or(io::ErrorKind::InvalidInput)?,
             )
         };
+        #[cfg(unix)]
+        let has_signals = !signals.is_empty();
+        #[cfg(not(unix))]
+        let has_signals = false;
+        if sources.is_empty() && !has_signals && !wake_sinks.is_empty() {
+            wait_on_wake_sinks(wake_sinks, end);
+            return Ok(crate::telemetry::ReactorWaitStats::default());
+        }
         // Socket readiness needs the network's reactor, which only the network slot reaches.
         if let Some(net) = self.net.as_deref_mut() {
             #[cfg(unix)]
@@ -856,6 +1005,7 @@ impl Services {
                 &signals,
                 end,
                 ready_out,
+                wake_sinks,
             );
         }
         if !sources.is_empty() {
@@ -864,7 +1014,7 @@ impl Services {
         }
         #[cfg(unix)]
         {
-            self.signals.wait(&signals, end)?;
+            self.signals.wait_with_wakes(&signals, end, wake_sinks)?;
             if let Some(out) = ready_out {
                 for &id in &signals {
                     out.push(usize::MAX - id as usize);
@@ -1186,7 +1336,7 @@ impl Services {
                 slot.task.woken_at = None;
                 g.reserved_count -= 1;
                 g.running_count += 1;
-                if g.ready_queue.push_back(id) {
+                if g.exec_bridge.is_none() && g.ready_queue.push_back(id) {
                     slot.in_ready_queue = true;
                 }
                 self.telemetry.on_group_admit();
@@ -1284,6 +1434,9 @@ impl Services {
                     let discarded = g.discard_completed(true, &mut handles_to_close);
                     for _ in 0..discarded {
                         self.telemetry.on_group_slot_reclaimed();
+                    }
+                    if let Some(bridge) = g.exec_bridge.clone() {
+                        bridge.cancel_and_wait_all();
                     }
                 } else {
                     handles_to_close.extend(std::mem::take(&mut g.slots[idx].task.handles));
@@ -1457,6 +1610,9 @@ impl Services {
                     self.telemetry.on_group_slot_reclaimed();
                 }
                 g.ready_queue.clear();
+                if let Some(bridge) = g.exec_bridge.clone() {
+                    bridge.cancel_and_wait_all();
+                }
                 // Also abort any in-flight wait on the producer itself if present.
                 let prod_abort = g.producer.wait.and_then(Wait::abort_handle);
                 let prod_had_wait = g.producer.wait.is_some();
@@ -1584,6 +1740,8 @@ impl Services {
                 let has_group = s.has_group();
                 let mut waits = Vec::new();
                 s.waits(&mut waits);
+                let mut exec_bridges = Vec::new();
+                s.collect_exec_bridges(&mut exec_bridges);
                 if is_group
                     && arg > 0
                     && let Some(now) = self.now_for_wait()
@@ -1596,14 +1754,27 @@ impl Services {
                         pending_socket: None,
                     });
                 }
-                if waits.is_empty() {
+                if waits.is_empty() && exec_bridges.is_empty() {
                     return -1;
                 }
+                #[cfg(not(target_family = "wasm"))]
+                let wake_sinks: Vec<Arc<dyn WakeSink>> =
+                    exec_bridges.iter().map(|b| b.wake_sink()).collect();
                 let mut ready_tokens = Vec::new();
                 let result = if has_group {
-                    self.wait_for_ready(&waits, Some(&mut ready_tokens))
+                    self.wait_for_ready_with_wakes(
+                        &waits,
+                        Some(&mut ready_tokens),
+                        #[cfg(not(target_family = "wasm"))]
+                        &wake_sinks,
+                    )
                 } else {
-                    self.wait_for(&waits)
+                    self.wait_for_ready_with_wakes(
+                        &waits,
+                        None,
+                        #[cfg(not(target_family = "wasm"))]
+                        &wake_sinks,
+                    )
                 };
                 if result.is_err() {
                     return -1;
@@ -1686,6 +1857,7 @@ impl Services {
                             || g.producer.wait.is_some()
                             || g.producer.nested.is_some()
                             || g.slots.iter().any(|s| s.task.nested.is_some())
+                            || g.exec_bridge.as_ref().is_some_and(|b| b.has_live_jobs())
                             || g.pool.try_reclaim_scope().is_err()
                         {
                             self.telemetry.on_premature_reclaim_rejected();
@@ -1730,6 +1902,57 @@ impl Services {
         if let Some(s) = self.scope.as_mut() {
             s.active_task_mut().failed = true;
         }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn wait_on_wake_sinks(wake_sinks: &[Arc<dyn WakeSink>], end: Option<std::time::Instant>) {
+    if wake_sinks.len() == 1 {
+        wake_sinks[0].wait_until(end);
+        return;
+    }
+    let state = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let s2 = Arc::clone(&state);
+    let trigger: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let mut fired = s2.0.lock().unwrap();
+        *fired = true;
+        s2.1.notify_one();
+    });
+    let mut armed = 0usize;
+    let mut already_pending = false;
+    for sink in wake_sinks {
+        if sink.arm(Arc::clone(&trigger)) {
+            already_pending = true;
+            break;
+        }
+        armed += 1;
+    }
+    if !already_pending {
+        let mut g = state.0.lock().unwrap();
+        while !*g {
+            match end {
+                None => {
+                    g = state.1.wait(g).unwrap();
+                }
+                Some(deadline) => {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let (next, res) = state
+                        .1
+                        .wait_timeout(g, deadline.saturating_duration_since(now))
+                        .unwrap();
+                    g = next;
+                    if res.timed_out() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    for sink in &wake_sinks[..armed] {
+        sink.disarm();
     }
 }
 
