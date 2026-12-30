@@ -71,20 +71,22 @@ impl TargetProfile {
         ..*Self::LINUX_X64.0
     });
 
+    /// All target profiles recognized by the compiler, in deterministic order.
+    pub const ALL: [Self; 6] = [
+        Self::LINUX_X64,
+        Self::LINUX_ARM64,
+        Self::MACOS_ARM64,
+        Self::WINDOWS_X64,
+        Self::WASM32_WASIP1,
+        Self::WASM32_UNKNOWN,
+    ];
+
     pub fn for_triple(triple: &str) -> Result<Self, String> {
-        let supported = [
-            Self::LINUX_X64,
-            Self::LINUX_ARM64,
-            Self::MACOS_ARM64,
-            Self::WINDOWS_X64,
-            Self::WASM32_WASIP1,
-            Self::WASM32_UNKNOWN,
-        ];
-        supported
+        Self::ALL
             .into_iter()
             .find(|profile| profile.triple == triple)
             .ok_or_else(|| {
-                let triples = supported.map(|profile| profile.triple).join(", ");
+                let triples = Self::ALL.map(|profile| profile.triple).join(", ");
                 format!("unsupported target `{triple}` (supported: {triples})")
             })
     }
@@ -154,6 +156,16 @@ mod tests {
             TargetProfile::for_triple("aarch64-unknown-linux-gnu"),
             Ok(TargetProfile::LINUX_ARM64)
         );
+    }
+
+    #[test]
+    fn all_targets_round_trip_with_unique_triples() {
+        let mut seen = std::collections::BTreeSet::new();
+        for profile in TargetProfile::ALL {
+            assert!(seen.insert(profile.triple));
+            assert_eq!(TargetProfile::for_triple(profile.triple), Ok(profile));
+        }
+        assert!(TargetProfile::for_triple("unknown-target-triple").is_err());
     }
 
     #[test]

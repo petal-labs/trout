@@ -176,6 +176,64 @@ See the [manifest example](book/src/packages-and-workspaces.md) and [registry pr
 - `trout query surface --json` lists public signatures and contracts. Other queries include `proof`, `effects`, `layout` and `trust-audit`.
 - `trout lsp` and `trout mcp` start the [editor and coding agent servers](book/src/editor-and-agents.md) over standard input and output.
 
+## Inspect the compiler offline (`trout describe`)
+
+`trout describe [topic [item]] [--json]` reports compiler-owned language, type, diagnostic, and target reference data completely offline from any directory. It never reads `trout.toml`, `std/`, `PATH`, installed sysroots, caches, or external tools, never spawns subprocesses or makes network requests, and never writes to disk.
+
+### Command boundary
+
+| Command | Scope |
+| --- | --- |
+| `trout describe [topic [item]] [--json]` | Compiled-in compiler support, language syntax, primitive/built-in types, active diagnostics, and target profiles. Environment- and project-independent. |
+| `trout doctor [--json]` | Local host environment probe (`clang`, `lld`, managed sysroots, runtime archives, Wasm runners). |
+| `trout guide [topic] [--json]` | Narrative onboarding walkthroughs and conceptual guides. |
+| `trout query <kind> --json` | Semantic analysis of a specific Trout project or file set. |
+
+### Topics
+
+- `trout describe [--json]` lists every registered reference topic.
+- `trout describe features [--json]` reports compiler identity (`compiler.toolchain`, `compiler.version`, `compiler.kernel_version`) separately from supported `language_specs`, `advertised_topics`, audited `features` (`status`: `supported`, `restricted`, or `unsupported`; `maturity`: `stable`, `beta`, or `planned`; `restrictions`, `backends`, `targets`, `related_topics`, and `evidence`), and recognized `targets` (`pointer_bytes`, `c_long_bytes`, `stack_align`, `backends`, `object_emission`, `binary_linking`, `direct_execution`, `sim_test`, and `restrictions`).
+- `trout describe features <id|triple> [--json]` looks up a single feature, explicit alias (such as `wasm` or `sim`), or target triple (such as `x86_64-pc-windows-msvc`).
+- `trout describe syntax [item] [--json]` lists the 40 reserved keywords, contextual forms, Pratt operator precedence table, grammar constructs, and compiler-checked examples (for example `trout describe syntax match`, `trout describe syntax contracts`, `trout describe syntax +%`, or `trout describe syntax -- -`).
+- `trout describe types [id] [--json]` reports built-in scalars, verification-only `int`/`real`, region-tagged views (`Str`, `Bytes`, `Slice`, `MutSlice`), `Option`/`Result`, pools, concurrency types, exact decimal bounds (including 128-bit extremes), and compiler-derived layouts across all target profiles.
+- `trout describe diagnostics [code] [--json]` lists all active `E*`, `V*`, and `L*` diagnostic codes, retired exclusions, multi-variant meanings (such as `E0316`), conditional proof obligation verdicts (such as `V0104` proven vs refuted vs runtime trap), corrective guidance, and failing/fixed examples.
+- `trout describe builtins [item] [--json]` lists audited public language builtins, compiler bit intrinsics (both method and `core::` spellings, such as `rotate_left` / `core::rotate_left` and `count_ones` / `core::count_ones`), pool/view primitives, verification-only intrinsics (`old`, `forall`, `exists`), and reviewed internal exclusion categories without publishing private ABI symbols.
+
+### Exit codes and JSON schema evolution
+
+- **Exit codes:** `0` on success (index, topic list, item lookup, or `--help`); `1` on any error (unknown flag, extra argument, unknown topic, unknown item, or ambiguous alias).
+- **JSON contract (`--json`):** Always writes exactly one parseable UTF-8 JSON object to `stdout` and nothing to `stderr`, regardless of `--json` flag position.
+  - Success envelope: `{ "schema_version": 1, "toolchain": "...", "kind": "index|topic|item|help", "topic": ... , "selector": ..., "results": { ... } }`.
+  - Error envelope: `{ "schema_version": 1, "toolchain": "...", "error": { "code": "...", "message": "...", "topic": ..., "selector": ..., "available_topics": [...], "candidates": [...] } }`, where `error.code` is one of `unknown_flag`, `unexpected_argument`, `unknown_topic`, `unknown_item`, or `ambiguous_alias`.
+- **Schema evolution:** Within `schema_version: 1`, existing envelope fields, error codes, and entry shapes remain stable; new topics or fields are additive only. Breaking structural changes require bumping `schema_version`.
+
+### Copyable discovery and verification commands
+
+```sh
+# Discover topics and inspect compiler capabilities offline
+trout describe --json
+trout describe features --json
+trout describe syntax match --json
+trout describe syntax --json -- -
+trout describe types i64 --json
+trout describe diagnostics E0305 --json
+trout describe diagnostics V0104 --json
+trout describe builtins rotate_left --json
+trout describe builtins core::rotate_left --json
+
+# Run the offline CLI contract matrix and catalog drift check (or set TROUT_BIN)
+cargo build --locked -p trout-cli
+python3 ci/test_cli.py
+python3 ci/check_describe_catalog.py
+python3 -m unittest -v ci/test_describe_catalog.py
+```
+
+### Extending catalogs, exclusions, and snapshots
+
+- **Adding compiler syntax, types, targets, diagnostics, or builtins:** Update the corresponding `crates/trout-cli/src/describe_*.rs` catalog alongside the compiler change; `ci/check_describe_catalog.py` compares live `trout describe --json` output directly against `ALL_KEYWORDS`, `bin_op_binding_power`, `TargetProfile::ALL`, `primitive_layout`, `ErrorKind::ALL`, non-test `E*/V*/L*` source emissions, and public builtins, and executes catalog examples.
+- **Reviewing exclusions:** Retired diagnostic codes live in `RETIRED_DIAGNOSTIC_ALLOWLIST` (`ci/check_describe_catalog.py`) and `RETIRED_EXCLUSIONS` (`describe_diagnostics.rs`) with explicit reasons; internal runtime/stdlib bridges stay in `EXCLUDED_INTERNAL_CATEGORIES` (`describe_builtins.rs`) and must never publish private ABI symbols.
+- **Updating JSON snapshots:** Additive v1 fields or new `describe_*` topics update only the new/changed keys in `ci/snapshots/cli.json` (never alter unrelated CLI schemas); verify with `python3 ci/test_cli.py` and `python3 ci/check_describe_catalog.py`.
+
 ## Editor and agent protocols
 
 Run `trout lsp` or `trout mcp` directly with binary pipes. Protocol messages use

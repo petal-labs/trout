@@ -419,3 +419,718 @@ fn trout_verify_never_prints_a_cvc5_hint_on_unknown() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn trout_describe_index_errors_flag_order_and_escaping() {
+    let dir_a = fresh_temp_dir("describe_a");
+    let dir_b = fresh_temp_dir("describe_b");
+
+    // Bare index (text and JSON) succeed and repeat byte-for-byte across unrelated directories.
+    let txt_a = run_in(&dir_a, &["describe"]);
+    let txt_b = run_in(&dir_b, &["describe"]);
+    assert!(txt_a.status.success());
+    assert!(txt_a.stderr.is_empty());
+    assert_eq!(txt_a.stdout, txt_b.stdout);
+    let txt_out = String::from_utf8_lossy(&txt_a.stdout);
+    assert!(txt_out.contains("TOPICS:"), "{txt_out}");
+
+    let json_a = run_in(&dir_a, &["describe", "--json"]);
+    let json_b = run_in(&dir_b, &["describe", "--json"]);
+    assert!(json_a.status.success());
+    assert!(json_a.stderr.is_empty());
+    assert_eq!(json_a.stdout, json_b.stdout);
+
+    let parsed = parse_json(std::str::from_utf8(&json_a.stdout).unwrap()).unwrap();
+    assert_eq!(
+        json_obj_get(&parsed, "schema_version"),
+        Some(&JsonVal::Int(1))
+    );
+    assert!(
+        json_obj_get(&parsed, "toolchain")
+            .and_then(json_str)
+            .is_some_and(|s| s.starts_with("trout "))
+    );
+    assert_eq!(
+        json_obj_get(&parsed, "kind").and_then(json_str),
+        Some("index")
+    );
+    assert_eq!(json_obj_get(&parsed, "topic"), Some(&JsonVal::Null));
+    assert_eq!(json_obj_get(&parsed, "selector"), Some(&JsonVal::Null));
+    let results = json_obj_get(&parsed, "results").unwrap();
+    assert!(matches!(
+        json_obj_get(results, "topics"),
+        Some(JsonVal::Array(_))
+    ));
+
+    // Help flags succeed in both text and JSON modes regardless of flag order.
+    let help_txt = run_in(&dir_a, &["describe", "--help"]);
+    assert!(help_txt.status.success());
+    assert!(String::from_utf8_lossy(&help_txt.stdout).contains("USAGE:"));
+
+    let help_json_1 = run_in(&dir_a, &["describe", "--help", "--json"]);
+    let help_json_2 = run_in(&dir_a, &["describe", "--json", "-h"]);
+    assert!(help_json_1.status.success());
+    assert!(help_json_1.stderr.is_empty());
+    assert_eq!(help_json_1.stdout, help_json_2.stdout);
+    assert_eq!(help_json_1.stdout, json_a.stdout);
+
+    // Invalid flag fails cleanly and honors `--json` regardless of flag order.
+    let bad_flag_1 = run_in(&dir_a, &["describe", "--nope", "--json"]);
+    let bad_flag_2 = run_in(&dir_a, &["describe", "--json", "--nope"]);
+    assert!(!bad_flag_1.status.success());
+    assert!(bad_flag_1.stderr.is_empty());
+    assert_eq!(bad_flag_1.stdout, bad_flag_2.stdout);
+    let parsed_flag = parse_json(std::str::from_utf8(&bad_flag_1.stdout).unwrap()).unwrap();
+    let err_flag = json_obj_get(&parsed_flag, "error").unwrap();
+    assert_eq!(
+        json_obj_get(err_flag, "code").and_then(json_str),
+        Some("unknown_flag")
+    );
+
+    // Unknown topic with special characters escapes cleanly in JSON and fails non-zero.
+    let tricky = "no\"such\\topic\tname";
+    let unk_json = run_in(&dir_a, &["describe", tricky, "--json"]);
+    assert!(!unk_json.status.success());
+    assert!(unk_json.stderr.is_empty());
+    let parsed_unk = parse_json(std::str::from_utf8(&unk_json.stdout).unwrap()).unwrap();
+    let err_unk = json_obj_get(&parsed_unk, "error").unwrap();
+    assert_eq!(
+        json_obj_get(err_unk, "code").and_then(json_str),
+        Some("unknown_topic")
+    );
+    assert_eq!(
+        json_obj_get(err_unk, "topic").and_then(json_str),
+        Some(tricky)
+    );
+
+    let unk_txt = run_in(&dir_a, &["describe", "nonexistent"]);
+    assert!(!unk_txt.status.success());
+    assert!(unk_txt.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&unk_txt.stderr).contains("unknown describe topic"));
+
+    // Extra arguments fail with `unexpected_argument`.
+    let extra = run_in(&dir_a, &["describe", "a", "b", "c", "--json"]);
+    assert!(!extra.status.success());
+    assert!(extra.stderr.is_empty());
+    let parsed_extra = parse_json(std::str::from_utf8(&extra.stdout).unwrap()).unwrap();
+    let err_extra = json_obj_get(&parsed_extra, "error").unwrap();
+    assert_eq!(
+        json_obj_get(err_extra, "code").and_then(json_str),
+        Some("unexpected_argument")
+    );
+
+    let _ = fs::remove_dir_all(&dir_a);
+    let _ = fs::remove_dir_all(&dir_b);
+}
+
+#[test]
+fn trout_describe_works_as_isolated_binary_without_manifest_std_or_tools() {
+    let base = fresh_temp_dir("describe_isolated");
+    let bin_dir = base.join("trout テスト bin");
+    let work_parent = base.join("parent テスト manifest");
+    let work_child = work_parent.join("empty leaf dir");
+    let empty_home = base.join("empty home");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&work_child).unwrap();
+    fs::create_dir_all(&empty_home).unwrap();
+
+    // Place a malformed `trout.toml` in the parent directory to ensure no manifest discovery runs.
+    fs::write(work_parent.join("trout.toml"), "[[[ malformed toml !!!\n").unwrap();
+
+    let exe_name = if cfg!(windows) { "trout.exe" } else { "trout" };
+    let isolated_bin = bin_dir.join(exe_name);
+    fs::copy(trout_bin(), &isolated_bin).unwrap();
+
+    // Compare output of the isolated binary against the original binary with no PATH/std/tools.
+    for args in [
+        &["describe", "--json"][..],
+        &["describe", "builtins", "--json"][..],
+        &["describe", "features", "--json"][..],
+        &["describe", "syntax", "--json"][..],
+        &["describe", "types", "--json"][..],
+        &["describe", "diagnostics", "--json"][..],
+    ] {
+        let expected_json = run_in(&base, args);
+        assert!(expected_json.status.success());
+
+        let mut cmd = Command::new(&isolated_bin);
+        cmd.current_dir(&work_child)
+            .env("HOME", &empty_home)
+            .env("TROUT_HOME", base.join("missing_trout_home"))
+            .env("TROUT_CACHE_DIR", base.join("missing_cache"))
+            .env("TROUT_STD_PATH", base.join("missing_std"))
+            .env("TROUT_RT_ARCHIVE", base.join("missing_rt.a"))
+            .env_remove("USERPROFILE")
+            .env_remove("TROUT_CC")
+            .env_remove("TROUT_LINKER")
+            .env("PATH", "")
+            .args(args);
+        let isolated_json = cmd.output().unwrap();
+        assert!(
+            isolated_json.status.success(),
+            "isolated {args:?} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&isolated_json.stdout),
+            String::from_utf8_lossy(&isolated_json.stderr)
+        );
+        assert!(isolated_json.stderr.is_empty());
+        assert_eq!(isolated_json.stdout, expected_json.stdout);
+    }
+
+    // Verify no files or cache directories were written inside `work_child` or `empty_home`.
+    assert_eq!(fs::read_dir(&work_child).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&empty_home).unwrap().count(), 0);
+    assert!(!base.join("missing_trout_home").exists());
+    assert!(!base.join("missing_cache").exists());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn trout_describe_features_reports_targets_statuses_and_ignores_env_and_manifests() {
+    let empty_dir = fresh_temp_dir("describe_features_empty");
+    let proj_dir = fresh_temp_dir("describe_features_proj");
+    fs::write(
+        proj_dir.join("trout.toml"),
+        "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nentry = \"src/main.tr\"\n\n\
+         [capabilities]\nallow_effects = [\"Process\", \"Net\", \"FS\"]\n\n\
+         [trust]\nffi = [\"probe\"]\n",
+    )
+    .unwrap();
+
+    // Index topic list and features advertised_topics must agree.
+    let idx_out = run_in(&empty_dir, &["describe", "--json"]);
+    assert!(idx_out.status.success());
+    let idx_json = parse_json(std::str::from_utf8(&idx_out.stdout).unwrap()).unwrap();
+    let idx_results = json_obj_get(&idx_json, "results").unwrap();
+    let JsonVal::Array(idx_topics) = json_obj_get(idx_results, "topics").unwrap() else {
+        panic!("expected topics array");
+    };
+    let idx_ids: Vec<&str> = idx_topics
+        .iter()
+        .filter_map(|t| json_obj_get(t, "id").and_then(json_str))
+        .collect();
+    assert!(idx_ids.contains(&"features"));
+
+    // Environment & manifest invariance: missing tools/PATH vs populated project + env overrides.
+    let clean_feat = Command::new(trout_bin())
+        .current_dir(&empty_dir)
+        .env("PATH", "")
+        .env("TROUT_HOME", &empty_dir)
+        .env_remove("TROUT_SYSROOT")
+        .env_remove("TROUT_RT_ARCHIVE")
+        .args(["describe", "features", "--json"])
+        .output()
+        .unwrap();
+    assert!(clean_feat.status.success());
+    assert!(clean_feat.stderr.is_empty());
+
+    let dirty_feat = Command::new(trout_bin())
+        .current_dir(&proj_dir)
+        .env("TROUT_SYSROOT", "/nonexistent/sysroot")
+        .env("TROUT_RT_ARCHIVE", "/nonexistent/libtrout_rt.a")
+        .env("TROUT_WASM_RUNNER", "/nonexistent/runner")
+        .args(["describe", "--json", "features"])
+        .output()
+        .unwrap();
+    assert!(dirty_feat.status.success());
+    assert!(dirty_feat.stderr.is_empty());
+    assert_eq!(
+        clean_feat.stdout, dirty_feat.stdout,
+        "describe features --json must not depend on PATH, sysroots, env vars, or trout.toml"
+    );
+
+    let feat_doc = parse_json(std::str::from_utf8(&clean_feat.stdout).unwrap()).unwrap();
+    let results = json_obj_get(&feat_doc, "results").unwrap();
+    let JsonVal::Array(advertised) = json_obj_get(results, "advertised_topics").unwrap() else {
+        panic!("expected advertised_topics array");
+    };
+    let adv_ids: Vec<&str> = advertised.iter().filter_map(json_str).collect();
+    assert_eq!(idx_ids, adv_ids);
+
+    // Compiler identity is separate from language specs.
+    let compiler = json_obj_get(results, "compiler").unwrap();
+    assert!(
+        json_obj_get(compiler, "kernel_version")
+            .and_then(json_str)
+            .is_some()
+    );
+    assert!(matches!(
+        json_obj_get(results, "language_specs"),
+        Some(JsonVal::Array(specs)) if specs.len() >= 3
+    ));
+    assert!(matches!(
+        json_obj_get(results, "targets"),
+        Some(JsonVal::Array(targets)) if targets.len() == 6
+    ));
+
+    // Check supported, restricted, unsupported, alias, target, and unknown lookups.
+    for (selector, expected_id, expected_status) in [
+        ("contracts", "contracts", "supported"),
+        ("scoped-threads", "scoped-threads", "restricted"),
+        ("wasm", "webassembly", "restricted"),
+        ("tailrec", "tailrec", "unsupported"),
+    ] {
+        let out = run_in(&empty_dir, &["describe", "features", selector, "--json"]);
+        assert!(out.status.success(), "lookup {selector} failed");
+        assert!(out.stderr.is_empty());
+        let doc = parse_json(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+        assert_eq!(
+            json_obj_get(&doc, "selector").and_then(json_str),
+            Some(expected_id)
+        );
+        let f_obj = json_obj_get(json_obj_get(&doc, "results").unwrap(), "feature").unwrap();
+        assert_eq!(
+            json_obj_get(f_obj, "status").and_then(json_str),
+            Some(expected_status)
+        );
+    }
+
+    // Target lookup via recognized triple.
+    let win = run_in(
+        &empty_dir,
+        &["describe", "features", "x86_64-pc-windows-msvc", "--json"],
+    );
+    assert!(win.status.success());
+    let win_doc = parse_json(std::str::from_utf8(&win.stdout).unwrap()).unwrap();
+    let t_obj = json_obj_get(json_obj_get(&win_doc, "results").unwrap(), "target").unwrap();
+    assert_eq!(
+        json_obj_get(t_obj, "binary_linking").and_then(json_str),
+        Some("native_host_only")
+    );
+    assert_eq!(json_obj_get(t_obj, "c_long_bytes"), Some(&JsonVal::Int(4)));
+
+    // Unknown feature fails with `unknown_item`.
+    let unknown = run_in(
+        &empty_dir,
+        &["describe", "features", "no_such_feat", "--json"],
+    );
+    assert!(!unknown.status.success());
+    assert!(unknown.stderr.is_empty());
+    let unk_doc = parse_json(std::str::from_utf8(&unknown.stdout).unwrap()).unwrap();
+    let err = json_obj_get(&unk_doc, "error").unwrap();
+    assert_eq!(
+        json_obj_get(err, "code").and_then(json_str),
+        Some("unknown_item")
+    );
+
+    // Existing `trout doctor --json` remains intact.
+    let doctor = run_in(&empty_dir, &["doctor", "--json"]);
+    assert!(doctor.status.success());
+    assert!(parse_json(std::str::from_utf8(&doctor.stdout).unwrap()).is_ok());
+
+    let _ = fs::remove_dir_all(&empty_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}
+
+#[test]
+fn trout_describe_syntax_exposes_keywords_precedence_and_ambiguous_minus() {
+    let dir = fresh_temp_dir("describe_syntax");
+
+    // Full syntax list in JSON and text repeats deterministically.
+    let list_1 = run_in(&dir, &["describe", "syntax", "--json"]);
+    let list_2 = run_in(&dir, &["describe", "--json", "syntax"]);
+    assert!(list_1.status.success());
+    assert!(list_1.stderr.is_empty());
+    assert_eq!(list_1.stdout, list_2.stdout);
+
+    let doc = parse_json(std::str::from_utf8(&list_1.stdout).unwrap()).unwrap();
+    let results = json_obj_get(&doc, "results").unwrap();
+    assert!(matches!(
+        json_obj_get(results, "keywords"),
+        Some(JsonVal::Array(kws)) if kws.len() == 40
+    ));
+    assert!(matches!(
+        json_obj_get(results, "constructs"),
+        Some(JsonVal::Array(cs)) if cs.len() >= 13
+    ));
+    assert!(matches!(
+        json_obj_get(results, "operators"),
+        Some(JsonVal::Array(ops)) if ops.len() >= 30
+    ));
+
+    // Lookups for construct, keyword, contextual form, and operator spellings (including `-%`, `-?`).
+    for (selector, expected_kind, expected_id) in [
+        ("match", "construct", "match"),
+        ("contracts", "construct", "contracts"),
+        ("while", "keyword", "while"),
+        ("@stack", "contextual_form", "ctx.stack_pool"),
+        ("+%", "operator", "op.add_wrap"),
+        ("-%", "operator", "op.sub_wrap"),
+        ("-?", "operator", "op.sub_chk"),
+        ("*|", "operator", "op.mul_sat"),
+        ("<<", "operator", "op.shl"),
+        ("..", "operator", "op.range"),
+        ("as", "operator", "op.cast"),
+        ("op.neg", "operator", "op.neg"),
+        ("op.sub", "operator", "op.sub"),
+    ] {
+        let out = run_in(&dir, &["describe", "syntax", selector, "--json"]);
+        assert!(
+            out.status.success(),
+            "syntax lookup `{selector}` failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stderr.is_empty());
+        let d = parse_json(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+        assert_eq!(
+            json_obj_get(&d, "selector").and_then(json_str),
+            Some(expected_id)
+        );
+        let r = json_obj_get(&d, "results").unwrap();
+        assert_eq!(
+            json_obj_get(r, "entry_kind").and_then(json_str),
+            Some(expected_kind)
+        );
+    }
+
+    // Ambiguous `-` fails deterministically with `ambiguous_alias` both with and without `--`.
+    let amb_1 = run_in(&dir, &["describe", "syntax", "-", "--json"]);
+    let amb_2 = run_in(&dir, &["describe", "--json", "syntax", "--", "-"]);
+    assert!(!amb_1.status.success());
+    assert!(amb_1.stderr.is_empty());
+    assert_eq!(amb_1.stdout, amb_2.stdout);
+    let amb_doc = parse_json(std::str::from_utf8(&amb_1.stdout).unwrap()).unwrap();
+    let amb_err = json_obj_get(&amb_doc, "error").unwrap();
+    assert_eq!(
+        json_obj_get(amb_err, "code").and_then(json_str),
+        Some("ambiguous_alias")
+    );
+    assert_eq!(
+        json_obj_get(amb_err, "candidates"),
+        Some(&JsonVal::Array(vec![
+            JsonVal::Str("op.neg".into()),
+            JsonVal::Str("op.sub".into()),
+        ]))
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn trout_describe_types_reports_layouts_128bit_bounds_and_spec_only_types() {
+    let dir = fresh_temp_dir("describe_types");
+
+    let list_1 = run_in(&dir, &["describe", "types", "--json"]);
+    let list_2 = run_in(&dir, &["describe", "--json", "types"]);
+    assert!(list_1.status.success());
+    assert!(list_1.stderr.is_empty());
+    assert_eq!(list_1.stdout, list_2.stdout);
+
+    let doc = parse_json(std::str::from_utf8(&list_1.stdout).unwrap()).unwrap();
+    let results = json_obj_get(&doc, "results").unwrap();
+    assert_eq!(
+        json_obj_get(results, "pool_slice_overhead_bytes"),
+        Some(&JsonVal::Int(16))
+    );
+    assert!(matches!(
+        json_obj_get(results, "target_word_comparison"),
+        Some(JsonVal::Array(rows)) if rows.len() == 6
+    ));
+    assert!(matches!(
+        json_obj_get(results, "types"),
+        Some(JsonVal::Array(ts)) if ts.len() >= 30
+    ));
+
+    // Check fixed-size, zero-size, abstract, and unknown layouts cleanly.
+    for (selector, expected_kind, expected_size) in [
+        ("i64", "fixed", Some(8i128)),
+        ("usize", "fixed", Some(8)),
+        ("unit", "fixed", Some(0)),
+        ("Str", "fixed", Some(16)),
+        ("StackPool", "fixed", Some(32)),
+        ("int", "abstract", None),
+        ("real", "abstract", None),
+        ("isize", "unknown", None),
+        ("Option", "parameter_dependent", None),
+    ] {
+        let out = run_in(&dir, &["describe", "types", selector, "--json"]);
+        assert!(out.status.success(), "describe types {selector} failed");
+        assert!(out.stderr.is_empty());
+        let d = parse_json(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+        let ty = json_obj_get(json_obj_get(&d, "results").unwrap(), "type").unwrap();
+        let layout = json_obj_get(ty, "layout").unwrap();
+        assert_eq!(
+            json_obj_get(layout, "kind").and_then(json_str),
+            Some(expected_kind),
+            "layout kind mismatch for {selector}"
+        );
+        match expected_size {
+            Some(sz) => assert_eq!(json_obj_get(layout, "size_bytes"), Some(&JsonVal::Int(sz))),
+            None => assert_eq!(json_obj_get(layout, "size_bytes"), Some(&JsonVal::Null)),
+        }
+    }
+
+    // Exact 128-bit decimal bounds encoded as strings.
+    let i128_out = run_in(&dir, &["describe", "types", "i128", "--json"]);
+    assert!(i128_out.status.success());
+    let i128_doc = parse_json(std::str::from_utf8(&i128_out.stdout).unwrap()).unwrap();
+    let range = json_obj_get(
+        json_obj_get(json_obj_get(&i128_doc, "results").unwrap(), "type").unwrap(),
+        "numeric_range",
+    )
+    .unwrap();
+    assert_eq!(
+        json_obj_get(range, "min").and_then(json_str),
+        Some("-170141183460469231731687303715884105728")
+    );
+    assert_eq!(
+        json_obj_get(range, "max").and_then(json_str),
+        Some("170141183460469231731687303715884105727")
+    );
+
+    // Unknown type fails cleanly with `unknown_item`.
+    let unk = run_in(&dir, &["describe", "types", "NoSuchType", "--json"]);
+    assert!(!unk.status.success());
+    assert!(unk.stderr.is_empty());
+    let unk_doc = parse_json(std::str::from_utf8(&unk.stdout).unwrap()).unwrap();
+    let err = json_obj_get(&unk_doc, "error").unwrap();
+    assert_eq!(
+        json_obj_get(err, "code").and_then(json_str),
+        Some("unknown_item")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn trout_describe_diagnostics_catalogs_codes_variants_and_round_trips_real_emissions() {
+    let dir = fresh_temp_dir("describe_diagnostics");
+
+    let list_1 = run_in(&dir, &["describe", "diagnostics", "--json"]);
+    let list_2 = run_in(&dir, &["describe", "--json", "diagnostics"]);
+    assert!(list_1.status.success());
+    assert!(list_1.stderr.is_empty());
+    assert_eq!(list_1.stdout, list_2.stdout);
+
+    let doc = parse_json(std::str::from_utf8(&list_1.stdout).unwrap()).unwrap();
+    let results = json_obj_get(&doc, "results").unwrap();
+    assert!(matches!(
+        json_obj_get(results, "diagnostics"),
+        Some(JsonVal::Array(ds)) if ds.len() == 88
+    ));
+    assert!(matches!(
+        json_obj_get(results, "retired_exclusions"),
+        Some(JsonVal::Array(rs)) if rs.len() == 3
+    ));
+
+    // Exact code lookups across checker, verifier, lock, runtime, and registry families.
+    for code in [
+        "E0001", "E0109", "E0305", "E0316", "E0412", "E0514", "L0101", "V0104",
+    ] {
+        let out = run_in(&dir, &["describe", "diagnostics", code, "--json"]);
+        assert!(out.status.success(), "describe diagnostics {code} failed");
+        assert!(out.stderr.is_empty());
+        let d = parse_json(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+        assert_eq!(json_obj_get(&d, "selector").and_then(json_str), Some(code));
+    }
+
+    // Feed a real failing `trout check --json` diagnostic code directly into `trout describe diagnostics`.
+    let bad_pool = dir.join("shared_pool.tr");
+    fs::write(
+        &bad_pool,
+        "fn work(mut p: @stack) -> Result[i64, PoolFull] ! Async, Alloc(p) { Ok(1) }\n\
+         pub fn bad(mut tasks: TaskPool, mut p: @stack) -> Result[(i64, i64), PoolFull] ! Async, Alloc(p) {\n\
+             async scope(mut tasks) |s| {\n\
+                 let a = s.spawn(work(mut p))\n\
+                 let b = s.spawn(work(mut p))\n\
+                 s.try_join(a, b).await\n\
+             }\n\
+         }\n",
+    )
+    .unwrap();
+    let chk = run_in(&dir, &["check", "--json", "shared_pool.tr"]);
+    assert!(!chk.status.success());
+    let chk_doc = parse_json(std::str::from_utf8(&chk.stdout).unwrap()).unwrap();
+    let JsonVal::Array(diags) = chk_doc else {
+        panic!("expected check diagnostic array");
+    };
+    let emitted_code = diags
+        .iter()
+        .filter_map(|d| json_obj_get(d, "code").and_then(json_str))
+        .find(|c| *c == "E0305")
+        .expect("expected real E0305 from check --json");
+    let desc_305 = run_in(&dir, &["describe", "diagnostics", emitted_code, "--json"]);
+    assert!(desc_305.status.success());
+
+    // Feed a real proven `V0104` obligation from `trout verify --json` into `trout describe diagnostics`.
+    let ok_contract = dir.join("ok_contract.tr");
+    fs::write(
+        &ok_contract,
+        "pub fn dec_one(x: i64) -> i64\n  req x >= 1\n  ens ret >= 0\n{\n    x - 1\n}\n",
+    )
+    .unwrap();
+    let ver = run_in(&dir, &["verify", "--json", "ok_contract.tr"]);
+    assert!(ver.status.success());
+    let ver_doc = parse_json(std::str::from_utf8(&ver.stdout).unwrap()).unwrap();
+    let JsonVal::Array(reports) = json_obj_get(&ver_doc, "reports").unwrap() else {
+        panic!("expected verify reports");
+    };
+    let JsonVal::Array(obs) = json_obj_get(&reports[0], "obligations").unwrap() else {
+        panic!("expected obligations");
+    };
+    let ob_code = json_obj_get(&obs[0], "code").and_then(json_str).unwrap();
+    assert_eq!(ob_code, "V0104");
+    let desc_v104 = run_in(&dir, &["describe", "diagnostics", ob_code, "--json"]);
+    assert!(desc_v104.status.success());
+    let v104_doc = parse_json(std::str::from_utf8(&desc_v104.stdout).unwrap()).unwrap();
+    let diag_obj = json_obj_get(json_obj_get(&v104_doc, "results").unwrap(), "diagnostic").unwrap();
+    assert_eq!(
+        json_obj_get(diag_obj, "default_severity").and_then(json_str),
+        Some("conditional")
+    );
+
+    // Retired and unknown codes fail cleanly with `unknown_item`.
+    for missing in ["E0178", "V0105", "V0106", "E9999", "bogus"] {
+        let out = run_in(&dir, &["describe", "diagnostics", missing, "--json"]);
+        assert!(!out.status.success(), "expected {missing} to fail lookup");
+        assert!(out.stderr.is_empty());
+        let d = parse_json(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+        let err = json_obj_get(&d, "error").unwrap();
+        assert_eq!(
+            json_obj_get(err, "code").and_then(json_str),
+            Some("unknown_item")
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn trout_describe_builtins_catalogs_intrinsics_overloads_and_cross_backend_parity() {
+    let dir = fresh_temp_dir("describe_builtins");
+
+    // Topic list (text + JSON) agrees on public builtins and excludes private ABI names.
+    let list_txt = run_in(&dir, &["describe", "builtins"]);
+    assert!(list_txt.status.success());
+    assert!(list_txt.stderr.is_empty());
+    let txt_str = String::from_utf8_lossy(&list_txt.stdout);
+    assert!(
+        txt_str.contains("PUBLIC BUILTINS & INTRINSICS"),
+        "{txt_str}"
+    );
+    assert!(txt_str.contains("rotate_left"), "{txt_str}");
+    assert!(txt_str.contains("core::rotate_left"), "{txt_str}");
+    assert!(!txt_str.contains("trout_rt_"), "{txt_str}");
+
+    let list_json = run_in(&dir, &["describe", "builtins", "--json"]);
+    assert!(list_json.status.success());
+    assert!(list_json.stderr.is_empty());
+    let list_str = std::str::from_utf8(&list_json.stdout).unwrap();
+    assert!(!list_str.contains("trout_rt_"));
+    assert!(!list_str.contains("__trout_"));
+    let parsed = parse_json(list_str).unwrap();
+    let results = json_obj_get(&parsed, "results").unwrap();
+    let JsonVal::Array(builtins) = json_obj_get(results, "builtins").unwrap() else {
+        panic!("expected builtins array");
+    };
+    assert!(builtins.len() >= 25);
+
+    // Method & qualified lookups agree identically for all 6 bit intrinsics.
+    for name in [
+        "leading_zeros",
+        "trailing_zeros",
+        "count_ones",
+        "swap_bytes",
+        "rotate_left",
+        "rotate_right",
+    ] {
+        let a = run_in(&dir, &["describe", "builtins", name, "--json"]);
+        let b = run_in(
+            &dir,
+            &["describe", "builtins", &format!("core::{name}"), "--json"],
+        );
+        assert!(a.status.success(), "{name} lookup failed");
+        assert!(b.status.success(), "core::{name} lookup failed");
+        assert_eq!(a.stdout, b.stdout);
+    }
+
+    // Ambiguous aliases fail deterministically with sorted candidates.
+    let ambig = run_in(&dir, &["describe", "builtins", "len", "--json"]);
+    assert!(!ambig.status.success());
+    assert!(ambig.stderr.is_empty());
+    let ambig_doc = parse_json(std::str::from_utf8(&ambig.stdout).unwrap()).unwrap();
+    let err = json_obj_get(&ambig_doc, "error").unwrap();
+    assert_eq!(
+        json_obj_get(err, "code").and_then(json_str),
+        Some("ambiguous_alias")
+    );
+    let JsonVal::Array(cands) = json_obj_get(err, "candidates").unwrap() else {
+        panic!("expected candidates");
+    };
+    let cand_strs: Vec<&str> = cands.iter().filter_map(json_str).collect();
+    assert_eq!(cand_strs, vec!["Bytes::len", "Str::len"]);
+
+    // Private/internal runtime ops must fail cleanly with `unknown_item`.
+    for hidden in [
+        "core::fs_open",
+        "core::net_connect",
+        "trout_rt_input",
+        "print_i64",
+    ] {
+        let out = run_in(&dir, &["describe", "builtins", hidden, "--json"]);
+        assert!(!out.status.success(), "expected {hidden} to fail lookup");
+        assert!(out.stderr.is_empty());
+        let d = parse_json(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+        let e = json_obj_get(&d, "error").unwrap();
+        assert_eq!(
+            json_obj_get(e, "code").and_then(json_str),
+            Some("unknown_item")
+        );
+    }
+
+    // Cross-backend parity: run all 6 bit intrinsics in both spellings on Cranelift and LLVM.
+    let prog = dir.join("bit_parity.tr");
+    fs::write(
+        &prog,
+        "pub fn main() -> i64 ! IO {\n\
+             let x: u32 = 0x12345678 as u32\n\
+             let a1: i64 = x.leading_zeros()\n\
+             let a2: i64 = core::leading_zeros(x)\n\
+             let b1: i64 = x.trailing_zeros()\n\
+             let b2: i64 = core::trailing_zeros(x)\n\
+             let c1: i64 = x.count_ones()\n\
+             let c2: i64 = core::count_ones(x)\n\
+             let d1: u32 = x.swap_bytes()\n\
+             let d2: u32 = core::swap_bytes(x)\n\
+             let e1: u32 = x.rotate_left(13)\n\
+             let e2: u32 = core::rotate_left(x, 13)\n\
+             let f1: u32 = x.rotate_right(7)\n\
+             let f2: u32 = core::rotate_right(x, 7)\n\
+             assert_eq(a1, a2)\n\
+             assert_eq(b1, b2)\n\
+             assert_eq(c1, c2)\n\
+             assert_eq(d1, d2)\n\
+             assert_eq(e1, e2)\n\
+             assert_eq(f1, f2)\n\
+             let w: u128 = 0x0102030405060708 as u128\n\
+             let wc: i64 = w.count_ones()\n\
+             assert_eq(wc, core::count_ones(w))\n\
+             let wr: u128 = w.rotate_left(16)\n\
+             assert_eq(wr, core::rotate_left(w, 16))\n\
+             let total: i64 = a1 + b1 + c1 + wc + (d1 as i64) + (e1 as i64) + (f1 as i64)\n\
+             println(total)\n\
+             0\n\
+         }\n",
+    )
+    .unwrap();
+    let cl = run_in(&dir, &["run", "--backend", "cranelift", "bit_parity.tr"]);
+    assert!(
+        cl.status.success(),
+        "cranelift failed: {}",
+        String::from_utf8_lossy(&cl.stderr)
+    );
+    let ll = run_in(
+        &dir,
+        &["run", "--backend", "llvm", "--release", "bit_parity.tr"],
+    );
+    assert!(
+        ll.status.success(),
+        "llvm failed: {}",
+        String::from_utf8_lossy(&ll.stderr)
+    );
+    assert_eq!(cl.stdout, ll.stdout);
+    assert!(!cl.stdout.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
