@@ -216,3 +216,40 @@ Logical simulation time (`sim_time`) and native monotonic wall time (`wall_time`
 2. **Adding a brand-new workload**: Register the new workload key in `ACTIVE_WORKLOAD_ORDER` and `TIER_PRESETS`. Comparing against older reports records it under `added_workloads` while continuing to gate all shared workloads.
 3. **Changing existing workload parameters or semantics**: Never silently mutate an existing workload's `config` (capacities, rounds, payload, or checksum) under the same key—`compare` intentionally rejects config mismatches. Add a new workload key or bump `SCHEMA_VERSION` only for structural schema changes.
 
+## Describe Self-Description Suite (#269)
+
+`benchmarks/describe_bench.py` measures `trout describe` latency, peak RSS, output bytes, stripped CLI size, and protected compiler/verification/executable controls under the shared performance gate from Epic #269.
+
+### Reproducible Commands
+
+```sh
+# 1. Build and pin release CLI + runtime archive
+cargo build --locked --release -p trout-cli
+cargo build --locked --profile runtime -p trout-rt-abi
+
+# 2. Fast smoke capture on one binary
+python3 benchmarks/describe_bench.py capture \
+  --trout-bin target/release/trout --trout-rt target/runtime/libtrout_rt.a \
+  --suite smoke --out benchmarks/out/describe-smoke.json
+
+# 3. Same-binary noise run (controlled: 100 fresh describe runs, 30 alternating control pairs, 2 warm-ups)
+python3 benchmarks/describe_bench.py ab \
+  --base-trout target/release/trout --base-rt target/runtime/libtrout_rt.a \
+  --cand-trout target/release/trout --cand-rt target/runtime/libtrout_rt.a \
+  --suite controlled --out-dir benchmarks/out/describe-noise
+
+# 4. Paired A/B comparison against a pinned pre-D01 baseline binary
+python3 benchmarks/describe_bench.py ab \
+  --base-trout "$PRE_D01_TROUT" --base-rt "$PRE_D01_RT" \
+  --cand-trout target/release/trout --cand-rt target/runtime/libtrout_rt.a \
+  --base-is-pre-d01 --suite controlled --strict-gate \
+  --out-dir benchmarks/out/describe-ab
+
+# 5. Compare two saved reports and run fixture/gate unit tests
+python3 benchmarks/describe_bench.py compare base.json cand.json --strict-gate
+python3 -m unittest -v benchmarks/test_describe_bench.py
+```
+
+Exit codes match `concurrency.py`: `0` = pass, `1` = regression / budget breach / invalid or incompatible provenance, `2` = inconclusive precision under `--strict-gate` (95% CI exceeds the 2% median / 5% p95 precision target).
+
+

@@ -29,6 +29,28 @@
       "symbol": "string"
     }
   ],
+  "describe_index": {
+    "kind": "string",
+    "results": {
+      "topics": []
+    },
+    "schema_version": "integer",
+    "selector": "null",
+    "toolchain": "string",
+    "topic": "null"
+  },
+  "describe_unknown_topic": {
+    "error": {
+      "available_topics": [],
+      "candidates": [],
+      "code": "string",
+      "message": "string",
+      "selector": "null",
+      "topic": "string"
+    },
+    "schema_version": "integer",
+    "toolchain": "string"
+  },
   "publish_dry_run": {
     "archive": {
       "file": "string",

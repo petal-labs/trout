@@ -419,3 +419,155 @@ fn trout_verify_never_prints_a_cvc5_hint_on_unknown() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn trout_describe_index_errors_flag_order_and_escaping() {
+    let dir_a = fresh_temp_dir("describe_a");
+    let dir_b = fresh_temp_dir("describe_b");
+
+    // Bare index (text and JSON) succeed and repeat byte-for-byte across unrelated directories.
+    let txt_a = run_in(&dir_a, &["describe"]);
+    let txt_b = run_in(&dir_b, &["describe"]);
+    assert!(txt_a.status.success());
+    assert!(txt_a.stderr.is_empty());
+    assert_eq!(txt_a.stdout, txt_b.stdout);
+    let txt_out = String::from_utf8_lossy(&txt_a.stdout);
+    assert!(txt_out.contains("TOPICS:"), "{txt_out}");
+
+    let json_a = run_in(&dir_a, &["describe", "--json"]);
+    let json_b = run_in(&dir_b, &["describe", "--json"]);
+    assert!(json_a.status.success());
+    assert!(json_a.stderr.is_empty());
+    assert_eq!(json_a.stdout, json_b.stdout);
+
+    let parsed = parse_json(std::str::from_utf8(&json_a.stdout).unwrap()).unwrap();
+    assert_eq!(
+        json_obj_get(&parsed, "schema_version"),
+        Some(&JsonVal::Int(1))
+    );
+    assert!(
+        json_obj_get(&parsed, "toolchain")
+            .and_then(json_str)
+            .is_some_and(|s| s.starts_with("trout "))
+    );
+    assert_eq!(
+        json_obj_get(&parsed, "kind").and_then(json_str),
+        Some("index")
+    );
+    assert_eq!(json_obj_get(&parsed, "topic"), Some(&JsonVal::Null));
+    assert_eq!(json_obj_get(&parsed, "selector"), Some(&JsonVal::Null));
+    let results = json_obj_get(&parsed, "results").unwrap();
+    assert!(matches!(
+        json_obj_get(results, "topics"),
+        Some(JsonVal::Array(_))
+    ));
+
+    // Help flags succeed in both text and JSON modes regardless of flag order.
+    let help_txt = run_in(&dir_a, &["describe", "--help"]);
+    assert!(help_txt.status.success());
+    assert!(String::from_utf8_lossy(&help_txt.stdout).contains("USAGE:"));
+
+    let help_json_1 = run_in(&dir_a, &["describe", "--help", "--json"]);
+    let help_json_2 = run_in(&dir_a, &["describe", "--json", "-h"]);
+    assert!(help_json_1.status.success());
+    assert!(help_json_1.stderr.is_empty());
+    assert_eq!(help_json_1.stdout, help_json_2.stdout);
+    assert_eq!(help_json_1.stdout, json_a.stdout);
+
+    // Invalid flag fails cleanly and honors `--json` regardless of flag order.
+    let bad_flag_1 = run_in(&dir_a, &["describe", "--nope", "--json"]);
+    let bad_flag_2 = run_in(&dir_a, &["describe", "--json", "--nope"]);
+    assert!(!bad_flag_1.status.success());
+    assert!(bad_flag_1.stderr.is_empty());
+    assert_eq!(bad_flag_1.stdout, bad_flag_2.stdout);
+    let parsed_flag = parse_json(std::str::from_utf8(&bad_flag_1.stdout).unwrap()).unwrap();
+    let err_flag = json_obj_get(&parsed_flag, "error").unwrap();
+    assert_eq!(
+        json_obj_get(err_flag, "code").and_then(json_str),
+        Some("unknown_flag")
+    );
+
+    // Unknown topic with special characters escapes cleanly in JSON and fails non-zero.
+    let tricky = "no\"such\\topic\tname";
+    let unk_json = run_in(&dir_a, &["describe", tricky, "--json"]);
+    assert!(!unk_json.status.success());
+    assert!(unk_json.stderr.is_empty());
+    let parsed_unk = parse_json(std::str::from_utf8(&unk_json.stdout).unwrap()).unwrap();
+    let err_unk = json_obj_get(&parsed_unk, "error").unwrap();
+    assert_eq!(
+        json_obj_get(err_unk, "code").and_then(json_str),
+        Some("unknown_topic")
+    );
+    assert_eq!(
+        json_obj_get(err_unk, "topic").and_then(json_str),
+        Some(tricky)
+    );
+
+    let unk_txt = run_in(&dir_a, &["describe", "nonexistent"]);
+    assert!(!unk_txt.status.success());
+    assert!(unk_txt.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&unk_txt.stderr).contains("unknown describe topic"));
+
+    // Extra arguments fail with `unexpected_argument`.
+    let extra = run_in(&dir_a, &["describe", "a", "b", "c", "--json"]);
+    assert!(!extra.status.success());
+    assert!(extra.stderr.is_empty());
+    let parsed_extra = parse_json(std::str::from_utf8(&extra.stdout).unwrap()).unwrap();
+    let err_extra = json_obj_get(&parsed_extra, "error").unwrap();
+    assert_eq!(
+        json_obj_get(err_extra, "code").and_then(json_str),
+        Some("unexpected_argument")
+    );
+
+    let _ = fs::remove_dir_all(&dir_a);
+    let _ = fs::remove_dir_all(&dir_b);
+}
+
+#[test]
+fn trout_describe_works_as_isolated_binary_without_manifest_std_or_tools() {
+    let base = fresh_temp_dir("describe_isolated");
+    let bin_dir = base.join("bin only");
+    let work_parent = base.join("parent_bad_manifest");
+    let work_child = work_parent.join("empty_leaf");
+    let empty_home = base.join("empty_home");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&work_child).unwrap();
+    fs::create_dir_all(&empty_home).unwrap();
+
+    // Place a malformed `trout.toml` in the parent directory to ensure no manifest discovery runs.
+    fs::write(work_parent.join("trout.toml"), "[[[ malformed toml !!!\n").unwrap();
+
+    let exe_name = if cfg!(windows) { "trout.exe" } else { "trout" };
+    let isolated_bin = bin_dir.join(exe_name);
+    fs::copy(trout_bin(), &isolated_bin).unwrap();
+
+    // Compare output of the isolated binary against the original binary with no PATH/std/tools.
+    let expected_json = run_in(&base, &["describe", "--json"]);
+    assert!(expected_json.status.success());
+
+    let mut cmd = Command::new(&isolated_bin);
+    cmd.current_dir(&work_child)
+        .env("HOME", &empty_home)
+        .env_remove("USERPROFILE")
+        .env_remove("TROUT_STD_PATH")
+        .env_remove("TROUT_RT_ARCHIVE")
+        .env_remove("TROUT_CC")
+        .env_remove("TROUT_LINKER")
+        .env("PATH", "")
+        .args(["describe", "--json"]);
+    let isolated_json = cmd.output().unwrap();
+    assert!(
+        isolated_json.status.success(),
+        "isolated describe --json failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&isolated_json.stdout),
+        String::from_utf8_lossy(&isolated_json.stderr)
+    );
+    assert!(isolated_json.stderr.is_empty());
+    assert_eq!(isolated_json.stdout, expected_json.stdout);
+
+    // Verify no files or cache directories were written inside `work_child` or `empty_home`.
+    assert_eq!(fs::read_dir(&work_child).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&empty_home).unwrap().count(), 0);
+
+    let _ = fs::remove_dir_all(&base);
+}

@@ -57,6 +57,8 @@ class CliContracts(unittest.TestCase):
         planner = EXAMPLES / "fetch_context"
         cases = {
             "check": invoke("check", self.taint, status=1),
+            "describe_index": invoke("describe", cwd=self.tmp),
+            "describe_unknown_topic": invoke("describe", "__nonexistent__", cwd=self.tmp, status=1),
             "verify": invoke("verify", SPEC, IMPL),
             "verify_refuted": invoke("verify", SPEC, MUTANTS / "prefix_sums_wrong_len.tr", status=1),
             "verify_unknown": invoke("verify", "--rlimit", "0", SPEC, IMPL, status=1),

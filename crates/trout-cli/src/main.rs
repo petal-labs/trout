@@ -1,5 +1,6 @@
 //! Trout CLI (`trout`): formatter, static checker, formal verifier, spec lock, and semantic introspection.
 
+mod describe_cmd;
 mod doc_cmd;
 mod grants;
 mod guide_cmd;
@@ -77,6 +78,7 @@ fn main() -> ExitCode {
         "doctor" => setup_cmd::cmd_doctor(&args[1..]),
         "setup" => setup_cmd::cmd_setup(&args[1..]),
         "guide" => guide_cmd::cmd_guide(&args[1..]),
+        "describe" => describe_cmd::cmd_describe(&args[1..]),
         "spec" => cmd_spec(&args[1..]),
         "query" => cmd_query(&args[1..]),
         "lsp" => cmd_lsp(),
@@ -130,6 +132,7 @@ fn print_usage() {
          \x20 trout doctor [--json]\n\
          \x20 trout setup sysroot <TRIPLE> [--bundle DIR | [--sysroot DIR] --runtime-archive PATH] [--link-libs FLAGS] [--dir DIR] [--force] [--json]\n\
          \x20 trout guide [topic] [--json]\n\
+         \x20 trout describe [topic [item]] [--json]\n\
          \x20 trout spec lock [--target TRIPLE] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>] [-o trout.lock.spec]\n\
          \x20 trout query <surface|proof|effects|layout|trust-audit> [--target TRIPLE] [--json] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>]\n\
          \x20 trout lsp\n\
