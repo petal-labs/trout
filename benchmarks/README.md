@@ -273,6 +273,6 @@ python3 benchmarks/math_f64.py ab --base-trout /pre/trout --base-rt /pre/libtrou
 python3 benchmarks/math_f64.py compare base.json cand.json
 ```
 
-Exit codes: `0` pass, `1` regression, `2` invalid, `3` inconclusive. Reports (`base.json`, `cand.json`, `comparison.json`) record host, SHAs, std digests, commands, build times, stripped size, peak RSS, ns/op and raw samples; `check`/`verify --strict` of `std/math.tr` are timed as `tool/*` cases. Hosted CI runs only unit tests and the smoke run (no timing assertions). Wasm timing and allocation counts are not measured. Run the controlled gate on Linux x86-64, Apple Silicon and Windows x64; missing hosts must stay visible as open.
+Exit codes: `0` pass, `1` regression, `2` invalid, `3` inconclusive. Reports (`base.json`, `cand.json`, `comparison.json`) record host, SHAs, std digests, commands, build times, stripped size, peak RSS, ns/op and raw samples; `check`/`verify --strict` of `std/math.tr` are timed as `tool/*` cases. Hosted CI runs only unit tests and the smoke run (no timing assertions). Wasm timing and allocation counts are not measured. Paired A/B runs on the same host are the gate; a separate quiet-system baseline or A/A capture is optional and never required. Run A/B on Linux x86-64 (Docker), Apple Silicon and Windows x64 (`trout-win-bench` VM); missing hosts must stay visible as open.
 
 
