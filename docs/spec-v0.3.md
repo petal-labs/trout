@@ -167,6 +167,40 @@ To prevent runnable async tasks (always-ready channel/I/O loops, tight compute l
   - All scheduling decisions use deterministic integer counters (never wall-clock timestamps in simulated execution). Simulation traces without cooperative yields remain bit-identical to `SIM_TRACE_VERSION` (`trout-sim-sched-0.1.0`); traces containing `async.coop.yield` events follow `COOP_TRACE_VERSION = "trout-coop-trace-1"`.
   - Opt-in `TROUT_TELEMETRY_OUT` adds `coop_budget_yields`, `coop_explicit_yields`, `coop_reactor_services`, `coop_ready_turns_max`, and `coop_max_checkpoint_gap` with zero overhead when telemetry is disabled.
 
+### 1.9 Bounded Native Blocking Worker Pool (`std::task`, `std::net`, `std::fs`)
+
+To prevent inherently blocking host calls (such as `getaddrinfo` hostname resolution or blocking filesystem I/O) from stalling single-threaded async schedulers or spawning unbounded threads per request, native `OsRuntime` isolates eligible blocking host operations behind a lazy, bounded worker pool (`BlockingPool`, separate from both the async scheduler thread and `#234` persistent compute executors):
+
+- **Bounded resources, lazy startup, and explicit failure semantics:**
+  - `task::BlockingConfig { max_workers, max_queue, max_owned_bytes, idle_timeout_ms }` bounds concurrent native worker threads (`DEFAULT_BLOCKING_WORKERS = 4`, `1..=MAX_BLOCKING_WORKERS` = `64`, each with a fixed `2 MiB` stack `BLOCKING_WORKER_STACK_BYTES`), queued jobs (`DEFAULT_BLOCKING_QUEUE = 64`, `1..=MAX_BLOCKING_QUEUE` = `4096`), total owned payload bytes in flight (`DEFAULT_BLOCKING_MAX_BYTES = 16 MiB`, `1 KiB..=256 MiB`), and idle worker teardown timeout (`DEFAULT_BLOCKING_IDLE_MS = 30_000`, `10..=600_000 ms`).
+  - Workers start lazily on the first blocking submission that needs a thread (`0` threads spawned when unused or when only numeric IP literals are resolved). Invalid configurations return `Err(task::BlockingInvalidConfig)` without mutating active settings.
+  - Saturated pools (`running + detached + queued == max_workers + max_queue`) reject immediately with `Err(task::BlockingQueueFull)` (mapped to `NetPoolFull`/`FsPoolFull` on `net::resolve`/`fs::read_bytes_async`) and **never** spawn overflow threads per request. Payload reservations exceeding `max_owned_bytes` return `Err(task::BlockingBudgetExceeded)`. OS thread creation failure rolls back admission cleanly and returns `Err(task::BlockingSpawnFailed)` when no workers exist to service the job.
+  - Native startup defaults may be overridden via `TROUT_BLOCKING_WORKERS`, `TROUT_BLOCKING_QUEUE`, `TROUT_BLOCKING_MAX_BYTES`, or disabled for A/B baselines via `TROUT_BLOCKING_POOL=off`; seeded `@sim_test` (`SimRuntime`) strictly ignores host environment variables.
+- **Non-blocking DNS (`net::resolve`) & second blocking adapter (`fs::read_bytes_async`):**
+  - Numeric IP literals (`127.0.0.1`, `::1`, zone-qualified IPv6) continue to parse synchronously on the calling thread with **0** worker threads spawned.
+  - Potentially blocking hostname lookups (`Op::NetResolve`) and async file reads (`fs::read_bytes_async`, `Op::FileReadAsync`, `! Async, FS, Alloc(p)`) submit job-owned values (`String`/`PathBuf`/owned result `Vec`) to `BlockingPool`, suspend the calling async task (`IO_PENDING`), wake the owning scheduler reactor via `WakeSink` (`mio::Waker` + `Condvar`, composing cleanly with `#234` executor wakeups with zero polling loops), and resume the waiting task once while preserving IPv6-before-IPv4 ordering, deduplication, deadlines, capabilities, and error codes.
+- **Ownership, cancellation, generation tokens, and shutdown latency limits:**
+  - Blocking workers accept only owned `Send + 'static` inputs and return owned outputs; they **never** borrow caller `StackPool` memory, `&mut [u8]` output slices, or thread-local `FileTable` handles.
+  - Every submission receives a generation-checked `BlockingToken` (`index | (generation << 32)`) indexing the fixed `W + Q` slot table.
+  - Cancelling a `Queued` job removes it before execution and reclaims its slot and owned byte budget immediately (`blocking_cancelled_queued`).
+  - Cancelling or timing out a `Running` uninterruptible OS call (e.g. an active `getaddrinfo` syscall) detaches the slot (`DetachedCancelled`, `blocking_cancelled_running`): the caller resumes/cleans up immediately without blocking, while the worker slot and owned byte reservation stay accounted until the OS call actually finishes and its late result is safely discarded (`blocking_late_discards`), preventing double-resume, stale slot writes, or over-admission.
+  - **Shutdown latency limits:** `task::blocking_shutdown(timeout_ms)` stops new admissions, cancels all queued work immediately, wakes idle workers, and joins running workers up to `timeout_ms` (`0` = wait indefinitely), returning the count of workers still detached in uninterruptible host syscalls if `timeout_ms` expires. Because POSIX/Win32 `getaddrinfo` and synchronous disk syscalls cannot be safely force-killed without corrupting process libc state, bounded shutdown guarantees an upper bound of `timeout_ms` on caller wait while detached workers exit cleanly once the underlying OS call returns.
+- **Platform parity & telemetry:**
+  - **Deterministic `@sim_test` (`SimRuntime`):** Seeded DNS (`net::sim_dns_*`), virtual filesystem reads (`fs::read_bytes_async`), and controlled blocking ops run virtually with **0 OS threads** (`blocking_peak_workers() == 0`) and bit-identical replay.
+  - **WebAssembly (`wasm32-unknown-unknown`, `wasm32-wasip1`):** Controlled blocking ops return `Err(task::BlockingUnsupported)` (`-4`); `net::resolve` returns `Err(NetError::Unsupported)`; `fs::read_bytes_async` uses synchronous WASI file read on `wasm32-wasip1` and returns `Unsupported` on freestanding `wasm32-unknown-unknown`. Binary dead-stripping (`runtime_split_169`) is preserved because `blocking.rs` links zero `mio`/TLS/crypto/compression code.
+  - Opt-in `TROUT_TELEMETRY_OUT` adds `blocking_submitted`, `blocking_completed`, `blocking_queue_full`, `blocking_budget_rejected`, `blocking_cancelled_queued`, `blocking_cancelled_running`, `blocking_late_discards`, `blocking_workers_peak`, `blocking_outstanding_bytes_live`, and `blocking_outstanding_bytes_peak`.
+- **Inventory of host operations and blocking isolation status:**
+
+  | Host Operation Family | Current Behavior in Trout | Blocking-Pool Status |
+  | --- | --- | --- |
+  | Hostname DNS resolution (`net::resolve`, `Op::NetResolve`) | Numeric IP literals synchronous (0 threads); hostname `getaddrinfo` isolated on `BlockingPool` (`IO_PENDING` + `WakeSink`) | **Isolated** (#236) |
+  | Async file read (`fs::read_bytes_async`, `Op::FileReadAsync`) | Isolated on `BlockingPool` with job-owned `PathBuf`/`Vec<u8>` (`IO_PENDING` + `WakeSink`); virtual in `@sim_test` | **Isolated** (#236) |
+  | Synchronous filesystem ops (`std::fs::open`, `read`, `write`, `metadata`, `read_dir`, `rename`, `copy_file`, `sync_*`, `mmap_readonly`, `File::lock`) | Explicit synchronous `! FS` APIs executed directly on the calling thread; non-`! Async` by signature so callers opt into async isolation via `fs::read_bytes_async` | Synchronous by design; future async `std::fs` variants reuse `BlockingPool` |
+  | TCP/UDP/Unix sockets & TLS (`std::net`, `std::tls`) | Non-blocking OS sockets driven by persistent `mio` reactor (`kqueue`/`epoll`/`IOCP`) | Already non-blocking on reactor |
+  | Child processes (`std::process::run`, `spawn`, `wait`) | Explicit synchronous `! Process` APIs; `wait` blocks calling thread | Synchronous by design; candidate for future `! Async, Process` adapter on `BlockingPool` |
+  | Terminal / stdio (`println`, `std::io::read_stdin`, `write_stdout`) | Synchronous `! IO` calls (`write(2)`/`read(2)`) | Synchronous by design |
+  | OS signals (`std::signal::wait`) | Non-blocking self-pipe / reactor fd integrated with `mio` | Already non-blocking on reactor |
+
 ---
 
 ## 2. Cross-OS Standalone Binary Linking (`trout build --bin --target`)

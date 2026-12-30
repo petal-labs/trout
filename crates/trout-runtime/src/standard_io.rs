@@ -1588,6 +1588,11 @@ ops! {
     CoopBudgetSync,
     CoopSetConfig,
     CoopGetConfig,
+    BlockingSetConfig = 835,
+    BlockingGetConfig,
+    BlockingShutdown,
+    BlockingQuery,
+    BlockingRun,
     ThreadSupported = 840,
     ThreadAtomicNew,
     ThreadAtomicLoad,
@@ -1616,6 +1621,7 @@ ops! {
     ExecutorGroupAttach,
     ExecutorGroupPoll,
     ExecutorGroupCancel,
+    FileReadAsync = 880,
     TempCreate = 780,
     TempPersist,
     DirIdentity,
@@ -1917,6 +1923,12 @@ impl Op {
             "core::coop_yield" => Some(Self::CoopYield),
             "core::coop_set_config" => Some(Self::CoopSetConfig),
             "core::coop_get_config" => Some(Self::CoopGetConfig),
+            "core::blocking_set_config" => Some(Self::BlockingSetConfig),
+            "core::blocking_get_config" => Some(Self::BlockingGetConfig),
+            "core::blocking_shutdown" => Some(Self::BlockingShutdown),
+            "core::blocking_query" => Some(Self::BlockingQuery),
+            "core::blocking_run" => Some(Self::BlockingRun),
+            "core::fs_read_async" => Some(Self::FileReadAsync),
             _ => None,
         } {
             return Some(op);
@@ -2113,6 +2125,8 @@ impl Op {
                 | Self::TlsAcceptRaw
                 | Self::TlsHandshake
                 | Self::CoopYield
+                | Self::BlockingRun
+                | Self::FileReadAsync
         )
     }
     pub fn writes(self) -> bool {
@@ -2175,6 +2189,7 @@ impl Op {
                 | Self::EnvHomeDir
                 | Self::Var
                 | Self::FileRead
+                | Self::FileReadAsync
                 | Self::FileReadDir
                 | Self::DirIdentity
                 | Self::FileReadAt
@@ -2591,6 +2606,9 @@ impl FileTable {
         }
         if (Op::CoopYield as i64..=Op::CoopGetConfig as i64).contains(&op) {
             return self.services.coop_operation(op, buf, arg);
+        }
+        if (Op::BlockingSetConfig as i64..=Op::BlockingRun as i64).contains(&op) {
+            return self.services.blocking_operation(op, buf, arg);
         }
         // The only Core ops in the service table are the scope ops.
         if let Some(op) = Op::service(op) {
@@ -3045,6 +3063,50 @@ impl FileTable {
             return entries.len() as i64;
         }
         match op {
+            x if x == Op::FileReadAsync as i64 => {
+                if let Some(fs) = &self.virtual_fs {
+                    let res = (|| -> io::Result<usize> {
+                        if arg < 0 {
+                            return Err(ErrorKind::InvalidInput.into());
+                        }
+                        let path = self.fs_target.take().ok_or(ErrorKind::InvalidInput)?;
+                        if Self::requires_directory(&path) {
+                            return Err(ErrorKind::IsADirectory.into());
+                        }
+                        let vpath = fs.resolve_path(&path, true)?;
+                        if fs.directories.contains(&vpath) {
+                            return Err(ErrorKind::IsADirectory.into());
+                        }
+                        let data = fs.files.get(&vpath).ok_or(ErrorKind::NotFound)?;
+                        let n = data.len().min(buf.len());
+                        buf[..n].copy_from_slice(&data[..n]);
+                        Ok(n)
+                    })();
+                    let ok_len = res.as_ref().ok().copied();
+                    self.services.record(|| {
+                        format!(
+                            "fs.read_async {arg} {ok_len:?} {}",
+                            trout_core::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
+                        )
+                    });
+                    match res {
+                        Ok(n) => i64::try_from(n).unwrap_or(-1),
+                        Err(e) => fs_error_code(e),
+                    }
+                } else {
+                    let is_resume = self
+                        .services
+                        .current_wait()
+                        .and_then(|w| w.blocking_token())
+                        .is_some();
+                    let initial_path = if is_resume {
+                        None
+                    } else {
+                        self.fs_target.take()
+                    };
+                    self.services.file_read_async(initial_path, buf, arg)
+                }
+            }
             x if x == Op::FileRead as i64 => {
                 let res = self.read_io(arg, buf);
                 let ok_len = res.as_ref().ok().copied();

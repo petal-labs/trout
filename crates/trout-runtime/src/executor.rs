@@ -220,11 +220,10 @@ impl OwnerWake {
                         break;
                     }
                     let rem = end.saturating_duration_since(now);
-                    let (next, res) = self.cv.wait_timeout(g, rem).unwrap();
+                    // Do not break on `res.timed_out()` alone: on Windows, `Condvar::wait_timeout`
+                    // can report a timeout slightly before `Instant::now() >= end`.
+                    let (next, _) = self.cv.wait_timeout(g, rem).unwrap();
                     g = next;
-                    if res.timed_out() {
-                        break;
-                    }
                 }
             }
         }
