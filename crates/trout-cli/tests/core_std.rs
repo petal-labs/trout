@@ -553,13 +553,17 @@ fn verifier_checks_each_swap_access_and_split_point() {
     bad = bad.replace("i >= xs.len", "i > xs.len");
     p.write("library/slice.tr", &bad);
     assert!(
-        !p.cmd(
-            &["verify", "--strict", "src/main.tr"],
-            Some(&p.0.join("library"))
-        )
-        .status
-        .success()
+        !out.contains("runtime_checked"),
+        "std must prove its bounds"
     );
+    // `swap` has no contract, so the weakened guard is no longer proven: the verifier
+    // reports its index as runtime-checked (trap 105) instead of proving it.
+    let mutant = p.cmd(
+        &["verify", "--strict", "src/main.tr"],
+        Some(&p.0.join("library")),
+    );
+    let report = String::from_utf8_lossy(&mutant.stdout).into_owned();
+    assert!(report.contains("runtime-checked"), "{report}");
 }
 
 #[test]

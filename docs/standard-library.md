@@ -478,7 +478,7 @@ Strict verification covers all shipped modules. The regression test in `crates/t
 
 For example, `slice::find` proves that a successful index is in bounds and contains the key. `bytes::compare` proves its result is in `[-1, 1]` and a zero result implies equal lengths. `clock::difference` proves the nonnegative millisecond count stored by `saturating_sub`. The JSON container length accessors similarly wrap the proven scalar from `count_entries` in `Some`.
 
-The generated API labels a symbol with proved obligations `✓ proven (N)`. A `○ 0 obligations` label means verification generated no proof obligations for that symbol. All symbols in `std::cli`, `std::fs`, `std::io`, and `std::path` currently have zero obligations. Native tests exercise text search offsets, binary search on duplicate keys, collection sizes at capacity, and system behavior.
+The generated API labels a symbol with proved obligations `✓ proven (N)`. A `○ 0 obligations` label means verification generated no proof obligations for that symbol. A count such as `✓ proven (3, 1 runtime-checked)` means one index bound in a contract-free function is checked at run time (trap 105) rather than proved. All symbols in `std::cli`, `std::fs`, `std::io`, and `std::path` currently have zero obligations. Native tests exercise text search offsets, binary search on duplicate keys, collection sizes at capacity, and system behavior.
 
 Run these commands from a checkout to reproduce the counts, run both native backends, and inspect public signatures, contracts, and proof badges.
 

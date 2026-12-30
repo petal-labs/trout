@@ -997,10 +997,14 @@ fn proof_badge_for_report(rep: &VerificationReport) -> (String, String) {
                 Some(c) => format!("{}, cert {}, ", c.tier.as_str(), c.hash),
                 None => "no certificate was produced, ".to_string(),
             };
+            let rc = match rep.runtime_checked_obligations() {
+                0 => String::new(),
+                k => format!(", {k} runtime-checked"),
+            };
             (
-                format!("✓ proven ({n})"),
+                format!("✓ proven ({n}{rc})"),
                 format!(
-                    "Verified {n} {noun} ({how}closure {})",
+                    "Verified {n} {noun}{rc} ({how}closure {})",
                     rep.spec_closure_hash
                 ),
             )

@@ -538,9 +538,13 @@ fn proof_fields_for(
                 } else {
                     "obligations"
                 };
+                let rc = match rep.runtime_checked_obligations() {
+                    0 => String::new(),
+                    k => format!(", {k} runtime-checked"),
+                };
                 Some(match cert {
-                    Some(c) => format!("{count} {noun}, {} ({})", c.tier.as_str(), c.hash),
-                    None => format!("{count} {noun}"),
+                    Some(c) => format!("{count} {noun}{rc}, {} ({})", c.tier.as_str(), c.hash),
+                    None => format!("{count} {noun}{rc}"),
                 })
             }
             ProofStatus::Refuted { .. } => rep

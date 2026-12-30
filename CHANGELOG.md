@@ -2,6 +2,8 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- Changed `trout verify --strict` to report an unprovable index bound in a contract-free function (no `req`/`ens`, no loop `inv`/`dec`) as runtime-checked (`V0104 index_bounds_runtime_checked`, trap 105 at run time) instead of `unknown`, and to skip the termination measure for such a function's unannotated `while` loops; indexes that are out of range on every path stay `unknown`. (#212)
+
 - Added `docs/math-f64-report.md`, the accuracy, coverage and performance report for the deterministic f64 math work (Epic #280), including unresolved items.
 
 - Added `std::math::asinh`, `acosh`, `atanh` and `log(x, base)`. The inverse hyperbolics are ≤1 ULP against MPFR, odd where applicable, with exact specials (`acosh(1) = +0`, `atanh(±1) = ±inf`, out-of-domain and NaN return canonical NaN) and finite results where `x * x` would overflow. `log` is a double-double quotient of two double-double natural logarithms (≤1 ULP, including bases adjacent to one; bases 2 and 10 dispatch to `log2`/`log10`); invalid bases (≤0, 1, infinite, NaN) and negative `x` return canonical NaN, and zero/one/infinite `x` follow the documented signed policy. Reference rows, std tests and paired benchmarks were added.

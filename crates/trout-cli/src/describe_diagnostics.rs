@@ -1083,7 +1083,7 @@ pub fn good_group() -> i64 ! Async {\n\
         phase: "verify",
         default_severity: "conditional",
         summary: "Postcondition, index-bounds, arithmetic-range, or runtime-trap verification obligation.",
-        explanation: "A `V0104` record appears on BOTH successful proofs (`status = \"proven\"`) and failed proofs (`status = \"refuted\"`). A code alone never determines the proof verdict—inspect `status` (`proven`, `refuted`, `unknown`) and `kind` (`postcondition_proven`, `index_bounds`, `arithmetic_range`, `postcondition_failed`, `runtime_trap_in_verified_fn`).",
+        explanation: "A `V0104` record appears on BOTH successful proofs (`status = \"proven\"`) and failed proofs (`status = \"refuted\"`). A code alone never determines the proof verdict—inspect `status` (`proven`, `refuted`, `unknown`) and `kind` (`postcondition_proven`, `index_bounds`, `index_bounds_runtime_checked`, `arithmetic_range`, `postcondition_failed`, `runtime_trap_in_verified_fn`).",
         guidance: "When `status` is `proven`, no fix is needed. When `refuted`, inspect the validated counterexample (`inputs`, `observed`, `expected`) and repair the implementation or strengthen loop invariants (`inv`) without weakening the intended `spec`.",
         variants: &[
             DiagnosticVariant {
@@ -1097,6 +1097,12 @@ pub fn good_group() -> i64 ! Async {\n\
                 severity: "info",
                 status: Some("proven"),
                 summary: "Slice/array index proved within `0 <= i && i < len` (error when `refuted`).",
+            },
+            DiagnosticVariant {
+                kind: "index_bounds_runtime_checked",
+                severity: "info",
+                status: Some("proven"),
+                summary: "Index bound the verifier could not prove in a contract-free function (no `req`/`ens`, no loop `inv`/`dec`); the generated code checks it at run time and traps with code 105. `trout run` and `trout build` proceed.",
             },
             DiagnosticVariant {
                 kind: "arithmetic_range",
