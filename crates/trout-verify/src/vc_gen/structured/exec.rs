@@ -805,6 +805,19 @@ impl Engine<'_> {
         if let Some(cond) = cond {
             trout_syntax::visit::expr(cond, &mut effects);
         }
+        // Only a place in scope at loop entry carries a value across
+        // iterations. A variable declared in the body is fresh on each
+        // iteration and its `let` binds it there (#212).
+        modified.retain(|k| {
+            let root = k.split('.').next().unwrap_or(k);
+            let prefix = format!("{root}.");
+            s.env.contains_key(root)
+                || s.env.keys().any(|p| p.starts_with(&prefix))
+                || s.pools.contains_key(root)
+                || s.arrays.contains_key(root)
+                || s.types.contains_key(root)
+                || s.callbacks.contains_key(root)
+        });
         if modified.iter().any(|k| s.arrays.contains_key(k)) {
             self.havoc_arrays(&mut s);
         }

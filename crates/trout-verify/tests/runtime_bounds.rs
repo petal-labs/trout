@@ -266,3 +266,47 @@ fn for_loop_counts_unchanged() {
     assert!(r.fully_proven(), "{r:?}");
     assert_eq!(r.total_obligations(), 3, "{r:?}");
 }
+
+// A variable declared inside a loop body is fresh on every iteration, so the
+// loop-entry reset leaves it alone and its `let` binds it (#212).
+#[test]
+fn nested_while_inner_let_is_proven() {
+    let src = "fn nested(xs: Slice[i64], want: i64) -> i64 {
+    let mut i: i64 = 0
+    while i < xs.len {
+        let mut j: i64 = 0
+        while j < xs.len {
+            if xs[i] +% xs[j] == want { return i }
+            j += 1
+        }
+        i += 1
+    }
+    -1
+}";
+    let r = verify(src, "nested");
+    assert!(r.overall.is_proven(), "{r:?}");
+}
+
+#[test]
+fn loop_local_let_with_contracts_unchanged() {
+    let src = "fn total(xs: Slice[i64]) -> i64
+    ens ret >= 0
+{
+    let mut c: i64 = 0
+    let mut i: i64 = 0
+    while i < xs.len
+        inv i >= 0
+        inv c >= 0
+        inv c <= i
+        dec xs.len - i
+    {
+        let x = xs[i]
+        if x > 0 { c = c + 1 }
+        i += 1
+    }
+    c
+}";
+    let r = verify(src, "total");
+    assert!(r.fully_proven(), "{r:?}");
+    assert_eq!(r.total_obligations(), 17, "{r:?}");
+}
