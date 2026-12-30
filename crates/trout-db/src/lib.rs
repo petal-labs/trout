@@ -10,7 +10,9 @@ mod atomic;
 pub use atomic::replace as publish_cache_file;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use trout_check::{
     AsyncFrameLayout, CheckOptions, CheckOutput, PackagePolicy, ResolvedProject, TargetProfile,
@@ -33,6 +35,21 @@ pub struct DbMetrics {
     pub layout_cache_hits: usize,
 }
 
+#[derive(PartialEq, Eq)]
+struct ObjectCacheAuthKey([u8; 32]);
+
+impl fmt::Debug for ObjectCacheAuthKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ObjectCacheAuthKey([REDACTED])")
+    }
+}
+
+impl Drop for ObjectCacheAuthKey {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct TroutDb {
     sources: BTreeMap<String, String>,
@@ -43,6 +60,7 @@ pub struct TroutDb {
     layout_cache: BTreeMap<(&'static str, String), (String, AsyncFrameLayout)>,
     selected_target: Option<TargetProfile>,
     disk_cache_dir: Option<PathBuf>,
+    object_cache_auth_key: Option<ObjectCacheAuthKey>,
     pub policy: VerifierPolicy,
     pub trust_modules: Vec<String>,
     pub package_policy: PackagePolicy,
@@ -70,11 +88,13 @@ impl TroutDb {
     /// Enables persistent content-addressed disk caching of verified proofs and compiled objects.
     pub fn with_disk_cache(mut self, dir: impl Into<PathBuf>) -> Self {
         self.disk_cache_dir = Some(dir.into());
+        self.object_cache_auth_key = None;
         self
     }
 
     pub fn set_disk_cache(&mut self, dir: Option<PathBuf>) {
         self.disk_cache_dir = dir;
+        self.object_cache_auth_key = None;
     }
 
     pub fn disk_cache_dir(&self) -> Option<&Path> {
@@ -288,7 +308,7 @@ impl TroutDb {
     }
 
     /// Queries or computes a content-addressed compiled native object (`.o` or ThinLTO bitcode).
-    /// Verifies a SHA-256 sidecar integrity hash before accepting any cached object from disk.
+    /// Authenticates disk entries with a private per-user key before accepting compiler output.
     pub fn query_object<E, F>(
         &mut self,
         backend: &str,
@@ -320,6 +340,12 @@ impl TroutDb {
         key: String,
         compute: impl FnOnce() -> Result<Vec<u8>, E>,
     ) -> Result<(Vec<u8>, bool), E> {
+        if self.object_cache_auth_key.is_none() {
+            self.object_cache_auth_key = self
+                .disk_cache_dir
+                .as_deref()
+                .and_then(|dir| load_or_create_object_cache_auth_key(dir).ok());
+        }
         if let Some(bytes) = self.load_disk_object(&key) {
             self.metrics.disk_object_hits += 1;
             return Ok((bytes, true));
@@ -546,15 +572,20 @@ impl TroutDb {
         atomic::replace(&final_path, body.as_bytes()).is_ok()
     }
 
-    fn object_entry_mac(key: &str, bytes: &[u8]) -> String {
-        let mut h = Sha256::new();
-        h.update(b"trout-object-entry-mac-v1\0");
-        h.update(KERNEL_VERSION.as_bytes());
-        h.update(b"\0");
-        h.update(key.as_bytes());
-        h.update(b"\0");
-        h.update(bytes);
-        format!("sha256:{}", h.finalize_hex())
+    fn object_entry_mac(&self, key: &str, bytes: &[u8]) -> Option<String> {
+        let auth_key = self.object_cache_auth_key.as_ref()?;
+        let mac = hmac_sha256(
+            auth_key,
+            &[
+                b"trout-object-entry-mac-v2\0",
+                KERNEL_VERSION.as_bytes(),
+                b"\0",
+                key.as_bytes(),
+                b"\0",
+                bytes,
+            ],
+        );
+        Some(format!("sha256:{}", encode_hex(&mac)))
     }
 
     fn load_disk_object(&self, key: &str) -> Option<Vec<u8>> {
@@ -567,8 +598,8 @@ impl TroutDb {
             return None;
         }
         let bytes = fs::read(obj_dir.join(format!("{blob}.o"))).ok()?;
-        let expected = Self::object_entry_mac(key, &bytes);
-        if mac_text.trim() == expected {
+        let expected = self.object_entry_mac(key, &bytes)?;
+        if constant_time_eq(mac_text.trim().as_bytes(), expected.as_bytes()) {
             Some(bytes)
         } else {
             None
@@ -584,7 +615,9 @@ impl TroutDb {
             return false;
         }
         let hex = key.strip_prefix("sha256:").unwrap_or(key);
-        let mac = Self::object_entry_mac(key, bytes);
+        let Some(mac) = self.object_entry_mac(key, bytes) else {
+            return false;
+        };
         // Publish the immutable content first, then switch the index in a single rename.
         // Concurrent writers cannot pair one writer's bytes with another writer's metadata.
         let blob = mac
@@ -657,6 +690,165 @@ impl TroutDb {
     }
 }
 
+fn object_cache_auth_root() -> io::Result<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "user home is unavailable"))?;
+    Ok(PathBuf::from(home).join(".trout").join("object-cache-keys"))
+}
+
+fn load_or_create_object_cache_auth_key(cache_dir: &Path) -> io::Result<ObjectCacheAuthKey> {
+    load_or_create_object_cache_auth_key_in(cache_dir, &object_cache_auth_root()?)
+}
+
+fn load_or_create_object_cache_auth_key_in(
+    cache_dir: &Path,
+    auth_root: &Path,
+) -> io::Result<ObjectCacheAuthKey> {
+    fs::create_dir_all(cache_dir)?;
+    let mut auth_builder = fs::DirBuilder::new();
+    auth_builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        auth_builder.mode(0o700);
+    }
+    auth_builder.create(auth_root)?;
+
+    let cache_dir = fs::canonicalize(cache_dir)?;
+    let auth_root = fs::canonicalize(auth_root)?;
+    if auth_root.starts_with(&cache_dir) || cache_dir.starts_with(&auth_root) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "object cache and authentication directory must not overlap",
+        ));
+    }
+    let auth_meta = fs::metadata(&auth_root)?;
+    if !auth_meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "object cache authentication path is not a directory",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if auth_meta.permissions().mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "object cache authentication directory is accessible by group or others",
+            ));
+        }
+    }
+
+    let mut identity = Sha256::new();
+    identity.update(b"trout-object-cache-auth-path-v1\0");
+    identity.update(cache_dir.as_os_str().as_encoded_bytes());
+    let key_path = auth_root.join(format!("{}.key", identity.finalize_hex()));
+    match read_object_cache_auth_key(&key_path) {
+        Ok(key) => return Ok(key),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    let mut key = [0u8; 32];
+    getrandom::fill(&mut key)
+        .map_err(|error| io::Error::other(format!("cannot obtain object cache key: {error}")))?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    match options.open(&key_path) {
+        Ok(mut file) => {
+            if let Err(error) = file.write_all(&key).and_then(|()| file.sync_all()) {
+                drop(file);
+                let _ = fs::remove_file(&key_path);
+                key.fill(0);
+                return Err(error);
+            }
+            Ok(ObjectCacheAuthKey(key))
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            key.fill(0);
+            read_object_cache_auth_key(&key_path)
+        }
+        Err(error) => {
+            key.fill(0);
+            Err(error)
+        }
+    }
+}
+
+fn read_object_cache_auth_key(path: &Path) -> io::Result<ObjectCacheAuthKey> {
+    let mut file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() != 32 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "object cache authentication key is not a 32-byte regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "object cache authentication key is accessible by group or others",
+            ));
+        }
+    }
+    let mut key = [0u8; 32];
+    file.read_exact(&mut key)?;
+    let mut trailing = [0u8; 1];
+    if file.read(&mut trailing)? != 0 {
+        key.fill(0);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "object cache authentication key has trailing data",
+        ));
+    }
+    Ok(ObjectCacheAuthKey(key))
+}
+
+fn hmac_sha256(key: &ObjectCacheAuthKey, chunks: &[&[u8]]) -> [u8; 32] {
+    let mut inner_pad = [0x36; 64];
+    let mut outer_pad = [0x5c; 64];
+    for (index, byte) in key.0.iter().enumerate() {
+        inner_pad[index] ^= *byte;
+        outer_pad[index] ^= *byte;
+    }
+    let mut inner = Sha256::new();
+    inner.update(&inner_pad);
+    for chunk in chunks {
+        inner.update(chunk);
+    }
+    let inner_hash = inner.finalize();
+    inner_pad.fill(0);
+
+    let mut outer = Sha256::new();
+    outer.update(&outer_pad);
+    outer.update(&inner_hash);
+    outer_pad.fill(0);
+    outer.finalize()
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right)
+        .fold(0u8, |difference, (left, right)| {
+            difference | (*left ^ *right)
+        })
+        == 0
+}
+
 fn encode_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -676,11 +868,19 @@ mod tests {
     use super::*;
     use trout_kernel::ProofTier;
 
+    const TEST_OBJECT_CACHE_AUTH_KEY: [u8; 32] = [0x5a; 32];
+
+    fn object_cache_db(cache_dir: &Path) -> TroutDb {
+        let mut db = TroutDb::new().with_disk_cache(cache_dir);
+        db.object_cache_auth_key = Some(ObjectCacheAuthKey(TEST_OBJECT_CACHE_AUTH_KEY));
+        db
+    }
+
     #[test]
     fn windows_target_switch_partitions_proofs_frames_and_objects() {
         let dir = std::env::temp_dir().join(format!("trout target cache {}", std::process::id()));
         fs::create_dir(&dir).unwrap();
-        let mut db = TroutDb::new().with_disk_cache(&dir);
+        let mut db = object_cache_db(&dir);
         let src = "pub fn read(x: u64) -> u64 ! Async { let r: u64 = ping(x).await r }";
         db.set_file("read.tr", src).unwrap();
         let linux = TargetProfile::LINUX_X64;
@@ -978,7 +1178,7 @@ mod tests {
 
         // Cold session: writes proof and object to disk
         let proof_v1 = {
-            let mut db1 = TroutDb::new().with_disk_cache(&cache_dir);
+            let mut db1 = object_cache_db(&cache_dir);
             db1.set_file("clamp.tr", src).unwrap();
             let p = db1.query_proof("clamp", src, &[], || {
                 ProofStatus::proven("sha256:abc123", ProofTier::Tier0Builtin, "sha256:ck1")
@@ -999,7 +1199,7 @@ mod tests {
 
         // Warm session (brand new TroutDb instance): MUST hit disk cache with ZERO recomputation!
         {
-            let mut db2 = TroutDb::new().with_disk_cache(&cache_dir);
+            let mut db2 = object_cache_db(&cache_dir);
             db2.set_file("clamp.tr", src).unwrap();
             let p2 = db2.query_proof("clamp", src, &[], || {
                 panic!("warm disk proof cache MUST hit without recomputing!");
@@ -1034,7 +1234,7 @@ mod tests {
         }
 
         {
-            let mut db3 = TroutDb::new().with_disk_cache(&cache_dir);
+            let mut db3 = object_cache_db(&cache_dir);
             db3.set_file("clamp.tr", src).unwrap();
             let mut recomputed_proof = false;
             let p3 = db3.query_proof("clamp", src, &[], || {
@@ -1055,6 +1255,107 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn object_cache_rejects_public_digest_forgery_and_preserves_warm_hits() {
+        let cache_dir =
+            std::env::temp_dir().join(format!("trout_db_object_auth_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&cache_dir);
+
+        let mut cold = object_cache_db(&cache_dir);
+        let cache_key = cold.object_cache_key("llvm", "thin", "authenticated-mir");
+        let (original, hit) = cold
+            .query_object::<String, _>("llvm", "thin", "authenticated-mir", || {
+                Ok(b"TRUSTED_COMPILER_OBJECT".to_vec())
+            })
+            .unwrap();
+        assert!(!hit);
+        assert_eq!(original, b"TRUSTED_COMPILER_OBJECT");
+
+        let forged = b"FORGED_NATIVE_OBJECT";
+        let mut public_digest = Sha256::new();
+        public_digest.update(b"trout-object-entry-mac-v1\0");
+        public_digest.update(KERNEL_VERSION.as_bytes());
+        public_digest.update(b"\0");
+        public_digest.update(cache_key.as_bytes());
+        public_digest.update(b"\0");
+        public_digest.update(forged);
+        let forged_mac = format!("sha256:{}", public_digest.finalize_hex());
+        let object_dir = cache_dir.join("objects");
+        fs::write(
+            object_dir.join(format!("{}.o", forged_mac.strip_prefix("sha256:").unwrap())),
+            forged,
+        )
+        .unwrap();
+        fs::write(
+            object_dir.join(format!(
+                "{}.mac",
+                cache_key.strip_prefix("sha256:").unwrap()
+            )),
+            forged_mac,
+        )
+        .unwrap();
+
+        let mut rebuilt = false;
+        let (trusted, forged_hit) = object_cache_db(&cache_dir)
+            .query_object::<String, _>("llvm", "thin", "authenticated-mir", || {
+                rebuilt = true;
+                Ok(b"TRUSTED_RECOMPILED_OBJECT".to_vec())
+            })
+            .unwrap();
+        assert!(rebuilt, "a publicly forgeable digest must be a cache miss");
+        assert!(!forged_hit);
+        assert_eq!(trusted, b"TRUSTED_RECOMPILED_OBJECT");
+
+        let (warm, warm_hit) = object_cache_db(&cache_dir)
+            .query_object::<String, _>("llvm", "thin", "authenticated-mir", || {
+                panic!("an authenticated warm entry must not recompile")
+            })
+            .unwrap();
+        assert!(warm_hit);
+        assert_eq!(warm, b"TRUSTED_RECOMPILED_OBJECT");
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn object_cache_auth_key_is_private_external_and_stable() {
+        let base = std::env::temp_dir().join(format!("trout_db_object_key_{}", std::process::id()));
+        let cache_dir = base.join("cache");
+        let auth_dir = base.join("auth");
+        let _ = fs::remove_dir_all(&base);
+
+        let first = load_or_create_object_cache_auth_key_in(&cache_dir, &auth_dir).unwrap();
+        let second = load_or_create_object_cache_auth_key_in(&cache_dir, &auth_dir).unwrap();
+        assert_eq!(first, second);
+        assert!(!auth_dir.starts_with(&cache_dir));
+        let key_path = fs::read_dir(&auth_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .next()
+            .unwrap();
+        assert_eq!(fs::metadata(&key_path).unwrap().len(), 32);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&auth_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(key_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let overlap_cache = base.join("overlap");
+        let overlap_auth = overlap_cache.join("keys");
+        assert_eq!(
+            load_or_create_object_cache_auth_key_in(&overlap_cache, &overlap_auth)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     /// A cached symbol keeps its obligations: a fresh session gets back the verdict and the
