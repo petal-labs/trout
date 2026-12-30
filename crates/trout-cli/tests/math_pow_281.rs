@@ -97,14 +97,12 @@ fn judge(actual: u64, expected: u64, max_ulp: u64) -> Verdict {
             Verdict::WrongNan
         };
     }
-    if is_zero(expected) || is_zero(actual) {
-        if is_zero(expected) && is_zero(actual) {
-            return if actual == expected {
-                Verdict::Ok { ulp: 0 }
-            } else {
-                Verdict::WrongZeroSign
-            };
-        }
+    if is_zero(expected) && is_zero(actual) {
+        return if actual == expected {
+            Verdict::Ok { ulp: 0 }
+        } else {
+            Verdict::WrongZeroSign
+        };
     }
     if is_inf(expected) || is_inf(actual) {
         return if actual == expected {
