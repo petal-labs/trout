@@ -569,6 +569,7 @@ fn push_cli_workspace_args(cmd: &mut Command, args: Option<&JsonVal>) -> Result<
     if let Some(JsonVal::Array(files)) = args.and_then(|a| json_obj_get(a, "files"))
         && !files.is_empty()
     {
+        cmd.arg("--");
         for fv in files {
             let p =
                 json_str(fv).ok_or_else(|| "`files` elements must be path strings".to_string())?;
@@ -1115,6 +1116,29 @@ fn insert_overall_fields(o: &mut BTreeMap<String, JsonVal>, overall: &ProofStatu
 mod cert_tests {
     use super::*;
     use trout_kernel::ProofTier;
+
+    #[test]
+    fn cli_file_operands_are_delimited_from_options() {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "files".into(),
+            JsonVal::Array(vec![
+                JsonVal::Str("--linker".into()),
+                JsonVal::Str("attacker-linker".into()),
+                JsonVal::Str("main.tr".into()),
+            ]),
+        );
+        let args = JsonVal::Object(fields);
+        let mut cmd = Command::new("trout");
+
+        push_cli_workspace_args(&mut cmd, Some(&args)).unwrap();
+
+        let argv = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(argv, ["--", "--linker", "attacker-linker", "main.tr"]);
+    }
 
     #[test]
     fn certless_proven_report_has_no_cert_hash_key() {

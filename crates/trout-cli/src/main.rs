@@ -1832,6 +1832,10 @@ impl ExecutionOptions {
         let mut seed = 0xA1B2_C3D4;
         let mut args = args.iter().map(String::as_str);
         while let Some(arg) = args.next() {
+            if arg == "--" {
+                paths.extend(args.map(str::to_owned));
+                break;
+            }
             let mut value = |expected: &str| {
                 args.next()
                     .ok_or_else(|| format!("`{arg}` requires {expected}"))
@@ -3165,6 +3169,35 @@ fn report_to_json(r: &VerificationReport) -> JsonVal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn execution_options_stop_parsing_at_operand_delimiter() {
+        let args = [
+            "--backend",
+            "llvm",
+            "--",
+            "--linker",
+            "attacker-linker",
+            "--allow-unverified",
+            "main.tr",
+        ]
+        .map(str::to_owned);
+
+        let options = ExecutionOptions::parse(&args, false).unwrap();
+
+        assert_eq!(options.backend, "llvm");
+        assert!(options.cross.linker.is_none());
+        assert!(!options.allow_unverified);
+        assert_eq!(
+            options.paths,
+            [
+                "--linker",
+                "attacker-linker",
+                "--allow-unverified",
+                "main.tr"
+            ]
+        );
+    }
 
     #[test]
     fn package_counts_print_only_for_several_packages_or_exemptions() {
