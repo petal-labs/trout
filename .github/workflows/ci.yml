@@ -134,6 +134,11 @@ jobs:
           python3 -m unittest -v benchmarks/test_describe_bench.py
           python3 benchmarks/describe_bench.py capture --trout-bin "$PWD/target/debug/trout" --trout-rt "$PWD/target/debug/libtrout_rt.a" --suite smoke --out "$RUNNER_TEMP/describe-smoke.json"
 
+      - name: Math f64 benchmark harness tests and correctness smoke run
+        run: |
+          TROUT_BIN="$PWD/target/debug/trout" python3 -m unittest -v benchmarks/test_math_f64.py
+          python3 benchmarks/math_f64.py smoke --trout-bin "$PWD/target/debug/trout" --rt "$PWD/target/debug/libtrout_rt.a" --std std --out-dir "$RUNNER_TEMP/math-f64-smoke"
+
       - name: Upload describe benchmark smoke report
         if: always()
         uses: actions/upload-artifact@v4

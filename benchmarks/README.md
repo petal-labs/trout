@@ -261,4 +261,24 @@ python3 -m unittest -v benchmarks/test_describe_bench.py
 
 Exit codes match `concurrency.py`: `0` = pass, `1` = regression / budget breach / invalid or incompatible provenance, `2` = inconclusive precision under `--strict-gate` (95% CI exceeds the 2% median / 5% p95 precision target).
 
+## Math f64 Suite (#280 / #282)
+
+`benchmarks/math_f64.py` measures `std::math` workloads with paired, alternating AB/BA trials and reuses the statistics and gate from `concurrency.py` (median ≤ 2%, p95 ≤ 5% precision targets). Workloads cover `powi` and `powf` variants (small, negative, large, extreme, fractional, subnormal, exceptional), representative trig/log/exp/hypot/sqrt/mul_add/rounding paths, an empty-loop control, and the protected controls `noop`, `sieve`, `matmul_f64`, `json_parse`. Each is built for Cranelift, LLVM release and ThinLTO, as a dependent `latency` chain and an independent `throughput` stream. Results are folded into a digest; `sqrt`, `mul_add`, `floor`, `ceil` and the control are checked against an exact Python model.
+
+Each side takes its own std tree (`TROUT_STD_PATH`); a probe overlay proves the compiler loads it and reports record the tree digest. A comparison is **invalid** on mixed host/config, missing std binding, missing or short sample sets, source-digest mismatch, or an output change not covered by `--allow-output-change <family,...>`. `--expect-std-change` rejects sides with identical std trees; `--aa` requires identical artifacts and downgrades "regression" to inconclusive noise.
+
+```sh
+cargo build --locked --release -p trout-cli && cargo build --locked --profile runtime -p trout-rt-abi
+TROUT_BIN=target/release/trout python3 -m unittest -v benchmarks/test_math_f64.py
+python3 benchmarks/math_f64.py smoke --trout-bin target/release/trout --rt target/runtime/libtrout_rt.a --std std
+python3 benchmarks/math_f64.py ab --aa --trout-bin target/release/trout --rt target/runtime/libtrout_rt.a \
+  --std std --out-dir target/benchmarks/math-aa
+python3 benchmarks/math_f64.py ab --base-trout /pre/trout --base-rt /pre/libtrout_rt.a --base-std /pre/std \
+  --cand-trout target/release/trout --cand-rt target/runtime/libtrout_rt.a --cand-std std \
+  --expect-std-change --allow-output-change powi,powf --out-dir target/benchmarks/math-ab
+python3 benchmarks/math_f64.py compare base.json cand.json
+```
+
+Exit codes: `0` pass, `1` regression, `2` invalid, `3` inconclusive. Reports (`base.json`, `cand.json`, `comparison.json`) record host, SHAs, std digests, commands, build times, stripped size, peak RSS, ns/op and raw samples; `check`/`verify --strict` of `std/math.tr` are timed as `tool/*` cases. Hosted CI runs only unit tests and the smoke run (no timing assertions). Wasm timing and allocation counts are not measured. Paired A/B runs on the same host are the gate; a separate quiet-system baseline or A/A capture is optional and never required. Run A/B on Linux x86-64 (Docker), Apple Silicon and Windows x64 (`trout-win-bench` VM); missing hosts must stay visible as open.
+
 

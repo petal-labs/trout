@@ -214,6 +214,94 @@ pub fn ceil(x: f64) -> f64 {
 }
 
 // Rounds to the nearest integer, with halfway cases rounded away from zero.
+/// Rounds to the nearest integer, resolving exact halfway cases to the even neighbor
+/// (`round_ties_even(2.5) == 2.0`, whereas `round(2.5) == 3.0`). Preserves the sign of zero
+/// results, leaves integral values and infinities unchanged, and canonicalizes NaN.
+pub fn round_ties_even(x: f64) -> f64 {
+    let bits = core::bits(x)
+    let mag = magnitude(bits)
+    if mag > INFINITY_BITS {
+        return core::from_bits(NAN_BITS)
+    }
+    if mag == 0 || mag == INFINITY_BITS {
+        return x
+    }
+    let mag_u = mag as u64
+    let e = ((mag_u >> 52) as i64) - 1023
+    if e >= 52 {
+        return x
+    }
+    let neg = bits < 0
+    if e < 0 {
+        // 0.5 is an exact tie that goes to zero; anything in (0.5, 1) rounds to one.
+        if e == -1 && mag_u != 4602678819172646912 {
+            return if neg {
+                -1.0
+            } else {
+                1.0
+            }
+        }
+        return if neg {
+            core::from_bits(i64::MIN)
+        } else {
+            0.0
+        }
+    }
+    let shift = (52 - e) as u64
+    let trunc_mag = (mag_u >> shift) << shift
+    let frac = mag_u -% trunc_mag
+    let half = (1 as u64) << (shift -% 1)
+    let odd = ((trunc_mag >> shift) & 1) == 1
+    let res_mag = if frac > half || (frac == half && odd) {
+        trunc_mag +% ((1 as u64) << shift)
+    } else {
+        trunc_mag
+    }
+    with_sign(res_mag, neg)
+}
+
+/// The least binary64 value greater than `x`. Both zeros step to the smallest positive
+/// subnormal, `next_up(-MIN_SUBNORMAL)` is `-0.0`, `next_up(-INFINITY)` is the most negative
+/// finite value, and `next_up(INFINITY)` is `INFINITY`. NaN returns canonical NaN.
+pub fn next_up(x: f64) -> f64 {
+    let bits = core::bits(x)
+    let mag = magnitude(bits)
+    if mag > INFINITY_BITS {
+        return core::from_bits(NAN_BITS)
+    }
+    if bits == INFINITY_BITS {
+        return x
+    }
+    if mag == 0 {
+        return core::from_bits(1)
+    }
+    if bits < 0 {
+        core::from_bits(bits -% 1)
+    } else {
+        core::from_bits(bits +% 1)
+    }
+}
+
+/// The greatest binary64 value less than `x`; the mirror of `next_up`.
+pub fn next_down(x: f64) -> f64 {
+    let bits = core::bits(x)
+    let mag = magnitude(bits)
+    if mag > INFINITY_BITS {
+        return core::from_bits(NAN_BITS)
+    }
+    if bits == (INFINITY_BITS | i64::MIN) {
+        return x
+    }
+    if mag == 0 {
+        return core::from_bits(-9223372036854775807)
+    }
+    if bits < 0 {
+        core::from_bits(bits +% 1)
+    } else {
+        core::from_bits(bits -% 1)
+    }
+}
+
 pub fn round(x: f64) -> f64 {
     let bits = core::bits(x)
     let mag = magnitude(bits)
@@ -350,6 +438,11 @@ const INV_LN2: f64 = 1.4426950408889634
 const IVLN2_H: f64 = 1.4426946640014648
 
 const IVLN2_L: f64 = 3.768874985636099e-07
+
+// log2(e) split with a 23-bit head so head products stay exact; the tail carries the bits past binary64.
+const POW_IVLN2_H: f64 = 1.4426950216293335
+
+const POW_IVLN2_L: f64 = 1.9259629911266175e-08
 
 const IVLN10_H: f64 = 0.4342944622039795
 
@@ -533,6 +626,8 @@ const TWO53: f64 = 9007199254740992.0
 
 const TWO52: f64 = 4503599627370496.0
 
+const TWO_M1074: f64 = core::from_bits(1)
+
 const TWO_1023: f64 = core::from_bits(9214364837600034816)
 
 const TWO_M1022: f64 = core::from_bits(4503599627370496)
@@ -576,6 +671,220 @@ fn ldexp_pow2(x: f64, exp_in: i64) -> f64 {
     }
     let scale = core::from_bits((((n +% 1023) as u64) << 52) as i64)
     v * scale
+}
+
+/// Splits a finite nonzero `x` into `(fraction, exponent)` with `x == fraction * 2^exponent` and
+/// `0.5 <= |fraction| < 1`. Zeros and infinities return `(x, 0)`; NaN returns `(NAN, 0)`.
+///
+/// ```
+/// frexp(8.0)   == (0.5, 4)
+/// frexp(-0.75) == (-0.75, 0)
+/// ```
+pub fn frexp(x: f64) -> (f64, i64) {
+    if is_nan(x) {
+        return (core::from_bits(NAN_BITS), 0)
+    }
+    if x == 0.0 || is_infinite(x) {
+        return (x, 0)
+    }
+    let mut v = x
+    let mut bias: i64 = 0
+    if is_subnormal(x) {
+        v = x * TWO54
+        bias = -54
+    }
+    let b = core::bits(v) as u64
+    let e = ((b >> 52) & 2047) as i64
+    let frac_bits = (b & 4503599627370495) | (1022 << 52)
+    let sign = b & 9223372036854775808
+    (core::from_bits((sign | frac_bits) as i64), e -% 1022 +% bias)
+}
+
+/// Computes `x * 2^n` with a single round-to-nearest-even at the subnormal boundary. Signed zeros,
+/// infinities and the sign of overflow or underflow are preserved; NaN returns canonical NaN. Any
+/// `i64` exponent is accepted; the work is constant-time.
+///
+/// ```
+/// ldexp(0.5, 4)     == 8.0
+/// ldexp(1.0, -1074) == 5e-324
+/// ```
+pub fn ldexp(x: f64, n: i64) -> f64 {
+    if is_nan(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    if x == 0.0 || is_infinite(x) || n == 0 {
+        return x
+    }
+    let mut v = x
+    let mut bias: i64 = 0
+    if is_subnormal(x) {
+        v = x * TWO54
+        bias = -54
+    }
+    // |x| < 2^1024 and the smallest nonzero result is 2^-1074, so +-4000 already saturates.
+    let nc = if n > 4000 {
+        4000
+    } else if n < -4000 {
+        -4000
+    } else {
+        n
+    }
+    let b = core::bits(v) as u64
+    let sign = b & 9223372036854775808
+    let m = (b & 4503599627370495) | 4503599627370496
+    let e = ((b >> 52) & 2047) as i64 +% bias +% nc
+    if e >= 2047 {
+        return core::from_bits((sign | 9218868437227405312) as i64)
+    }
+    if e >= 1 {
+        return core::from_bits((sign | ((e as u64) << 52) | (m & 4503599627370495)) as i64)
+    }
+    let s = 1 -% e
+    if s > 54 {
+        return core::from_bits(sign as i64)
+    }
+    let su = s as u64
+    let mut q = m >> su
+    let rem = m & ((1 << su) - 1)
+    let half = 1 << (su - 1)
+    if rem > half || (rem == half && (q & 1) == 1) {
+        q = q + 1
+    }
+    core::from_bits((sign | q) as i64)
+}
+
+// Significand with the hidden bit restored: the finite magnitude is `sig * 2^(exp_field(bits) - 1075)`.
+fn raw_significand(mag: i64) -> i64 {
+    let field = mag >> 52
+    let frac = mag & 4503599627370495
+    if field == 0 {
+        frac
+    } else {
+        frac | 4503599627370496
+    }
+}
+
+fn raw_exponent(mag: i64) -> i64 {
+    let field = mag >> 52
+    if field == 0 {
+        -1074
+    } else {
+        field - 1075
+    }
+}
+
+// Shared exact reduction for `fmod` and `remainder` over finite, nonzero `x` and `y` whose
+// exponent gap is non-negative. Returns `(r, q_odd)` with `X = Q * Y + r`, `0 <= r < Y`, where
+// `X`/`Y` are the integer significands aligned to the divisor's exponent. Each step shifts at most
+// 10 bits, so the residue stays below 2^63; the gap is at most 2045, so there are at most 205 steps.
+fn reduce_significands(sx: i64, ex: i64, sy: i64, ey: i64) -> (i64, bool) {
+    let mut r = sx
+    let mut e = ex
+    let mut odd = false
+    while true {
+        let gap = e - ey
+        let s = if gap > 10 {
+            10
+        } else {
+            gap
+        }
+        let t = r << s
+        odd = (t / sy) & 1 == 1
+        r = t % sy
+        e = e - s
+        if e <= ey || r == 0 {
+            if e > ey {
+                // Remaining shifts only append zero bits to the quotient, so Q is even.
+                odd = false
+            }
+            return (r, odd)
+        }
+    }
+    (r, odd)
+}
+
+/// IEEE-754 `fmod`: `x - trunc(x / y) * y`, computed exactly. The result has the sign of `x` and
+/// `|result| < |y|`; an exact zero keeps the sign of `x`. `fmod(x, 0)`, `fmod(inf, y)` and NaN
+/// operands return canonical NaN; `fmod(x, inf)` is `x` for finite `x`.
+///
+/// ```
+/// fmod(7.0, 2.0) == 1.0
+/// fmod(-7.0, 2.0) == -1.0
+/// ```
+pub fn fmod(x: f64, y: f64) -> f64 {
+    if is_nan(x) || is_nan(y) || is_infinite(x) || y == 0.0 {
+        return core::from_bits(NAN_BITS)
+    }
+    if x == 0.0 || is_infinite(y) {
+        return x
+    }
+    let bx = core::bits(x)
+    let mx = magnitude(bx)
+    let my = magnitude(core::bits(y))
+    if mx < my {
+        return x
+    }
+    let (r, odd) = reduce_significands(raw_significand(mx), raw_exponent(mx), raw_significand(my), raw_exponent(my))
+    let m = ldexp(r as f64, raw_exponent(my))
+    if bx < 0 {
+        -m
+    } else {
+        m
+    }
+}
+
+/// IEEE-754 `remainder`: `x - n * y` where `n` is `x / y` rounded to the nearest integer, ties to
+/// even. The result is exact with `|result| <= |y| / 2`; an exact zero keeps the sign of `x`.
+/// Invalid operands behave as in `fmod`.
+///
+/// ```
+/// remainder(7.0, 2.0) == -1.0
+/// remainder(5.0, 2.0) == 1.0
+/// ```
+pub fn remainder(x: f64, y: f64) -> f64 {
+    if is_nan(x) || is_nan(y) || is_infinite(x) || y == 0.0 {
+        return core::from_bits(NAN_BITS)
+    }
+    if x == 0.0 || is_infinite(y) {
+        return x
+    }
+    let bx = core::bits(x)
+    let mx = magnitude(bx)
+    let my = magnitude(core::bits(y))
+    let ey = raw_exponent(my)
+    let ex = raw_exponent(mx)
+    let sy = raw_significand(my)
+    if ex < ey {
+        // |x| < |y| and y is normal, so y / 2 is exact.
+        let ax = abs(x)
+        let ay = abs(y)
+        if ax > ay * 0.5 {
+            return if bx < 0 {
+                ay - ax
+            } else {
+                ax - ay
+            }
+        }
+        return x
+    }
+    let (r, odd) = reduce_significands(raw_significand(mx), ex, sy, ey)
+    let twice = r * 2
+    let up = twice > sy || (twice == sy && odd)
+    let negative = bx < 0
+    if up {
+        let m = ldexp((sy - r) as f64, ey)
+        return if negative {
+            m
+        } else {
+            -m
+        }
+    }
+    let m = ldexp(r as f64, ey)
+    if negative {
+        -m
+    } else {
+        m
+    }
 }
 
 pub fn cbrt(x: f64) -> f64 {
@@ -945,7 +1254,9 @@ pub fn ln_1p(x: f64) -> f64 {
     let mut k: i64 = 0
     let mut f = x
     let mut c = 0.0
-    if ax >= 0.2928932188134524 {
+    // fdlibm window: no reduction for -0.2929 < x < 0.41421 (reducing earlier on the positive
+    // side cancels in `f = u/2 - 1` and loses more than one ULP).
+    if x >= 0.4142136573791504 || x <= -0.2928932188134524 {
         let mut u_val = x
         if ax < TWO54 {
             u_val = 1.0 + x
@@ -1333,6 +1644,99 @@ pub fn cos(x: f64) -> f64 {
     kernel_sin(rem.y0, rem.y1)
 }
 
+/// Sine and cosine of `x` in that order from a single argument reduction. Both components are
+/// bit-identical to `sin(x)` and `cos(x)`; infinities and NaN give canonical NaN for both.
+///
+/// ```
+/// let (s, c) = sin_cos(0.0)  // (0.0, 1.0)
+/// ```
+pub fn sin_cos(x: f64) -> (f64, f64) {
+    if !is_finite(x) {
+        let n = core::from_bits(NAN_BITS)
+        return (n, n)
+    }
+    if abs(x) < 7.450580596923828e-09 {
+        return (x, 1.0)
+    }
+    let rem = rem_pio2(x)
+    let s = kernel_sin(rem.y0, rem.y1)
+    let c = kernel_cos(rem.y0, rem.y1)
+    if rem.q == 0 {
+        return (s, c)
+    }
+    if rem.q == 1 {
+        return (c, -s)
+    }
+    if rem.q == 2 {
+        return (-s, -c)
+    }
+    (-c, s)
+}
+
+// pi / 180 and 180 / pi as unevaluated sums of two binary64 values (hi + lo), each rounded from a
+// 300-bit reference; `hi` is the nearest binary64 and `lo` the nearest to the remainder.
+const RAD_PER_DEG_HI: f64 = 0.017453292519943295
+
+const RAD_PER_DEG_LO: f64 = 2.9486522708701687e-19
+
+const DEG_PER_RAD_HI: f64 = 57.29577951308232
+
+const DEG_PER_RAD_LO: f64 = -1.9878495670576283e-15
+
+// x * (hi + lo) with one fused step for the rounding error of the leading product.
+fn scale_by_dd(x: f64, hi: f64, lo: f64) -> f64 {
+    let p = x * hi
+    if is_infinite(p) {
+        return p
+    }
+    let e = mul_add(x, hi, -p) + x * lo
+    p + e
+}
+
+/// Converts degrees to radians: `x * pi / 180` using a double-double `pi / 180`, so the result is
+/// within 1 ULP and never overflows an intermediate. Zeros and infinities keep their sign; NaN is
+/// canonical.
+///
+/// ```
+/// to_radians(180.0) == PI
+/// ```
+pub fn to_radians(x: f64) -> f64 {
+    if is_nan(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    if x == 0.0 || is_infinite(x) {
+        return x
+    }
+    if abs(x) < 1.0e-270 {
+        return ldexp(scale_by_dd(ldexp(x, 100), RAD_PER_DEG_HI, RAD_PER_DEG_LO), -100)
+    }
+    scale_by_dd(x, RAD_PER_DEG_HI, RAD_PER_DEG_LO)
+}
+
+/// Converts radians to degrees: `x * 180 / pi` using a double-double `180 / pi`. Results too large
+/// for binary64 are infinite with the sign of `x`; zeros and infinities keep their sign; NaN is
+/// canonical.
+///
+/// ```
+/// to_degrees(PI) == 180.0
+/// ```
+pub fn to_degrees(x: f64) -> f64 {
+    if is_nan(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    if x == 0.0 || is_infinite(x) {
+        return x
+    }
+    let ax = abs(x)
+    if ax > 1.0e300 {
+        return scale_by_dd(x * 0.015625, DEG_PER_RAD_HI, DEG_PER_RAD_LO) * 64.0
+    }
+    if ax < 1.0e-270 {
+        return ldexp(scale_by_dd(ldexp(x, 100), DEG_PER_RAD_HI, DEG_PER_RAD_LO), -100)
+    }
+    scale_by_dd(x, DEG_PER_RAD_HI, DEG_PER_RAD_LO)
+}
+
 pub fn tan(x: f64) -> f64 {
     if !is_finite(x) {
         return core::from_bits(NAN_BITS)
@@ -1577,6 +1981,183 @@ pub fn atan2(y: f64, x: f64) -> f64 {
     }
 }
 
+const ASINH_TINY: f64 = 3.725290298461914e-09
+
+const ASINH_HUGE: f64 = 268435456.0
+
+/// Inverse hyperbolic sine, odd and defined for every finite input. Tiny arguments return `x`
+/// (keeping the sign of zero), huge ones use `ln(|x|) + ln(2)` so `x * x` is never formed, and the
+/// middle range uses `ln_1p` to avoid cancellation. Infinities map to themselves; NaN is canonical.
+///
+/// ```
+/// asinh(0.0) == 0.0
+/// ```
+pub fn asinh(x: f64) -> f64 {
+    if is_nan(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    if is_infinite(x) {
+        return x
+    }
+    let ax = abs(x)
+    if ax < ASINH_TINY {
+        return x
+    }
+    let r = if ax > ASINH_HUGE {
+        ln(ax) + LN_2
+    } else if ax > 2.0 {
+        ln(2.0 * ax + 1.0 / (sqrt(x * x + 1.0) + ax))
+    } else {
+        let t = x * x
+        ln_1p(ax + t / (1.0 + sqrt(1.0 + t)))
+    }
+    if x < 0.0 {
+        -r
+    } else {
+        r
+    }
+}
+
+/// Inverse hyperbolic cosine for `x >= 1`. `acosh(1)` is `+0`, `acosh(+inf)` is `+inf`, and every
+/// `x < 1` (including `-inf`) and NaN return canonical NaN. Near 1 it factors `x * x - 1` as
+/// `t * (t + 2)` so there is no cancellation, and huge arguments use `ln(x) + ln(2)`.
+///
+/// ```
+/// acosh(1.0) == 0.0
+/// ```
+pub fn acosh(x: f64) -> f64 {
+    if is_nan(x) || x < 1.0 {
+        return core::from_bits(NAN_BITS)
+    }
+    if x == 1.0 {
+        return 0.0
+    }
+    if x > ASINH_HUGE {
+        return ln(x) + LN_2
+    }
+    if x > 2.0 {
+        let t = x * x
+        return ln(2.0 * x - 1.0 / (x + sqrt(t - 1.0)))
+    }
+    let t = x - 1.0
+    ln_1p(t + sqrt(2.0 * t + t * t))
+}
+
+/// Inverse hyperbolic tangent on `[-1, 1]`: odd, `atanh(+-0) = +-0`, `atanh(+-1) = +-inf`, and any
+/// `|x| > 1`, infinity or NaN returns canonical NaN. Uses `ln_1p` of the ratio `2x / (1 - x)` so
+/// both tiny and near-one arguments avoid cancellation.
+///
+/// ```
+/// atanh(0.5) == 0.5493061443340548
+/// ```
+pub fn atanh(x: f64) -> f64 {
+    if is_nan(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    let ax = abs(x)
+    if ax > 1.0 {
+        return core::from_bits(NAN_BITS)
+    }
+    if ax == 1.0 {
+        return if x < 0.0 {
+            NEG_INFINITY
+        } else {
+            INFINITY
+        }
+    }
+    if ax < ASINH_TINY {
+        return x
+    }
+    let r = if ax < 0.5 {
+        let t = ax + ax
+        0.5 * ln_1p(t + t * ax / (1.0 - ax))
+    } else {
+        0.5 * ln_1p((ax + ax) / (1.0 - ax))
+    }
+    if x < 0.0 {
+        -r
+    } else {
+        r
+    }
+}
+
+// ln(ax) for positive finite ax as a double-double: n * ln(2) + ln(m) with m in about [0.707, 1.414].
+fn ln_dd(ax_in: f64) -> Dd {
+    let mut ax = ax_in
+    let mut n: i64 = 0
+    if ax < 2.2250738585072014e-308 {
+        n = n -% 53
+        ax = ax * TWO53
+    }
+    let u = core::bits(ax) as u64
+    let hx = u >> 32
+    let lx = u & 4294967295
+    n = n +% (((hx >> 20) as i64) -% 1023)
+    let j = hx & 1048575
+    let hx_n = if j > 434334 {
+        n = n +% 1
+        j | 1071644672
+    } else {
+        j | 1072693248
+    }
+    let m = core::from_bits(((hx_n << 32) | lx) as i64)
+    let ln = powf_log_dd(m)
+    let nf = n as f64
+    let nl = dd_two_prod(nf, LN2_DD_HI)
+    let sum = dd_two_sum(nl.hi, ln.hi)
+    dd_quick_sum(sum.hi, sum.lo + (nl.lo + nf * LN2_DD_LO + ln.lo))
+}
+
+/// Logarithm of `x` in `base`, computed as a double-double quotient of two double-double natural
+/// logarithms (bases 2 and 10 dispatch to `log2`/`log10`), so the result is within 1 ULP even for
+/// bases adjacent to one. Valid bases are positive, finite and not 1; any other base, a negative
+/// `x`, or a NaN operand returns canonical NaN. `log(0, b)` is `-inf` for `b > 1` and `+inf` for
+/// `b < 1`, `log(+inf, b)` the opposite, and `log(1, b)` is `+0` for `b > 1` and `-0` for `b < 1`.
+///
+/// ```
+/// log(8.0, 2.0) == 3.0
+/// log(0.25, 0.5) == 2.0
+/// ```
+pub fn log(x: f64, base: f64) -> f64 {
+    if is_nan(x) || is_nan(base) || base <= 0.0 || base == 1.0 || is_infinite(base) || x < 0.0 {
+        return core::from_bits(NAN_BITS)
+    }
+    if base == 2.0 {
+        return log2(x)
+    }
+    if base == 10.0 {
+        return log10(x)
+    }
+    let base_gt_one = base > 1.0
+    if x == 0.0 {
+        return if base_gt_one {
+            NEG_INFINITY
+        } else {
+            INFINITY
+        }
+    }
+    if is_infinite(x) {
+        return if base_gt_one {
+            INFINITY
+        } else {
+            NEG_INFINITY
+        }
+    }
+    if x == 1.0 {
+        return if base_gt_one {
+            0.0
+        } else {
+            core::from_bits(i64::MIN)
+        }
+    }
+    let a = ln_dd(x)
+    let b = ln_dd(base)
+    let q1 = a.hi / b.hi
+    let p = dd_two_prod(q1, b.hi)
+    let r = ((a.hi - p.hi) - p.lo) + (a.lo - q1 * b.lo)
+    q1 + r / b.hi
+}
+
 pub fn sinh(x: f64) -> f64 {
     if is_nan(x) {
         return core::from_bits(NAN_BITS)
@@ -1696,6 +2277,30 @@ fn int_parity(y: f64) -> i64 {
     } else {
         2
     }
+}
+
+const LN2_DD_HI: f64 = 0.6931471805599453
+
+const LN2_DD_LO: f64 = 2.3190468138462996e-17
+
+// ln(ax) for ax in [0.7, 1.42] as a double-double: 2s(1 + s^2/3 + s^4/5 + ...) with s = (ax - 1) / (ax + 1)
+// carried as a pair, so the error stays far below the final rounding even when scaled by large exponents.
+fn powf_log_dd(ax: f64) -> Dd {
+    let un = ax - 1.0
+    let v = ax + 1.0
+    let verr = ax - (v - 1.0)
+    let s0 = un / v
+    let p = dd_two_prod(s0, v)
+    let sl = (((un - p.hi) - p.lo) - s0 * verr) / v
+    let w = dd_mul(s0, sl, s0, sl)
+    let q = w.hi / 3.0
+    let qp = dd_two_prod(q, 3.0)
+    let ql = (((w.hi - qp.hi) - qp.lo) + w.lo) / 3.0
+    let w2 = w.hi * w.hi
+    let tail = w2 * (0.2 + w.hi * (0.14285714285714285 + w.hi * (0.1111111111111111 + w.hi * (0.09090909090909091 + w.hi * (0.07692307692307693 + w.hi * (0.06666666666666667 + w.hi * (0.058823529411764705 + w.hi * (0.05263157894736842 + w.hi * (0.047619047619047616 + w.hi * (0.043478260869565216 + w.hi * (0.04 + w.hi * 0.037037037037037035)))))))))))
+    let u = dd_two_sum(1.0, q)
+    let bb = dd_quick_sum(u.hi, u.lo + ql + tail)
+    dd_mul(2.0 * s0, 2.0 * sl, bb.hi, bb.lo)
 }
 
 pub fn powf(x: f64, y: f64) -> f64 {
@@ -1841,64 +2446,27 @@ pub fn powf(x: f64, y: f64) -> f64 {
             }
         }
     }
-    let u_num = ax - 1.0
-    let v_den = ax + 1.0
-    let s = u_num / v_den
-    let s2 = s * s
-    let s_h = trunc_lo32(s)
-    let v_h = trunc_lo32(v_den)
-    let v_l = v_den - v_h
-    let s_l = (u_num - s_h * v_h - s_h * v_l) / v_den
-    let r = s2 * (LG1 + s2 * (LG2 + s2 * (LG3 + s2 * (LG4 + s2 * (LG5 + s2 * (LG6 + s2 * LG7))))))
-    let a_h = 2.0 * s_h
-    let a_l = 2.0 * s_l + s * r
-    let p_h = a_h * IVLN2_H
-    let p_l = a_l * IVLN2_H + (a_h + a_l) * IVLN2_L
-    let fn_val = n as f64
-    let t1 = fn_val + p_h
-    let t2 = if abs(fn_val) >= abs(p_h) {
-        ((fn_val - t1) + p_h) + p_l
-    } else {
-        ((p_h - t1) + fn_val) + p_l
-    }
-    let t_hi = trunc_lo32(t1)
-    let t_lo = (t1 - t_hi) + t2
-    let y_hi = trunc_lo32(y)
-    let y_lo = y - y_hi
-    let z_hi = t_hi * y_hi
-    let z_lo = t_lo * y_hi + (t_hi + t_lo) * y_lo
-    let z = z_hi + z_lo
-    if z >= 1024.0 {
-        return if neg_res {
-            NEG_INFINITY
-        } else {
-            INFINITY
-        }
-    }
-    if z <= -1075.0 {
-        return if neg_res {
+    let ln = powf_log_dd(ax)
+    let nf = n as f64
+    let nl = dd_two_prod(nf, LN2_DD_HI)
+    let sum = dd_two_sum(nl.hi, ln.hi)
+    let t = dd_quick_sum(sum.hi, sum.lo + (nl.lo + nf * LN2_DD_LO + ln.lo))
+    if abs(y * t.hi) > 800.0 {
+        let grows = (y * t.hi) > 0.0
+        return if grows {
+            if neg_res {
+                NEG_INFINITY
+            } else {
+                INFINITY
+            }
+        } else if neg_res {
             core::from_bits(i64::MIN)
         } else {
             0.0
         }
     }
-    let k = floor(z + 0.5) as i64
-    let f_hi = z_hi - (k as f64)
-    let f_sum = f_hi + z_lo
-    let f_err = if abs(f_hi) >= abs(z_lo) {
-        (f_hi - f_sum) + z_lo
-    } else {
-        (z_lo - f_sum) + f_hi
-    }
-    let fh = trunc_lo27(f_sum)
-    let fl = (f_sum - fh) + f_err
-    let ehi = fh * LN2_HI
-    let elo = -(fl * LN2_HI + (f_sum + f_err) * LN2_LO)
-    let et = ehi - elo
-    let et2 = et * et
-    let ec = et - et2 * (EXP_P1 + et2 * (EXP_P2 + et2 * (EXP_P3 + et2 * (EXP_P4 + et2 * EXP_P5))))
-    let ey = 1.0 - ((elo - (et * ec) / (2.0 - ec)) - ehi)
-    let res = canonical(ldexp_pow2(ey, k))
+    let z = dd_mul(t.hi, t.lo, y, 0.0)
+    let res = canonical(powi_exp_dd(z.hi, z.lo))
     if neg_res {
         -res
     } else {
@@ -1906,6 +2474,137 @@ pub fn powf(x: f64, y: f64) -> f64 {
     }
 }
 
+struct Dd {
+    hi: f64,
+    lo: f64,
+}
+
+fn dd_two_sum(a: f64, b: f64) -> Dd {
+    let s = a + b
+    let bb = s - a
+    Dd { hi: s, lo: (a - (s - bb)) + (b - bb) }
+}
+
+fn dd_quick_sum(a: f64, b: f64) -> Dd {
+    let s = a + b
+    Dd { hi: s, lo: b - (s - a) }
+}
+
+// Dekker product: `hi + lo == a * b` exactly, using explicit 27-bit splits (no fused multiply-add).
+fn dd_two_prod(a: f64, b: f64) -> Dd {
+    let p = a * b
+    let ah = trunc_lo27(a)
+    let al = a - ah
+    let bh = trunc_lo27(b)
+    let bl = b - bh
+    Dd { hi: p, lo: (((ah * bh - p) + ah * bl) + al * bh) + al * bl }
+}
+
+fn dd_mul(ah: f64, al: f64, bh: f64, bl: f64) -> Dd {
+    let p = dd_two_prod(ah, bh)
+    dd_quick_sum(p.hi, p.lo + (ah * bl + al * bh))
+}
+
+fn powi_signed(v: f64, neg: bool) -> f64 {
+    if neg {
+        -v
+    } else {
+        v
+    }
+}
+
+fn powi_saturate(grows: bool, neg: bool) -> f64 {
+    if grows {
+        powi_signed(INFINITY, neg)
+    } else {
+        powi_signed(0.0, neg)
+    }
+}
+
+// Rounds `(h + l) * 2^e` to f64 exactly once. `h` is the leading limb of a mantissa in [1, 2].
+fn powi_finish(h: f64, l: f64, e: i64, neg: bool) -> f64 {
+    if e > 1023 {
+        return powi_signed(INFINITY, neg)
+    }
+    if e >= -1022 {
+        return powi_signed(ldexp_pow2(h, e), neg)
+    }
+    // Subnormal result: scale so one unit equals the smallest subnormal, then round half-even.
+    let s = e +% 1074
+    if s < -1 {
+        return powi_signed(0.0, neg)
+    }
+    let scale = core::from_bits((((s +% 1023) as u64) << 52) as i64)
+    let m = h * scale
+    let t = l * scale
+    let mi = (m + TWO52) - TWO52
+    let d = m - mi
+    let mut q = mi
+    if d == 0.5 && t > 0.0 {
+        q = mi + 1.0
+    } else if d == -0.5 && t < 0.0 {
+        q = mi - 1.0
+    }
+    powi_signed(q * TWO_M1074, neg)
+}
+
+// exp(z_hi + z_lo) for |z| < 1075 with the argument carried as an unevaluated sum.
+fn powi_exp_dd(z_hi: f64, z_lo: f64) -> f64 {
+    let z = z_hi + z_lo
+    let k = floor(z * INV_LN2 + 0.5) as i64
+    let kf = k as f64
+    let a = z_hi - kf * LN2_HI
+    let pl = dd_two_prod(kf, LN2_LO)
+    let s1 = dd_two_sum(a, -pl.hi)
+    let rr = dd_quick_sum(s1.hi, s1.lo + (z_lo - pl.lo))
+    let h = rr.hi
+    let hp = dd_two_prod(h, h)
+    let s = dd_two_sum(h, 0.5 * hp.hi)
+    let t = h * h * h * (0.16666666666666666 + h * (0.041666666666666664 + h * (0.008333333333333333 + h * (0.001388888888888889 + h * (0.0001984126984126984 + h * (2.48015873015873e-05 + h * (2.7557319223985893e-06 + h * (2.755731922398589e-07 + h * (2.505210838544172e-08 + h * (2.08767569878681e-09 + h * (1.6059043836821613e-10 + h * (1.1470745597729725e-11 + h * (7.647163731819816e-13)))))))))))))
+    let u = dd_two_sum(1.0, s.hi)
+    let tail = u.lo + s.lo + 0.5 * hp.lo + t + rr.lo * (1.0 + h * (1.0 + 0.5 * h))
+    ldexp_pow2(u.hi + tail, k)
+}
+
+// |x| within 2^-26 of 1 and |n| >= 2^40: x^n = exp(n * ln(1 + d)) with ln(1 + d) as a double-double series.
+fn powi_near_one(ax: f64, n: i64, mag: u64, neg: bool) -> f64 {
+    let d = ax - 1.0
+    if abs(d) > 1.4901161193847656e-08 {
+        return powi_saturate((d > 0.0) == (n > 0), neg)
+    }
+    let sq = dd_two_prod(d, d)
+    let c = sq.hi * d * (0.3333333333333333 + d * (-0.25 + d * 0.2))
+    let t = dd_two_sum(d, -(0.5 * sq.hi))
+    let l = dd_quick_sum(t.hi, (t.lo - 0.5 * sq.lo) + c)
+    let nh = mag as f64
+    let nl = ((mag -% (nh as u64)) as i64) as f64
+    let pr = dd_two_prod(nh, l.hi)
+    let zz = dd_quick_sum(pr.hi, pr.lo + (nh * l.lo + nl * l.hi))
+    let zh = if n < 0 {
+        -zz.hi
+    } else {
+        zz.hi
+    }
+    let zl = if n < 0 {
+        -zz.lo
+    } else {
+        zz.lo
+    }
+    let z = zh + zl
+    if z >= 1024.0 {
+        return powi_signed(INFINITY, neg)
+    }
+    if z <= -1075.0 {
+        return powi_signed(0.0, neg)
+    }
+    powi_signed(powi_exp_dd(zh, zl), neg)
+}
+
+// Integer power with one final rounding in the common range: the mantissa power is formed in
+// double-double (relative error about |n| * 2^-104), the binary exponent is carried separately so
+// intermediate overflow/underflow cannot occur, and negative powers use a corrected reciprocal.
+// Work is bounded by the bit length of |n|; |n| >= 2^40 can only stay finite near 1 and uses a
+// logarithm/exponential series instead.
 pub fn powi(x: f64, n: i64) -> f64 {
     if n == 0 {
         return 1.0
@@ -1913,23 +2612,100 @@ pub fn powi(x: f64, n: i64) -> f64 {
     if is_nan(x) {
         return core::from_bits(NAN_BITS)
     }
-    let mut e = abs_u64(n)
-    let mut base = if n < 0 {
-        1.0 / x
-    } else {
-        x
+    if n == 1 {
+        return x
     }
-    let mut acc = 1.0
+    if n == 2 {
+        return x * x
+    }
+    if n == -1 {
+        return 1.0 / x
+    }
+    let mag = abs_u64(n)
+    let neg = core::bits(x) < 0 && (mag & 1) == 1
+    let ax = abs(x)
+    if ax == 0.0 {
+        return powi_signed(if n < 0 {
+            INFINITY
+        } else {
+            0.0
+        }, neg)
+    }
+    if ax == INFINITY {
+        return powi_signed(if n < 0 {
+            0.0
+        } else {
+            INFINITY
+        }, neg)
+    }
+    if ax == 1.0 {
+        return powi_signed(1.0, neg)
+    }
+    let mut ex: i64 = 0
+    let mut v = ax
+    if ax < TWO_M1022 {
+        v = ax * TWO53
+        ex = -53
+    }
+    let bits = core::bits(v) as u64
+    ex = ex +% (((bits >> 52) as i64) -% 1023)
+    let m = core::from_bits(((bits & 4503599627370495) | 4607182418800017408) as i64)
+    if m == 1.0 {
+        if mag > 4096 {
+            return powi_saturate((ex > 0) == (n > 0), neg)
+        }
+        return powi_finish(1.0, 0.0, ex *% n, neg)
+    }
+    if mag >= 1099511627776 {
+        return powi_near_one(ax, n, mag, neg)
+    }
+    let mut e = mag
+    let mut bh = m
+    let mut bl = 0.0
+    let mut bx = ex
+    let mut ah = 1.0
+    let mut al = 0.0
+    let mut axp: i64 = 0
     while e > 0 {
         if (e & 1) == 1 {
-            acc = acc * base
+            let p = dd_mul(ah, al, bh, bl)
+            ah = p.hi
+            al = p.lo
+            axp = axp +% bx
+            if ah >= 2.0 {
+                ah = ah * 0.5
+                al = al * 0.5
+                axp = axp +% 1
+            }
         }
         e = e >> 1
         if e > 0 {
-            base = base * base
+            let p = dd_mul(bh, bl, bh, bl)
+            bh = p.hi
+            bl = p.lo
+            bx = bx +% bx
+            if bh >= 2.0 {
+                bh = bh * 0.5
+                bl = bl * 0.5
+                bx = bx +% 1
+            }
         }
     }
-    canonical(acc)
+    if n < 0 {
+        let r0 = 1.0 / ah
+        let pp = dd_two_prod(r0, ah)
+        let res = ((1.0 - pp.hi) - pp.lo) - r0 * al
+        let q = dd_quick_sum(r0, res * r0)
+        ah = q.hi
+        al = q.lo
+        axp = 0 -% axp
+        if ah < 1.0 {
+            ah = ah * 2.0
+            al = al * 2.0
+            axp = axp -% 1
+        }
+    }
+    powi_finish(ah, al, axp, neg)
 }
 
 @test
@@ -2071,4 +2847,313 @@ fn transcendentals_reference() {
     assert_eq(core::bits(sin(INFINITY)), NAN_BITS)
     assert_eq(core::bits(ln(-1.0)), NAN_BITS)
     assert_eq(core::bits(asin(2.0)), NAN_BITS)
+}
+
+@test
+fn powi_integer_exponent_range() {
+    assert_eq(powi(NAN, 0), 1.0)
+    assert_eq(core::bits(powi(NAN, 3)), NAN_BITS)
+    assert_eq(core::bits(powi(-0.0, 3)), core::bits(-0.0))
+    assert_eq(core::bits(powi(-0.0, 4)), core::bits(0.0))
+    assert_eq(powi(-0.0, -3), NEG_INFINITY)
+    assert_eq(powi(0.0, -4), INFINITY)
+    assert_eq(powi(-1.0, 9007199254740993), -1.0)
+    assert_eq(powi(-1.0, i64::MIN), 1.0)
+    assert_eq(powi(2.0, i64::MAX), INFINITY)
+    assert_eq(powi(0.5, i64::MAX), 0.0)
+    assert_eq(powi(2.0, 1023), 8.98846567431158e307)
+    assert_eq(powi(2.0, 1024), INFINITY)
+    assert_eq(core::bits(powi(2.0, -1074)), 1)
+    assert_eq(powi(2.0, -1075), 0.0)
+    assert_eq(powi(2.0, -1022), core::from_bits(0x0010000000000000))
+    assert_eq(powi(1.5, 0), 1.0)
+    assert_eq(powi(1.0 + EPSILON, i64::MAX), INFINITY)
+    assert_eq(powi(1.0 - EPSILON, i64::MAX), 0.0)
+    assert_eq(powi(1.0 + EPSILON, i64::MIN), 0.0)
+    assert_eq(powi(1e300, -2), 0.0)
+    assert_eq(powi(1e-300, -2), INFINITY)
+    assert_eq(powi(2.0, 3), 8.0)
+    assert_eq(powi(-2.0, 3), -8.0)
+    assert_eq(powi(-2.0, -3), -0.125)
+    assert_eq(powi(10.0, 22), 1e22)
+}
+
+@test
+fn powf_range_reduction_and_specials() {
+    assert_eq(core::bits(powf(0.3, 11.0)), 0x3ebdb867dcfe5e3f)
+    assert_eq(core::bits(powf(core::from_bits(0x3ff3333333333333), 190.0)), 0x430f7bd95cf9e225)
+    assert_eq(core::bits(powf(-8.0, 1.0 / 3.0)), NAN_BITS)
+    assert_eq(core::bits(powf(-2.0, 3.0)), core::bits(-8.0))
+    assert_eq(core::bits(powf(-2.0, 9007199254740994.0)), core::bits(INFINITY))
+    assert_eq(core::bits(powf(-0.0, 3.0)), core::bits(-0.0))
+    assert_eq(powf(-0.0, -3.0), NEG_INFINITY)
+    assert_eq(powf(1.0, NAN), 1.0)
+    assert_eq(powf(NAN, 0.0), 1.0)
+    assert_eq(powf(-1.0, INFINITY), 1.0)
+    assert_eq(powf(2.0, 1024.0), INFINITY)
+    assert_eq(core::bits(powf(2.0, -1074.0)), 1)
+    assert_eq(powf(2.0, -1076.0), 0.0)
+    assert_eq(powf(10.0, 308.0), 1e308)
+    assert_eq(powf(10.0, -323.0), 1e-323)
+    assert_eq(powf(4.0, 0.5), 2.0)
+}
+
+@test
+fn ln_1p_reduction_threshold() {
+    // 0.4084... sits below sqrt(2) - 1; reducing it cancelled and was 1.65 ULP off.
+    let x = core::from_bits(4601015563750733658)
+    assert_eq(core::bits(ln_1p(x)), 4599831398619502293)
+}
+
+@test
+fn frexp_ldexp_boundaries_and_recomposition() {
+    let (f, e) = frexp(8.0)
+    assert_eq(f, 0.5)
+    assert_eq(e, 4)
+    let (fs, es) = frexp(core::from_bits(1))
+    assert_eq(core::bits(fs), core::bits(0.5))
+    assert_eq(es, -1073)
+    let (fm, em) = frexp(1.7976931348623157e308)
+    assert_eq(core::bits(fm), 4607182418800017407)
+    assert_eq(em, 1024)
+    let (fz, ez) = frexp(-0.0)
+    assert_eq(core::bits(fz), core::bits(-0.0))
+    assert_eq(ez, 0)
+    let (fi, ei) = frexp(NEG_INFINITY)
+    assert_eq(fi, NEG_INFINITY)
+    assert_eq(ei, 0)
+    let (fnan, enan) = frexp(core::from_bits(9218868437227405313))
+    assert_eq(core::bits(fnan), NAN_BITS)
+    assert_eq(enan, 0)
+    assert_eq(core::bits(ldexp(fm, em)), core::bits(1.7976931348623157e308))
+    assert_eq(core::bits(ldexp(1.0, -1074)), 1)
+    // halfway to the smallest subnormal rounds to even (zero); just above rounds up
+    assert_eq(core::bits(ldexp(1.0, -1075)), 0)
+    assert_eq(core::bits(ldexp(-1.0, -1075)), core::bits(-0.0))
+    assert_eq(core::bits(ldexp(1.5, -1075)), 1)
+    assert_eq(core::bits(ldexp(1.5, -1074)), 2)
+    assert_eq(ldexp(1.0, 1024), INFINITY)
+    assert_eq(ldexp(-1.0, 9223372036854775807), NEG_INFINITY)
+    assert_eq(core::bits(ldexp(-1.0, -9223372036854775807 - 1)), core::bits(-0.0))
+    assert_eq(core::bits(ldexp(core::from_bits(1), 9223372036854775807)), core::bits(INFINITY))
+    assert_eq(core::bits(ldexp(NAN, 3)), NAN_BITS)
+    assert_eq(core::bits(ldexp(-0.0, 5)), core::bits(-0.0))
+}
+
+@test
+fn round_ties_even_and_neighbors() {
+    assert_eq(round_ties_even(0.5), 0.0)
+    assert_eq(round_ties_even(1.5), 2.0)
+    assert_eq(round_ties_even(2.5), 2.0)
+    assert_eq(round_ties_even(-0.5), -0.0)
+    assert_eq(core::bits(round_ties_even(-0.5)), core::bits(-0.0))
+    assert_eq(round_ties_even(-1.5), -2.0)
+    assert_eq(round_ties_even(-2.5), -2.0)
+    assert_eq(round_ties_even(0.5000000000000001), 1.0)
+    assert_eq(round_ties_even(0.49999999999999994), 0.0)
+    assert_eq(round_ties_even(2.5000000000000004), 3.0)
+    assert_eq(round_ties_even(4503599627370497.0), 4503599627370497.0)
+    assert_eq(round_ties_even(4503599627370495.5), 4503599627370496.0)
+    assert_eq(round_ties_even(9007199254740993.0), 9007199254740992.0)
+    assert_eq(core::bits(round_ties_even(-0.0)), core::bits(-0.0))
+    assert_eq(round_ties_even(INFINITY), INFINITY)
+    assert_eq(round_ties_even(NEG_INFINITY), NEG_INFINITY)
+    assert_eq(round_ties_even(1.7976931348623157e308), 1.7976931348623157e308)
+    assert_eq(core::bits(round_ties_even(core::from_bits(1))), 0)
+    assert_eq(core::bits(round_ties_even(core::from_bits(9218868437227405313))), NAN_BITS)
+    assert_eq(round(2.5), 3.0)
+    assert_eq(core::bits(next_up(0.0)), 1)
+    assert_eq(core::bits(next_up(-0.0)), 1)
+    assert_eq(core::bits(next_down(0.0)), -9223372036854775807)
+    assert_eq(core::bits(next_down(-0.0)), -9223372036854775807)
+    assert_eq(next_up(1.0), 1.0000000000000002)
+    assert_eq(next_down(1.0), 0.9999999999999999)
+    assert_eq(next_down(next_up(1.0)), 1.0)
+    assert_eq(next_up(next_down(-1.0)), -1.0)
+    assert_eq(core::bits(next_up(-5e-324)), core::bits(-0.0))
+    assert_eq(next_up(1.7976931348623157e308), INFINITY)
+    assert_eq(next_down(-1.7976931348623157e308), NEG_INFINITY)
+    assert_eq(next_up(INFINITY), INFINITY)
+    assert_eq(next_down(NEG_INFINITY), NEG_INFINITY)
+    assert_eq(next_up(NEG_INFINITY), -1.7976931348623157e308)
+    assert_eq(next_down(INFINITY), 1.7976931348623157e308)
+    assert_eq(core::bits(next_up(core::from_bits(4503599627370495))), 4503599627370496)
+    assert_eq(core::bits(next_up(core::from_bits(9218868437227405313))), NAN_BITS)
+    assert_eq(core::bits(next_down(core::from_bits(9218868437227405313))), NAN_BITS)
+}
+
+@test
+fn fmod_and_remainder_semantics() {
+    assert_eq(fmod(7.0, 2.0), 1.0)
+    assert_eq(remainder(7.0, 2.0), -1.0)
+    assert_eq(remainder(5.0, 2.0), 1.0)
+    assert_eq(remainder(3.0, 2.0), -1.0)
+    assert_eq(fmod(-7.0, 2.0), -1.0)
+    assert_eq(fmod(7.0, -2.0), 1.0)
+    assert_eq(remainder(-7.0, 2.0), 1.0)
+    assert_eq(remainder(7.0, -2.0), -1.0)
+    assert_eq(remainder(2.5, 1.0), 0.5)
+    assert_eq(remainder(3.5, 1.0), -0.5)
+    assert_eq(remainder(0.5, 1.0), 0.5)
+    assert_eq(remainder(0.5000000000000001, 1.0), -0.4999999999999999)
+    assert_eq(remainder(1.5, 1.0), -0.5)
+    // exact zeros keep the dividend's sign
+    assert_eq(core::bits(fmod(-6.0, 3.0)), core::bits(-0.0))
+    assert_eq(core::bits(remainder(-6.0, 3.0)), core::bits(-0.0))
+    assert_eq(core::bits(remainder(6.0, -3.0)), 0)
+    assert_eq(core::bits(fmod(-0.0, 3.0)), core::bits(-0.0))
+    // invalid operands
+    assert_eq(core::bits(fmod(1.0, 0.0)), NAN_BITS)
+    assert_eq(core::bits(remainder(1.0, -0.0)), NAN_BITS)
+    assert_eq(core::bits(fmod(INFINITY, 2.0)), NAN_BITS)
+    assert_eq(core::bits(remainder(NEG_INFINITY, 2.0)), NAN_BITS)
+    assert_eq(core::bits(fmod(NAN, 2.0)), NAN_BITS)
+    assert_eq(core::bits(remainder(1.0, core::from_bits(9218868437227405313))), NAN_BITS)
+    assert_eq(fmod(5.0, INFINITY), 5.0)
+    assert_eq(remainder(-5.0, NEG_INFINITY), -5.0)
+    // extreme gaps and subnormal results
+    assert_eq(core::bits(fmod(1.7976931348623157e308, 5e-324)), 0)
+    assert_eq(core::bits(remainder(-1.7976931348623157e308, 5e-324)), core::bits(-0.0))
+    assert_eq(fmod(1.7976931348623157e308, 3.0), 2.0)
+    assert_eq(fmod(1.5e-323, 1e-323), 5e-324)
+    assert_eq(remainder(1.5e-323, 1e-323), -5e-324)
+    assert_eq(remainder(2.5e-323, 1e-323), 5e-324)
+    // quotients far beyond 2^53
+    assert_eq(fmod(1e22, 3.0), 1.0)
+    assert_eq(remainder(1e22, 3.0), 1.0)
+}
+
+fn assert_pair_matches(x: f64) {
+    let (s, c) = sin_cos(x)
+    assert_eq(core::bits(s), core::bits(sin(x)))
+    assert_eq(core::bits(c), core::bits(cos(x)))
+}
+
+@test
+fn sin_cos_matches_sin_and_cos_bitwise() {
+    assert_pair_matches(0.0)
+    assert_pair_matches(-0.0)
+    assert_pair_matches(5e-324)
+    assert_pair_matches(-1e-9)
+    assert_pair_matches(7.450580596923828e-09)
+    assert_pair_matches(7.450580596923829e-09)
+    assert_pair_matches(0.5)
+    assert_pair_matches(-0.5)
+    assert_pair_matches(0.7853981633974483)
+    assert_pair_matches(0.7853981633974484)
+    assert_pair_matches(1.5707963267948966)
+    assert_pair_matches(3.141592653589793)
+    assert_pair_matches(-3.141592653589793)
+    assert_pair_matches(4.71238898038469)
+    assert_pair_matches(6.283185307179586)
+    assert_pair_matches(100.0)
+    assert_pair_matches(823549.6645826428)
+    assert_pair_matches(823549.6645826429)
+    assert_pair_matches(1.0e6)
+    assert_pair_matches(1.0e22)
+    assert_pair_matches(-1.0e22)
+    assert_pair_matches(1.0e300)
+    assert_pair_matches(1.7976931348623157e308)
+    let (s0, c0) = sin_cos(-0.0)
+    assert_eq(core::bits(s0), core::bits(-0.0))
+    assert_eq(c0, 1.0)
+    let (sn, cn) = sin_cos(INFINITY)
+    assert_eq(core::bits(sn), NAN_BITS)
+    assert_eq(core::bits(cn), NAN_BITS)
+    let (sm, cm) = sin_cos(NAN)
+    assert_eq(core::bits(sm), NAN_BITS)
+    assert_eq(core::bits(cm), NAN_BITS)
+}
+
+@test
+fn degree_radian_conversions() {
+    assert_eq(to_radians(180.0), PI)
+    assert_eq(to_radians(90.0), FRAC_PI_2)
+    assert_eq(to_radians(45.0), FRAC_PI_4)
+    assert_eq(to_radians(360.0), TAU)
+    assert_eq(to_degrees(PI), 180.0)
+    assert_eq(to_degrees(FRAC_PI_2), 90.0)
+    assert_eq(to_degrees(TAU), 360.0)
+    assert_eq(core::bits(to_radians(-0.0)), core::bits(-0.0))
+    assert_eq(core::bits(to_degrees(-0.0)), core::bits(-0.0))
+    assert_eq(to_radians(INFINITY), INFINITY)
+    assert_eq(to_degrees(NEG_INFINITY), NEG_INFINITY)
+    assert_eq(core::bits(to_radians(NAN)), NAN_BITS)
+    assert_eq(core::bits(to_degrees(core::from_bits(9218868437227405313))), NAN_BITS)
+    // overflow only where the true result exceeds the largest finite value
+    assert_eq(to_degrees(1.7976931348623157e308), INFINITY)
+    assert_eq(to_degrees(-1.7976931348623157e308), NEG_INFINITY)
+    assert_eq(to_degrees(3.0e306), 1.7188733853924698e308)
+    assert_eq(to_radians(1.7976931348623157e308), 3.137566414384587e306)
+    assert_eq(core::bits(to_radians(5e-324)), 0)
+    assert_eq(core::bits(to_radians(-5e-324)), core::bits(-0.0))
+    assert_eq(core::bits(to_degrees(5e-324)), 57)
+}
+
+@test
+fn inverse_hyperbolic_special_values() {
+    assert_eq(core::bits(asinh(0.0)), 0)
+    assert_eq(core::bits(asinh(-0.0)), core::bits(-0.0))
+    assert_eq(core::bits(asinh(-3.0)), core::bits(-asinh(3.0)))
+    assert(asinh(1e300) > 691.0)
+    assert(asinh(1e300) < 692.0)
+    assert(is_finite(asinh(1.7976931348623157e308)))
+    assert_eq(asinh(INFINITY), INFINITY)
+    assert_eq(asinh(NEG_INFINITY), NEG_INFINITY)
+    assert(is_nan(asinh(NAN)))
+    assert_eq(core::bits(acosh(1.0)), 0)
+    assert(is_nan(acosh(0.9999999999999999)))
+    assert(is_nan(acosh(NEG_INFINITY)))
+    assert_eq(acosh(INFINITY), INFINITY)
+    assert(is_finite(acosh(1.7976931348623157e308)))
+    assert_eq(core::bits(atanh(-0.0)), core::bits(-0.0))
+    assert_eq(atanh(1.0), INFINITY)
+    assert_eq(atanh(-1.0), NEG_INFINITY)
+    assert(is_nan(atanh(1.0000000000000002)))
+    assert(is_nan(atanh(INFINITY)))
+    assert(is_nan(atanh(NAN)))
+    assert_eq(core::bits(atanh(-0.25)), core::bits(-atanh(0.25)))
+}
+
+@test
+fn inverse_hyperbolic_monotonic_across_branches() {
+    let mut prev = asinh(0.0)
+    let mut pa = acosh(1.0)
+    let mut pt = atanh(0.0)
+    let mut i = 1
+    while i < 2000 {
+        let f = i as f64
+        let a = asinh(f * 0.0025)
+        let c = acosh(1.0 + f * 0.0025)
+        let t = atanh(f * 0.0005)
+        assert(a >= prev)
+        assert(c >= pa)
+        assert(t >= pt)
+        prev = a
+        pa = c
+        pt = t
+        i = i + 1
+    }
+}
+
+@test
+fn log_with_arbitrary_base() {
+    assert_eq(log(8.0, 2.0), 3.0)
+    assert_eq(log(1000.0, 10.0), 3.0)
+    assert_eq(log(0.25, 0.5), 2.0)
+    assert_eq(log(81.0, 3.0), 4.0)
+    assert_eq(log(0.0, 3.0), NEG_INFINITY)
+    assert_eq(log(0.0, 0.5), INFINITY)
+    assert_eq(log(INFINITY, 3.0), INFINITY)
+    assert_eq(log(INFINITY, 0.5), NEG_INFINITY)
+    assert_eq(core::bits(log(1.0, 3.0)), 0)
+    assert_eq(core::bits(log(1.0, 0.5)), core::bits(-0.0))
+    assert(is_nan(log(-1.0, 3.0)))
+    assert(is_nan(log(2.0, 1.0)))
+    assert(is_nan(log(2.0, 0.0)))
+    assert(is_nan(log(2.0, -2.0)))
+    assert(is_nan(log(2.0, INFINITY)))
+    assert(is_nan(log(NAN, 3.0)))
+    assert(is_nan(log(2.0, NAN)))
+    assert(is_finite(log(2.0, 1.0000000000000002)))
 }
