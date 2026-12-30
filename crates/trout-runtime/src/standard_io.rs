@@ -1583,6 +1583,11 @@ ops! {
     GroupReownHandle,
     TlsAcceptRaw = 827,
     TlsHandshake,
+    CoopYield = 830,
+    CoopTurnBudget,
+    CoopBudgetSync,
+    CoopSetConfig,
+    CoopGetConfig,
     ThreadSupported = 840,
     ThreadAtomicNew,
     ThreadAtomicLoad,
@@ -1909,6 +1914,9 @@ impl Op {
             "core::channel_sent" => Some(Self::ChannelSent),
             "core::channel_received" => Some(Self::ChannelReceived),
             "core::channel_closed" => Some(Self::ChannelClosed),
+            "core::coop_yield" => Some(Self::CoopYield),
+            "core::coop_set_config" => Some(Self::CoopSetConfig),
+            "core::coop_get_config" => Some(Self::CoopGetConfig),
             _ => None,
         } {
             return Some(op);
@@ -2104,6 +2112,7 @@ impl Op {
                 | Self::TlsAccept
                 | Self::TlsAcceptRaw
                 | Self::TlsHandshake
+                | Self::CoopYield
         )
     }
     pub fn writes(self) -> bool {
@@ -2579,6 +2588,9 @@ impl FileTable {
         }
         if (Op::GroupBegin as i64..=Op::GroupReownHandle as i64).contains(&op) {
             return self.group_operation(op, buf, arg, owner);
+        }
+        if (Op::CoopYield as i64..=Op::CoopGetConfig as i64).contains(&op) {
+            return self.services.coop_operation(op, buf, arg);
         }
         // The only Core ops in the service table are the scope ops.
         if let Some(op) = Op::service(op) {

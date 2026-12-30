@@ -214,7 +214,9 @@ impl Check<'_> {
                 )
             }
             ExprKind::Path(p)
-                if p.display_str().starts_with("core::executor_") && !self.task_library =>
+                if (p.display_str().starts_with("core::executor_")
+                    || p.display_str().starts_with("core::coop_"))
+                    && !self.task_library =>
             {
                 self.fail(
                     e.span,

@@ -349,7 +349,13 @@ impl FnLowerer<'_> {
         self.regions.scopes.push(None);
         self.regions.file_owners.push(Vec::new());
 
-        let parent = self.task.take();
+        let mut parent = self.task.take();
+        if let Some(p) = parent.as_mut()
+            && let Some(pb) = p.budget.clone()
+        {
+            p.budget_used = true;
+            self.call_coop_budget_sync(Local(pb));
+        }
         let prev_group = self.group_scope.replace(GroupScopeCtx {
             scope_var: scope_var.to_string(),
             tasks_cap: capacity,
@@ -385,6 +391,10 @@ impl FnLowerer<'_> {
         if !self.terminated {
             Regions::check(self.value_region(&result), scope_depth)?;
             self.drop_scopes_from(scope_depth);
+            if self.task.as_ref().is_some_and(|p| p.budget.is_some()) {
+                self.call_coop_budget_sync(C(-1));
+                self.emit_coop_checkpoint();
+            }
         }
         self.regions.scopes.pop();
         self.regions.file_owners.pop();
@@ -1263,15 +1273,24 @@ impl FnLowerer<'_> {
             loop_stack: Vec::new(),
         };
         child_lowerer.locals.insert("__tg_pc".into(), MirType::I64);
+        if !on_executor {
+            child_lowerer
+                .locals
+                .insert("__coop_rem".into(), MirType::I64);
+            child_lowerer.emit(MirStmt::Assign {
+                dst: "__coop_rem".into(),
+                val: Local("__cancel".into()),
+            });
+        }
 
-        // Entry block: dispatch on pc == 0 && cancel == 0 -> tg_init, else tg_resume_reload
+        // Entry block: dispatch on pc == 0 && cancel >= 0 -> tg_init, else tg_resume_reload
         let pc_val = child_lowerer.word("__frame", 0);
         child_lowerer.emit(MirStmt::Assign {
             dst: "__tg_pc".into(),
             val: pc_val.clone(),
         });
         let pc_is_zero = child_lowerer.compare(pc_val, MirCmp::Eq, C(0));
-        let not_cancel = child_lowerer.compare(Local("__cancel".into()), MirCmp::Eq, C(0));
+        let not_cancel = child_lowerer.compare(Local("__cancel".into()), MirCmp::Ge, C(0));
         let fresh_start = child_lowerer.math(MirBinOp::BitAnd, pc_is_zero, not_cancel);
         child_lowerer.branch(fresh_start, "tg_init", "tg_resume_reload");
 
@@ -1296,6 +1315,8 @@ impl FnLowerer<'_> {
             assembled: "tg_cancelled".into(),
             depth: 0,
             sites: Vec::new(),
+            budget: (!on_executor).then(|| "__coop_rem".into()),
+            budget_used: false,
         };
         child_lowerer.task = Some(child);
 
@@ -1379,11 +1400,11 @@ impl FnLowerer<'_> {
         child_lowerer.put_word("__frame", 0, C(PC_CANCELLED));
         child_lowerer.terminate(MirTerminator::ReturnVal(C(TG_CANCELLED)));
 
-        // Dispatch block: branch on __cancel != 0 to cancel_dispatch or resume_dispatch
+        // Dispatch block: branch on __cancel < 0 to cancel_dispatch or resume_dispatch
         child_lowerer.start_block("tg_dispatch".into());
         let cancel_disp = child_lowerer.fresh_bb("tg_cancel_disp");
         let resume_disp = child_lowerer.fresh_bb("tg_resume_disp");
-        let is_cancel = child_lowerer.compare(Local("__cancel".into()), MirCmp::Ne, C(0));
+        let is_cancel = child_lowerer.compare(Local("__cancel".into()), MirCmp::Lt, C(0));
         child_lowerer.branch(is_cancel, &cancel_disp, &resume_disp);
 
         child_lowerer.start_block(resume_disp);
@@ -1517,7 +1538,7 @@ impl FnLowerer<'_> {
                     callee: poll_fn.to_string(),
                     args: vec![
                         (Local("slot_ptr".into()), MirType::PtrI64),
-                        (C(1), MirType::I64),
+                        (C(-1), MirType::I64),
                     ],
                 },
             ]);
@@ -1664,6 +1685,7 @@ impl FnLowerer<'_> {
         }
         let op_sym = Subsystem::symbol_for(Op::GroupPopReady).to_string();
         let mut locals = BTreeMap::new();
+        locals.insert("turn_budget".into(), MirType::I64);
         locals.insert("slot_id".into(), MirType::I64);
         locals.insert("idx".into(), MirType::I64);
         locals.insert("off".into(), MirType::I64);
@@ -1674,7 +1696,17 @@ impl FnLowerer<'_> {
         let blocks = vec![
             MirBlock {
                 label: "entry".into(),
-                stmts: vec![],
+                stmts: vec![MirStmt::Call {
+                    dst: Some("turn_budget".into()),
+                    callee: op_sym.clone(),
+                    args: vec![
+                        (C(Op::CoopTurnBudget as i64), MirType::I64),
+                        (C(0), MirType::PtrI64),
+                        (C(0), MirType::I64),
+                        (C(0), MirType::I64),
+                        (C(0), MirType::PtrI64),
+                    ],
+                }],
                 term: MirTerminator::Jump("loop".into()),
             },
             MirBlock {
@@ -1725,7 +1757,7 @@ impl FnLowerer<'_> {
                         callee: poll_fn.to_string(),
                         args: vec![
                             (Local("slot_ptr".into()), MirType::PtrI64),
-                            (C(0), MirType::I64),
+                            (Local("turn_budget".into()), MirType::I64),
                         ],
                     },
                 ],
@@ -3009,6 +3041,7 @@ fn lift_coroutine_frame(mfn: &mut MirFn, header_words: u64, sites: &[(String, St
     spilled_set.remove("__frame");
     spilled_set.remove("__cancel");
     spilled_set.remove("__tg_pc");
+    spilled_set.remove("__coop_rem");
 
     let mut spill_slots: Vec<(String, MirType, u64)> = Vec::new();
     for name in spilled_set {

@@ -78,6 +78,115 @@ enum Clock {
     Unavailable,
 }
 
+/// Default cooperative work units per task poll turn.
+pub const DEFAULT_COOP_BUDGET: i64 = 256;
+/// Maximum cooperative work units per task poll turn.
+pub const MAX_COOP_BUDGET: i64 = 1_048_576;
+/// Default maximum consecutive runnable child polls before servicing reactor/producer.
+pub const DEFAULT_MAX_CONSECUTIVE_POLLS: i64 = 64;
+/// Maximum consecutive runnable child polls allowed by configuration.
+pub const MAX_CONSECUTIVE_POLLS: i64 = 65_536;
+/// Default reactor/timer non-blocking service cadence (in polls).
+pub const DEFAULT_REACTOR_CADENCE: i64 = 64;
+/// Maximum reactor/timer service cadence allowed by configuration.
+pub const MAX_REACTOR_CADENCE: i64 = 65_536;
+
+/// Validated cooperative execution budget and reactor service cadence configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoopConfig {
+    pub task_budget: i64,
+    pub max_consecutive_polls: i64,
+    pub reactor_cadence: i64,
+}
+
+impl Default for CoopConfig {
+    fn default() -> Self {
+        Self {
+            task_budget: DEFAULT_COOP_BUDGET,
+            max_consecutive_polls: DEFAULT_MAX_CONSECUTIVE_POLLS,
+            reactor_cadence: DEFAULT_REACTOR_CADENCE,
+        }
+    }
+}
+
+impl CoopConfig {
+    /// Validates `1 <= task_budget <= MAX_COOP_BUDGET`,
+    /// `1 <= max_consecutive_polls <= MAX_CONSECUTIVE_POLLS`, and
+    /// `1 <= reactor_cadence <= MAX_REACTOR_CADENCE`.
+    pub fn validate(
+        task_budget: i64,
+        max_consecutive_polls: i64,
+        reactor_cadence: i64,
+    ) -> Option<Self> {
+        if !(1..=MAX_COOP_BUDGET).contains(&task_budget) {
+            return None;
+        }
+        if !(1..=MAX_CONSECUTIVE_POLLS).contains(&max_consecutive_polls) {
+            return None;
+        }
+        if !(1..=MAX_REACTOR_CADENCE).contains(&reactor_cadence) {
+            return None;
+        }
+        Some(Self {
+            task_budget,
+            max_consecutive_polls,
+            reactor_cadence,
+        })
+    }
+}
+
+/// Per-scheduler deterministic cooperative execution state (no wall clock in simulated decisions).
+#[derive(Debug, Clone)]
+pub(crate) struct CoopState {
+    pub enabled: bool,
+    pub config: CoopConfig,
+    pub consecutive_polls: u64,
+    pub polls_since_reactor: u64,
+    /// Remaining budget inherited by nested `async scope`s (so nested scopes never grant fresh unlimited budgets).
+    pub inherited_remaining: Option<i64>,
+}
+
+impl Default for CoopState {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            config: CoopConfig::default(),
+            consecutive_polls: 0,
+            polls_since_reactor: 0,
+            inherited_remaining: None,
+        }
+    }
+}
+
+impl CoopState {
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn from_env() -> Self {
+        let mut st = Self::default();
+        if let Ok(raw) = std::env::var("TROUT_COOP_BUDGET") {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("off") || trimmed == "0" {
+                st.enabled = false;
+            } else if let Ok(v) = trimmed.parse::<i64>()
+                && (1..=MAX_COOP_BUDGET).contains(&v)
+            {
+                st.config.task_budget = v;
+            }
+        }
+        st
+    }
+
+    #[inline]
+    pub(crate) fn turn_budget(&self) -> i64 {
+        if !self.enabled {
+            return 0;
+        }
+        match self.inherited_remaining {
+            Some(rem) if rem > 0 => rem.min(self.config.task_budget),
+            _ => self.config.task_budget,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Services {
     clock: Clock,
@@ -92,6 +201,7 @@ pub(crate) struct Services {
     pub(super) scope_parents: Vec<Scope>,
     pub(super) wait_ticket: u64,
     timeout: i64,
+    pub(crate) coop: CoopState,
     pub(crate) telemetry: SchedulerTelemetry,
 }
 impl Default for Services {
@@ -120,12 +230,14 @@ impl Services {
             scope_parents: Vec::new(),
             wait_ticket: 0,
             timeout: 0,
+            coop: CoopState::default(),
             telemetry: SchedulerTelemetry::disabled(),
         }
     }
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn from_env() -> Self {
         Self {
+            coop: CoopState::from_env(),
             telemetry: SchedulerTelemetry::from_env(),
             ..Self::default()
         }
