@@ -1,0 +1,465 @@
+//! Per-task memory budget and safe ownership transfer benchmark (#233).
+//!
+//! CLI: `task_budget_bench [completions] [capacity] [mode]`
+//! - mode 0 (default): empty/tiny coroutine frame at `capacity` (supports 1, 64, 1024)
+//! - mode 1: large coroutine frame with disjoint child `StackPool::fixed(1024)` + state
+//! - mode 2: nested `async scope` inside a budgeted group slot
+//! - mode 3: mixed boundary suite (exact fit, 1 byte short, arithmetic overflow, rapid slot reuse)
+use std::env
+
+use std::fmt
+
+use std::task
+
+fn tiny_worker(idx: i64) -> Result[i64, i64] ! Async {
+    let x = ((idx * 6364136223846793005) +% 1442695040888963407) ^ 1013904223
+    Ok((x & 1048575) + 1)
+}
+
+fn large_worker(idx: i64) -> Result[i64, i64] ! Async {
+    pool scratch = StackPool::fixed(1024)
+    let _ = fmt::writer(mut scratch, 256)
+    let mut acc: i64 = idx
+    let mut k: i64 = 0
+    while k < 4 {
+        acc = ((acc * 1103515245) +% 12345) & 1048575
+        k += 1
+    }
+    Ok(acc + 1)
+}
+
+fn nested_leaf(x: i64) -> Result[i64, i64] ! Async {
+    Ok(x + 3)
+}
+
+fn nested_worker(idx: i64) -> Result[i64, i64] ! Async {
+    let mut inner_tasks = TaskPool::fixed(2)
+    let res = async scope(mut inner_tasks) |inner| {
+        let a = inner.spawn(nested_leaf(idx))
+        let b = inner.spawn(nested_leaf(idx + 1))
+        inner.try_join(a, b).await
+    }
+    match res {
+        Ok((x, y)) => Ok(((x + y) & 1048575) + 1),
+        Err(e) => Err(e),
+    }
+}
+
+fn run_tiny_budgeted(total: i64, capacity: i64) -> i64 ! Async {
+    let mut tasks = TaskPool::fixed(capacity)
+    pool frames = StackPool::fixed(524288)
+    let (slot_sz, shared_sz) = async scope(mut tasks) |s| {
+        match s.group(mut frames, 1, tiny_worker) {
+            Ok(mut p) => {
+                let sb = p.slot_bytes()
+                let sh = p.shared_bytes()
+                let _ = p.drain().await
+                (sb, sh)
+            },
+            Err(_) => (-1, -1),
+        }
+    }
+    if slot_sz <= 0 || shared_sz <= 0 {
+        return -1
+    }
+    let exact_budget = shared_sz + capacity * slot_sz
+    async scope(mut tasks) |s| {
+        let mut g = match s.group_budgeted(mut frames, capacity, exact_budget, tiny_worker) {
+            Ok(group) => group,
+            Err(_) => return -2,
+        }
+        let mut submitted: i64 = 0
+        let mut acc: i64 = 0
+        while submitted < total {
+            match g.try_spawn(submitted) {
+                Ok(_) => {
+                    submitted += 1
+                },
+                Err(task::SpawnFull(_)) => {
+                    let mut drained_any: bool = false
+                    let mut draining: bool = true
+                    while draining {
+                        match g.try_next() {
+                            Ok(Some(v)) => {
+                                acc = acc +% v
+                                drained_any = true
+                            },
+                            _ => {
+                                draining = false
+                            },
+                        }
+                    }
+                    if !drained_any {
+                        match g.next().await {
+                            Ok(Some(v)) => {
+                                acc = acc +% v
+                            },
+                            _ => return -3,
+                        }
+                    }
+                },
+                Err(task::SpawnBudgetExceeded(_)) => {
+                    match g.next().await {
+                        Ok(Some(v)) => {
+                            acc = acc +% v
+                        },
+                        _ => return -3,
+                    }
+                },
+                Err(_) => return -4,
+            }
+        }
+        let _ = g.close()
+        let mut tail: bool = true
+        while tail {
+            match g.next().await {
+                Ok(Some(v)) => {
+                    acc = acc +% v
+                },
+                Ok(None) => {
+                    tail = false
+                },
+                Err(_) => return -5,
+            }
+        }
+        match g.drain().await {
+            Ok(_) => acc,
+            Err(_) => -6,
+        }
+    }
+}
+
+fn run_large_budgeted(total: i64, capacity: i64) -> i64 ! Async {
+    let mut tasks = TaskPool::fixed(capacity)
+    pool frames = StackPool::fixed(4194304)
+    let (slot_sz, shared_sz) = async scope(mut tasks) |s| {
+        match s.group(mut frames, 1, large_worker) {
+            Ok(mut p) => {
+                let sb = p.slot_bytes()
+                let sh = p.shared_bytes()
+                let _ = p.drain().await
+                (sb, sh)
+            },
+            Err(_) => (-1, -1),
+        }
+    }
+    if slot_sz <= 0 || shared_sz <= 0 {
+        return -1
+    }
+    let exact_budget = shared_sz + capacity * slot_sz
+    async scope(mut tasks) |s| {
+        let mut g = match s.group_budgeted(mut frames, capacity, exact_budget, large_worker) {
+            Ok(group) => group,
+            Err(_) => return -2,
+        }
+        let mut submitted: i64 = 0
+        let mut acc: i64 = 0
+        while submitted < total {
+            match g.try_spawn(submitted) {
+                Ok(_) => {
+                    submitted += 1
+                },
+                Err(task::SpawnFull(_)) => {
+                    let mut drained_any: bool = false
+                    let mut draining: bool = true
+                    while draining {
+                        match g.try_next() {
+                            Ok(Some(v)) => {
+                                acc = acc +% v
+                                drained_any = true
+                            },
+                            _ => {
+                                draining = false
+                            },
+                        }
+                    }
+                    if !drained_any {
+                        match g.next().await {
+                            Ok(Some(v)) => {
+                                acc = acc +% v
+                            },
+                            _ => return -3,
+                        }
+                    }
+                },
+                Err(task::SpawnBudgetExceeded(_)) => {
+                    match g.next().await {
+                        Ok(Some(v)) => {
+                            acc = acc +% v
+                        },
+                        _ => return -3,
+                    }
+                },
+                Err(_) => return -4,
+            }
+        }
+        let _ = g.close()
+        let mut tail: bool = true
+        while tail {
+            match g.next().await {
+                Ok(Some(v)) => {
+                    acc = acc +% v
+                },
+                Ok(None) => {
+                    tail = false
+                },
+                Err(_) => return -5,
+            }
+        }
+        match g.drain().await {
+            Ok(_) => acc,
+            Err(_) => -6,
+        }
+    }
+}
+
+fn run_nested_budgeted(total: i64, capacity: i64) -> i64 ! Async {
+    let mut tasks = TaskPool::fixed(capacity)
+    pool frames = StackPool::fixed(1048576)
+    let (slot_sz, shared_sz) = async scope(mut tasks) |s| {
+        match s.group(mut frames, 1, nested_worker) {
+            Ok(mut p) => {
+                let sb = p.slot_bytes()
+                let sh = p.shared_bytes()
+                let _ = p.drain().await
+                (sb, sh)
+            },
+            Err(_) => (-1, -1),
+        }
+    }
+    if slot_sz <= 0 || shared_sz <= 0 {
+        return -1
+    }
+    let exact_budget = shared_sz + capacity * slot_sz
+    async scope(mut tasks) |s| {
+        let mut g = match s.group_budgeted(mut frames, capacity, exact_budget, nested_worker) {
+            Ok(group) => group,
+            Err(_) => return -2,
+        }
+        let mut submitted: i64 = 0
+        let mut acc: i64 = 0
+        while submitted < total {
+            match g.try_spawn(submitted) {
+                Ok(_) => {
+                    submitted += 1
+                },
+                Err(task::SpawnFull(_)) => {
+                    match g.next().await {
+                        Ok(Some(v)) => {
+                            acc = acc +% v
+                        },
+                        _ => return -3,
+                    }
+                },
+                Err(task::SpawnBudgetExceeded(_)) => {
+                    match g.next().await {
+                        Ok(Some(v)) => {
+                            acc = acc +% v
+                        },
+                        _ => return -3,
+                    }
+                },
+                Err(_) => return -4,
+            }
+        }
+        let _ = g.close()
+        let mut tail: bool = true
+        while tail {
+            match g.next().await {
+                Ok(Some(v)) => {
+                    acc = acc +% v
+                },
+                Ok(None) => {
+                    tail = false
+                },
+                Err(_) => return -5,
+            }
+        }
+        match g.drain().await {
+            Ok(_) => acc,
+            Err(_) => -6,
+        }
+    }
+}
+
+fn run_mixed_boundary_suite(rounds: i64, capacity: i64) -> i64 ! Async {
+    let mut tasks = TaskPool::fixed(capacity)
+    pool frames = StackPool::fixed(524288)
+    let (frame_sz, slot_sz, shared_sz) = async scope(mut tasks) |s| {
+        match s.group(mut frames, 1, tiny_worker) {
+            Ok(mut p) => {
+                let fb = p.frame_bytes()
+                let sb = p.slot_bytes()
+                let sh = p.shared_bytes()
+                let _ = p.drain().await
+                (fb, sb, sh)
+            },
+            Err(_) => (-1, -1, -1),
+        }
+    }
+    if frame_sz <= 0 || slot_sz <= 0 || shared_sz <= 0 {
+        return -1
+    }
+    let rt_slot = slot_sz - frame_sz
+    // Arithmetic overflow rejection without side effects.
+    match task::checked_group_budget(100000, frame_sz, rt_slot, shared_sz) {
+        Some(_) => return -2,
+        None => {
+        },
+    }
+    // 1 byte short of 1 slot -> BudgetExceeded + atomic rollback.
+    let short_ok = async scope(mut tasks) |s| {
+        match s.group_budgeted(mut frames, capacity, shared_sz + slot_sz - 1, tiny_worker) {
+            Ok(mut g) => {
+                let _ = g.drain().await
+                0
+            },
+            Err(task::BudgetExceeded) => 1,
+            Err(_) => 0,
+        }
+    }
+    if short_ok != 1 {
+        return -3
+    }
+    // Exact fit at half-capacity (at least 1) + repeated budget rejection + rapid slot reuse.
+    let budget_slots = if capacity >= 4 {
+        capacity / 2
+    } else {
+        1
+    }
+    let tight_budget = shared_sz + budget_slots * slot_sz
+    async scope(mut tasks) |s| {
+        let mut g = match s.group_budgeted(mut frames, capacity, tight_budget, tiny_worker) {
+            Ok(gr) => gr,
+            Err(_) => return -4,
+        }
+        let mut acc: i64 = 0
+        let mut r: i64 = 0
+        while r < rounds {
+            let mut k: i64 = 0
+            while k < budget_slots {
+                match g.try_spawn(r * budget_slots + k) {
+                    Ok(_) => {
+                        k += 1
+                    },
+                    Err(_) => return -5,
+                }
+            }
+            // If capacity > budget_slots, one more spawn MUST hit SpawnBudgetExceeded (not SpawnFull).
+            if capacity > budget_slots {
+                match g.try_spawn(999999) {
+                    Err(task::SpawnBudgetExceeded(v)) => {
+                        if v != 999999 {
+                            return -6
+                        }
+                    },
+                    _ => return -7,
+                }
+            }
+            let mut d: i64 = 0
+            while d < budget_slots {
+                match g.next().await {
+                    Ok(Some(v)) => {
+                        acc = acc +% v
+                        d += 1
+                    },
+                    _ => return -8,
+                }
+            }
+            if g.reserved_bytes() != shared_sz {
+                return -9
+            }
+            r += 1
+        }
+        match g.drain().await {
+            Ok(_) => acc,
+            Err(_) => -10,
+        }
+    }
+}
+
+@sim_test(233)
+fn deterministic_task_budget_benchmark() ! Async {
+    let a = run_tiny_budgeted(128, 1).await
+    let b = run_tiny_budgeted(128, 64).await
+    assert(a > 0)
+    assert_eq(a, b)
+    let lg = run_large_budgeted(64, 16).await
+    assert(lg > 0)
+    let ns = run_nested_budgeted(32, 8).await
+    assert(ns > 0)
+    let mx = run_mixed_boundary_suite(8, 8).await
+    assert(mx > 0)
+}
+
+pub fn main() -> i64 ! Async, Env, IO {
+    pool p = StackPool::fixed(4096)
+    let mut total: i64 = 20000
+    let mut capacity: i64 = 64
+    let mut mode: i64 = 0
+    match env::args(mut p, 128) {
+        Ok(args) => {
+            if args.len > 1 {
+                match fmt::parse_i64(args[1]) {
+                    Some(v) => {
+                        if v > 0 {
+                            total = v
+                        }
+                    },
+                    None => {
+                    },
+                }
+            }
+            if args.len > 2 {
+                match fmt::parse_i64(args[2]) {
+                    Some(v) => {
+                        if v > 0 {
+                            capacity = v
+                        }
+                    },
+                    None => {
+                    },
+                }
+            }
+            if args.len > 3 {
+                match fmt::parse_i64(args[3]) {
+                    Some(v) => {
+                        if v >= 0 {
+                            mode = v
+                        }
+                    },
+                    None => {
+                    },
+                }
+            }
+        },
+        Err(_) => {
+        },
+    }
+    let checksum = if mode == 1 {
+        run_large_budgeted(total, capacity).await
+    } else if mode == 2 {
+        run_nested_budgeted(total, capacity).await
+    } else if mode == 3 {
+        run_mixed_boundary_suite(total, capacity).await
+    } else {
+        run_tiny_budgeted(total, capacity).await
+    }
+    if checksum < 0 {
+        return 1
+    }
+    let mut w = match fmt::writer(mut p, 256) {
+        Ok(w) => w,
+        Err(_) => return 2,
+    }
+    let _ = w.write_str("completions=")
+    let _ = w.write_i64(total)
+    let _ = w.write_str(" capacity=")
+    let _ = w.write_i64(capacity)
+    let _ = w.write_str(" mode=")
+    let _ = w.write_i64(mode)
+    let _ = w.write_str(" checksum=")
+    let _ = w.write_i64(checksum)
+    println(fmt::finish_view(w))
+    0
+}

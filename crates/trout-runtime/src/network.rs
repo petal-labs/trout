@@ -155,6 +155,19 @@ impl NetSlot for Network {
         let Some(entry) = self.entries.get_mut(&id) else {
             return false;
         };
+        let transferable = match &entry.socket {
+            #[cfg(not(target_family = "wasm"))]
+            Socket::Stream(_) => true,
+            #[cfg(unix)]
+            Socket::UnixStream(_) => true,
+            #[cfg(not(target_family = "wasm"))]
+            Socket::Tls(tls) => tls.listener().is_none(),
+            Socket::VStream(_) => true,
+            _ => false,
+        };
+        if !transferable {
+            return false;
+        }
         entry.owner = owner;
         true
     }

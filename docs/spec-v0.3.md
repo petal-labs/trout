@@ -46,28 +46,70 @@ A message can contain numbers, booleans, tuples, records and variants with copya
 
 ### 1.5 Bounded Dynamic Task Groups (`std::task`)
 
-Inside `async scope(mut tasks) |s|`, a caller may create at most one homogeneous fixed-capacity dynamic task group using `s.group(mut frames, capacity, worker)` (for `worker: fn(In) -> Result[Out, E] ! ...`) or `s.group_with(mut frames, capacity, ctx, worker)` (for `worker: fn(Ctx, In) -> Result[Out, E] ! ...`). Dynamic task groups cannot be mixed with static `s.spawn`/`try_join`/`race` in the same `async scope`, though a dynamic group may appear inside an outer `async scope` (such as `s.race`) and cancels cleanly if the enclosing scope cancels the producer.
+Inside `async scope(mut tasks) |s|`, a caller may create at most one homogeneous fixed-capacity dynamic task group using:
+- `s.group(mut frames, capacity, worker)` / `s.group_budgeted(mut frames, capacity, budget_bytes, worker)` for `worker: fn(In) -> Result[Out, E] ! ...`
+- `s.group_with(mut frames, capacity, ctx, worker)` / `s.group_with_budget(mut frames, capacity, budget_bytes, ctx, worker)` for `worker: fn(Ctx, In) -> Result[Out, E] ! ...`
 
-- **Single reusable child frame & fixed capacity bounds:** Each specialization lowers to **one** reusable stackless coroutine poll function without unrolling `capacity` into the program. At creation, the runtime validates `1 <= capacity <= tasks.capacity` and `capacity <= std::task::MAX_GROUP_CAPACITY` (`65_536`), checks `capacity * frame_bytes` for overflow (capped by `MAX_SLOT_BYTES = 64 MiB` per slot), and reserves `capacity` disjoint frames once from `mut frames: @stack`. Invalid capacities return `Err(GroupError::InvalidCapacity)`; insufficient backing storage returns `Err(GroupError::PoolExhausted)`.
-- **Admission, backpressure, and non-deadlocking progress:**
-  - `try_reserve() -> Result[Permit, GroupError]` and `reserve().await -> Result[Permit, GroupError] ! Async` reserve a slot via a linear `Permit @p` that must be consumed by `spawn_reserved(move permit, input)` or released by `release_permit(move permit)`.
-  - `try_spawn(input)` and `spawn(input).await` return `Result[bool, SpawnError[In]]`, returning `input` untouched inside `SpawnFull(input)`, `SpawnDrainRequired(input)`, `SpawnClosed(input)`, `SpawnFailed(input)`, or `SpawnCancelled(input)` on refusal so linear connection handles are never lost or leaked.
-  - When all slots are occupied and at least one completion sits undrained, `reserve().await` returns `Err(GroupError::DrainRequired)` and `spawn(input).await` returns `Err(SpawnError::SpawnDrainRequired(input))` instead of deadlocking or silently discarding completions.
+Dynamic task groups cannot be mixed with static `s.spawn`/`try_join`/`race` in the same `async scope`, though a dynamic group may appear inside an outer `async scope` (such as `s.race`) and cancels cleanly if the enclosing scope cancels the producer.
+
+- **Single reusable child frame & fixed capacity bounds:** Each specialization lowers to **one** reusable stackless coroutine poll function without unrolling `capacity` into the program. At creation, the runtime validates `1 <= capacity <= tasks.capacity` and `capacity <= std::task::MAX_GROUP_CAPACITY` (`65_536`), checks every alignment, multiplication, and addition for overflow before allocating, and reserves `capacity` disjoint frames once from `mut frames: @stack`. Invalid or overflowing capacities return `Err(GroupError::InvalidCapacity)`; insufficient backing storage returns `Err(GroupError::PoolExhausted)`; a byte budget too small for even one slot returns `Err(GroupError::BudgetExceeded)`. If runtime group initialization fails for any reason after frame-pool allocation, the compiler-emitted rollback restores `frames.used` atomically without consuming backing pool space.
+- **Per-task, shared, and external memory accounting (`TaskMemoryBudget`):**
+  - *Per-task (`slot_bytes = frame_bytes + runtime_slot_bytes`)*: Each live slot reserves its target-aligned compiler coroutine frame (`frame_bytes`, including parameters, locals live across `.await`, nested async subframes, specialized `[!Async]` callbacks, and disjoint child `StackPool::fixed(N)` arenas lifted into the frame) plus fixed per-slot runtime bookkeeping (`runtime_slot_bytes`: 404 B on 64-bit native LP64/LLP64 targets; 240 B on 32-bit `wasm32` targets).
+  - *Shared per-group (`shared_bytes`)*: Fixed `TaskGroupRuntime` header, producer task slot, and ring-queue headers independent of `capacity` (848 B on 64-bit native targets; 520 B on 32-bit `wasm32`).
+  - *Separately bounded external host resources*: OS socket send/receive kernel buffers (reference bound: 64 KiB/connection), TLS 1.3 session/record state (`rustls`, reference bound: 48 KiB/connection), and native OS worker thread stacks (`0` in single-threaded async mode; 2 MiB/thread when using `! Thread`) live outside Trout's coroutine frames and are accounted separately via `ExternalResourceBudgets` rather than silently omitted or conflated with `frames`.
+  - *Live queries & telemetry*: `g.frame_bytes()`, `g.slot_bytes()`, `g.shared_bytes()`, `g.reserved_bytes()`, and `g.budget_bytes()` expose exact runtime accounting; `task::checked_group_budget(capacity, frame_bytes, runtime_slot_bytes, shared_bytes)` provides overflow-checked sizing in Trout; `TroutDb::query_task_group_budget(fn_name, capacity)` exposes target-aware compiler sizing and invalidates cached layouts (`trout-layout-graph-v3`) and objects (`trout-object-cache-v5`) when frame or child-pool layouts change without invalidating unrelated verified specs. Opt-in `TROUT_TELEMETRY_OUT` reports `budget_rejections`, `transfer_failures`, `reserved_frame_bytes_{live,peak}`, and `reserved_runtime_bytes_{live,peak}` with zero overhead when disabled.
+- **Admission, backpressure, budget vs full separation, and non-deadlocking progress:**
+  - `try_reserve() -> Result[Permit, GroupError]` and `reserve().await -> Result[Permit, GroupError] ! Async` reserve a slot and its per-slot byte budget atomically via a linear `Permit @p` that must be consumed by `spawn_reserved(move permit, input)` or released by `release_permit(move permit)`.
+  - `try_spawn(input)` and `spawn(input).await` return `Result[bool, SpawnError[In]]`, returning `input` untouched inside `SpawnFull(input)`, `SpawnBudgetExceeded(input)`, `SpawnDrainRequired(input)`, `SpawnClosed(input)`, `SpawnFailed(input)`, or `SpawnCancelled(input)` on refusal so linear connection handles are never lost or leaked.
+  - **Budget vs Full separation:** When free slot capacity remains (`live < capacity`) but admitting another slot would exceed `budget_bytes`, reservation fails with `GroupError::BudgetExceeded` / `SpawnError::SpawnBudgetExceeded(input)` (and increments `budget_rejections`) without mutating slot counts or reserved bytes. When `live == capacity`, refusal returns `GroupError::Full` / `SpawnError::SpawnFull(input)` (or `DrainRequired` / `SpawnDrainRequired(input)` when completions sit undrained so single-owner producer/consumer loops never deadlock).
 - **Completion ordering, fail-fast errors, and structured cancellation:**
-  - `try_next() -> Result[Option[Out], NextError[E]]`, `next().await -> Result[Option[Out], E] ! Async`, and `next_timeout(timeout_ms).await -> Result[Option[Out], E] ! Async` dequeue completions in **FIFO completion order** (each slot is reclaimed only after its result is consumed or drained). `next_timeout(timeout_ms)` wakes immediately when any child finishes or returns `Ok(None)` if `timeout_ms` elapses while children remain in flight.
+  - `try_next() -> Result[Option[Out], NextError[E]]`, `next().await -> Result[Option[Out], E] ! Async`, and `next_timeout(timeout_ms).await -> Result[Option[Out], E] ! Async` dequeue completions in **FIFO completion order** (each slot and its reserved bytes are reclaimed only after its result is consumed or drained). `next_timeout(timeout_ms)` wakes immediately when any child finishes or returns `Ok(None)` if `timeout_ms` elapses while children remain in flight.
   - The first child returning `Err(e)` records the **first causal error**, closes admission (`is_failed() == true`), discards undrained `Ok` completions, cancels all active siblings, and delivers `Err(e)` once via `next().await`, `next_timeout(timeout_ms).await`, `try_next()`, or `drain().await`. Subsequent admission attempts return `Failed`/`SpawnFailed(input)`.
   - `close()` rejects new admission with `Closed`/`SpawnClosed(input)` while allowing in-flight children to finish and drain. `cancel_all()` closes admission, cancels active children, acknowledges in-flight I/O, closes child-owned handles, and discards undrained completions (`Cancelled`/`SpawnCancelled(input)` on new admission).
   - `drain().await -> Result[i64, E] ! Async` closes admission, drives remaining children to completion, reclaims every slot, and returns the count of drained `Ok` results or the undelivered first causal `Err`. Exiting the enclosing `async scope` (normally or via early `return`/`?`) automatically cancels, acknowledges, and reclaims any remaining slots so no child or handle can escape.
-- **Generation-checked slots & stale-wake rejection:** Every slot carries a packed `(generation, index)` `SlotId`. Reclaimed slots increment their generation; any late event or stale ready-queue entry referencing a previous generation is rejected without affecting the replacement task and counted in telemetry (`stale_wakes_rejected`).
-- **P0 ownership subset & single-owner handle cleanup:**
-  - Allowed `Ctx`, `Out`, and `E`: pure by-value scalars, tuples, records, enums, and `std::thread` sync handles containing no pools, views, channels, or linear handles.
-  - Allowed `In`: any pure by-value type OR a uniquely owned connection handle (`net::TcpStream`, `tls::TlsStream`, `net::UnixStream`) declared with `move` parameter ownership on the worker.
-  - Statically rejected (`trout check` / `E0216` / `E0320` / region check): borrowed views (`Str`, `Bytes`, `Slice`, `Chunk`, `dyn Spec`), shared mutable pools (`@stack`, `TaskPool`, etc.), channels, listeners/datagram sockets (`TcpListener`, `TlsListener`, `UnixListener`, `UdpSocket`), implicit outer variable captures in closure workers, repeated moves of linear handles or permits, returning `TaskGroup` or `Permit` out of `async scope`, and effects omitted from the enclosing caller.
-  - **Single-owner handle transfer (`reown`) and cleanup matrix:** Admitting a `TcpStream`/`TlsStream`/`UnixStream` transfers runtime ownership from the caller's pool to the reserved child slot before the child runs so caller pool resets cannot prematurely close the stream:
+- **Generation-checked slots & stale-wake rejection:** Every slot carries a packed `(generation, index)` `SlotId`. Reclaimed slots increment their generation only after cleanup and I/O acknowledgements finish (`E0412` enforces completion-before-reclaim); any late event or stale ready-queue entry referencing a previous generation is rejected without affecting the replacement task and counted in telemetry (`stale_wakes_rejected`).
+- **Permitted ownership transfer matrix & diagnostics (`E0321`, `E0320`, `E0305`, `E0412`):**
+
+  | Transfer Class | Examples | `Ctx` | `In` | `Out` / `E` | Diagnostic if Violated |
+  | --- | --- | --- | --- | --- | --- |
+  | Copied pure value | Scalars (`i64`, `bool`, `f64`, `u128`), tuples, `[T; N]`, records/enums with copyable fields, `std::thread` sync handles | Allowed | Allowed | Allowed | — |
+  | Exclusive connection move | `net::TcpStream`, `tls::TlsStream`, `net::UnixStream` (top-level `move` parameter) | Rejected | Allowed (`move` required) | Rejected | `E0321` (missing `move`, in `Ctx`/`Out`/`E`, or nested inside struct/enum/tuple/array); `E0320` (duplicate move / use-after-move) |
+  | Disjoint subpool | Local `pool scratch = StackPool::fixed(N)` allocated inside the worker | N/A | N/A | N/A | Allowed inside worker; passing `Chunk[T]` or external `@stack` pool parameter is rejected (`E0321` / `E0305`) |
+  | Borrowed frame/pool view | `Str`, `Bytes`, `Slice`, `MutSlice`, `dyn Spec`, `@p`-pinned structs, `[Str; N]`, `Detached*` | Rejected | Rejected | Rejected | `E0321` |
+  | Scheduler-pinned resource | `TcpListener`, `TlsListener`, `UnixListener`, `UdpSocket`, `File`, `Mmap`, `Channel`, `Oneshot`, `StackPool`, `TaskPool`, `TaskGroup`, `Permit` | Rejected | Rejected | Rejected | `E0321` (compile-time); `GROUP_ERR_TRANSFER_FAILED` (runtime defense-in-depth on `reown`) |
+  | Outer lexical capture | Direct or nested closure referencing an outer local or `self` | N/A | N/A | N/A | `E0321` |
+
+  Passing vs failing transfer examples:
+  ```trout
+  // PASS: exclusive `move` connection handoff + worker-local disjoint pool
+  fn handle_conn(move stream: net::TcpStream) -> Result[i64, i64] ! Async, Net {
+      pool scratch = StackPool::fixed(4096)
+      let _ = net::close_stream(move stream)
+      Ok(1)
+  }
+
+  // FAIL [E0321]: borrowed view (`Str`), scheduler-pinned listener, or nested outer capture
+  // fn bad_view(s: Str) -> Result[i64, i64] { Ok(0) }                  // E0321
+  // fn bad_listener(move l: net::TcpListener) -> Result[i64, i64] ...  // E0321
+  // s.group[i64, i64, i64](mut frames, 2, |x| { let f = |y| y + outer; Ok(f(x)) }) // E0321
+  ```
+
+  - **Single-owner handle transfer (`reown`) and cleanup matrix:** Admitting a `TcpStream`/`TlsStream`/`UnixStream` validates slot readiness and transfers runtime ownership (`Network::reown`, rejecting non-stream handles such as listeners or UDP sockets atomically with `GROUP_ERR_TRANSFER_FAILED` and releasing the slot permit on failure) before the child runs:
     1. *Refused admission (`try_spawn`/`spawn` returns `Err(Spawn*(stream))`)*: ownership never transfers; caller retains and closes `stream`.
     2. *Normal child exit / child error*: child closes `stream` (or slot reclaim closes any handle still attached to the slot if the child returned without closing it).
-    3. *Sibling fail-fast / `cancel_all()` / scope exit / outer cancellation*: child cancellation acknowledges pending I/O and closes every handle attached to the slot exactly once before slot reclaim (`handles_live == 0`).
-- **Portability & determinism:** Native (`OsRuntime`), deterministic simulation (`SimRuntime` / `@sim_test`), the MIR reference interpreter, and WebAssembly (`wasm32-wasip1`, `wasm32-unknown-unknown`) share the same stackless lowering and scheduler invariants. Non-threaded programs execute entirely on the caller's single scheduler thread (`threads_spawned == 0`).
+    3. *Sibling fail-fast / `cancel_all()` / scope exit / outer cancellation*: child cancellation acknowledges pending I/O (`E0412` invariant) and closes every handle attached to the slot exactly once before slot reclaim (`handles_live == 0`).
+- **Worked sizing example — 256-connection concurrent HTTP/TLS server (64-bit Linux/macOS/Windows):**
+  - Target: `capacity = 256` concurrent connections, single scheduler thread (`worker_threads = 0`), HTTP/1.1 + TLS 1.3 handler using `per_connection_bytes = 131_072` (128 KiB coroutine frame including lifted request/response `StackPool`s):
+    - *Task-owned coroutine frames (`frames` pool)*: `256 * 131_072 = 33_554_432` B (**32.00 MiB** virtual reservation via `StackPool::virtual`; demand-paged so idle slots consume 0 physical RSS).
+    - *Task-owned runtime bookkeeping*: `shared_bytes (848 B) + 256 * runtime_slot_bytes (404 B) = 104_272` B (**101.8 KiB**).
+    - *Total Trout task-owned budget (`checked_group_budget`)*: **33,658,704 B (~32.10 MiB)**.
+    - *Separately bounded external host resources (`ExternalResourceBudgets::STANDARD_SERVER`)*:
+      - OS socket kernel buffers: `256 * 64 KiB = 16.00 MiB`
+      - TLS 1.3 session/record state (`rustls`): `256 * 48 KiB = 12.00 MiB`
+      - Worker OS thread stacks: `0 B` (single-threaded reactor; `+ 2.00 MiB` per worker thread if `! Thread` workers are added)
+      - Total external host budget: **28.00 MiB** (TLS) or **16.00 MiB** (plain TCP).
+    - *Combined worst-case host footprint at 256 active TLS connections*: **~60.10 MiB** (32.10 MiB task-owned + 28.00 MiB external), strictly bounded before accepting connection #1.
+- **Portability & determinism:** Native (`OsRuntime`), deterministic simulation (`SimRuntime` / `@sim_test`), the MIR reference interpreter, and WebAssembly (`wasm32-wasip1`, `wasm32-unknown-unknown`) share the same stackless lowering, target-aware layout checks, and scheduler invariants. Non-threaded programs execute entirely on the caller's single scheduler thread (`threads_spawned == 0`).
 
 ### 1.6 Concurrent HTTP/1.1 TCP & TLS Serving (`std::http`, `std::tls`)
 

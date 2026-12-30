@@ -12,9 +12,11 @@ use MirOperand::{ConstF32, ConstF64, ConstI64 as C, Local};
 use trout_runtime::{
     standard_io::{IO_PENDING, Op, Subsystem},
     task_pool::{
-        GROUP_ERR_CANCELLED, GROUP_ERR_CLOSED, GROUP_ERR_DRAIN_REQUIRED, GROUP_ERR_EMPTY,
-        GROUP_ERR_FAILED, GROUP_ERR_FULL, GROUP_QUERY_CAPACITY, GROUP_QUERY_COMPLETED,
+        GROUP_ERR_BUDGET_EXCEEDED, GROUP_ERR_CANCELLED, GROUP_ERR_CLOSED, GROUP_ERR_DRAIN_REQUIRED,
+        GROUP_ERR_EMPTY, GROUP_ERR_FAILED, GROUP_ERR_FULL, GROUP_QUERY_BUDGET_BYTES,
+        GROUP_QUERY_CAPACITY, GROUP_QUERY_COMPLETED, GROUP_QUERY_FRAME_BYTES,
         GROUP_QUERY_IS_CLOSED, GROUP_QUERY_IS_FAILED, GROUP_QUERY_LIVE, GROUP_QUERY_RESERVE_STATUS,
+        GROUP_QUERY_RESERVED_BYTES, GROUP_QUERY_SHARED_BYTES, GROUP_QUERY_SLOT_BYTES,
         MAX_GROUP_CAPACITY, SlotId,
     },
 };
@@ -37,12 +39,14 @@ const GERR_DRAIN_REQUIRED: i64 = 3;
 const GERR_CLOSED: i64 = 4;
 const GERR_FAILED: i64 = 5;
 const GERR_CANCELLED: i64 = 6;
+const GERR_BUDGET_EXCEEDED: i64 = 7;
 
 const SERR_FULL: i64 = 0;
 const SERR_DRAIN_REQUIRED: i64 = 1;
 const SERR_CLOSED: i64 = 2;
 const SERR_FAILED: i64 = 3;
 const SERR_CANCELLED: i64 = 4;
+const SERR_BUDGET_EXCEEDED: i64 = 5;
 
 const NERR_EMPTY: i64 = 0;
 const NERR_FAILED: i64 = 1;
@@ -127,7 +131,10 @@ pub(super) fn scan_scope_uses(body: &Block, scope_var: &str) -> (usize, usize) {
                 if let ExprKind::Field { target, name } = &base.kind
                     && matches!(&target.kind, ExprKind::Ident(n) if n == scope_var)
                 {
-                    if matches!(name.as_str(), "group" | "group_with") {
+                    if matches!(
+                        name.as_str(),
+                        "group" | "group_with" | "group_budgeted" | "group_with_budget"
+                    ) {
                         *group += 1;
                     } else if matches!(name.as_str(), "spawn" | "try_join" | "race") {
                         *stat += 1;
@@ -211,7 +218,12 @@ impl WorkspaceIndex {
             return Err(err("task group type nesting limit exceeded"));
         }
         match ty {
-            ResolvedTy::Int(_) | ResolvedTy::F32 | ResolvedTy::F64 | ResolvedTy::Unit => Ok(()),
+            ResolvedTy::Int(_)
+            | ResolvedTy::I128
+            | ResolvedTy::U128
+            | ResolvedTy::F32
+            | ResolvedTy::F64
+            | ResolvedTy::Unit => Ok(()),
             ResolvedTy::Tuple(ts) => ts
                 .iter()
                 .try_for_each(|t| self.check_group_by_value(t, depth + 1)),
@@ -222,7 +234,7 @@ impl WorkspaceIndex {
                     "std__channel__Channel" | "std__channel__Oneshot"
                 ) {
                     return Err(err(
-                        "channels cannot be transferred into a P0 dynamic task group",
+                        "channels cannot be transferred into a dynamic task group",
                     ));
                 }
                 if self.structs.get(name).is_some_and(|s| s.region.is_some()) {
@@ -529,16 +541,21 @@ impl FnLowerer<'_> {
             return Ok(None);
         };
 
-        // 1. `s.group(mut frames, cap, worker)` or `s.group_with(mut frames, cap, ctx, worker)`
+        // 1. `s.group(...)`, `s.group_with(...)`, `s.group_budgeted(...)`, `s.group_with_budget(...)`
         if let ExprKind::Ident(recv_name) = &target.kind
             && self
                 .group_scope
                 .as_ref()
                 .is_some_and(|g| g.scope_var == *recv_name)
-            && matches!(name.as_str(), "group" | "group_with")
+            && matches!(
+                name.as_str(),
+                "group" | "group_with" | "group_budgeted" | "group_with_budget"
+            )
         {
+            let with_ctx = matches!(name.as_str(), "group_with" | "group_with_budget");
+            let with_budget = matches!(name.as_str(), "group_budgeted" | "group_with_budget");
             return self
-                .lower_group_create(name == "group_with", explicit, args)
+                .lower_group_create(with_ctx, with_budget, explicit, args)
                 .map(Some);
         }
 
@@ -557,6 +574,7 @@ impl FnLowerer<'_> {
     fn lower_group_create(
         &mut self,
         with_ctx: bool,
+        with_budget: bool,
         explicit: &[BracketItem],
         args: &[CallArg],
     ) -> Result<LoweredVal, LowerError> {
@@ -567,11 +585,11 @@ impl FnLowerer<'_> {
         {
             return Err(err("at most one task group may be created per async scope"));
         }
-        let expected_args = if with_ctx { 4 } else { 3 };
+        let expected_args = 3 + usize::from(with_ctx) + usize::from(with_budget);
         if args.len() != expected_args {
             return Err(err(format!(
-                "scope.{} expects {expected_args} arguments",
-                if with_ctx { "group_with" } else { "group" }
+                "task group creation expects {expected_args} arguments, got {}",
+                args.len()
             )));
         }
 
@@ -590,18 +608,29 @@ impl FnLowerer<'_> {
         // Arg 1: capacity: i64
         let cap_op = self.int_expr(&args[1].expr)?;
 
-        // Optional Arg 2: ctx
+        let mut next_idx = 2usize;
+        // Optional budget_bytes: i64
+        let budget_op = if with_budget {
+            let b = self.int_expr(&args[next_idx].expr)?;
+            next_idx += 1;
+            Some(b)
+        } else {
+            None
+        };
+
+        // Optional ctx
         let (ctx_val, ctx_ty) = if with_ctx {
-            let v = self.lower_expr(&args[2].expr, None)?;
+            let v = self.lower_expr(&args[next_idx].expr, None)?;
             let ty = v.ty();
             self.index.check_group_by_value(&ty, 0)?;
+            next_idx += 1;
             (Some(v), Some(ty))
         } else {
             (None, None)
         };
 
         // Worker arg
-        let worker_expr = &args[if with_ctx { 3 } else { 2 }].expr;
+        let worker_expr = &args[next_idx].expr;
         let (worker_kind, in_ty, out_ty, err_ty) =
             self.resolve_group_worker(worker_expr, with_ctx, ctx_ty.as_ref(), explicit)?;
 
@@ -666,9 +695,12 @@ impl FnLowerer<'_> {
         let invalid_cap_bb = self.fresh_bb("tg_invalid_cap");
         let pool_ok_bb = self.fresh_bb("tg_pool_ok");
         let pool_full_bb = self.fresh_bb("tg_pool_full");
+        let begin_fail_bb = self.fresh_bb("tg_begin_fail");
+        let budget_err_bb = self.fresh_bb("tg_budget_err");
+        let started_bb = self.fresh_bb("tg_started");
         let done_bb = self.fresh_bb("tg_create_done");
 
-        // Validate 1 <= cap <= tasks_cap && cap <= max_by_overflow
+        // Validate 1 <= cap <= tasks_cap && cap <= max_by_overflow BEFORE touching `frames`.
         let gt0 = self.compare(cap_op.clone(), MirCmp::Gt, C(0));
         let le_tasks = self.compare(cap_op.clone(), MirCmp::Le, tasks_cap);
         let le_max = self.compare(cap_op.clone(), MirCmp::Le, C(max_by_overflow as i64));
@@ -682,11 +714,13 @@ impl FnLowerer<'_> {
         self.terminate(MirTerminator::Jump(done_bb.clone()));
 
         self.start_block(check_ok_bb);
+        // Save the `frames` bump cursor before reservation so any runtime failure rolls back atomically.
+        let saved_frames_used = self.word(&frames_pool_local, 2);
         let total_words = self.math(MirBinOp::Mul, cap_op.clone(), C(layout.total_words as i64));
         let alloc_ok = self.fresh_local("tg_alloc_ok", MirType::I64);
         let alloc_ptr = self.fresh_local("tg_alloc_ptr", MirType::PtrI64);
         self.emit(MirStmt::PoolAllocI64 {
-            pool: frames_pool_local,
+            pool: frames_pool_local.clone(),
             len: total_words,
             dst_ok: alloc_ok.clone(),
             dst_ptr: alloc_ptr.clone(),
@@ -700,16 +734,37 @@ impl FnLowerer<'_> {
         self.terminate(MirTerminator::Jump(done_bb.clone()));
 
         self.start_block(pool_ok_bb);
+        let (budget_data, budget_len) = if let Some(b_op) = budget_op {
+            let b_ptr = self.fresh_local("tg_budget_buf", MirType::PtrI64);
+            self.emit(MirStmt::StackAllocWords {
+                dst: b_ptr.clone(),
+                words: 1,
+            });
+            self.put_word(&b_ptr, 0, b_op);
+            (Local(b_ptr), C(8))
+        } else {
+            (C(0), C(0))
+        };
         let begin_rc = self.group_rt_call_with_owner(
             Op::GroupBegin,
-            C(0),
-            C(0),
+            budget_data,
+            budget_len,
             cap_op.clone(),
             C(frame_bytes as i64),
         );
-        let begin_ok = self.compare(begin_rc, MirCmp::Eq, C(0));
-        let started_bb = self.fresh_bb("tg_started");
-        self.branch(begin_ok, &started_bb, &invalid_cap_bb);
+        let begin_ok = self.compare(begin_rc.clone(), MirCmp::Eq, C(0));
+        self.branch(begin_ok, &started_bb, &begin_fail_bb);
+
+        // Atomic rollback: restore `frames.used` cursor before returning error.
+        self.start_block(begin_fail_bb);
+        self.put_word(&frames_pool_local, 2, saved_frames_used);
+        let is_budget_err = self.compare(begin_rc, MirCmp::Eq, C(GROUP_ERR_BUDGET_EXCEEDED));
+        self.branch(is_budget_err, &budget_err_bb, &invalid_cap_bb);
+
+        self.start_block(budget_err_bb);
+        self.put_word(&out_ptr, 0, C(0)); // Result::Err
+        self.put_word(&out_ptr, 1, C(GERR_BUDGET_EXCEEDED));
+        self.terminate(MirTerminator::Jump(done_bb.clone()));
 
         self.start_block(started_bb);
         self.emit(MirStmt::Assign {
@@ -1614,6 +1669,26 @@ impl FnLowerer<'_> {
                 op: self.group_rt_call(Op::GroupQuery, C(GROUP_QUERY_IS_FAILED)),
                 ty: ResolvedTy::Int(IntKind::Bool),
             }),
+            "frame_bytes" => Ok(LoweredVal::Scalar {
+                op: self.group_rt_call(Op::GroupQuery, C(GROUP_QUERY_FRAME_BYTES)),
+                ty: ResolvedTy::Int(IntKind::I64),
+            }),
+            "slot_bytes" => Ok(LoweredVal::Scalar {
+                op: self.group_rt_call(Op::GroupQuery, C(GROUP_QUERY_SLOT_BYTES)),
+                ty: ResolvedTy::Int(IntKind::I64),
+            }),
+            "shared_bytes" => Ok(LoweredVal::Scalar {
+                op: self.group_rt_call(Op::GroupQuery, C(GROUP_QUERY_SHARED_BYTES)),
+                ty: ResolvedTy::Int(IntKind::I64),
+            }),
+            "reserved_bytes" => Ok(LoweredVal::Scalar {
+                op: self.group_rt_call(Op::GroupQuery, C(GROUP_QUERY_RESERVED_BYTES)),
+                ty: ResolvedTy::Int(IntKind::I64),
+            }),
+            "budget_bytes" => Ok(LoweredVal::Scalar {
+                op: self.group_rt_call(Op::GroupQuery, C(GROUP_QUERY_BUDGET_BYTES)),
+                ty: ResolvedTy::Int(IntKind::I64),
+            }),
             "close" => Ok(LoweredVal::Scalar {
                 op: self.group_rt_call(Op::GroupClose, C(0)),
                 ty: ResolvedTy::Int(IntKind::Bool),
@@ -1698,6 +1773,8 @@ impl FnLowerer<'_> {
         let out = self.fresh_local("tg_gerr", MirType::I64);
         let b_full = self.fresh_bb("gerr_full");
         let c1 = self.fresh_bb("gerr_c1");
+        let b_budget = self.fresh_bb("gerr_budget");
+        let c1b = self.fresh_bb("gerr_c1b");
         let b_drain = self.fresh_bb("gerr_drain");
         let c2 = self.fresh_bb("gerr_c2");
         let b_closed = self.fresh_bb("gerr_closed");
@@ -1718,6 +1795,16 @@ impl FnLowerer<'_> {
         self.terminate(MirTerminator::Jump(done.clone()));
 
         self.start_block(c1);
+        let is_budget = self.compare(code.clone(), MirCmp::Eq, C(GROUP_ERR_BUDGET_EXCEEDED));
+        self.branch(is_budget, &b_budget, &c1b);
+        self.start_block(b_budget);
+        self.emit(MirStmt::Assign {
+            dst: out.clone(),
+            val: C(GERR_BUDGET_EXCEEDED),
+        });
+        self.terminate(MirTerminator::Jump(done.clone()));
+
+        self.start_block(c1b);
         let is_drain = self.compare(code.clone(), MirCmp::Eq, C(GROUP_ERR_DRAIN_REQUIRED));
         self.branch(is_drain, &b_drain, &c2);
         self.start_block(b_drain);
@@ -1772,6 +1859,8 @@ impl FnLowerer<'_> {
         let out = self.fresh_local("tg_serr", MirType::I64);
         let b_full = self.fresh_bb("serr_full");
         let c1 = self.fresh_bb("serr_c1");
+        let b_budget = self.fresh_bb("serr_budget");
+        let c1b = self.fresh_bb("serr_c1b");
         let b_drain = self.fresh_bb("serr_drain");
         let c2 = self.fresh_bb("serr_c2");
         let b_closed = self.fresh_bb("serr_closed");
@@ -1790,6 +1879,16 @@ impl FnLowerer<'_> {
         self.terminate(MirTerminator::Jump(done.clone()));
 
         self.start_block(c1);
+        let is_budget = self.compare(code.clone(), MirCmp::Eq, C(GROUP_ERR_BUDGET_EXCEEDED));
+        self.branch(is_budget, &b_budget, &c1b);
+        self.start_block(b_budget);
+        self.emit(MirStmt::Assign {
+            dst: out.clone(),
+            val: C(SERR_BUDGET_EXCEEDED),
+        });
+        self.terminate(MirTerminator::Jump(done.clone()));
+
+        self.start_block(c1b);
         let is_drain = self.compare(code.clone(), MirCmp::Eq, C(GROUP_ERR_DRAIN_REQUIRED));
         self.branch(is_drain, &b_drain, &c2);
         self.start_block(b_drain);
@@ -1958,22 +2057,49 @@ impl FnLowerer<'_> {
         }
         self.store_val_into_words(in_val, &slot_ptr, active.in_off)?;
 
-        // For P0 uniquely owned connection handles, transfer handle ownership from the producer
-        // to this reserved slot (and re-owner in Network to `slot_ptr`).
+        // For uniquely owned connection handles, transfer handle ownership from the producer
+        // to this reserved slot (and re-owner in Network to `slot_ptr`). If transfer fails at
+        // runtime, release the reserved slot atomically and report false.
         if active.in_is_conn_handle {
+            let out_ok = self.fresh_local("tg_admit_ok", MirType::I64);
             let handle_word = self.fresh_local("tg_conn_id", MirType::PtrI64);
             self.emit(MirStmt::PtrOffset {
                 dst: handle_word.clone(),
                 base: slot_ptr.clone(),
                 bytes: C((active.in_off * 8) as i64),
             });
-            let _ = self.group_rt_call_with_owner(
+            let reown_rc = self.group_rt_call_with_owner(
                 Op::GroupReownHandle,
                 Local(handle_word),
                 C(8),
                 slot_id.clone(),
                 Local(slot_ptr),
             );
+            let reown_ok = self.compare(reown_rc, MirCmp::Eq, C(0));
+            let spawn_bb = self.fresh_bb("tg_reown_ok");
+            let fail_bb = self.fresh_bb("tg_reown_fail");
+            let done_bb = self.fresh_bb("tg_reown_done");
+            self.branch(reown_ok, &spawn_bb, &fail_bb);
+
+            self.start_block(spawn_bb);
+            let rc = self.group_rt_call(Op::GroupSpawnReserved, slot_id.clone());
+            let spawned = self.compare(rc, MirCmp::Eq, C(0));
+            self.emit(MirStmt::Assign {
+                dst: out_ok.clone(),
+                val: spawned,
+            });
+            self.terminate(MirTerminator::Jump(done_bb.clone()));
+
+            self.start_block(fail_bb);
+            let _ = self.group_rt_call(Op::GroupReleasePermit, slot_id);
+            self.emit(MirStmt::Assign {
+                dst: out_ok.clone(),
+                val: C(0),
+            });
+            self.terminate(MirTerminator::Jump(done_bb.clone()));
+
+            self.start_block(done_bb);
+            return Ok(Local(out_ok));
         }
 
         let rc = self.group_rt_call(Op::GroupSpawnReserved, slot_id);

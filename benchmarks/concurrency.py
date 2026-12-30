@@ -63,6 +63,7 @@ PENDING_WORKLOADS: dict[str, dict[str, str]] = {
 ACTIVE_WORKLOAD_ORDER = [
     "spawn_completions",
     "dynamic_task_group_completions",
+    "task_memory_budgets",
     "channel_pingpong_cap1",
     "channel_pingpong_cap64",
     "channel_oneshot",
@@ -85,6 +86,14 @@ TIER_PRESETS: dict[str, dict[str, dict[str, int]]] = {
             "capacity": 64,
             "sweep_completions": 2_048,
             "cancel_rounds": 8,
+        },
+        "task_memory_budgets": {
+            "completions": 4_000,
+            "capacity": 64,
+            "sweep_completions": 2_048,
+            "large_completions": 1_024,
+            "nested_completions": 256,
+            "boundary_rounds": 16,
         },
         "channel_pingpong_cap1": {"capacity": 1, "rounds": 200},
         "channel_pingpong_cap64": {"capacity": 64, "rounds": 200},
@@ -127,6 +136,14 @@ TIER_PRESETS: dict[str, dict[str, dict[str, int]]] = {
             "sweep_completions": 10_000,
             "cancel_rounds": 32,
         },
+        "task_memory_budgets": {
+            "completions": 50_000,
+            "capacity": 64,
+            "sweep_completions": 10_000,
+            "large_completions": 8_000,
+            "nested_completions": 2_000,
+            "boundary_rounds": 64,
+        },
         "channel_pingpong_cap1": {"capacity": 1, "rounds": 2000},
         "channel_pingpong_cap64": {"capacity": 64, "rounds": 2000},
         "channel_oneshot": {"capacity": 1, "rounds": 2000},
@@ -167,6 +184,14 @@ TIER_PRESETS: dict[str, dict[str, dict[str, int]]] = {
             "capacity": 64,
             "sweep_completions": 100_000,
             "cancel_rounds": 64,
+        },
+        "task_memory_budgets": {
+            "completions": 100_000,
+            "capacity": 64,
+            "sweep_completions": 50_000,
+            "large_completions": 20_000,
+            "nested_completions": 5_000,
+            "boundary_rounds": 128,
         },
         "channel_pingpong_cap1": {"capacity": 1, "rounds": 10_000},
         "channel_pingpong_cap64": {"capacity": 64, "rounds": 10_000},
@@ -472,6 +497,18 @@ def expected_spawn_checksum(pairs: int) -> int:
             prod = (i * 6364136223846793005) & mask64
             x = ((prod + 1442695040888963407) & mask64) ^ ((lane * 1013904223) & mask64)
             acc = (acc + (x & 1048575) + 1) & mask64
+    if acc >= (1 << 63):
+        acc -= 1 << 64
+    return acc
+
+
+def expected_tiny_budget_checksum(total: int) -> int:
+    mask64 = (1 << 64) - 1
+    acc = 0
+    for idx in range(total):
+        prod = (idx * 6364136223846793005) & mask64
+        x = ((prod + 1442695040888963407) & mask64) ^ 1013904223
+        acc = (acc + (x & 1048575) + 1) & mask64
     if acc >= (1 << 63):
         acc -= 1 << 64
     return acc
@@ -1395,6 +1432,139 @@ def run_suite(
                 "cap2_vs_try_join_cost_ratio": cap2_vs_try_join_ratio,
                 "burst_delayed_wall_ms": burst_res["wall_ms"]["median"],
                 "cancel_while_full_wall_ms": cancel_res["wall_ms"]["median"],
+            },
+            "telemetry": res["telemetry"],
+        }
+
+    # 1c. Per-task memory budgets & safe ownership transfer (#233)
+    if _selected("task_memory_budgets"):
+        cfg = preset["task_memory_budgets"]
+        total_ops = cfg["completions"]
+        cap = cfg["capacity"]
+        sweep_n = cfg["sweep_completions"]
+        large_n = cfg["large_completions"]
+        nested_n = cfg["nested_completions"]
+        boundary_rounds = cfg["boundary_rounds"]
+        expected = expected_tiny_budget_checksum(total_ops)
+        expected_sweep = expected_tiny_budget_checksum(sweep_n)
+        capacities["task_memory_budgets"] = {"in_flight_bound": cap, "sweep": [1, 64, 1024]}
+        loads["task_memory_budgets"] = {
+            "cumulative_completions": total_ops,
+            "sweep_completions": sweep_n,
+            "large_completions": large_n,
+            "nested_completions": nested_n,
+            "boundary_rounds": boundary_rounds,
+        }
+        src = CONC_DIR / "task_budget_bench.tr"
+        exe = bin_dir / bench_run.executable("task_budget_bench")
+        build = build_trout_binary(toolchain, src, exe, profile, cache_root / "task_budget", scratch)
+        sim = run_sim_test_check(toolchain, src, profile, seed, cache_root / "task_budget_sim", telemetry_enabled)
+
+        def _make_budget_validator(exp_total: int, exp_cap: int, exp_mode: int, exp_checksum: int | None):
+            def _val(out: str) -> dict[str, str]:
+                kv = parse_kv_line(out)
+                if (
+                    int(kv.get("completions", "-1")) != exp_total
+                    or int(kv.get("capacity", "-1")) != exp_cap
+                    or int(kv.get("mode", "-1")) != exp_mode
+                ):
+                    raise RuntimeError(
+                        f"task_memory_budgets header mismatch: {out!r} "
+                        f"expected completions={exp_total} capacity={exp_cap} mode={exp_mode}"
+                    )
+                if exp_checksum is not None and int(kv.get("checksum", "0")) != exp_checksum:
+                    raise RuntimeError(
+                        f"task_memory_budgets checksum mismatch: {out!r} expected checksum={exp_checksum}"
+                    )
+                return kv
+            return _val
+
+        res = run_binary_trials(
+            [str(exe), str(total_ops), str(cap), "0"],
+            warmup=warmup,
+            runs=runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_make_budget_validator(total_ops, cap, 0, expected),
+        )
+        med_s = res["wall_ms"]["median"] / 1000.0
+
+        sub_runs = max(1, min(3, runs))
+        sub_warmup = min(1, warmup)
+        capacity_sweep: dict[str, Any] = {}
+        for sweep_cap in (1, 64, 1024):
+            sres = run_binary_trials(
+                [str(exe), str(sweep_n), str(sweep_cap), "0"],
+                warmup=sub_warmup,
+                runs=sub_runs,
+                telemetry_enabled=telemetry_enabled,
+                validator=_make_budget_validator(sweep_n, sweep_cap, 0, expected_sweep),
+            )
+            smed_s = sres["wall_ms"]["median"] / 1000.0
+            capacity_sweep[f"cap_{sweep_cap}"] = {
+                "capacity": sweep_cap,
+                "completions": sweep_n,
+                "wall_ms": sres["wall_ms"],
+                "cost_per_completion_ns": round((smed_s * 1e9) / sweep_n, 2) if sweep_n > 0 else 0.0,
+                "maxrss_kib": sres["maxrss_kib"],
+            }
+
+        large_res = run_binary_trials(
+            [str(exe), str(large_n), str(cap), "1"],
+            warmup=sub_warmup,
+            runs=sub_runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_make_budget_validator(large_n, cap, 1, None),
+        )
+        nested_res = run_binary_trials(
+            [str(exe), str(nested_n), "16", "2"],
+            warmup=sub_warmup,
+            runs=sub_runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_make_budget_validator(nested_n, 16, 2, None),
+        )
+        boundary_res = run_binary_trials(
+            [str(exe), str(boundary_rounds), str(cap), "3"],
+            warmup=0,
+            runs=1,
+            telemetry_enabled=telemetry_enabled,
+            validator=_make_budget_validator(boundary_rounds, cap, 3, None),
+        )
+
+        workloads["task_memory_budgets"] = {
+            "status": "ok",
+            "kind": "spawn",
+            "config": {
+                "cumulative_completions": total_ops,
+                "in_flight_bound": cap,
+                "sweep_capacities": [1, 64, 1024],
+                "sweep_completions": sweep_n,
+                "large_completions": large_n,
+                "nested_completions": nested_n,
+                "boundary_rounds": boundary_rounds,
+            },
+            "build": build,
+            "correctness": {
+                "checksum": str(expected),
+                "expected_checksum": str(expected),
+                "verified": True,
+                "cumulative_completions": total_ops,
+                "peak_live_slots": cap,
+                "large_frames_verified": True,
+                "nested_scopes_verified": True,
+                "boundary_overflow_reuse_verified": True,
+                "sim_test": sim,
+            },
+            "metrics": {
+                "wall_ms": res["wall_ms"],
+                "throughput_ops_s": round(total_ops / med_s, 2) if med_s > 0 else 0.0,
+                "cost_per_completion_ns": round((med_s * 1e9) / total_ops, 2),
+                "maxrss_kib": res["maxrss_kib"],
+                "cpu_user_ms": res["cpu_user_ms"],
+                "cpu_sys_ms": res["cpu_sys_ms"],
+                "capacity_sweep": capacity_sweep,
+                "large_frame_wall_ms": large_res["wall_ms"]["median"],
+                "nested_scope_wall_ms": nested_res["wall_ms"]["median"],
+                "boundary_suite_wall_ms": boundary_res["wall_ms"]["median"],
             },
             "telemetry": res["telemetry"],
         }

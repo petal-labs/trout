@@ -4,11 +4,14 @@ use crate::{
     services::{NetSlot, Services},
     standard_io::Op,
     task_pool::{
-        GROUP_ERR_CANCELLED, GROUP_ERR_CLOSED, GROUP_ERR_DRAIN_REQUIRED, GROUP_ERR_EMPTY,
-        GROUP_ERR_FAILED, GROUP_ERR_FULL, GROUP_ERR_INVALID_CAPACITY, GROUP_ERR_PREMATURE_RECLAIM,
-        GROUP_ERR_STALE, GROUP_QUERY_CAPACITY, GROUP_QUERY_COMPLETED, GROUP_QUERY_HAS_ERROR,
-        GROUP_QUERY_IS_CANCELLED, GROUP_QUERY_IS_CLOSED, GROUP_QUERY_IS_FAILED, GROUP_QUERY_LIVE,
-        GROUP_QUERY_RESERVE_STATUS, MAX_GROUP_CAPACITY, RingBuf, SlotId, SlotState,
+        GROUP_ERR_BUDGET_EXCEEDED, GROUP_ERR_CANCELLED, GROUP_ERR_CLOSED, GROUP_ERR_DRAIN_REQUIRED,
+        GROUP_ERR_EMPTY, GROUP_ERR_FAILED, GROUP_ERR_FULL, GROUP_ERR_INVALID_CAPACITY,
+        GROUP_ERR_PREMATURE_RECLAIM, GROUP_ERR_STALE, GROUP_QUERY_BUDGET_BYTES,
+        GROUP_QUERY_CAPACITY, GROUP_QUERY_COMPLETED, GROUP_QUERY_FRAME_BYTES,
+        GROUP_QUERY_HAS_ERROR, GROUP_QUERY_IS_CANCELLED, GROUP_QUERY_IS_CLOSED,
+        GROUP_QUERY_IS_FAILED, GROUP_QUERY_LIVE, GROUP_QUERY_RESERVE_STATUS,
+        GROUP_QUERY_RESERVED_BYTES, GROUP_QUERY_SHARED_BYTES, GROUP_QUERY_SLOT_BYTES, ReserveError,
+        RingBuf, SlotId, SlotState, TaskGroupBudgetSpec,
     },
 };
 use std::{collections::BTreeSet, io, time::Duration};
@@ -72,6 +75,18 @@ struct GroupSlot {
     in_cancel_queue: bool,
 }
 
+/// Exact target-native runtime bookkeeping bytes per slot (`GroupSlot` + 4 bounded ring entries).
+pub fn runtime_slot_bookkeeping_bytes() -> u64 {
+    (std::mem::size_of::<GroupSlot>()
+        + std::mem::size_of::<Option<u32>>()
+        + 3 * std::mem::size_of::<Option<SlotId>>()) as u64
+}
+
+/// Exact target-native shared runtime overhead per `TaskGroupRuntime` (independent of capacity).
+pub fn shared_group_bookkeeping_bytes() -> u64 {
+    std::mem::size_of::<TaskGroupRuntime>() as u64
+}
+
 #[derive(Debug)]
 pub(crate) struct TaskGroupRuntime {
     capacity: usize,
@@ -83,7 +98,7 @@ pub(crate) struct TaskGroupRuntime {
     completion_queue: RingBuf<SlotId>,
     cancel_queue: RingBuf<SlotId>,
     pool: TaskPool,
-    reserved_bytes: u64,
+    budget: TaskGroupBudgetSpec,
     closed: bool,
     cancelled: bool,
     failed: bool,
@@ -96,19 +111,27 @@ pub(crate) struct TaskGroupRuntime {
 }
 
 impl TaskGroupRuntime {
-    fn new(capacity: usize, frame_bytes: usize) -> Option<Self> {
-        if capacity == 0 || capacity > MAX_GROUP_CAPACITY {
-            return None;
-        }
-        let per_slot_bytes =
-            (std::mem::size_of::<GroupSlot>() as u64).checked_add(frame_bytes as u64)?;
-        let reserved_bytes = (capacity as u64).checked_mul(per_slot_bytes)?;
+    fn new(
+        capacity: usize,
+        frame_bytes: usize,
+        explicit_budget: Option<u64>,
+    ) -> Result<Self, ReserveError> {
+        let budget = TaskGroupBudgetSpec::compute(
+            capacity,
+            frame_bytes,
+            runtime_slot_bookkeeping_bytes(),
+            shared_group_bookkeeping_bytes(),
+            explicit_budget,
+        )?;
         let mut slots = Vec::new();
-        slots.try_reserve_exact(capacity).ok()?;
-        let mut free_queue = RingBuf::try_with_capacity(capacity)?;
-        let ready_queue = RingBuf::try_with_capacity(capacity)?;
-        let completion_queue = RingBuf::try_with_capacity(capacity)?;
-        let cancel_queue = RingBuf::try_with_capacity(capacity)?;
+        slots
+            .try_reserve_exact(capacity)
+            .map_err(|_| ReserveError::Overflow)?;
+        let mut free_queue = RingBuf::try_with_capacity(capacity).ok_or(ReserveError::Overflow)?;
+        let ready_queue = RingBuf::try_with_capacity(capacity).ok_or(ReserveError::Overflow)?;
+        let completion_queue =
+            RingBuf::try_with_capacity(capacity).ok_or(ReserveError::Overflow)?;
+        let cancel_queue = RingBuf::try_with_capacity(capacity).ok_or(ReserveError::Overflow)?;
         for i in 0..capacity {
             slots.push(GroupSlot {
                 generation: 1,
@@ -119,7 +142,9 @@ impl TaskGroupRuntime {
             });
             free_queue.push_back(i as u32);
         }
-        Some(Self {
+        let slot_budget_cap =
+            explicit_budget.map(|limit| limit.saturating_sub(budget.shared_group_bytes));
+        Ok(Self {
             capacity,
             active_slot: None,
             producer: Task {
@@ -131,8 +156,8 @@ impl TaskGroupRuntime {
             ready_queue,
             completion_queue,
             cancel_queue,
-            pool: TaskPool::fixed(capacity),
-            reserved_bytes,
+            pool: TaskPool::with_budget(capacity, budget.per_slot_bytes, slot_budget_cap),
+            budget,
             closed: false,
             cancelled: false,
             failed: false,
@@ -143,6 +168,12 @@ impl TaskGroupRuntime {
             cancelling_count: 0,
             completed_count: 0,
         })
+    }
+
+    fn live_reserved_bytes(&self) -> u64 {
+        self.budget
+            .shared_group_bytes
+            .saturating_add(self.pool.reserved_bytes_live())
     }
 
     fn active_task(&self) -> &Task {
@@ -445,16 +476,24 @@ impl Scope {
         })
     }
 
-    fn new_group(capacity: usize, frame_bytes: usize) -> Option<Self> {
-        Some(Self {
-            kind: ScopeKind::Group(Box::new(TaskGroupRuntime::new(capacity, frame_bytes)?)),
+    fn new_group(
+        capacity: usize,
+        frame_bytes: usize,
+        explicit_budget: Option<u64>,
+    ) -> Result<Self, ReserveError> {
+        Ok(Self {
+            kind: ScopeKind::Group(Box::new(TaskGroupRuntime::new(
+                capacity,
+                frame_bytes,
+                explicit_budget,
+            )?)),
         })
     }
 
     fn reserved_bytes(&self) -> u64 {
         match &self.kind {
             ScopeKind::Static { reserved_bytes, .. } => *reserved_bytes,
-            ScopeKind::Group(g) => g.reserved_bytes,
+            ScopeKind::Group(g) => g.budget.total_max_bytes,
         }
     }
 
@@ -966,6 +1005,29 @@ impl Services {
         0
     }
 
+    pub(crate) fn on_budget_rejected(&mut self) {
+        self.telemetry.on_budget_rejected();
+    }
+
+    pub(crate) fn on_transfer_failed(&mut self) {
+        self.telemetry.on_transfer_failed();
+    }
+
+    /// Checks whether `raw_slot_id` is a live `Reserved` slot in the active dynamic task group
+    /// without mutating any slot or handle ownership state.
+    pub(crate) fn group_can_attach_handle(&self, raw_slot_id: i64) -> bool {
+        let Some(Scope {
+            kind: ScopeKind::Group(g),
+        }) = self.scope.as_ref()
+        else {
+            return false;
+        };
+        let Some((idx, _)) = g.validate_slot(raw_slot_id) else {
+            return false;
+        };
+        g.slots[idx].state == SlotState::Reserved
+    }
+
     /// Attaches a uniquely owned linear handle to a reserved dynamic group slot,
     /// removing it from the producer's handle set so cleanup has exactly one owner.
     pub(crate) fn group_attach_handle(&mut self, raw_slot_id: i64, handle_id: i64) -> bool {
@@ -976,6 +1038,7 @@ impl Services {
             return false;
         };
         let Some((idx, _)) = g.validate_slot(raw_slot_id) else {
+            g.pool.record_stale_wake_rejected();
             self.telemetry.on_stale_wake_rejected();
             return false;
         };
@@ -992,22 +1055,39 @@ impl Services {
 
     /// Executes a dynamic task-group runtime operation (`Op::GroupBegin..=Op::GroupQuery`).
     /// Returns `(status_or_slot_id, handles_to_close)`.
-    pub(crate) fn group_operation(&mut self, code: i64, arg: i64, extra: usize) -> (i64, Vec<i64>) {
+    pub(crate) fn group_operation_with_budget(
+        &mut self,
+        code: i64,
+        arg: i64,
+        extra: usize,
+        explicit_budget: Option<u64>,
+    ) -> (i64, Vec<i64>) {
         let mut handles_to_close = Vec::new();
         if code == Op::GroupBegin as i64 {
             let Ok(cap) = usize::try_from(arg) else {
                 self.telemetry.on_admission_stall();
                 return (GROUP_ERR_INVALID_CAPACITY, handles_to_close);
             };
-            let Some(scope) = Scope::new_group(cap, extra) else {
-                self.telemetry.on_admission_stall();
-                return (GROUP_ERR_INVALID_CAPACITY, handles_to_close);
+            let scope = match Scope::new_group(cap, extra, explicit_budget) {
+                Ok(s) => s,
+                Err(ReserveError::BudgetExceeded) => {
+                    self.telemetry.on_budget_rejected();
+                    return (GROUP_ERR_BUDGET_EXCEEDED, handles_to_close);
+                }
+                Err(_) => {
+                    self.telemetry.on_admission_stall();
+                    return (GROUP_ERR_INVALID_CAPACITY, handles_to_close);
+                }
             };
-            let reserved_bytes = scope.reserved_bytes();
+            let (frame_bytes, runtime_bytes) = match &scope.kind {
+                ScopeKind::Group(g) => (g.budget.total_frames_bytes, g.budget.total_runtime_bytes),
+                ScopeKind::Static { reserved_bytes, .. } => (0, *reserved_bytes),
+            };
             if let Some(parent) = self.scope.replace(scope) {
                 self.scope_parents.push(parent);
             }
-            self.telemetry.on_group_begin(reserved_bytes);
+            self.telemetry
+                .on_group_begin_detailed(frame_bytes, runtime_bytes);
             self.record(|| format!("async.group.begin {cap}"));
             return (0, handles_to_close);
         }
@@ -1030,27 +1110,42 @@ impl Services {
                 } else if g.closed {
                     self.telemetry.on_admission_stall();
                     GROUP_ERR_CLOSED
-                } else if let Some(idx) = g.free_queue.pop_front() {
-                    if g.pool.try_spawn_slot().is_err() {
-                        let _ = g.free_queue.push_back(idx);
-                        self.telemetry.on_admission_stall();
-                        GROUP_ERR_FULL
-                    } else {
-                        let slot = &mut g.slots[idx as usize];
-                        slot.state = SlotState::Reserved;
-                        slot.task = Task::default();
-                        slot.in_ready_queue = false;
-                        slot.in_cancel_queue = false;
-                        g.reserved_count += 1;
-                        SlotId {
-                            index: idx,
-                            generation: slot.generation,
-                        }
-                        .pack()
-                    }
-                } else {
+                } else if g.free_queue.is_empty() {
                     self.telemetry.on_admission_stall();
                     GROUP_ERR_FULL
+                } else {
+                    // Reserve budget and slot atomically: check budget before popping free_queue.
+                    match g.pool.try_reserve_slot_budget() {
+                        Ok(()) => {
+                            let idx = g
+                                .free_queue
+                                .pop_front()
+                                .expect("free_queue checked non-empty");
+                            let slot = &mut g.slots[idx as usize];
+                            slot.state = SlotState::Reserved;
+                            slot.task = Task::default();
+                            slot.in_ready_queue = false;
+                            slot.in_cancel_queue = false;
+                            g.reserved_count += 1;
+                            SlotId {
+                                index: idx,
+                                generation: slot.generation,
+                            }
+                            .pack()
+                        }
+                        Err(ReserveError::BudgetExceeded) => {
+                            self.telemetry.on_budget_rejected();
+                            GROUP_ERR_BUDGET_EXCEEDED
+                        }
+                        Err(ReserveError::Full) => {
+                            self.telemetry.on_admission_stall();
+                            GROUP_ERR_FULL
+                        }
+                        Err(ReserveError::Overflow) => {
+                            self.telemetry.on_budget_rejected();
+                            GROUP_ERR_INVALID_CAPACITY
+                        }
+                    }
                 }
             }
             c if c == Op::GroupReleasePermit as i64 => {
@@ -1386,6 +1481,11 @@ impl Services {
                 GROUP_QUERY_HAS_ERROR => {
                     i64::from(g.first_error_slot.is_some() && !g.error_delivered)
                 }
+                GROUP_QUERY_FRAME_BYTES => g.budget.frame_bytes_per_slot as i64,
+                GROUP_QUERY_SLOT_BYTES => g.budget.per_slot_bytes as i64,
+                GROUP_QUERY_SHARED_BYTES => g.budget.shared_group_bytes as i64,
+                GROUP_QUERY_RESERVED_BYTES => g.live_reserved_bytes() as i64,
+                GROUP_QUERY_BUDGET_BYTES => g.budget.budget_limit_bytes as i64,
                 GROUP_QUERY_RESERVE_STATUS => {
                     if g.cancelled {
                         GROUP_ERR_CANCELLED
@@ -1394,7 +1494,13 @@ impl Services {
                     } else if g.closed {
                         GROUP_ERR_CLOSED
                     } else if !g.free_queue.is_empty() {
-                        0
+                        if g.pool.can_reserve_budget() {
+                            0
+                        } else if g.completed_count > 0 {
+                            GROUP_ERR_DRAIN_REQUIRED
+                        } else {
+                            GROUP_ERR_BUDGET_EXCEEDED
+                        }
                     } else if g.completed_count > 0 {
                         GROUP_ERR_DRAIN_REQUIRED
                     } else {
@@ -1591,7 +1697,8 @@ impl Services {
                         else {
                             unreachable!();
                         };
-                        let reserved_bytes = g.reserved_bytes;
+                        let (frame_bytes, runtime_bytes) =
+                            (g.budget.total_frames_bytes, g.budget.total_runtime_bytes);
                         self.scope = self.scope_parents.pop();
                         if let Some(parent) = &mut self.scope {
                             parent
@@ -1599,7 +1706,8 @@ impl Services {
                                 .handles
                                 .append(&mut g.producer.handles);
                         }
-                        self.telemetry.on_group_end(reserved_bytes);
+                        self.telemetry
+                            .on_group_end_detailed(frame_bytes, runtime_bytes);
                         self.record(|| "async.reclaim".into());
                     }
                 }
@@ -1629,6 +1737,7 @@ impl Services {
 mod tests {
     use super::*;
     use crate::standard_io::{FileTable, IO_PENDING, process, replay};
+    use crate::task_pool::{GROUP_ERR_TRANSFER_FAILED, MAX_GROUP_CAPACITY};
 
     #[test]
     fn a_pending_operation_must_ack_before_reclaim() {
@@ -1973,8 +2082,13 @@ mod tests {
         table.enable_telemetry(true);
         assert_eq!(table.input(Op::GroupBegin as i64, &[], 3, 64), 0);
 
-        // Open a virtual socket owned by producer pool address 0x1000, transfer to slot 1.
-        let sock = table.input(Op::NetUdpBind as i64, b"127.0.0.1:0", 0, 0x1000);
+        // Open a virtual TCP listener and connect a stream owned by producer pool 0x1000,
+        // then transfer the connected stream to slot 1.
+        let listener = table.input(Op::NetListen as i64, b"127.0.0.1:8080", 0, 0x0800);
+        assert!(listener > 0);
+        let client = table.input(Op::NetConnect as i64, b"127.0.0.1:8080", 100, 0x0800);
+        assert!(client > 0);
+        let sock = table.input(Op::NetAccept as i64, &[], listener, 0x1000);
         assert!(sock > 0);
 
         let p0 = table.input(Op::GroupReserve as i64, &[], 0, 0);
@@ -1989,7 +2103,7 @@ mod tests {
         );
         // Releasing producer pool 0x1000 MUST NOT close `sock` because p1 owns it now!
         table.release(0x1000, 64);
-        assert!(table.active() >= 2); // scope + sock
+        assert!(table.active() >= 4); // scope + listener + client + sock
 
         // Spawn p0 and p1; leave p2 reserved (will be released on fail-fast).
         assert_eq!(table.input(Op::GroupSpawnReserved as i64, &[], p0, 0), 0);
@@ -2022,6 +2136,8 @@ mod tests {
         assert_eq!(table.input(Op::GroupTakeErrorSlot as i64, &[], 0, 0), 0);
         assert_eq!(table.input(Op::GroupReclaimSlot as i64, &[], p0, 0), 0);
         assert_eq!(table.input(Op::ScopeEnd as i64, &[], 0, 0), 0);
+        // Clean up test listener + client owned by 0x0800.
+        table.release(0x0800, 64);
 
         // Zero leaked handles or scopes!
         assert_eq!(table.active(), 0);
@@ -2033,8 +2149,8 @@ mod tests {
         assert_eq!(snap.live_tasks, 0);
         assert_eq!(snap.cancellations_requested, 1);
         assert_eq!(snap.cancellations_acked, 1);
-        assert_eq!(snap.handles_acquired, 1);
-        assert_eq!(snap.handles_released, 1);
+        assert_eq!(snap.handles_acquired, 3);
+        assert_eq!(snap.handles_released, 3);
         assert_eq!(snap.handles_live, 0);
     }
 
@@ -2062,5 +2178,131 @@ mod tests {
         assert_eq!(snap.tasks_admitted, 1);
         assert_eq!(snap.tasks_cancelled, 1);
         assert!(snap.stale_wakes_rejected >= 1);
+    }
+
+    #[test]
+    fn group_budget_separates_budget_exceeded_from_full_and_rejects_pinned_handles() {
+        let mut table = FileTable::simulated();
+        table.enable_telemetry(true);
+
+        let slot_rt = runtime_slot_bookkeeping_bytes();
+        let shared = shared_group_bookkeeping_bytes();
+        let frame_bytes = 128u64;
+        let per_slot = frame_bytes + slot_rt;
+
+        // 1 byte short of fitting even 1 slot must fail GroupBegin with GROUP_ERR_BUDGET_EXCEEDED.
+        let too_small = (shared + per_slot - 1) as i64;
+        assert_eq!(
+            table.input(
+                Op::GroupBegin as i64,
+                &too_small.to_le_bytes(),
+                4,
+                frame_bytes as usize
+            ),
+            GROUP_ERR_BUDGET_EXCEEDED
+        );
+
+        // Exact fit for 2 live slots inside a 4-slot group.
+        let budget_for_2 = (shared + 2 * per_slot) as i64;
+        assert_eq!(
+            table.input(
+                Op::GroupBegin as i64,
+                &budget_for_2.to_le_bytes(),
+                4,
+                frame_bytes as usize
+            ),
+            0
+        );
+        assert_eq!(
+            table.input(Op::GroupQuery as i64, &[], GROUP_QUERY_FRAME_BYTES, 0),
+            frame_bytes as i64
+        );
+        assert_eq!(
+            table.input(Op::GroupQuery as i64, &[], GROUP_QUERY_SLOT_BYTES, 0),
+            per_slot as i64
+        );
+        assert_eq!(
+            table.input(Op::GroupQuery as i64, &[], GROUP_QUERY_SHARED_BYTES, 0),
+            shared as i64
+        );
+        assert_eq!(
+            table.input(Op::GroupQuery as i64, &[], GROUP_QUERY_BUDGET_BYTES, 0),
+            budget_for_2
+        );
+        assert_eq!(
+            table.input(Op::GroupQuery as i64, &[], GROUP_QUERY_RESERVED_BYTES, 0),
+            shared as i64
+        );
+
+        // Reserve 2 slots: succeeds, live reserved bytes == budget_for_2.
+        let p0 = table.input(Op::GroupReserve as i64, &[], 0, 0);
+        let p1 = table.input(Op::GroupReserve as i64, &[], 0, 0);
+        assert!(p0 > 0 && p1 > 0);
+        assert_eq!(
+            table.input(Op::GroupQuery as i64, &[], GROUP_QUERY_RESERVED_BYTES, 0),
+            budget_for_2
+        );
+
+        // 3rd reserve has 2 free slots left, so it MUST return GROUP_ERR_BUDGET_EXCEEDED (not Full)!
+        assert_eq!(
+            table.input(Op::GroupReserve as i64, &[], 0, 0),
+            GROUP_ERR_BUDGET_EXCEEDED
+        );
+        assert_eq!(
+            table.input(Op::GroupQuery as i64, &[], GROUP_QUERY_RESERVE_STATUS, 0),
+            GROUP_ERR_BUDGET_EXCEEDED
+        );
+
+        // Attempting to transfer a scheduler-pinned listener or UDP socket fails with TRANSFER_FAILED.
+        let listener = table.input(Op::NetListen as i64, b"127.0.0.1:9090", 0, 0x3000);
+        let udp = table.input(Op::NetUdpBind as i64, b"127.0.0.1:0", 0, 0x3000);
+        assert!(listener > 0 && udp > 0);
+        assert_eq!(
+            table.input(
+                Op::GroupReownHandle as i64,
+                &listener.to_le_bytes(),
+                p0,
+                0x4000
+            ),
+            GROUP_ERR_TRANSFER_FAILED
+        );
+        assert_eq!(
+            table.input(Op::GroupReownHandle as i64, &udp.to_le_bytes(), p0, 0x4000),
+            GROUP_ERR_TRANSFER_FAILED
+        );
+        // Invalid handle id also fails cleanly.
+        assert_eq!(
+            table.input(
+                Op::GroupReownHandle as i64,
+                &999999i64.to_le_bytes(),
+                p0,
+                0x4000
+            ),
+            GROUP_ERR_TRANSFER_FAILED
+        );
+
+        // Release p1 -> frees its byte budget so a new slot can be reserved immediately.
+        assert_eq!(table.input(Op::GroupReleasePermit as i64, &[], p1, 0), 0);
+        assert_eq!(
+            table.input(Op::GroupQuery as i64, &[], GROUP_QUERY_RESERVED_BYTES, 0),
+            (shared + per_slot) as i64
+        );
+        let p2 = table.input(Op::GroupReserve as i64, &[], 0, 0);
+        assert!(p2 > 0);
+        assert_eq!(table.input(Op::GroupReleasePermit as i64, &[], p0, 0), 0);
+        assert_eq!(table.input(Op::GroupReleasePermit as i64, &[], p2, 0), 0);
+        assert_eq!(table.input(Op::ScopeEnd as i64, &[], 0, 0), 0);
+        table.release(0x3000, 64);
+
+        let snap = table.telemetry_snapshot();
+        assert!(snap.is_reconciled());
+        assert_eq!(snap.reserved_bytes_live, 0);
+        assert_eq!(snap.reserved_frame_bytes_live, 0);
+        assert_eq!(snap.reserved_runtime_bytes_live, 0);
+        assert!(snap.reserved_frame_bytes_peak >= 4 * frame_bytes);
+        assert!(snap.reserved_runtime_bytes_peak >= shared + 4 * slot_rt);
+        assert!(snap.budget_rejections >= 2);
+        assert_eq!(snap.transfer_failures, 3);
+        assert_eq!(snap.handles_live, 0);
     }
 }

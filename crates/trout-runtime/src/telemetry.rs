@@ -82,8 +82,14 @@ pub struct TelemetrySnapshot {
     pub peak_tasks: u64,
     pub slots_reclaimed: u64,
     pub admission_stalls: u64,
+    pub budget_rejections: u64,
+    pub transfer_failures: u64,
     pub reserved_bytes_live: u64,
     pub reserved_bytes_peak: u64,
+    pub reserved_frame_bytes_live: u64,
+    pub reserved_frame_bytes_peak: u64,
+    pub reserved_runtime_bytes_live: u64,
+    pub reserved_runtime_bytes_peak: u64,
     // Scheduling & queues
     pub ready_depth_current: u64,
     pub ready_depth_peak: u64,
@@ -132,7 +138,7 @@ impl TelemetrySnapshot {
 
     /// Formats the snapshot as compact, self-contained JSON without external dependencies.
     pub fn to_json_string(&self) -> String {
-        let mut s = String::with_capacity(1024);
+        let mut s = String::with_capacity(1152);
         let domain = if self.is_sim { "sim" } else { "native" };
         let _ = write!(
             s,
@@ -141,7 +147,10 @@ impl TelemetrySnapshot {
                 "\"scopes_started\":{},\"scopes_completed\":{},\"live_scopes\":{},\"peak_scopes\":{},",
                 "\"tasks_admitted\":{},\"tasks_completed\":{},\"tasks_failed\":{},\"tasks_cancelled\":{},",
                 "\"live_tasks\":{},\"peak_tasks\":{},\"slots_reclaimed\":{},\"admission_stalls\":{},",
+                "\"budget_rejections\":{},\"transfer_failures\":{},",
                 "\"reserved_bytes_live\":{},\"reserved_bytes_peak\":{},",
+                "\"reserved_frame_bytes_live\":{},\"reserved_frame_bytes_peak\":{},",
+                "\"reserved_runtime_bytes_live\":{},\"reserved_runtime_bytes_peak\":{},",
                 "\"ready_depth_current\":{},\"ready_depth_peak\":{},\"poll_count\":{},\"wakeups\":{},",
                 "\"cancellations_requested\":{},\"cancellations_acked\":{},\"acks_total\":{},",
                 "\"premature_reclaim_rejections\":{},\"stale_wakes_rejected\":{},",
@@ -168,8 +177,14 @@ impl TelemetrySnapshot {
             self.peak_tasks,
             self.slots_reclaimed,
             self.admission_stalls,
+            self.budget_rejections,
+            self.transfer_failures,
             self.reserved_bytes_live,
             self.reserved_bytes_peak,
+            self.reserved_frame_bytes_live,
+            self.reserved_frame_bytes_peak,
+            self.reserved_runtime_bytes_live,
+            self.reserved_runtime_bytes_peak,
             self.ready_depth_current,
             self.ready_depth_peak,
             self.poll_count,
@@ -260,8 +275,14 @@ impl SchedulerTelemetry {
                 peak_tasks: 0,
                 slots_reclaimed: 0,
                 admission_stalls: 0,
+                budget_rejections: 0,
+                transfer_failures: 0,
                 reserved_bytes_live: 0,
                 reserved_bytes_peak: 0,
+                reserved_frame_bytes_live: 0,
+                reserved_frame_bytes_peak: 0,
+                reserved_runtime_bytes_live: 0,
+                reserved_runtime_bytes_peak: 0,
                 ready_depth_current: 0,
                 ready_depth_peak: 0,
                 poll_count: 0,
@@ -545,7 +566,23 @@ impl SchedulerTelemetry {
     }
 
     #[inline]
-    pub(crate) fn on_group_begin(&mut self, reserved_bytes: u64) {
+    pub(crate) fn on_budget_rejected(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        self.snapshot.budget_rejections = self.snapshot.budget_rejections.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn on_transfer_failed(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        self.snapshot.transfer_failures = self.snapshot.transfer_failures.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn on_group_begin_detailed(&mut self, frame_bytes: u64, runtime_bytes: u64) {
         if !self.enabled {
             return;
         }
@@ -555,9 +592,18 @@ impl SchedulerTelemetry {
         if s.live_scopes > s.peak_scopes {
             s.peak_scopes = s.live_scopes;
         }
-        s.reserved_bytes_live = s.reserved_bytes_live.saturating_add(reserved_bytes);
+        let total = frame_bytes.saturating_add(runtime_bytes);
+        s.reserved_bytes_live = s.reserved_bytes_live.saturating_add(total);
         if s.reserved_bytes_live > s.reserved_bytes_peak {
             s.reserved_bytes_peak = s.reserved_bytes_live;
+        }
+        s.reserved_frame_bytes_live = s.reserved_frame_bytes_live.saturating_add(frame_bytes);
+        if s.reserved_frame_bytes_live > s.reserved_frame_bytes_peak {
+            s.reserved_frame_bytes_peak = s.reserved_frame_bytes_live;
+        }
+        s.reserved_runtime_bytes_live = s.reserved_runtime_bytes_live.saturating_add(runtime_bytes);
+        if s.reserved_runtime_bytes_live > s.reserved_runtime_bytes_peak {
+            s.reserved_runtime_bytes_peak = s.reserved_runtime_bytes_live;
         }
     }
 
@@ -604,14 +650,17 @@ impl SchedulerTelemetry {
     }
 
     #[inline]
-    pub(crate) fn on_group_end(&mut self, reserved_bytes: u64) {
+    pub(crate) fn on_group_end_detailed(&mut self, frame_bytes: u64, runtime_bytes: u64) {
         if !self.enabled {
             return;
         }
         let s = &mut self.snapshot;
         s.scopes_completed = s.scopes_completed.saturating_add(1);
         s.live_scopes = s.live_scopes.saturating_sub(1);
-        s.reserved_bytes_live = s.reserved_bytes_live.saturating_sub(reserved_bytes);
+        let total = frame_bytes.saturating_add(runtime_bytes);
+        s.reserved_bytes_live = s.reserved_bytes_live.saturating_sub(total);
+        s.reserved_frame_bytes_live = s.reserved_frame_bytes_live.saturating_sub(frame_bytes);
+        s.reserved_runtime_bytes_live = s.reserved_runtime_bytes_live.saturating_sub(runtime_bytes);
     }
 
     #[inline]

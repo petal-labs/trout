@@ -39,8 +39,12 @@ pub use pools::{
     ArenaPool, DetachedHandle, DetachedIdx, DetachedSpan, PoolFull, PoolIdGen, SlicePool,
     SlicePoolMark, SlotPool, StackPool, SubPool,
 };
+pub use scheduler::{runtime_slot_bookkeeping_bytes, shared_group_bookkeeping_bytes};
 pub use task_graph::{TaskGraph, TaskNode};
-pub use task_pool::{MAX_GROUP_CAPACITY, RingBuf, SlotId, SlotState, TaskPoolTelemetry};
+pub use task_pool::{
+    MAX_GROUP_CAPACITY, ReserveError, RingBuf, SlotId, SlotState, TaskGroupBudgetSpec,
+    TaskPoolTelemetry,
+};
 pub use telemetry::{
     LatencySummary, ReactorWaitStats, TelemetrySnapshot, ThreadDispatchStats, TimeDomainMetrics,
 };
