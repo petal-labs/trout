@@ -139,6 +139,9 @@ a starting balance of 1 would leave -1. Restore `left - 1` to fix it.
 ## Read the result
 Each claim Trout needs to prove is an obligation.
 - proven                  Trout proved the claims.
+- proven (N obligations, K runtime-checked)
+                          Trout proved the rest; K index bounds are checked
+                          when the program runs and trap with code 105.
 - refuted                 A concrete example breaks a rule. Add --json for details.
 - unknown                 Trout could not decide. Check the reason it reports.
 - checked (0 obligations) Trout generated no claims to prove for this function.

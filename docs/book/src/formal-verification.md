@@ -81,6 +81,7 @@ Trout calls each claim it needs to check an **obligation**. A function may have 
 | Result | Meaning |
 | --- | --- |
 | `proven` | Trout proved the generated obligations. |
+| `proven (N obligations, K runtime-checked)` | Trout proved the other obligations. In a function with no `req`, `ens` or loop `inv`/`dec`, K index bounds it could not prove are checked while the program runs and trap with code 105. `trout run` and `trout build` proceed. This applies only to indexing a `Slice`, `MutSlice`, `Str` or `Bytes`; an index into a fixed-size array stays `unknown`, and so does an index that is out of range on every path. |
 | `refuted` | Trout found a concrete example that breaks a rule. Check the reported values and the code that produced them. |
 | `unknown` | Trout could neither prove the claim nor confirm a counterexample. Check the reason, such as a resource limit or an unsupported operation. |
 | `checked (0 obligations)` | Trout generated no claims to prove for this function. This line gives no proof of its behavior. |

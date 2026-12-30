@@ -65,6 +65,11 @@ struct Engine<'a> {
     has_ens: bool,
     checked_arithmetic: bool,
     executable: bool,
+    // A contract-free, non-specialized function: an unprovable plain index into a
+    // runtime-checked sequence is discharged by the trap-105 check instead of unknown.
+    runtime_bounds: bool,
+    // Nesting of contract evaluation. An index inside a contract is never runtime-checked.
+    spec: usize,
 }
 
 fn truth() -> Formula {
@@ -229,6 +234,13 @@ impl Engine<'_> {
     }
 
     fn check_clause(&mut self, s: &mut State, e: &Expr, kind: &'static str) -> Option<()> {
+        self.spec += 1;
+        let result = self.check_clause_in_spec(s, e, kind);
+        self.spec -= 1;
+        result
+    }
+
+    fn check_clause_in_spec(&mut self, s: &mut State, e: &Expr, kind: &'static str) -> Option<()> {
         if let ExprKind::Quant {
             kind: QuantKind::Forall,
             var,
@@ -241,13 +253,20 @@ impl Engine<'_> {
             let mut bound = s.clone();
             assume(&mut bound, &range(&lo, &witness, &hi)?)?;
             bound.env.insert(var.clone(), witness);
-            return self.check_clause(&mut bound, body, kind);
+            return self.check_clause_in_spec(&mut bound, body, kind);
         }
         let formula = self.formula(s, e)?;
         self.prove(s, &formula, kind, e.span)
     }
 
     fn premise(&mut self, s: &mut State, e: &Expr) -> Option<()> {
+        self.spec += 1;
+        let result = self.premise_in_spec(s, e);
+        self.spec -= 1;
+        result
+    }
+
+    fn premise_in_spec(&mut self, s: &mut State, e: &Expr) -> Option<()> {
         if let ExprKind::Quant {
             kind: QuantKind::Forall,
             var,
@@ -403,6 +422,8 @@ pub(crate) fn verify<'a>(
             checked_arithmetic |= !contracts.is_empty();
         }
     });
+    // The dedicated prefix and moving-average proofs keep every obligation strict.
+    let runtime_bounds = !only_calls && exec::contract_free(sig, decl, Some(&decl.sig));
     let mut engine = Engine {
         entry: sig,
         decl,
@@ -421,6 +442,8 @@ pub(crate) fn verify<'a>(
         depth: 0,
         checking_fact: false,
         has_ens,
+        runtime_bounds,
+        spec: 0,
     };
     if engine.start(sig, stmts, tail).is_none() {
         engine.obligations.push(ObligationResult {

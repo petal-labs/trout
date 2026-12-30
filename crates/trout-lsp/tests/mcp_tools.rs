@@ -277,3 +277,62 @@ fn mcp_verify_ignores_dependency_proofs() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A runtime-checked index (#212) is marked on its obligation and counted on its report;
+/// reports without one keep both keys out.
+#[test]
+fn mcp_verify_reports_runtime_checked_obligations() {
+    let dir = std::env::temp_dir().join(format!("trout_mcp_rc_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    std::fs::write(
+        dir.join("trout.toml"),
+        "[package]\nname = \"rc\"\nversion = \"0.1.0\"\nentry = \"src/main.tr\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.tr"),
+        "fn at(xs: Slice[i64], i: i64) -> i64 {\n    xs[i]\n}\n\nfn plain(x: i64) -> i64\n  req x >= 0 && x <= 10\n  ens ret == x + 1\n{\n    x + 1\n}\n",
+    )
+    .unwrap();
+    let msgs = call_mcp_lines(&[
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_string(),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"trout_verify","arguments":{{"manifest":"{}"}}}}}}"#,
+            trout_check::paths::file_uri(&dir.join("trout.toml"))
+        ),
+    ]);
+    let verify = tool_payload(&msgs, 2);
+    let JsonVal::Array(reports) = json_obj_get(&verify, "reports").expect("reports") else {
+        panic!("reports must be an array");
+    };
+    let find = |name: &str| {
+        reports
+            .iter()
+            .find(|r| json_obj_get(r, "symbol").and_then(json_str) == Some(name))
+            .unwrap_or_else(|| panic!("no report for `{name}`"))
+    };
+    let obligations = |r: &JsonVal| match json_obj_get(r, "obligations") {
+        Some(JsonVal::Array(a)) => a.clone(),
+        _ => panic!("obligations must be an array"),
+    };
+    let at = find("at");
+    assert_eq!(
+        json_obj_get(at, "runtime_checked_count").and_then(json_int),
+        Some(1)
+    );
+    let marked = obligations(at)
+        .iter()
+        .filter(|o| json_obj_get(o, "runtime_checked").and_then(json_bool) == Some(true))
+        .count();
+    assert_eq!(marked, 1);
+    let plain = find("plain");
+    assert!(json_obj_get(plain, "runtime_checked_count").is_none());
+    assert!(
+        obligations(plain)
+            .iter()
+            .all(|o| json_obj_get(o, "runtime_checked").is_none())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
