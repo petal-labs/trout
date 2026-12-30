@@ -561,6 +561,52 @@ impl Network {
         encode_socket_addrs(&addrs, out)
     }
     #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn parse_numeric_host(
+        host: &str,
+        port: u16,
+        out: &mut [u8],
+    ) -> Option<io::Result<usize>> {
+        if host.is_empty() || host.contains('\0') {
+            return Some(Err(ErrorKind::InvalidInput.into()));
+        }
+        if let Ok((ip, scope)) = parse_ip_with_zone(host, false) {
+            let sa = match ip {
+                IpAddr::V4(v4) => SocketAddr::from((v4, port)),
+                IpAddr::V6(v6) => SocketAddr::V6(SocketAddrV6::new(v6, port, 0, scope)),
+            };
+            return Some(encode_socket_addrs(&[sa], out));
+        }
+        None
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn finish_resolved_addrs(
+        resolved: io::Result<Vec<SocketAddr>>,
+        out: &mut [u8],
+    ) -> io::Result<usize> {
+        let resolved = match resolved {
+            Ok(list) => list,
+            Err(e) => {
+                return Err(if e.kind() == ErrorKind::Other {
+                    ErrorKind::AddrNotAvailable.into()
+                } else {
+                    e
+                });
+            }
+        };
+        let mut deduped = Vec::new();
+        for addr in resolved {
+            if !deduped.contains(&addr) {
+                deduped.push(addr);
+            }
+        }
+        if deduped.is_empty() {
+            return Err(ErrorKind::AddrNotAvailable.into());
+        }
+        encode_socket_addrs(&deduped, out)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     pub fn resolve_host(
         &self,
         host: &str,
@@ -568,15 +614,8 @@ impl Network {
         deadline: Instant,
         out: &mut [u8],
     ) -> io::Result<usize> {
-        if host.is_empty() || host.contains('\0') {
-            return Err(ErrorKind::InvalidInput.into());
-        }
-        if let Ok((ip, scope)) = parse_ip_with_zone(host, false) {
-            let sa = match ip {
-                IpAddr::V4(v4) => SocketAddr::from((v4, port)),
-                IpAddr::V6(v6) => SocketAddr::V6(SocketAddrV6::new(v6, port, 0, scope)),
-            };
-            return encode_socket_addrs(&[sa], out);
+        if let Some(res) = Self::parse_numeric_host(host, port, out) {
+            return res;
         }
         let host_owned = host.to_owned();
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -599,14 +638,7 @@ impl Network {
             lookup.join().map_err(|_| ErrorKind::AddrNotAvailable)?;
         }
         let resolved = match result {
-            Ok(Ok(list)) => list,
-            Ok(Err(e)) => {
-                return Err(if e.kind() == ErrorKind::Other {
-                    ErrorKind::AddrNotAvailable.into()
-                } else {
-                    e
-                });
-            }
+            Ok(res) => res,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 return Err(ErrorKind::TimedOut.into());
             }
@@ -614,16 +646,7 @@ impl Network {
                 return Err(ErrorKind::AddrNotAvailable.into());
             }
         };
-        let mut deduped = Vec::new();
-        for addr in resolved {
-            if !deduped.contains(&addr) {
-                deduped.push(addr);
-            }
-        }
-        if deduped.is_empty() {
-            return Err(ErrorKind::AddrNotAvailable.into());
-        }
-        encode_socket_addrs(&deduped, out)
+        Self::finish_resolved_addrs(resolved, out)
     }
     pub fn bind(
         &mut self,

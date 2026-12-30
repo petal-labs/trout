@@ -215,7 +215,8 @@ impl Check<'_> {
             }
             ExprKind::Path(p)
                 if (p.display_str().starts_with("core::executor_")
-                    || p.display_str().starts_with("core::coop_"))
+                    || p.display_str().starts_with("core::coop_")
+                    || p.display_str().starts_with("core::blocking_"))
                     && !self.task_library =>
             {
                 self.fail(

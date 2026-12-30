@@ -1,0 +1,629 @@
+use std::channel
+
+use std::clock
+
+use std::env
+
+use std::fmt
+
+use std::fs
+
+use std::net
+
+use std::task
+
+fn parse_arg_i64(s: Str, fallback: i64) -> i64 {
+    match fmt::parse_i64(s) {
+        Some(v) => if v >= 0 {
+            v
+        } else {
+            fallback
+        },
+        None => fallback,
+    }
+}
+
+fn delay_worker(delay_ms: i64, idx: i64) -> Result[i64, i64] ! Async {
+    match task::blocking_sleep_ms(delay_ms, 5000).await {
+        Ok(v) => Ok(v + idx),
+        Err(_) => Err(-1),
+    }
+}
+
+fn gate_worker(gate_id: i64, idx: i64) -> Result[i64, i64] ! Async {
+    match task::blocking_gate_wait(gate_id, 5000).await {
+        Ok(v) => Ok(v + idx),
+        Err(_) => Err(-2),
+    }
+}
+
+fn run_delay_group(w: i64, delay_ms: i64) -> Result[i64, i64] ! Async {
+    let mut gtasks = TaskPool::fixed(16)
+    pool frames = StackPool::fixed(65536)
+    async scope(mut gtasks) |s| {
+        let mut g = match s.group_with(mut frames, w, delay_ms, delay_worker) {
+            Ok(gr) => gr,
+            Err(_) => return Err(-10),
+        }
+        let mut ok_spawn = true
+        for i in 0..w {
+            match g.try_spawn(i) {
+                Ok(true) => {
+                },
+                _ => {
+                    ok_spawn = false
+                    break
+                },
+            }
+        }
+        let _ = g.close()
+        let mut sum: i64 = 0
+        if ok_spawn {
+            while true {
+                match g.next().await {
+                    Ok(Some(v)) => {
+                        sum += v
+                    },
+                    Ok(None) => break,
+                    Err(_) => {
+                        sum = -11
+                        break
+                    },
+                }
+            }
+        } else {
+            let _ = g.cancel_all()
+            sum = -12
+        }
+        let _ = g.drain().await
+        if sum < 0 {
+            Err(sum)
+        } else {
+            Ok(sum)
+        }
+    }
+}
+
+fn run_unrelated_sibling(scope_t0: i64, ticks: i64, tcp_rounds: i64) -> Result[i64, i64] ! Async, Clock, Net {
+    let mut sum: i64 = 0
+    for _ in 0..ticks {
+        let _ = clock::sleep_ms(1).await
+        sum += 1
+    }
+    pool chp = StackPool::fixed(4096)
+    let mut ch = match channel::bounded[i64](mut chp, 8) {
+        Ok(c) => c,
+        Err(_) => return Err(-20),
+    }
+    for k in 1..9 {
+        let _ = ch.send(k)
+        match ch.recv() {
+            Ok(Some(v)) => {
+                sum += v
+            },
+            _ => {
+                let _ = ch.close()
+                return Err(-21)
+            },
+        }
+    }
+    let _ = ch.close()
+    pool lp = StackPool::fixed(16384)
+    let mut listener = match net::listen(mut lp, "127.0.0.1:0") {
+        Ok(l) => l,
+        Err(_) => return Err(-22),
+    }
+    let mut abuf = match Bytes::try_alloc(mut lp, 64, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = net::close_listener(move listener)
+            return Err(-23)
+        },
+    }
+    let an = match net::listener_addr(listener, mut abuf) {
+        Ok(n) => n,
+        Err(_) => {
+            let _ = net::close_listener(move listener)
+            return Err(-23)
+        },
+    }
+    let abytes = match core::view(abuf, 0, an) {
+        Some(b) => b,
+        None => {
+            let _ = net::close_listener(move listener)
+            return Err(-23)
+        },
+    }
+    let addr = match Str::from_bytes(mut lp, abytes) {
+        Ok(a) => a,
+        Err(_) => {
+            let _ = net::close_listener(move listener)
+            return Err(-23)
+        },
+    }
+    let mut client = match net::connect(mut lp, addr, 5000).await {
+        Ok(c) => c,
+        Err(_) => {
+            let _ = net::close_listener(move listener)
+            return Err(-24)
+        },
+    }
+    let mut server = match net::accept(mut lp, mut listener, 5000).await {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = net::close_stream(move client)
+            let _ = net::close_listener(move listener)
+            return Err(-25)
+        },
+    }
+    let mut rbuf = match Bytes::try_alloc(mut lp, 16, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = net::close_stream(move server)
+            let _ = net::close_stream(move client)
+            let _ = net::close_listener(move listener)
+            return Err(-26)
+        },
+    }
+    for _ in 0..tcp_rounds {
+        match net::send_text(mut client, "ping", 5000).await {
+            Ok(4) => {
+            },
+            _ => {
+                let _ = net::close_stream(move server)
+                let _ = net::close_stream(move client)
+                let _ = net::close_listener(move listener)
+                return Err(-27)
+            },
+        }
+        match net::receive(mut server, mut rbuf, 5000).await {
+            Ok(4) => {
+                sum += 4
+            },
+            _ => {
+                let _ = net::close_stream(move server)
+                let _ = net::close_stream(move client)
+                let _ = net::close_listener(move listener)
+                return Err(-28)
+            },
+        }
+    }
+    let _ = net::close_stream(move server)
+    let _ = net::close_stream(move client)
+    let _ = net::close_listener(move listener)
+    let elapsed_ms = clock::now_ms() - scope_t0
+    Ok(elapsed_ms * 1000000 + sum)
+}
+
+fn run_isolation(w: i64, delay_ms: i64, ticks: i64) -> Result[i64, i64] ! Async, Clock, Net {
+    let cfg = task::BlockingConfig { max_workers: w, max_queue: 32, max_owned_bytes: 1048576, idle_timeout_ms: 5000 }
+    match task::set_blocking_config(cfg) {
+        Ok(true) => {
+        },
+        _ => return Err(-30),
+    }
+    let scope_t0 = clock::now_ms()
+    let mut outer = TaskPool::fixed(4)
+    let joined = async scope(mut outer) |os| {
+        let t1 = os.spawn(run_delay_group(w, delay_ms))
+        let t2 = os.spawn(run_unrelated_sibling(scope_t0, ticks, 4))
+        os.try_join(t1, t2).await
+    }
+    let _ = task::blocking_shutdown(2000)
+    match joined {
+        Ok((b_sum, s_packed)) => {
+            let s_ms = s_packed / 1000000
+            let s_sum = s_packed % 1000000
+            Ok(s_ms * 1000000 + b_sum + s_sum)
+        },
+        Err(e) => Err(e),
+    }
+}
+
+fn run_gate_group(gate_id: i64, w: i64) -> Result[i64, i64] ! Async {
+    let mut gtasks = TaskPool::fixed(16)
+    pool frames = StackPool::fixed(65536)
+    async scope(mut gtasks) |s| {
+        let mut g = match s.group_with(mut frames, w, gate_id, gate_worker) {
+            Ok(gr) => gr,
+            Err(_) => return Err(-40),
+        }
+        let mut ok_spawn = true
+        for i in 0..w {
+            match g.try_spawn(i) {
+                Ok(true) => {
+                },
+                _ => {
+                    ok_spawn = false
+                    break
+                },
+            }
+        }
+        let _ = g.close()
+        let mut sum: i64 = 0
+        if ok_spawn {
+            while true {
+                match g.next().await {
+                    Ok(Some(v)) => {
+                        sum += v
+                    },
+                    Ok(None) => break,
+                    Err(_) => {
+                        sum = -41
+                        break
+                    },
+                }
+            }
+        } else {
+            let _ = g.cancel_all()
+            sum = -42
+        }
+        let _ = g.drain().await
+        if sum < 0 {
+            Err(sum)
+        } else {
+            Ok(sum)
+        }
+    }
+}
+
+fn run_barrier_sibling(gate_id: i64, w: i64, tcp_rounds: i64) -> Result[i64, i64] ! Async, Clock, Net {
+    let mut spins: i64 = 0
+    while task::blocking_gate_waiters(gate_id) < w && spins < 500 {
+        let _ = clock::sleep_ms(1).await
+        spins += 1
+    }
+    if task::blocking_gate_waiters(gate_id) != w {
+        let _ = task::blocking_gate_release(gate_id)
+        return Err(-43)
+    }
+    let t0 = clock::now_ms()
+    let res = run_unrelated_sibling(t0, 4, tcp_rounds).await
+    let released = task::blocking_gate_release(gate_id)
+    if released != w {
+        return Err(-44)
+    }
+    res
+}
+
+fn run_barrier_mixed(w: i64, tcp_rounds: i64) -> Result[i64, i64] ! Async, Clock, Net {
+    let cfg = task::BlockingConfig { max_workers: w, max_queue: 32, max_owned_bytes: 1048576, idle_timeout_ms: 5000 }
+    match task::set_blocking_config(cfg) {
+        Ok(true) => {
+        },
+        _ => return Err(-45),
+    }
+    let gate_id = task::blocking_gate_create()
+    let mut outer = TaskPool::fixed(4)
+    let joined = async scope(mut outer) |os| {
+        let t1 = os.spawn(run_gate_group(gate_id, w))
+        let t2 = os.spawn(run_barrier_sibling(gate_id, w, tcp_rounds))
+        os.try_join(t1, t2).await
+    }
+    let _ = task::blocking_shutdown(2000)
+    match joined {
+        Ok((b_sum, s_packed)) => {
+            let s_ms = s_packed / 1000000
+            let s_sum = s_packed % 1000000
+            Ok(s_ms * 1000000 + b_sum + s_sum)
+        },
+        Err(e) => Err(e),
+    }
+}
+
+fn run_saturation_sweep(w: i64, q: i64, rounds: i64) -> Result[i64, i64] ! Async, Clock {
+    let cfg = task::BlockingConfig { max_workers: w, max_queue: q, max_owned_bytes: 1048576, idle_timeout_ms: 5000 }
+    match task::set_blocking_config(cfg) {
+        Ok(true) => {
+        },
+        _ => return Err(-50),
+    }
+    let mut chk: i64 = 0
+    for r in 0..rounds {
+        // 1 submission
+        match task::blocking_echo(64 + r, 2000).await {
+            Ok(v) => {
+                chk += v
+            },
+            Err(_) => return Err(-51),
+        }
+        // W + Q submissions + (W + Q + 1) overload rejection
+        let gate_id = task::blocking_gate_create()
+        let total = w + q
+        let mut gtasks = TaskPool::fixed(32)
+        pool frames = StackPool::fixed(131072)
+        let sat_ok = async scope(mut gtasks) |s| {
+            let mut g = match s.group_with(mut frames, total, gate_id, gate_worker) {
+                Ok(gr) => gr,
+                Err(_) => return false,
+            }
+            let mut ok_s = true
+            for i in 0..total {
+                match g.try_spawn(i) {
+                    Ok(true) => {
+                    },
+                    _ => {
+                        ok_s = false
+                        break
+                    },
+                }
+            }
+            let _ = g.close()
+            if ok_s {
+                let mut spins: i64 = 0
+                while (task::blocking_gate_waiters(gate_id) < w || task::blocking_queued() < q) && spins < 500 {
+                    let _ = g.next_timeout(1).await
+                    spins += 1
+                }
+                if task::blocking_gate_waiters(gate_id) == w && task::blocking_queued() == q {
+                    match task::blocking_echo(64, 1000).await {
+                        Err(task::BlockingQueueFull) => {
+                            chk += 1
+                        },
+                        _ => {
+                            ok_s = false
+                        },
+                    }
+                } else {
+                    ok_s = false
+                }
+            }
+            // On even rounds release and complete all W+Q; on odd rounds cancel & late-discard!
+            if r % 2 == 0 {
+                let _ = task::blocking_gate_release(gate_id)
+                if ok_s {
+                    while true {
+                        match g.next().await {
+                            Ok(Some(v)) => {
+                                chk += v
+                            },
+                            Ok(None) => break,
+                            Err(_) => {
+                                ok_s = false
+                                break
+                            },
+                        }
+                    }
+                } else {
+                    let _ = g.cancel_all()
+                }
+            } else {
+                let _ = g.cancel_all()
+            }
+            let _ = g.drain().await
+            ok_s
+        }
+        if r % 2 == 1 {
+            let _ = task::blocking_gate_release(gate_id)
+            let mut spins: i64 = 0
+            while task::blocking_outstanding_bytes() > 0 && spins < 500 {
+                let _ = clock::sleep_ms(1).await
+                spins += 1
+            }
+        }
+        if !sat_ok {
+            let _ = task::blocking_shutdown(2000)
+            return Err(-52)
+        }
+    }
+    match task::blocking_shutdown(2000) {
+        Ok(0) => Ok(chk),
+        _ => Err(-53),
+    }
+}
+
+fn fs_read_worker(idx: i64) -> Result[i64, i64] ! Async, FS {
+    pool p = StackPool::fixed(1024)
+    match fs::read_bytes_async(mut p, "Cargo.toml", 256, 2000).await {
+        Ok(b) => Ok(b.len + idx),
+        Err(_) => Err(-60),
+    }
+}
+
+fn run_fs_async(w: i64, reads: i64) -> Result[i64, i64] ! Async, FS {
+    let cfg = task::BlockingConfig { max_workers: w, max_queue: 64, max_owned_bytes: 1048576, idle_timeout_ms: 5000 }
+    match task::set_blocking_config(cfg) {
+        Ok(true) => {
+        },
+        _ => return Err(-61),
+    }
+    let mut gtasks = TaskPool::fixed(64)
+    pool frames = StackPool::fixed(262144)
+    let mut sum: i64 = 0
+    let ok = async scope(mut gtasks) |s| {
+        let cap = if reads < 32 {
+            reads
+        } else {
+            32
+        }
+        let mut g = match s.group(mut frames, cap, fs_read_worker) {
+            Ok(gr) => gr,
+            Err(_) => return false,
+        }
+        let mut issued: i64 = 0
+        let mut done: i64 = 0
+        let mut ok_all = true
+        while done < reads && ok_all {
+            while issued < reads && g.live() + g.completed() < cap {
+                match g.try_spawn(issued) {
+                    Ok(true) => {
+                        issued += 1
+                    },
+                    _ => {
+                        ok_all = false
+                        break
+                    },
+                }
+            }
+            if !ok_all {
+                break
+            }
+            match g.next().await {
+                Ok(Some(v)) => {
+                    sum += v
+                    done += 1
+                },
+                Ok(None) => break,
+                Err(_) => {
+                    ok_all = false
+                    break
+                },
+            }
+        }
+        let _ = g.close()
+        if !ok_all {
+            let _ = g.cancel_all()
+        }
+        let _ = g.drain().await
+        ok_all
+    }
+    let _ = task::blocking_shutdown(2000)
+    if ok {
+        Ok(sum)
+    } else {
+        Err(-62)
+    }
+}
+
+@sim_test
+fn blocking_isolation_sim() ! Async, Net, FS, Clock {
+    let _ = net::sim_dns_set("bench.internal", net::IpV4(net::ipv4(127, 0, 0, 1)))
+    pool p = StackPool::fixed(4096)
+    let addrs = match net::resolve(mut p, "bench.internal", 8080 as u16, 500).await {
+        Ok(a) => a,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(addrs.len == 1)
+    assert(match fs::write_str_file(mut p, "bench.txt", "blocking-sim") {
+        Ok(12) => true,
+        _ => false,
+    })
+    let data = match fs::read_bytes_async(mut p, "bench.txt", 64, 500).await {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(data.len == 12)
+    assert(match task::blocking_sleep_ms(5, 100).await {
+        Ok(5) => true,
+        _ => false,
+    })
+    assert(task::blocking_peak_workers() == 0)
+}
+
+fn main() -> i64 ! Async, Clock, Net, FS, Env, IO {
+    pool ap = StackPool::fixed(4096)
+    let mut mode = "isolation"
+    let mut p1: i64 = 2
+    let mut p2: i64 = 30
+    let mut p3: i64 = 4
+    match env::args(mut ap, 128) {
+        Ok(args) => {
+            if args.len > 1 {
+                mode = args[1]
+            }
+            if args.len > 2 {
+                p1 = parse_arg_i64(args[2], p1)
+            }
+            if args.len > 3 {
+                p2 = parse_arg_i64(args[3], p2)
+            }
+            if args.len > 4 {
+                p3 = parse_arg_i64(args[4], p3)
+            }
+        },
+        Err(_) => {
+        },
+    }
+    let res = if mode.eq("isolation") {
+        run_isolation(p1, p2, p3)
+    } else if mode.eq("barrier_mixed") {
+        run_barrier_mixed(p1, p2)
+    } else if mode.eq("saturation_sweep") {
+        run_saturation_sweep(p1, p2, p3)
+    } else if mode.eq("fs_async") {
+        run_fs_async(p1, p2)
+    } else {
+        Err(-999)
+    }
+    match res {
+        Ok(val) => {
+            let sibling_ms = if mode.eq("isolation") || mode.eq("barrier_mixed") {
+                val / 1000000
+            } else {
+                0
+            }
+            let chk = if mode.eq("isolation") || mode.eq("barrier_mixed") {
+                val % 1000000
+            } else {
+                val
+            }
+            pool out_pool = StackPool::fixed(1024)
+            let mut line = ""
+            line = match fmt::concat(mut out_pool, line, "mode=") {
+                Ok(s) => s,
+                Err(_) => return 2,
+            }
+            line = match fmt::concat(mut out_pool, line, mode) {
+                Ok(s) => s,
+                Err(_) => return 2,
+            }
+            line = match fmt::concat(mut out_pool, line, " p1=") {
+                Ok(s) => s,
+                Err(_) => return 2,
+            }
+            let s1 = match fmt::format_i64(mut out_pool, p1) {
+                Ok(s) => s,
+                Err(_) => return 2,
+            }
+            line = match fmt::concat(mut out_pool, line, s1) {
+                Ok(s) => s,
+                Err(_) => return 2,
+            }
+            line = match fmt::concat(mut out_pool, line, " p2=") {
+                Ok(s) => s,
+                Err(_) => return 2,
+            }
+            let s2 = match fmt::format_i64(mut out_pool, p2) {
+                Ok(s) => s,
+                Err(_) => return 2,
+            }
+            line = match fmt::concat(mut out_pool, line, s2) {
+                Ok(s) => s,
+                Err(_) => return 2,
+            }
+            line = match fmt::concat(mut out_pool, line, " sibling_ms=") {
+                Ok(s) => s,
+                Err(_) => return 2,
+            }
+            let sm = match fmt::format_i64(mut out_pool, sibling_ms) {
+                Ok(s) => s,
+                Err(_) => return 2,
+            }
+            line = match fmt::concat(mut out_pool, line, sm) {
+                Ok(s) => s,
+                Err(_) => return 2,
+            }
+            line = match fmt::concat(mut out_pool, line, " checksum=") {
+                Ok(s) => s,
+                Err(_) => return 2,
+            }
+            let sc = match fmt::format_i64(mut out_pool, chk) {
+                Ok(s) => s,
+                Err(_) => return 2,
+            }
+            line = match fmt::concat(mut out_pool, line, sc) {
+                Ok(s) => s,
+                Err(_) => return 2,
+            }
+            println(line)
+            0
+        },
+        Err(_) => 1,
+    }
+}

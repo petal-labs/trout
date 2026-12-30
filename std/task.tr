@@ -83,6 +83,179 @@ pub fn yield_now() -> bool ! Async {
     core::coop_yield("", 0) == 0
 }
 
+/// Default maximum native worker threads in the blocking host operation pool.
+pub const DEFAULT_BLOCKING_WORKERS: i64 = 4
+
+/// Platform-enforced upper bound on native worker threads in the blocking pool.
+pub const MAX_BLOCKING_WORKERS: i64 = 64
+
+/// Default maximum queued jobs waiting for a blocking pool worker.
+pub const DEFAULT_BLOCKING_QUEUE: i64 = 64
+
+/// Platform-enforced upper bound on queued jobs in the blocking pool.
+pub const MAX_BLOCKING_QUEUE: i64 = 4096
+
+/// Default maximum owned payload bytes in flight across the blocking pool (16 MiB).
+pub const DEFAULT_BLOCKING_MAX_BYTES: i64 = 16777216
+
+/// Minimum allowed owned payload byte budget for the blocking pool (1 KiB).
+pub const MIN_BLOCKING_MAX_BYTES: i64 = 1024
+
+/// Maximum allowed owned payload byte budget for the blocking pool (256 MiB).
+pub const MAX_BLOCKING_MAX_BYTES: i64 = 268435456
+
+/// Default idle worker teardown timeout in milliseconds (30 s).
+pub const DEFAULT_BLOCKING_IDLE_MS: i64 = 30000
+
+/// Minimum allowed idle worker teardown timeout in milliseconds.
+pub const MIN_BLOCKING_IDLE_MS: i64 = 10
+
+/// Maximum allowed idle worker teardown timeout in milliseconds (10 min).
+pub const MAX_BLOCKING_IDLE_MS: i64 = 600000
+
+/// Explicit native OS stack size per blocking pool worker thread (2 MiB).
+pub const BLOCKING_WORKER_STACK_BYTES: i64 = 2097152
+
+/// Bounded native blocking worker pool configuration.
+pub struct BlockingConfig {
+    pub max_workers: i64,
+    pub max_queue: i64,
+    pub max_owned_bytes: i64,
+    pub idle_timeout_ms: i64,
+}
+
+/// Errors returned by blocking pool configuration, admission, execution, and shutdown.
+pub enum BlockingError {
+    BlockingInvalidConfig,
+    BlockingBudgetExceeded,
+    BlockingTimedOut,
+    BlockingUnsupported,
+    BlockingQueueFull,
+    BlockingClosed,
+    BlockingSpawnFailed,
+}
+
+fn blocking_error(code: i64) -> BlockingError {
+    match code {
+        -3 => BlockingTimedOut,
+        -4 => BlockingUnsupported,
+        -5 => BlockingQueueFull,
+        -6 => BlockingClosed,
+        -7 => BlockingSpawnFailed,
+        -8 => BlockingBudgetExceeded,
+        _ => BlockingInvalidConfig,
+    }
+}
+
+/// Conservative default blocking pool configuration.
+pub fn default_blocking_config() -> BlockingConfig {
+    BlockingConfig { max_workers: DEFAULT_BLOCKING_WORKERS, max_queue: DEFAULT_BLOCKING_QUEUE, max_owned_bytes: DEFAULT_BLOCKING_MAX_BYTES, idle_timeout_ms: DEFAULT_BLOCKING_IDLE_MS }
+}
+
+/// Validates and applies a new blocking pool configuration (shutting down any prior lazy pool).
+/// Invalid configurations return `Err(BlockingInvalidConfig)` without mutating active settings.
+pub fn set_blocking_config(cfg: BlockingConfig) -> Result[bool, BlockingError] ! Async {
+    let rc = core::blocking_set_config(cfg)
+    if rc < 0 {
+        Err(blocking_error(rc))
+    } else {
+        Ok(true)
+    }
+}
+
+/// Queries the active blocking pool configuration.
+pub fn blocking_config() -> BlockingConfig ! Async {
+    BlockingConfig { max_workers: core::blocking_get_config("", 0), max_queue: core::blocking_get_config("", 1), max_owned_bytes: core::blocking_get_config("", 2), idle_timeout_ms: core::blocking_get_config("", 3) }
+}
+
+/// Shuts down the lazy native blocking pool, cancelling queued jobs and waiting up to
+/// `timeout_ms` (`0` = wait indefinitely) for active workers to exit. Returns the count of
+/// workers still detached in uninterruptible host calls after `timeout_ms`.
+pub fn blocking_shutdown(timeout_ms: i64) -> Result[i64, BlockingError] ! Async {
+    let rc = core::blocking_shutdown("", timeout_ms)
+    if rc < 0 {
+        Err(blocking_error(rc))
+    } else {
+        Ok(rc)
+    }
+}
+
+/// Returns the number of live native worker threads currently owned by the blocking pool.
+pub fn blocking_active_workers() -> i64 ! Async {
+    core::blocking_query(0, 0)
+}
+
+/// Returns the number of jobs currently queued in the blocking pool.
+pub fn blocking_queued() -> i64 ! Async {
+    core::blocking_query(1, 0)
+}
+
+/// Returns the number of non-detached jobs currently running on blocking workers.
+pub fn blocking_inflight() -> i64 ! Async {
+    core::blocking_query(2, 0)
+}
+
+/// Returns the total owned payload bytes currently accounted to in-flight and detached blocking jobs.
+pub fn blocking_outstanding_bytes() -> i64 ! Async {
+    core::blocking_query(3, 0)
+}
+
+/// Returns the peak number of live blocking worker threads spawned by the current pool.
+pub fn blocking_peak_workers() -> i64 ! Async {
+    core::blocking_query(4, 0)
+}
+
+/// Returns the number of late blocking completions discarded after cancellation or timeout.
+pub fn blocking_late_discards() -> i64 ! Async {
+    core::blocking_query(5, 0)
+}
+
+/// Creates a deterministic cross-platform barrier gate for blocking-pool isolation tests.
+pub fn blocking_gate_create() -> i64 ! Async {
+    core::blocking_query(10, 0)
+}
+
+/// Releases all blocking workers held at `gate_id`, returning how many were waiting.
+pub fn blocking_gate_release(gate_id: i64) -> i64 ! Async {
+    core::blocking_query(11, gate_id)
+}
+
+/// Returns how many blocking workers are currently held at `gate_id`.
+pub fn blocking_gate_waiters(gate_id: i64) -> i64 ! Async {
+    core::blocking_query(12, gate_id)
+}
+
+/// Runs a controlled blocking sleep of `work_ms` on the blocking pool with an admission/completion
+/// deadline of `timeout_ms` (virtual in `@sim_test`, inline when `TROUT_BLOCKING_POOL=off`).
+pub fn blocking_sleep_ms(work_ms: i64, timeout_ms: i64) -> Result[i64, BlockingError] ! Async {
+    let rc = core::blocking_run(0, work_ms, timeout_ms)
+    if rc < 0 {
+        Err(blocking_error(rc))
+    } else {
+        Ok(rc)
+    }
+}
+
+/// Blocks a native blocking worker on `gate_id` until released or `timeout_ms` expires.
+pub fn blocking_gate_wait(gate_id: i64, timeout_ms: i64) -> Result[i64, BlockingError] ! Async {
+    let rc = core::blocking_run(1, gate_id, timeout_ms)
+    if rc < 0 {
+        Err(blocking_error(rc))
+    } else {
+        Ok(rc)
+    }
+}
+
+/// Allocates and echoes an owned buffer of `bytes` on the blocking pool to exercise byte budgets.
+pub fn blocking_echo(bytes: i64, timeout_ms: i64) -> Result[i64, BlockingError] ! Async {
+    let rc = core::blocking_run(2, bytes, timeout_ms)
+    if rc < 0 {
+        Err(blocking_error(rc))
+    } else {
+        Ok(rc)
+    }
+}
+
 /// Explicit configuration for an opt-in persistent multithreaded executor.
 pub struct ExecutorConfig {
     pub workers: i64,
@@ -481,4 +654,18 @@ fn default_coop_config_bounds() {
     assert(cfg.task_budget > 0 && cfg.task_budget <= MAX_COOP_BUDGET)
     assert(cfg.max_consecutive_polls > 0 && cfg.max_consecutive_polls <= MAX_CONSECUTIVE_POLLS)
     assert(cfg.reactor_cadence > 0 && cfg.reactor_cadence <= MAX_REACTOR_CADENCE)
+}
+
+@test
+fn default_blocking_config_bounds() {
+    let cfg = default_blocking_config()
+    assert(cfg.max_workers == DEFAULT_BLOCKING_WORKERS)
+    assert(cfg.max_queue == DEFAULT_BLOCKING_QUEUE)
+    assert(cfg.max_owned_bytes == DEFAULT_BLOCKING_MAX_BYTES)
+    assert(cfg.idle_timeout_ms == DEFAULT_BLOCKING_IDLE_MS)
+    assert(cfg.max_workers > 0 && cfg.max_workers <= MAX_BLOCKING_WORKERS)
+    assert(cfg.max_queue > 0 && cfg.max_queue <= MAX_BLOCKING_QUEUE)
+    assert(cfg.max_owned_bytes >= MIN_BLOCKING_MAX_BYTES && cfg.max_owned_bytes <= MAX_BLOCKING_MAX_BYTES)
+    assert(cfg.idle_timeout_ms >= MIN_BLOCKING_IDLE_MS && cfg.idle_timeout_ms <= MAX_BLOCKING_IDLE_MS)
+    assert(BLOCKING_WORKER_STACK_BYTES == 2097152)
 }

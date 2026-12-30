@@ -31,7 +31,15 @@ impl Wait {
             Op::TlsConnect | Op::TlsHandshake | Op::TlsSend | Op::TlsRecv | Op::TlsClose => {
                 Some(self.id)
             }
+            Op::NetResolve | Op::FileReadAsync | Op::BlockingRun => None,
             _ => self.pending_socket,
+        }
+    }
+
+    pub(crate) fn blocking_token(self) -> Option<i64> {
+        match self.op {
+            Op::NetResolve | Op::FileReadAsync | Op::BlockingRun => self.pending_socket,
+            _ => None,
         }
     }
 
@@ -40,6 +48,8 @@ impl Wait {
             Op::ClockSleep
             | Op::ClockSleepNs
             | Op::NetResolve
+            | Op::FileReadAsync
+            | Op::BlockingRun
             | Op::SignalWait
             | Op::ScopePark
             | Op::ChannelWaitSend
@@ -447,13 +457,18 @@ impl TaskGroupRuntime {
         now: Option<Duration>,
         is_sim: bool,
         net: Option<&dyn NetSlot>,
+        blocking: Option<&crate::blocking::BlockingPool>,
         ready_tokens: &[usize],
     ) -> u64 {
         let wait_is_ready = |w: Wait| -> bool {
             w.deadline == Duration::ZERO
                 || now.is_some_and(|n| w.deadline <= n)
                 || match w.op {
-                    Op::NetResolve => true,
+                    Op::NetResolve | Op::FileReadAsync | Op::BlockingRun => {
+                        is_sim
+                            || w.blocking_token()
+                                .is_some_and(|tok| blocking.is_some_and(|b| b.is_complete(tok)))
+                    }
                     Op::SignalWait => ready_tokens.contains(&(usize::MAX - w.id as usize)),
                     Op::ClockSleep
                     | Op::ClockSleepNs
@@ -474,7 +489,13 @@ impl TaskGroupRuntime {
         let mut woken = 0u64;
         if let Some(s) = &mut self.producer.nested {
             let nested_ready = s.has_exec_completions();
-            woken = woken.saturating_add(s.mark_ready_after_wait(now, is_sim, net, ready_tokens));
+            woken = woken.saturating_add(s.mark_ready_after_wait(
+                now,
+                is_sim,
+                net,
+                blocking,
+                ready_tokens,
+            ));
             if nested_ready && !self.producer.ready {
                 self.producer.ready = true;
                 self.producer.woken_at = now;
@@ -493,7 +514,8 @@ impl TaskGroupRuntime {
                 continue;
             }
             if let Some(s) = &mut self.slots[i].task.nested {
-                let nested_woken = s.mark_ready_after_wait(now, is_sim, net, ready_tokens);
+                let nested_woken =
+                    s.mark_ready_after_wait(now, is_sim, net, blocking, ready_tokens);
                 woken = woken.saturating_add(nested_woken);
                 // Re-enqueue the owning slot so the nested scope resumes.
                 if self.enqueue_ready(i, now) {
@@ -712,6 +734,7 @@ impl Scope {
         now: Option<Duration>,
         is_sim: bool,
         net: Option<&dyn NetSlot>,
+        blocking: Option<&crate::blocking::BlockingPool>,
         ready_tokens: &[usize],
     ) -> u64 {
         match &mut self.kind {
@@ -724,6 +747,7 @@ impl Scope {
                             now,
                             is_sim,
                             net,
+                            blocking,
                             ready_tokens,
                         ));
                         if (nested_exec_ready
@@ -735,7 +759,9 @@ impl Scope {
                             woken = woken.saturating_add(1);
                         }
                     } else if let Some(w) = t.wait
-                        && now.is_some_and(|n| w.deadline <= n)
+                        && (now.is_some_and(|n| w.deadline <= n)
+                            || w.blocking_token()
+                                .is_some_and(|tok| blocking.is_some_and(|b| b.is_complete(tok))))
                         && !t.ready
                     {
                         t.ready = true;
@@ -745,7 +771,9 @@ impl Scope {
                 }
                 woken
             }
-            ScopeKind::Group(g) => g.mark_ready_after_wait(now, is_sim, net, ready_tokens),
+            ScopeKind::Group(g) => {
+                g.mark_ready_after_wait(now, is_sim, net, blocking, ready_tokens)
+            }
         }
     }
 
@@ -887,12 +915,20 @@ impl Services {
     }
 
     pub(super) fn wait_for(&mut self, waits: &[Wait]) -> io::Result<()> {
-        self.wait_for_ready_with_wakes(
-            waits,
-            None,
-            #[cfg(not(target_family = "wasm"))]
-            &[],
-        )
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if waits.iter().any(|w| w.blocking_token().is_some())
+                && let Some(sink) = self.blocking_wake_sink()
+            {
+                let sinks = [sink];
+                return self.wait_for_ready_with_wakes(waits, None, &sinks);
+            }
+            self.wait_for_ready_with_wakes(waits, None, &[])
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            self.wait_for_ready_with_wakes(waits, None)
+        }
     }
 
     fn wait_for_ready_with_wakes(
@@ -1061,8 +1097,11 @@ impl Services {
         if !self.is_sim() {
             let mut exec_bridges = Vec::new();
             s.collect_exec_bridges(&mut exec_bridges);
-            let wake_sinks: Vec<Arc<dyn WakeSink>> =
+            let mut wake_sinks: Vec<Arc<dyn WakeSink>> =
                 exec_bridges.iter().map(|b| b.wake_sink()).collect();
+            if let Some(sink) = self.blocking_wake_sink() {
+                wake_sinks.push(sink);
+            }
             let has_io = waits
                 .iter()
                 .any(|w| w.source().is_some() || w.op == Op::SignalWait);
@@ -1073,8 +1112,9 @@ impl Services {
         let now = self.now_for_wait();
         let is_sim = self.is_sim();
         let net = self.net.as_deref();
+        let blocking = self.blocking.as_ref();
         if let Some(scope) = self.scope.as_mut() {
-            let woken = scope.mark_ready_after_wait(now, is_sim, net, &ready_tokens);
+            let woken = scope.mark_ready_after_wait(now, is_sim, net, blocking, &ready_tokens);
             for _ in 0..woken {
                 self.telemetry.on_wakeup();
             }
@@ -1733,7 +1773,9 @@ impl Services {
                         self.telemetry.on_ready_cleared(id.pack() as u64);
                     }
                     self.record(|| format!("async.cancel {idx}"));
-                    if let Some(hid) = self.current_wait().and_then(Wait::abort_handle) {
+                    if let Some(tok) = self.current_wait().and_then(Wait::blocking_token) {
+                        self.cancel_blocking_job(tok);
+                    } else if let Some(hid) = self.current_wait().and_then(Wait::abort_handle) {
                         self.close(hid);
                     }
                     if self.current_wait().is_some() {
@@ -1807,10 +1849,13 @@ impl Services {
                     bridge.cancel_and_wait_all();
                 }
                 // Also abort any in-flight wait on the producer itself if present.
+                let prod_blocking = g.producer.wait.and_then(Wait::blocking_token);
                 let prod_abort = g.producer.wait.and_then(Wait::abort_handle);
                 let prod_had_wait = g.producer.wait.is_some();
                 g.active_slot = None;
-                if let Some(hid) = prod_abort {
+                if let Some(tok) = prod_blocking {
+                    self.cancel_blocking_job(tok);
+                } else if let Some(hid) = prod_abort {
                     self.close(hid);
                 }
                 if prod_had_wait {
@@ -2031,7 +2076,9 @@ impl Services {
                         self.telemetry.on_ready_cleared(idx as u64);
                     }
                     self.record(|| format!("async.cancel {idx}"));
-                    if let Some(id) = self.current_wait().and_then(Wait::abort_handle) {
+                    if let Some(tok) = self.current_wait().and_then(Wait::blocking_token) {
+                        self.cancel_blocking_job(tok);
+                    } else if let Some(id) = self.current_wait().and_then(Wait::abort_handle) {
                         self.close(id);
                     }
                     if self.current_wait().is_some() {
@@ -2081,8 +2128,14 @@ impl Services {
                     return -1;
                 }
                 #[cfg(not(target_family = "wasm"))]
-                let wake_sinks: Vec<Arc<dyn WakeSink>> =
-                    exec_bridges.iter().map(|b| b.wake_sink()).collect();
+                let wake_sinks: Vec<Arc<dyn WakeSink>> = {
+                    let mut sinks: Vec<Arc<dyn WakeSink>> =
+                        exec_bridges.iter().map(|b| b.wake_sink()).collect();
+                    if let Some(sink) = self.blocking_wake_sink() {
+                        sinks.push(sink);
+                    }
+                    sinks
+                };
                 let mut ready_tokens = Vec::new();
                 let result = if has_group {
                     self.wait_for_ready_with_wakes(
@@ -2109,8 +2162,10 @@ impl Services {
                 };
                 let is_sim = self.is_sim();
                 let net = self.net.as_deref();
+                let blocking = self.blocking.as_ref();
                 if let Some(scope) = self.scope.as_mut() {
-                    let woken = scope.mark_ready_after_wait(now, is_sim, net, &ready_tokens);
+                    let woken =
+                        scope.mark_ready_after_wait(now, is_sim, net, blocking, &ready_tokens);
                     for _ in 0..woken {
                         self.telemetry.on_wakeup();
                     }
@@ -2979,5 +3034,108 @@ mod tests {
         assert!(snap.coop_reactor_services >= 1);
         assert_eq!(snap.coop_max_checkpoint_gap, 8);
         assert!(snap.coop_ready_turns_max <= 3);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn blocking_dns_isolation_numeric_fast_path_and_cancel_late_discard() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let mut s = Services::default();
+        s.enable_telemetry(true);
+
+        // 1. Numeric IP literal resolves synchronously without touching BlockingPool (0 threads).
+        assert_eq!(s.net_input(Op::NetTimeout, &[], 1_000, 0), 0);
+        assert_eq!(s.net_input(Op::NetResolveHost, b"127.0.0.1", 8080, 0), 0);
+        let mut out = [0u8; 64];
+        assert_eq!(s.net_output(Op::NetResolve, &mut out, 0), 24);
+        assert!(s.blocking.is_none());
+
+        // 2. Install a barrier-held DNS hook on the blocking pool (W=1, Q=2).
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let g_hook = Arc::clone(&gate);
+        {
+            let mut cfg_bytes = [0u8; 32];
+            cfg_bytes[0..8].copy_from_slice(&1i64.to_le_bytes());
+            cfg_bytes[8..16].copy_from_slice(&2i64.to_le_bytes());
+            cfg_bytes[16..24].copy_from_slice(&(1024 * 1024i64).to_le_bytes());
+            cfg_bytes[24..32].copy_from_slice(&5_000i64.to_le_bytes());
+            assert_eq!(
+                s.blocking_operation(Op::BlockingSetConfig as i64, &cfg_bytes, 0),
+                0
+            );
+            s.blocking_pool()
+                .set_dns_hook(Some(Arc::new(move |_host, port| {
+                    let mut st = g_hook.0.lock().unwrap();
+                    st.0 = true; // entered
+                    g_hook.1.notify_all();
+                    while !st.1 {
+                        st = g_hook.1.wait(st).unwrap();
+                    }
+                    Ok(vec![SocketAddr::new(
+                        IpAddr::V4(Ipv4Addr::new(10, 20, 30, 40)),
+                        port,
+                    )])
+                })));
+        }
+
+        // 3. Static 2-task scope: task 0 starts blocked DNS; task 1 runs a 1ms timer while DNS is held!
+        assert_eq!(s.schedule(Op::ScopeBegin, 2), 0);
+        assert_eq!(s.schedule(Op::ScopeTask, 0), 0);
+        assert_eq!(s.net_input(Op::NetTimeout, &[], 5_000, 0), 0);
+        assert_eq!(
+            s.net_input(Op::NetResolveHost, b"slow.example.test", 443, 0),
+            0
+        );
+        assert_eq!(s.net_output(Op::NetResolve, &mut out, 0), IO_PENDING);
+
+        // Wait until the blocking worker has entered the DNS hook.
+        {
+            let mut st = gate.0.lock().unwrap();
+            while !st.0 {
+                st = gate.1.wait(st).unwrap();
+            }
+        }
+
+        // Task 1 sleeps 1ms and completes while task 0's DNS worker is STILL held at the barrier!
+        assert_eq!(s.schedule(Op::ScopeTask, 1), 0);
+        assert_eq!(s.sleep_for(Op::ClockSleep, 1, 0), IO_PENDING);
+        assert_eq!(s.schedule(Op::ScopeWait, 0), 0);
+        assert_eq!(s.schedule(Op::ScopeTask, 1), 0);
+        assert_eq!(s.sleep_for(Op::ClockSleep, 1, 0), 0);
+
+        // Task 0 is still pending! Now cancel task 0 while its worker is blocked.
+        assert_eq!(s.schedule(Op::ScopeTask, 0), 0);
+        assert_eq!(s.net_output(Op::NetResolve, &mut out, 0), IO_PENDING);
+        assert_eq!(s.schedule(Op::ScopeCancel, 0), 0);
+        assert_eq!(s.schedule(Op::ScopeEnd, 0), 0);
+
+        // Release the DNS gate after cancellation and wait for the detached worker to discard late result.
+        {
+            let mut st = gate.0.lock().unwrap();
+            st.1 = true;
+            gate.1.notify_all();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while s.blocking.as_ref().unwrap().late_discards() == 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(s.blocking.as_ref().unwrap().late_discards(), 1);
+        assert_eq!(s.blocking.as_ref().unwrap().outstanding_bytes(), 0);
+
+        // Clean shutdown reports 0 detached workers.
+        assert_eq!(
+            s.blocking_operation(Op::BlockingShutdown as i64, &[], 2_000),
+            0
+        );
+        let snap = s.telemetry_snapshot();
+        assert_eq!(snap.blocking_submitted, 1);
+        assert_eq!(snap.blocking_cancelled_running, 1);
+        assert_eq!(snap.blocking_late_discards, 1);
+        assert_eq!(snap.blocking_workers_peak, 1);
+        assert_eq!(snap.blocking_outstanding_bytes_live, 0);
     }
 }

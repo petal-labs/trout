@@ -385,6 +385,26 @@ pub fn read(mut f: File, mut buf: Bytes) -> i64 ! FS {
     core::fs_read(mut buf, f.handle)
 }
 
+/// Reads up to `max_bytes` from `path` on the bounded native blocking worker pool
+/// without blocking the async scheduler thread (virtual in `@sim_test`).
+pub fn read_bytes_async(mut p: @stack, path: Str, max_bytes: i64, timeout_ms: i64) -> Result[Bytes, FsError] @p ! Async, FS, Alloc(p) {
+    if max_bytes < 0 || timeout_ms < 0 {
+        return Err(InvalidInput)
+    }
+    let mut buf = match Bytes::try_alloc(mut p, max_bytes, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(FsPoolFull),
+    }
+    let n = core::fs_read_async(path, timeout_ms, mut buf)
+    if n < 0 {
+        return Err(error_from_code(n, ReadFailed))
+    }
+    match core::view(buf, 0, n) {
+        Some(v) => Ok(v),
+        None => Err(ReadFailed),
+    }
+}
+
 pub fn seek(mut f: File, pos: io::SeekFrom) -> Result[i64, FsError] ! FS {
     let n = seek_handle(f.handle, pos)
     if n < 0 {
@@ -1482,4 +1502,24 @@ fn open_options_random_access_metadata_links_and_streaming_dir() ! FS {
         _ => false,
     })
     assert(!path_exists("ws"))
+}
+
+@sim_test
+fn read_bytes_async_virtual_fs() ! Async, FS {
+    pool p = StackPool::fixed(512)
+    assert(match write_str_file(mut p, "async-read.txt", "trout-blocking-fs") {
+        Ok(17) => true,
+        _ => false,
+    })
+    let ok_read = match read_bytes_async(mut p, "async-read.txt", 64, 1000).await {
+        Ok(data) => data.len == 17,
+        Err(_) => false,
+    }
+    assert(ok_read)
+    let missing = match read_bytes_async(mut p, "missing-async.txt", 64, 1000).await {
+        Err(NotFound) => true,
+        _ => false,
+    }
+    assert(missing)
+    let _ = remove_file("async-read.txt")
 }
