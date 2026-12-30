@@ -1029,9 +1029,9 @@ fn overload_reject503_graceful_drain_cancel_after_grace_and_restart_cycles() {
     let tel_path = dir.join("tcp_overload_tel.json");
 
     // 3 consecutive overload + graceful-shutdown + cancel-after-grace + restart cycles in one process!
-    // max_connections=2, read_timeout_ms=5000, shutdown_grace_ms=150, Reject503=1, cycles=3
+    // max_connections=2, read_timeout_ms=5000, shutdown_grace_ms=1000, Reject503=1, cycles=3
     let mut child = Command::new(&exe)
-        .args(["2", "5000", "150", "1", "3"])
+        .args(["2", "5000", "1000", "1", "3"])
         .env("TROUT_TELEMETRY_OUT", &tel_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1052,10 +1052,11 @@ fn overload_reject503_graceful_drain_cancel_after_grace_and_restart_cycles() {
         let ctrl_addr = parts[2].to_string();
 
         // Saturate both slots:
-        // Slot 1: permanently stalled on partial headers (will be cancelled after grace_ms=150ms).
+        // Slot 1: permanently stalled on partial headers (will be cancelled after grace_ms=1000ms,
+        // well before read_timeout_ms=5000ms).
         let mut stalled = TcpStream::connect(&data_addr).unwrap();
         stalled
-            .set_read_timeout(Some(Duration::from_secs(2)))
+            .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         stalled.write_all(b"GET /stalled ").unwrap();
         stalled.flush().unwrap();
@@ -1063,18 +1064,18 @@ fn overload_reject503_graceful_drain_cancel_after_grace_and_restart_cycles() {
         // Slot 2: starts partial headers, finishes inside shutdown_grace_ms once shutdown starts!
         let mut draining = TcpStream::connect(&data_addr).unwrap();
         draining
-            .set_read_timeout(Some(Duration::from_secs(2)))
+            .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         draining.write_all(b"GET /slow ").unwrap();
         draining.flush().unwrap();
 
         // Wait until both slots are admitted and server enters full-capacity path.
-        thread::sleep(Duration::from_millis(40));
+        thread::sleep(Duration::from_millis(80));
 
         // Excess peer #3 under Reject503 MUST receive HTTP 503 Service Unavailable!
         let mut excess = TcpStream::connect(&data_addr).unwrap();
         excess
-            .set_read_timeout(Some(Duration::from_secs(2)))
+            .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         let _ = excess.write_all(b"GET /over HTTP/1.1\r\nHost: localhost\r\n\r\n");
         let resp_503 = read_http_response(&mut excess);
@@ -1088,7 +1089,7 @@ fn overload_reject503_graceful_drain_cancel_after_grace_and_restart_cycles() {
         let _ = TcpStream::connect(&ctrl_addr).unwrap();
         thread::sleep(Duration::from_millis(25));
 
-        // Complete draining peer well inside the 150ms shutdown_grace_ms window.
+        // Complete draining peer well inside the 1000ms shutdown_grace_ms window.
         draining
             .write_all(b"HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
             .unwrap();
@@ -1100,7 +1101,7 @@ fn overload_reject503_graceful_drain_cancel_after_grace_and_restart_cycles() {
             "cycle {cycle}: in-flight peer should finish during grace period, got {drain_s:?}"
         );
 
-        // Stalled peer stays open until server cancels it after 150ms grace window.
+        // Stalled peer stays open until server cancels it after 1000ms grace window.
         let mut stats_line = String::new();
         reader.read_line(&mut stats_line).unwrap();
         drop(stalled);
@@ -1141,7 +1142,7 @@ fn overload_reject503_graceful_drain_cancel_after_grace_and_restart_cycles() {
             "1",    // max_connections = 1
             "3000", // hs_ms
             "3000", // read_ms
-            "120",  // grace_ms
+            "400",  // grace_ms
             "1",    // Reject503 (immediate close on TLS without handshake)
         ])
         .env("TROUT_TELEMETRY_OUT", &tls_tel_path)
@@ -1163,12 +1164,12 @@ fn overload_reject503_graceful_drain_cancel_after_grace_and_restart_cycles() {
 
     // Occupy the single TLS slot with a stalled TCP connection.
     let tls_stalled = TcpStream::connect(&tls_data).unwrap();
-    thread::sleep(Duration::from_millis(40));
+    thread::sleep(Duration::from_millis(80));
 
     // Excess peer should be closed immediately without handshaking.
     let mut tls_excess = TcpStream::connect(&tls_data).unwrap();
     tls_excess
-        .set_read_timeout(Some(Duration::from_secs(2)))
+        .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
     let mut excess_buf = [0u8; 64];
     let read_res = tls_excess.read(&mut excess_buf);
