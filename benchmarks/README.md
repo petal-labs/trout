@@ -155,16 +155,22 @@ Peak RSS (`maxrss_kib`) and CPU time (`--rusage`) are measured by a small C laun
 | Workload | Matrix Target | Baseline Implementation |
 | --- | --- | --- |
 | `spawn_completions` | 100,000 cumulative child completions with bounded in-flight work | Repeated fixed `async scope` `try_join` pairs (`peak_slots = 2`, 50,000 × 2 completions) |
+| `dynamic_task_group_completions` | 100,000 dynamic `std::task` completions across capacity sweep | `s.group` sliding-window completion throughput, capacity sweep (1/2/64/1024), cancellation rounds, and `@sim_test` (#231) |
+| `task_memory_budgets` | Per-task memory budgets & ownership-transfer enforcement | `s.group_budgeted` throughput, large-frame & nested-group budgets, boundary rejection/rollback, and `@sim_test` (#233) |
 | `channel_pingpong_cap1`, `channel_pingpong_cap64`, `channel_oneshot` | Channel ping-pong (capacities 1 & 64) + oneshot | `std::channel::bounded` and `std::channel::oneshot` with strict FIFO order and RTT p50/p95/p99 |
 | `timers_loop` | 10,000 timers | Native timer deadline accuracy + 10,000-timer deterministic `@sim_test` |
 | `idle_loopback_sockets` | Up to 10,000 idle loopback sockets | Loopback TCP pairs held idle to measure RSS/conn, idle CPU, and handle cleanup; explicitly skipped with reason if `RLIMIT_NOFILE` is insufficient (never a synthetic zero) |
 | `http_loopback_serial` | HTTP/1.1 slow peers mixed with fast clients | Serial `std::http::Server::serve_tcp_once` baseline driven by mixed fast + slow clients |
 | `tls_loopback_serial` | TLS 1.3 slow peers mixed with fast clients | Serial `std::http::Server::serve_tls_once` baseline driven by mixed fast + slow clients |
+| `http_concurrent_mixed_peers` | Concurrent HTTP/1.1 TCP serving under mixed fast + slow peers | Opt-in `Server::serve_tcp_concurrent_stats` with keep-alive, capacity sweep, and fast-client p99 isolation (#232) |
+| `tls_concurrent_mixed_peers` | Concurrent TLS 1.3 serving under mixed fast + slow + stalled-handshake peers | Opt-in `Server::serve_tls_concurrent_stats` with split accept/handshake and fast-client p99 isolation (#232) |
 | `cancel_teardown_exhaustion` | Cancellation, pool exhaustion, repeated teardown | `StackPool` exhaustion + eager `try_join` UDP cleanup + 3-way `race` teardown + `@sim_test` |
 | `scoped_cpu_matmul` | Scoped CPU work + serial matrix multiplication | Serial vs 2-worker `std::thread::scope` matmul with exact checksum parity, speedup, and CPU time |
+| `multithreaded_executor_matmul` | Opt-in persistent multithreaded executor scaling matrix | Single-thread `s.group_with` vs 1/2/N persistent workers (`s.group_with_on`) vs `thread::scope` matmul, short jobs, uneven jobs, repeated startup/shutdown lifecycle, and zero-thread `@sim_test` (#234) |
+| `coop_fairness` | Cooperative execution budgets & starvation fairness matrix | Always-ready producer beside timer/channel/TCP loopback, 2/64/1024 runnable children sweeping budgets (`16`, `64`, `256`, `disabled`), nested scopes, cancellation under load, single uncontended overhead, and `@sim_test` (#235) |
 | `multifile_build` | Multi-file build control | Cold and incremental builds of `examples/project_demo/trout.toml` |
 
-Dynamic workloads not yet implemented on `main` (`dynamic_task_group_completions` for #231, `http_concurrent_mixed_peers` / `tls_concurrent_mixed_peers` for #232, `multithreaded_executor_matmul` for #234) are recorded explicitly with `"status": "pending"` and `"blocked_by"`.
+All planned P0/P1 concurrency workloads (#230–#234) are now active in `ACTIVE_WORKLOAD_ORDER`.
 
 ### Reproducible Commands
 

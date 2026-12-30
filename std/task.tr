@@ -13,6 +13,203 @@ pub const MAX_GROUP_CAPACITY: i64 = 65536
 /// Maximum per-slot frame reservation accepted by `checked_frame_bytes` (64 MiB).
 pub const MAX_SLOT_BYTES: i64 = 67108864
 
+/// Platform-enforced upper bound on persistent OS worker threads per executor.
+pub const MAX_EXECUTOR_WORKERS: i64 = 256
+
+/// Platform-enforced upper bound on total queued jobs across a persistent executor.
+pub const MAX_EXECUTOR_QUEUE: i64 = 65536
+
+/// Explicit native OS stack size per persistent worker thread (2 MiB).
+pub const EXECUTOR_WORKER_STACK_BYTES: i64 = 2097152
+
+/// Default cooperative work units per task poll turn.
+pub const DEFAULT_COOP_BUDGET: i64 = 256
+
+/// Maximum cooperative work units per task poll turn.
+pub const MAX_COOP_BUDGET: i64 = 1048576
+
+/// Default maximum consecutive runnable child polls before servicing reactor/producer.
+pub const DEFAULT_MAX_CONSECUTIVE_POLLS: i64 = 64
+
+/// Maximum consecutive runnable child polls accepted by `CoopConfig`.
+pub const MAX_CONSECUTIVE_POLLS: i64 = 65536
+
+/// Default non-blocking reactor and timer service cadence (in polls).
+pub const DEFAULT_REACTOR_CADENCE: i64 = 64
+
+/// Maximum reactor service cadence accepted by `CoopConfig`.
+pub const MAX_REACTOR_CADENCE: i64 = 65536
+
+/// Cooperative execution budget and reactor service cadence configuration.
+pub struct CoopConfig {
+    pub task_budget: i64,
+    pub max_consecutive_polls: i64,
+    pub reactor_cadence: i64,
+}
+
+/// Errors returned by cooperative budget configuration.
+pub enum CoopError {
+    CoopInvalidConfig,
+}
+
+/// Default cooperative fairness configuration (`task_budget = 256`, `max_consecutive_polls = 64`, `reactor_cadence = 64`).
+pub fn default_coop_config() -> CoopConfig {
+    CoopConfig { task_budget: DEFAULT_COOP_BUDGET, max_consecutive_polls: DEFAULT_MAX_CONSECUTIVE_POLLS, reactor_cadence: DEFAULT_REACTOR_CADENCE }
+}
+
+/// Applies a validated cooperative execution budget configuration to the current scheduler.
+/// Returns `Err(CoopInvalidConfig)` without mutating active settings if any field is `<= 0` or exceeds its bound.
+pub fn set_coop_config(cfg: CoopConfig) -> Result[bool, CoopError] ! Async {
+    if core::coop_set_config(cfg, 0) < 0 {
+        Err(CoopInvalidConfig)
+    } else {
+        Ok(true)
+    }
+}
+
+/// Explicitly disables cooperative budget enforcement on the current scheduler.
+pub fn disable_coop_budget() -> bool ! Async {
+    core::coop_set_config(default_coop_config(), 1) == 0
+}
+
+/// Queries the active cooperative execution budget configuration (`task_budget == 0` when disabled).
+pub fn coop_config() -> CoopConfig ! Async {
+    CoopConfig { task_budget: core::coop_get_config("", 0), max_consecutive_polls: core::coop_get_config("", 1), reactor_cadence: core::coop_get_config("", 2) }
+}
+
+/// Explicitly yields the current async task to the tail of the ready queue, servicing
+/// pending siblings, timers, I/O readiness, and cancellation before resuming.
+pub fn yield_now() -> bool ! Async {
+    core::coop_yield("", 0) == 0
+}
+
+/// Explicit configuration for an opt-in persistent multithreaded executor.
+pub struct ExecutorConfig {
+    pub workers: i64,
+    pub queue_capacity: i64,
+}
+
+/// Conservative default configuration (2 persistent workers, 256 bounded queue slots).
+pub fn default_executor_config() -> ExecutorConfig {
+    ExecutorConfig { workers: 2, queue_capacity: 256 }
+}
+
+/// Errors returned by persistent executor creation, warm-up, and shutdown.
+pub enum ExecutorError {
+    ExecUnsupported,
+    ExecInvalidConfig,
+    ExecSpawnFailed,
+    ExecQueueFull,
+    ExecClosed,
+}
+
+fn executor_error(code: i64) -> ExecutorError {
+    match code {
+        -4 => ExecUnsupported,
+        -5 => ExecQueueFull,
+        -6 => ExecClosed,
+        -7 => ExecSpawnFailed,
+        _ => ExecInvalidConfig,
+    }
+}
+
+struct ExecWord {
+    value: i64,
+}
+
+/// Opt-in persistent multithreaded executor owned by a caller's stack pool.
+///
+/// Workers are created lazily on first submission or explicit `warm_up()` (0 OS threads before
+/// first use). Calling `shutdown()` stops admission, joins every worker thread, and consumes
+/// the linear handle.
+pub struct Executor @p {
+    handle: i64,
+}
+
+/// Creates a bounded persistent executor owned by pool `p`.
+/// Spawns 0 OS threads until the first task is submitted or `warm_up()` is called.
+pub fn executor_start(mut p: @stack, cfg: ExecutorConfig) -> Result[Executor, ExecutorError] @p ! Thread, Alloc(p) {
+    let q: ExecWord = ExecWord { value: cfg.queue_capacity }
+    let id = core::executor_new(mut p, cfg.workers, q)
+    if id < 0 {
+        Err(executor_error(id))
+    } else {
+        Ok(Executor { handle: id })
+    }
+}
+
+impl Executor {
+    /// Configured persistent worker thread count.
+    pub fn workers(self) -> i64 ! Thread {
+        let sel: ExecWord = ExecWord { value: 0 }
+        core::executor_query(self.handle, sel)
+    }
+
+    /// Number of currently live persistent OS worker threads (0 before lazy start or after shutdown).
+    pub fn active_workers(self) -> i64 ! Thread {
+        let sel: ExecWord = ExecWord { value: 1 }
+        core::executor_query(self.handle, sel)
+    }
+
+    /// Configured maximum bounded queued job capacity.
+    pub fn queue_capacity(self) -> i64 ! Thread {
+        let sel: ExecWord = ExecWord { value: 2 }
+        core::executor_query(self.handle, sel)
+    }
+
+    /// Number of jobs currently queued waiting for a persistent worker.
+    pub fn queued(self) -> i64 ! Thread {
+        let sel: ExecWord = ExecWord { value: 3 }
+        core::executor_query(self.handle, sel)
+    }
+
+    /// Number of jobs currently executing on persistent worker threads.
+    pub fn inflight(self) -> i64 ! Thread {
+        let sel: ExecWord = ExecWord { value: 4 }
+        core::executor_query(self.handle, sel)
+    }
+
+    /// Whether the executor has been shut down.
+    pub fn is_closed(self) -> bool ! Thread {
+        let sel: ExecWord = ExecWord { value: 5 }
+        core::executor_query(self.handle, sel) != 0
+    }
+
+    /// Total jobs completed on this executor.
+    pub fn completed(self) -> i64 ! Thread {
+        let sel: ExecWord = ExecWord { value: 6 }
+        core::executor_query(self.handle, sel)
+    }
+
+    /// Total submissions rejected because bounded queues were full.
+    pub fn queue_full_count(self) -> i64 ! Thread {
+        let sel: ExecWord = ExecWord { value: 7 }
+        core::executor_query(self.handle, sel)
+    }
+
+    /// Eagerly spawns all configured persistent worker threads (idempotent if already started).
+    /// Rolls back and joins any partially started workers if OS thread creation fails.
+    pub fn warm_up(self) -> Result[bool, ExecutorError] ! Thread {
+        let code = core::executor_warm_up(self.handle)
+        if code < 0 {
+            Err(executor_error(code))
+        } else {
+            Ok(true)
+        }
+    }
+
+    /// Stops admission, cancels unstarted queued jobs, joins every worker thread, and consumes
+    /// this linear handle.
+    pub fn shutdown(move self) -> Result[bool, ExecutorError] ! Thread {
+        let code = core::executor_shutdown(self.handle)
+        if code < 0 {
+            Err(executor_error(code))
+        } else {
+            Ok(true)
+        }
+    }
+}
+
 /// Errors returned by dynamic task-group creation, reservation, and capacity queries.
 pub enum GroupError {
     InvalidCapacity,
@@ -22,6 +219,7 @@ pub enum GroupError {
     Closed,
     Failed,
     Cancelled,
+    BudgetExceeded,
 }
 
 /// Errors returned by `try_spawn` and `spawn`, returning the unadmitted input value to the caller
@@ -32,6 +230,7 @@ pub enum SpawnError[T] {
     SpawnClosed(T),
     SpawnFailed(T),
     SpawnCancelled(T),
+    SpawnBudgetExceeded(T),
 }
 
 /// Errors returned by nonblocking `try_next`.
@@ -67,14 +266,47 @@ pub fn checked_frame_bytes(capacity: i64, bytes_per_slot: i64) -> Option[i64] {
     Some(capacity * bytes_per_slot)
 }
 
+/// Overflow-checked total task-group memory budget (frames + per-slot runtime bookkeeping + shared overhead).
+/// Aligns `frame_bytes` up to an 8-byte word boundary before multiplying by `capacity`.
+pub fn checked_group_budget(capacity: i64, frame_bytes: i64, runtime_slot_bytes: i64, shared_bytes: i64) -> Option[i64] {
+    if capacity <= 0 || capacity > MAX_GROUP_CAPACITY {
+        return None
+    }
+    if frame_bytes <= 0 || frame_bytes > MAX_SLOT_BYTES {
+        return None
+    }
+    if runtime_slot_bytes < 0 || shared_bytes < 0 {
+        return None
+    }
+    let rem = frame_bytes % 8
+    let aligned_frame = if rem == 0 {
+        frame_bytes
+    } else {
+        frame_bytes + (8 - rem)
+    }
+    if runtime_slot_bytes > 9223372036854775807 - aligned_frame {
+        return None
+    }
+    let per_slot = aligned_frame + runtime_slot_bytes
+    if per_slot > 9223372036854775807 / capacity {
+        return None
+    }
+    let slots_total = capacity * per_slot
+    if slots_total > 9223372036854775807 - shared_bytes {
+        return None
+    }
+    Some(shared_bytes + slots_total)
+}
+
 impl[In, Out, E] TaskGroup[In, Out, E] {
-    /// Nonblocking slot reservation. Returns `Err(Full)`, `Err(Closed)`, `Err(Failed)`, or `Err(Cancelled)`.
+    /// Nonblocking slot reservation. Returns `Err(Full)`, `Err(BudgetExceeded)`, `Err(Closed)`, `Err(Failed)`, or `Err(Cancelled)`.
     pub fn try_reserve(mut self) -> Result[Permit, GroupError] {
         Err(Closed)
     }
 
     /// Waits for capacity by driving active children. Returns `Err(DrainRequired)` if all slots
-    /// hold undrained completions so a single-owner producer/consumer never deadlocks.
+    /// hold undrained completions so a single-owner producer/consumer never deadlocks, or
+    /// `Err(BudgetExceeded)` if the group's explicit byte budget cannot admit another live slot.
     pub fn reserve(mut self) -> Result[Permit, GroupError] ! Async {
         Err(Closed)
     }
@@ -94,8 +326,8 @@ impl[In, Out, E] TaskGroup[In, Out, E] {
         Err(SpawnClosed(input))
     }
 
-    /// Waits for space (driving active children) and admits `input`. On refusal or `DrainRequired`,
-    /// returns `input` untouched inside `SpawnError[In]`.
+    /// Waits for space (driving active children) and admits `input`. On refusal, `BudgetExceeded`,
+    /// or `DrainRequired`, returns `input` untouched inside `SpawnError[In]`.
     pub fn spawn(mut self, input: In) -> Result[bool, SpawnError[In]] ! Async {
         Err(SpawnClosed(input))
     }
@@ -163,6 +395,31 @@ impl[In, Out, E] TaskGroup[In, Out, E] {
     pub fn is_failed(self) -> bool {
         false
     }
+
+    /// Exact compiler-generated coroutine frame size (bytes) reserved per slot in the backing `frames` pool.
+    pub fn frame_bytes(self) -> i64 {
+        0
+    }
+
+    /// Total per-slot memory budget in bytes (`frame_bytes` + runtime slot & queue bookkeeping).
+    pub fn slot_bytes(self) -> i64 {
+        0
+    }
+
+    /// Fixed shared per-group runtime bookkeeping overhead in bytes (independent of capacity).
+    pub fn shared_bytes(self) -> i64 {
+        0
+    }
+
+    /// Currently reserved live task-owned bytes (`shared_bytes` + occupied slots * `slot_bytes`).
+    pub fn reserved_bytes(self) -> i64 {
+        0
+    }
+
+    /// Configured maximum byte budget for this group.
+    pub fn budget_bytes(self) -> i64 {
+        0
+    }
 }
 
 @test
@@ -191,4 +448,37 @@ fn checked_frame_bytes_bounds() {
         Some(n) => n == 32768,
         None => false,
     })
+    assert(match checked_group_budget(10, 100, 248, 448) {
+        Some(n) => n == 3968,
+        None => false,
+    })
+    assert(match checked_group_budget(64, 128, -1, 0) {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match checked_group_budget(1000, 64, 9223372036854775800, 0) {
+        None => true,
+        Some(_) => false,
+    })
+}
+
+@test
+fn default_executor_config_bounds() {
+    let cfg = default_executor_config()
+    assert(cfg.workers == 2)
+    assert(cfg.queue_capacity == 256)
+    assert(cfg.workers > 0 && cfg.workers <= MAX_EXECUTOR_WORKERS)
+    assert(cfg.queue_capacity > 0 && cfg.queue_capacity <= MAX_EXECUTOR_QUEUE)
+    assert(EXECUTOR_WORKER_STACK_BYTES == 2097152)
+}
+
+@test
+fn default_coop_config_bounds() {
+    let cfg = default_coop_config()
+    assert(cfg.task_budget == DEFAULT_COOP_BUDGET)
+    assert(cfg.max_consecutive_polls == DEFAULT_MAX_CONSECUTIVE_POLLS)
+    assert(cfg.reactor_cadence == DEFAULT_REACTOR_CADENCE)
+    assert(cfg.task_budget > 0 && cfg.task_budget <= MAX_COOP_BUDGET)
+    assert(cfg.max_consecutive_polls > 0 && cfg.max_consecutive_polls <= MAX_CONSECUTIVE_POLLS)
+    assert(cfg.reactor_cadence > 0 && cfg.reactor_cadence <= MAX_REACTOR_CADENCE)
 }

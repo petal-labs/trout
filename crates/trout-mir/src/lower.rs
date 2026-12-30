@@ -1207,9 +1207,6 @@ pub fn lower_general_functions(
         out.push(mfn);
     }
 
-    if index.runtime_fns.contains_key("trout_rt_thread_pair") {
-        threads::check_worker_calls(&out, &ambient, &index)?;
-    }
     // Emit C ABI imports and compiler-synthesized executable `req`/`ens` FFI wrappers.
     let mut extern_fns = Vec::new();
     let extern_sigs: Vec<FnSig> = index.extern_fns.values().cloned().collect();
@@ -1220,6 +1217,12 @@ pub fn lower_general_functions(
     }
 
     out.extend(index.helper_fns.into_values());
+    index.helper_fns = BTreeMap::new();
+    if index.runtime_fns.contains_key("trout_rt_thread_pair")
+        || index.runtime_fns.contains_key("trout_rt_executor_submit")
+    {
+        threads::check_worker_calls(&out, &ambient, &index)?;
+    }
     extern_fns.extend(index.runtime_fns.into_values());
     Ok((out, extern_fns))
 }
@@ -3983,6 +3986,7 @@ impl<'a> FnLowerer<'a> {
         self.loop_stack
             .push((hdr_bb.clone(), exit_bb.clone(), self.regions.scopes.len()));
         self.start_block(body_bb);
+        self.emit_coop_checkpoint();
         let _ = self.lower_block(body, None)?;
         if !self.terminated {
             self.terminate(MirTerminator::Jump(hdr_bb));
@@ -4048,6 +4052,7 @@ impl<'a> FnLowerer<'a> {
         self.loop_stack
             .push((step_bb.clone(), exit_bb.clone(), self.regions.scopes.len()));
         self.start_block(body_bb);
+        self.emit_coop_checkpoint();
         let _ = self.lower_block(body, None)?;
         if !self.terminated {
             self.terminate(MirTerminator::Jump(step_bb.clone()));

@@ -1,9 +1,13 @@
 //! The only readiness adapter. Mio owns the epoll, kqueue or Windows completion port and registrations.
 use crate::telemetry::ReactorWaitStats;
-use mio::{Events, Interest, Poll, Token, event::Source};
+use mio::{Events, Interest, Poll, Token, Waker, event::Source};
 use std::cell::Cell;
 use std::io;
 use std::time::Instant;
+
+/// Reserved reactor token used by `mio::Waker` to interrupt idle OS polls when
+/// background executor workers complete jobs.
+pub(crate) const WAKER_TOKEN: usize = usize::MAX - 1;
 
 #[derive(Debug)]
 pub(crate) struct Reactor {
@@ -26,6 +30,9 @@ impl Reactor {
             polls: 0,
             event_count: 0,
         })
+    }
+    pub fn waker(&self) -> io::Result<Waker> {
+        Waker::new(self.poll.registry(), Token(WAKER_TOKEN))
     }
     pub fn register(
         &self,
@@ -91,9 +98,18 @@ impl Reactor {
             .iter()
             .any(|event| event.token() == Token(token))
     }
+    #[cfg(windows)]
+    pub fn has_waker(&self) -> bool {
+        self.events
+            .iter()
+            .any(|event| event.token() == Token(WAKER_TOKEN))
+    }
     pub fn ready_tokens(&self, out: &mut Vec<usize>) {
         for event in &self.events {
-            out.push(event.token().0);
+            let tok = event.token().0;
+            if tok != WAKER_TOKEN {
+                out.push(tok);
+            }
         }
     }
     pub fn stats(&self) -> ReactorWaitStats {

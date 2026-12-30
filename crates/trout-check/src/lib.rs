@@ -15,13 +15,17 @@ pub mod target;
 pub use target::TargetProfile;
 
 pub use checker::{
-    CheckDiagnostic, CheckOptions, CheckOutput, SurfaceFn, TrustAuditEntry, check_workspace,
-    check_workspace_with_policy,
+    CheckDiagnostic, CheckOptions, CheckOutput, SurfaceFn, TransferClass, TrustAuditEntry,
+    check_workspace, check_workspace_with_policy,
 };
 pub use layout::{
-    AsyncFrameLayout, POOL_SLICE_OVERHEAD, StructLayoutInfo, TARGET_ARITH_PROFILE, TypeLayout,
-    align_up, compute_async_frame_layout, compute_poly_async_frame_layout, compute_struct_layout,
-    compute_type_layout, layout_of_slice, primitive_layout,
+    AsyncFrameLayout, COROUTINE_POOL_HEADER_BYTES, ExternalResourceBudgets,
+    MAX_TASK_GROUP_CAPACITY, POOL_SLICE_OVERHEAD, StructLayoutInfo, TARGET_ARITH_PROFILE,
+    TaskMemoryBudget, TypeLayout, align_up, compute_async_frame_layout,
+    compute_async_frame_layout_for_target, compute_poly_async_frame_layout, compute_struct_layout,
+    compute_struct_layout_checked, compute_task_group_budget, compute_type_layout,
+    compute_type_layout_checked, layout_of_slice, primitive_layout, primitive_layout_for_target,
+    runtime_slot_bytes_for_target, shared_group_bytes_for_target,
 };
 pub use lock::{
     LockViolation, SpecLockManifest, VerifierPolicy, compute_spec_lock, verify_against_baseline,

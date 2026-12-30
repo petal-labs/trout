@@ -647,6 +647,27 @@ impl<'a> Machine<'a> {
                         let status = self.thread_pair(workers, ids, *words)?;
                         env.insert(dst.clone(), MVal::I64(status));
                     }
+                    MirStmt::ExecutorSubmit {
+                        dst,
+                        exec_id,
+                        slot_id,
+                        worker_fn,
+                        frame,
+                    } => {
+                        let eid = eval_op(exec_id, &env)?.as_i64()?;
+                        let sid = eval_op(slot_id, &env)?.as_i64()?;
+                        let frame_id = env[frame].as_ptr()?;
+                        let outcome = self
+                            .exec_fn(worker_fn, &[MVal::Ptr(frame_id), MVal::I64(0)])?
+                            .as_i64()?;
+                        let status = trout_runtime::threads::executor_submit_inline(
+                            &mut self.files,
+                            eid,
+                            sid,
+                            || outcome,
+                        );
+                        env.insert(dst.clone(), MVal::I64(status));
+                    }
                     MirStmt::Call { dst, callee, args } => {
                         let mut cargs = Vec::with_capacity(args.len());
                         for (a, _) in args {

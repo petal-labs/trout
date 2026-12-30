@@ -5,6 +5,7 @@ pub mod compiled_abi;
 mod crypto;
 pub mod decimal_f32;
 mod environment;
+pub mod executor;
 pub mod ffi;
 mod network;
 #[cfg(not(target_family = "wasm"))]
@@ -29,8 +30,16 @@ pub mod telemetry;
 pub mod threads;
 
 pub use async_sim::{
-    CompiledScopeOutcome, ContextResult, FetchErr, SIM_SCHEDULER_VERSION, SimEndpointRule, SimRng,
-    SimRuntime, SimTrace, TaskPool, run_canonical_planner_sim,
+    COOP_TRACE_VERSION, CompiledScopeOutcome, ContextResult, FetchErr, SIM_SCHEDULER_VERSION,
+    SimEndpointRule, SimRng, SimRuntime, SimTrace, TaskPool, run_canonical_planner_sim,
+};
+pub use executor::{
+    EXEC_ERR_CLOSED, EXEC_ERR_INVALID, EXEC_ERR_QUEUE_FULL, EXEC_ERR_SPAWN_FAILED,
+    EXEC_ERR_UNSUPPORTED, EXEC_OUTCOME_ERR, EXEC_OUTCOME_OK, EXEC_QUERY_ACTIVE_WORKERS,
+    EXEC_QUERY_COMPLETED, EXEC_QUERY_INFLIGHT, EXEC_QUERY_IS_CLOSED, EXEC_QUERY_QUEUE_CAP,
+    EXEC_QUERY_QUEUE_FULL_COUNT, EXEC_QUERY_QUEUED, EXEC_QUERY_WORKERS,
+    EXECUTOR_WORKER_STACK_BYTES, ExecutorConfig, ExecutorStats, MAX_EXECUTOR_QUEUE,
+    MAX_EXECUTOR_WORKERS, PersistentExecutor,
 };
 pub use ffi::{FfiBoundaryViolation, call_quarantined_ffi};
 #[cfg(not(target_family = "wasm"))]
@@ -39,8 +48,16 @@ pub use pools::{
     ArenaPool, DetachedHandle, DetachedIdx, DetachedSpan, PoolFull, PoolIdGen, SlicePool,
     SlicePoolMark, SlotPool, StackPool, SubPool,
 };
+pub use scheduler::{runtime_slot_bookkeeping_bytes, shared_group_bookkeeping_bytes};
+pub use services::{
+    CoopConfig, DEFAULT_COOP_BUDGET, DEFAULT_MAX_CONSECUTIVE_POLLS, DEFAULT_REACTOR_CADENCE,
+    MAX_CONSECUTIVE_POLLS, MAX_COOP_BUDGET, MAX_REACTOR_CADENCE,
+};
 pub use task_graph::{TaskGraph, TaskNode};
-pub use task_pool::{MAX_GROUP_CAPACITY, RingBuf, SlotId, SlotState, TaskPoolTelemetry};
+pub use task_pool::{
+    MAX_GROUP_CAPACITY, ReserveError, RingBuf, SlotId, SlotState, TaskGroupBudgetSpec,
+    TaskPoolTelemetry,
+};
 pub use telemetry::{
     LatencySummary, ReactorWaitStats, TelemetrySnapshot, ThreadDispatchStats, TimeDomainMetrics,
 };

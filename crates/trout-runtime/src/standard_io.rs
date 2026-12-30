@@ -909,21 +909,48 @@ impl FileTable {
             self.services.close(id);
         }
     }
-    fn group_operation(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
+    pub(crate) fn group_operation(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
         if op == Op::GroupReownHandle as i64 {
             let Ok(bytes) = <[u8; 8]>::try_from(buf) else {
-                return crate::task_pool::GROUP_ERR_INVALID_CAPACITY;
+                self.services.on_transfer_failed();
+                return crate::task_pool::GROUP_ERR_TRANSFER_FAILED;
             };
             let handle_id = i64::from_le_bytes(bytes);
-            if !self.services.group_attach_handle(arg, handle_id) {
-                return crate::task_pool::GROUP_ERR_STALE;
+            if handle_id <= 0 || !self.services.group_can_attach_handle(arg) {
+                self.services.on_transfer_failed();
+                return crate::task_pool::GROUP_ERR_TRANSFER_FAILED;
             }
-            if let Some(net) = self.services.net.as_mut() {
-                let _ = net.reown(handle_id, owner);
+            let reowned = self
+                .services
+                .net
+                .as_mut()
+                .is_some_and(|net| net.reown(handle_id, owner));
+            if !reowned {
+                self.services.on_transfer_failed();
+                return crate::task_pool::GROUP_ERR_TRANSFER_FAILED;
+            }
+            if !self.services.group_attach_handle(arg, handle_id) {
+                self.services.on_transfer_failed();
+                return crate::task_pool::GROUP_ERR_TRANSFER_FAILED;
             }
             return 0;
         }
-        let (result, handles) = self.services.group_operation(op, arg, owner);
+        let explicit_budget = if op == Op::GroupBegin as i64 && buf.len() == 8 {
+            let Ok(bytes) = <[u8; 8]>::try_from(buf) else {
+                return crate::task_pool::GROUP_ERR_INVALID_CAPACITY;
+            };
+            let b = i64::from_le_bytes(bytes);
+            if b <= 0 {
+                self.services.on_budget_rejected();
+                return crate::task_pool::GROUP_ERR_BUDGET_EXCEEDED;
+            }
+            Some(b as u64)
+        } else {
+            None
+        };
+        let (result, handles) =
+            self.services
+                .group_operation_with_budget(op, arg, owner, explicit_budget);
         for id in handles.into_iter().rev() {
             self.release_handle(id);
         }
@@ -1556,6 +1583,11 @@ ops! {
     GroupReownHandle,
     TlsAcceptRaw = 827,
     TlsHandshake,
+    CoopYield = 830,
+    CoopTurnBudget,
+    CoopBudgetSync,
+    CoopSetConfig,
+    CoopGetConfig,
     ThreadSupported = 840,
     ThreadAtomicNew,
     ThreadAtomicLoad,
@@ -1577,6 +1609,13 @@ ops! {
     ThreadBarrierNew,
     ThreadWait,
     ThreadYield,
+    ExecutorNew,
+    ExecutorWarmUp,
+    ExecutorShutdown,
+    ExecutorQuery,
+    ExecutorGroupAttach,
+    ExecutorGroupPoll,
+    ExecutorGroupCancel,
     TempCreate = 780,
     TempPersist,
     DirIdentity,
@@ -1875,6 +1914,9 @@ impl Op {
             "core::channel_sent" => Some(Self::ChannelSent),
             "core::channel_received" => Some(Self::ChannelReceived),
             "core::channel_closed" => Some(Self::ChannelClosed),
+            "core::coop_yield" => Some(Self::CoopYield),
+            "core::coop_set_config" => Some(Self::CoopSetConfig),
+            "core::coop_get_config" => Some(Self::CoopGetConfig),
             _ => None,
         } {
             return Some(op);
@@ -2070,6 +2112,7 @@ impl Op {
                 | Self::TlsAccept
                 | Self::TlsAcceptRaw
                 | Self::TlsHandshake
+                | Self::CoopYield
         )
     }
     pub fn writes(self) -> bool {
@@ -2546,6 +2589,9 @@ impl FileTable {
         if (Op::GroupBegin as i64..=Op::GroupReownHandle as i64).contains(&op) {
             return self.group_operation(op, buf, arg, owner);
         }
+        if (Op::CoopYield as i64..=Op::CoopGetConfig as i64).contains(&op) {
+            return self.services.coop_operation(op, buf, arg);
+        }
         // The only Core ops in the service table are the scope ops.
         if let Some(op) = Op::service(op) {
             let result = self.services.schedule(op, arg);
@@ -2871,6 +2917,9 @@ impl FileTable {
             return UNKNOWN_OP;
         }
         match crate::threads::operation(op) {
+            Some(op) if crate::threads::is_executor_op(op) => {
+                crate::threads::executor_input(self, op, buf, arg, owner)
+            }
             Some(op) => {
                 let result = self
                     .slot_mut::<crate::threads::Resources>()

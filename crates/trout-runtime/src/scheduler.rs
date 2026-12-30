@@ -1,17 +1,22 @@
 //! Readiness, cancellation and completion guards for structured task scopes.
+#[cfg(not(target_family = "wasm"))]
+use crate::services::WakeSink;
 use crate::{
     TaskPool,
-    services::{NetSlot, Services},
+    services::{ExecBridge, NetSlot, Services},
     standard_io::Op,
     task_pool::{
-        GROUP_ERR_CANCELLED, GROUP_ERR_CLOSED, GROUP_ERR_DRAIN_REQUIRED, GROUP_ERR_EMPTY,
-        GROUP_ERR_FAILED, GROUP_ERR_FULL, GROUP_ERR_INVALID_CAPACITY, GROUP_ERR_PREMATURE_RECLAIM,
-        GROUP_ERR_STALE, GROUP_QUERY_CAPACITY, GROUP_QUERY_COMPLETED, GROUP_QUERY_HAS_ERROR,
-        GROUP_QUERY_IS_CANCELLED, GROUP_QUERY_IS_CLOSED, GROUP_QUERY_IS_FAILED, GROUP_QUERY_LIVE,
-        GROUP_QUERY_RESERVE_STATUS, MAX_GROUP_CAPACITY, RingBuf, SlotId, SlotState,
+        GROUP_ERR_BUDGET_EXCEEDED, GROUP_ERR_CANCELLED, GROUP_ERR_CLOSED, GROUP_ERR_DRAIN_REQUIRED,
+        GROUP_ERR_EMPTY, GROUP_ERR_FAILED, GROUP_ERR_FULL, GROUP_ERR_INVALID_CAPACITY,
+        GROUP_ERR_PREMATURE_RECLAIM, GROUP_ERR_STALE, GROUP_QUERY_BUDGET_BYTES,
+        GROUP_QUERY_CAPACITY, GROUP_QUERY_COMPLETED, GROUP_QUERY_FRAME_BYTES,
+        GROUP_QUERY_HAS_ERROR, GROUP_QUERY_IS_CANCELLED, GROUP_QUERY_IS_CLOSED,
+        GROUP_QUERY_IS_FAILED, GROUP_QUERY_LIVE, GROUP_QUERY_RESERVE_STATUS,
+        GROUP_QUERY_RESERVED_BYTES, GROUP_QUERY_SHARED_BYTES, GROUP_QUERY_SLOT_BYTES, ReserveError,
+        RingBuf, SlotId, SlotState, TaskGroupBudgetSpec,
     },
 };
-use std::{collections::BTreeSet, io, time::Duration};
+use std::{collections::BTreeSet, io, sync::Arc, time::Duration};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Wait {
@@ -38,7 +43,8 @@ impl Wait {
             | Op::SignalWait
             | Op::ScopePark
             | Op::ChannelWaitSend
-            | Op::ChannelWaitRecv => None,
+            | Op::ChannelWaitRecv
+            | Op::CoopYield => None,
             Op::NetConnect | Op::NetUnixConnect => self.pending_socket.map(|id| (id, true)),
             // Once TCP is accepted, wait on the new connection for the handshake.
             Op::TlsAccept => Some((self.pending_socket.unwrap_or(self.id), false)),
@@ -72,6 +78,18 @@ struct GroupSlot {
     in_cancel_queue: bool,
 }
 
+/// Exact target-native runtime bookkeeping bytes per slot (`GroupSlot` + 4 bounded ring entries).
+pub fn runtime_slot_bookkeeping_bytes() -> u64 {
+    (std::mem::size_of::<GroupSlot>()
+        + std::mem::size_of::<Option<u32>>()
+        + 3 * std::mem::size_of::<Option<SlotId>>()) as u64
+}
+
+/// Exact target-native shared runtime overhead per `TaskGroupRuntime` (independent of capacity).
+pub fn shared_group_bookkeeping_bytes() -> u64 {
+    std::mem::size_of::<TaskGroupRuntime>() as u64
+}
+
 #[derive(Debug)]
 pub(crate) struct TaskGroupRuntime {
     capacity: usize,
@@ -83,7 +101,8 @@ pub(crate) struct TaskGroupRuntime {
     completion_queue: RingBuf<SlotId>,
     cancel_queue: RingBuf<SlotId>,
     pool: TaskPool,
-    reserved_bytes: u64,
+    budget: TaskGroupBudgetSpec,
+    exec_bridge: Option<Arc<dyn ExecBridge>>,
     closed: bool,
     cancelled: bool,
     failed: bool,
@@ -96,19 +115,27 @@ pub(crate) struct TaskGroupRuntime {
 }
 
 impl TaskGroupRuntime {
-    fn new(capacity: usize, frame_bytes: usize) -> Option<Self> {
-        if capacity == 0 || capacity > MAX_GROUP_CAPACITY {
-            return None;
-        }
-        let per_slot_bytes =
-            (std::mem::size_of::<GroupSlot>() as u64).checked_add(frame_bytes as u64)?;
-        let reserved_bytes = (capacity as u64).checked_mul(per_slot_bytes)?;
+    fn new(
+        capacity: usize,
+        frame_bytes: usize,
+        explicit_budget: Option<u64>,
+    ) -> Result<Self, ReserveError> {
+        let budget = TaskGroupBudgetSpec::compute(
+            capacity,
+            frame_bytes,
+            runtime_slot_bookkeeping_bytes(),
+            shared_group_bookkeeping_bytes(),
+            explicit_budget,
+        )?;
         let mut slots = Vec::new();
-        slots.try_reserve_exact(capacity).ok()?;
-        let mut free_queue = RingBuf::try_with_capacity(capacity)?;
-        let ready_queue = RingBuf::try_with_capacity(capacity)?;
-        let completion_queue = RingBuf::try_with_capacity(capacity)?;
-        let cancel_queue = RingBuf::try_with_capacity(capacity)?;
+        slots
+            .try_reserve_exact(capacity)
+            .map_err(|_| ReserveError::Overflow)?;
+        let mut free_queue = RingBuf::try_with_capacity(capacity).ok_or(ReserveError::Overflow)?;
+        let ready_queue = RingBuf::try_with_capacity(capacity).ok_or(ReserveError::Overflow)?;
+        let completion_queue =
+            RingBuf::try_with_capacity(capacity).ok_or(ReserveError::Overflow)?;
+        let cancel_queue = RingBuf::try_with_capacity(capacity).ok_or(ReserveError::Overflow)?;
         for i in 0..capacity {
             slots.push(GroupSlot {
                 generation: 1,
@@ -119,7 +146,9 @@ impl TaskGroupRuntime {
             });
             free_queue.push_back(i as u32);
         }
-        Some(Self {
+        let slot_budget_cap =
+            explicit_budget.map(|limit| limit.saturating_sub(budget.shared_group_bytes));
+        Ok(Self {
             capacity,
             active_slot: None,
             producer: Task {
@@ -131,8 +160,9 @@ impl TaskGroupRuntime {
             ready_queue,
             completion_queue,
             cancel_queue,
-            pool: TaskPool::fixed(capacity),
-            reserved_bytes,
+            pool: TaskPool::with_budget(capacity, budget.per_slot_bytes, slot_budget_cap),
+            budget,
+            exec_bridge: None,
             closed: false,
             cancelled: false,
             failed: false,
@@ -143,6 +173,12 @@ impl TaskGroupRuntime {
             cancelling_count: 0,
             completed_count: 0,
         })
+    }
+
+    fn live_reserved_bytes(&self) -> u64 {
+        self.budget
+            .shared_group_bytes
+            .saturating_add(self.pool.reserved_bytes_live())
     }
 
     fn active_task(&self) -> &Task {
@@ -273,6 +309,70 @@ impl TaskGroupRuntime {
         }
     }
 
+    fn collect_exec_bridges(&self, out: &mut Vec<Arc<dyn ExecBridge>>) {
+        if let Some(b) = &self.exec_bridge
+            && (b.has_live_jobs() || b.has_completions())
+        {
+            out.push(Arc::clone(b));
+        }
+        if let Some(s) = &self.producer.nested {
+            s.collect_exec_bridges(out);
+        }
+        for slot in &self.slots {
+            if slot.state == SlotState::Running
+                && let Some(s) = &slot.task.nested
+            {
+                s.collect_exec_bridges(out);
+            }
+        }
+    }
+
+    fn has_exec_completions(&self) -> bool {
+        if self
+            .exec_bridge
+            .as_ref()
+            .is_some_and(|b| b.has_completions())
+        {
+            return true;
+        }
+        if self
+            .producer
+            .nested
+            .as_ref()
+            .is_some_and(Scope::has_exec_completions)
+        {
+            return true;
+        }
+        self.slots.iter().any(|slot| {
+            slot.state == SlotState::Running
+                && slot
+                    .task
+                    .nested
+                    .as_ref()
+                    .is_some_and(Scope::has_exec_completions)
+        })
+    }
+
+    fn has_runnable_work(&self) -> bool {
+        if !self.ready_queue.is_empty() {
+            return true;
+        }
+        if self.producer.wait.is_some_and(|w| w.op == Op::CoopYield)
+            || self
+                .producer
+                .nested
+                .as_ref()
+                .is_some_and(Scope::has_runnable_work)
+        {
+            return true;
+        }
+        self.slots.iter().any(|s| {
+            s.state == SlotState::Running
+                && (s.task.wait.is_some_and(|w| w.op == Op::CoopYield)
+                    || s.task.nested.as_ref().is_some_and(Scope::has_runnable_work))
+        })
+    }
+
     fn first_waiter(&self, id: i64, op: Option<Op>) -> Option<u64> {
         let prod = if let Some(s) = &self.producer.nested {
             s.first_waiter(id, op)
@@ -373,7 +473,13 @@ impl TaskGroupRuntime {
         };
         let mut woken = 0u64;
         if let Some(s) = &mut self.producer.nested {
+            let nested_ready = s.has_exec_completions();
             woken = woken.saturating_add(s.mark_ready_after_wait(now, is_sim, net, ready_tokens));
+            if nested_ready && !self.producer.ready {
+                self.producer.ready = true;
+                self.producer.woken_at = now;
+                woken = woken.saturating_add(1);
+            }
         } else if let Some(w) = self.producer.wait
             && wait_is_ready(w)
             && !self.producer.ready
@@ -445,16 +551,24 @@ impl Scope {
         })
     }
 
-    fn new_group(capacity: usize, frame_bytes: usize) -> Option<Self> {
-        Some(Self {
-            kind: ScopeKind::Group(Box::new(TaskGroupRuntime::new(capacity, frame_bytes)?)),
+    fn new_group(
+        capacity: usize,
+        frame_bytes: usize,
+        explicit_budget: Option<u64>,
+    ) -> Result<Self, ReserveError> {
+        Ok(Self {
+            kind: ScopeKind::Group(Box::new(TaskGroupRuntime::new(
+                capacity,
+                frame_bytes,
+                explicit_budget,
+            )?)),
         })
     }
 
     fn reserved_bytes(&self) -> u64 {
         match &self.kind {
             ScopeKind::Static { reserved_bytes, .. } => *reserved_bytes,
-            ScopeKind::Group(g) => g.reserved_bytes,
+            ScopeKind::Group(g) => g.budget.total_max_bytes,
         }
     }
 
@@ -512,6 +626,38 @@ impl Scope {
                 }
             }
             ScopeKind::Group(g) => g.waits(out),
+        }
+    }
+
+    fn collect_exec_bridges(&self, out: &mut Vec<Arc<dyn ExecBridge>>) {
+        match &self.kind {
+            ScopeKind::Static { tasks, .. } => {
+                for t in tasks {
+                    if let Some(s) = &t.nested {
+                        s.collect_exec_bridges(out);
+                    }
+                }
+            }
+            ScopeKind::Group(g) => g.collect_exec_bridges(out),
+        }
+    }
+
+    fn has_exec_completions(&self) -> bool {
+        match &self.kind {
+            ScopeKind::Static { tasks, .. } => tasks
+                .iter()
+                .any(|t| t.nested.as_ref().is_some_and(Scope::has_exec_completions)),
+            ScopeKind::Group(g) => g.has_exec_completions(),
+        }
+    }
+
+    fn has_runnable_work(&self) -> bool {
+        match &self.kind {
+            ScopeKind::Static { tasks, .. } => tasks.iter().any(|t| {
+                t.wait.is_some_and(|w| w.op == Op::CoopYield)
+                    || t.nested.as_ref().is_some_and(Scope::has_runnable_work)
+            }),
+            ScopeKind::Group(g) => g.has_runnable_work(),
         }
     }
 
@@ -573,14 +719,15 @@ impl Scope {
                 let mut woken = 0u64;
                 for t in tasks {
                     if let Some(s) = &mut t.nested {
+                        let nested_exec_ready = s.has_exec_completions();
                         woken = woken.saturating_add(s.mark_ready_after_wait(
                             now,
                             is_sim,
                             net,
                             ready_tokens,
                         ));
-                        if let Some(w) = t.wait
-                            && now.is_some_and(|n| w.deadline <= n)
+                        if (nested_exec_ready
+                            || (t.wait.is_some_and(|w| now.is_some_and(|n| w.deadline <= n))))
                             && !t.ready
                         {
                             t.ready = true;
@@ -706,21 +853,68 @@ impl Services {
         }
     }
 
-    pub(super) fn wait_for(&mut self, waits: &[Wait]) -> io::Result<()> {
-        self.wait_for_ready(waits, None)
+    pub(crate) fn attach_exec_bridge(&mut self, bridge: Arc<dyn ExecBridge>) -> bool {
+        let Some(Scope {
+            kind: ScopeKind::Group(g),
+        }) = self.scope.as_mut()
+        else {
+            return false;
+        };
+        if g.exec_bridge.is_some() {
+            return false;
+        }
+        g.exec_bridge = Some(bridge);
+        true
     }
 
-    fn wait_for_ready(
+    pub(crate) fn active_exec_bridge(&self) -> Option<Arc<dyn ExecBridge>> {
+        let Some(Scope {
+            kind: ScopeKind::Group(g),
+        }) = self.scope.as_ref()
+        else {
+            return None;
+        };
+        g.exec_bridge.clone()
+    }
+
+    pub(crate) fn active_group_failed_or_cancelled(&self) -> bool {
+        matches!(
+            self.scope.as_ref(),
+            Some(Scope {
+                kind: ScopeKind::Group(g),
+            }) if g.failed || g.cancelled
+        )
+    }
+
+    pub(super) fn wait_for(&mut self, waits: &[Wait]) -> io::Result<()> {
+        self.wait_for_ready_with_wakes(
+            waits,
+            None,
+            #[cfg(not(target_family = "wasm"))]
+            &[],
+        )
+    }
+
+    fn wait_for_ready_with_wakes(
         &mut self,
         waits: &[Wait],
         ready_out: Option<&mut Vec<usize>>,
+        #[cfg(not(target_family = "wasm"))] wake_sinks: &[Arc<dyn WakeSink>],
     ) -> io::Result<()> {
-        let Some(deadline) = waits.iter().map(|w| w.deadline).min() else {
-            return Ok(());
+        #[cfg(not(target_family = "wasm"))]
+        let has_wake_sinks = !wake_sinks.is_empty();
+        #[cfg(target_family = "wasm")]
+        let has_wake_sinks = false;
+
+        let deadline = match waits.iter().map(|w| w.deadline).min() {
+            Some(d) => d,
+            None if has_wake_sinks => Duration::MAX,
+            None => return Ok(()),
         };
-        if waits
-            .iter()
-            .all(|w| matches!(w.op, Op::ChannelWaitRecv | Op::ChannelWaitSend))
+        if !has_wake_sinks
+            && waits
+                .iter()
+                .all(|w| matches!(w.op, Op::ChannelWaitRecv | Op::ChannelWaitSend))
         {
             // Only a sibling can make channel progress. All runnable notifications
             // have a zero deadline; without one the closed scope is deadlocked.
@@ -731,9 +925,33 @@ impl Services {
             };
         }
         if deadline == Duration::ZERO {
+            #[cfg(not(target_family = "wasm"))]
+            if !self.is_sim() && self.coop.enabled {
+                let has_io = waits
+                    .iter()
+                    .any(|w| w.source().is_some() || w.op == Op::SignalWait);
+                let due = self.coop.polls_since_reactor >= self.coop.config.reactor_cadence as u64
+                    || waits.iter().any(|w| w.op == Op::CoopYield);
+                if has_io && due {
+                    let _ = self.poll_host_nonblocking(waits, ready_out, wake_sinks);
+                    self.coop.polls_since_reactor = 0;
+                    self.telemetry.on_coop_reactor_service();
+                }
+            }
             return Ok(());
         }
         if self.is_sim() {
+            if has_wake_sinks {
+                // In simulation mode executor jobs run inline during submit; any remaining
+                // wait advances virtual time only if there is a real deadline.
+                if deadline != Duration::MAX {
+                    let before = self.virtual_time;
+                    self.virtual_time = self.virtual_time.max(deadline);
+                    self.telemetry
+                        .on_wait(true, self.virtual_time.saturating_sub(before));
+                }
+                return Ok(());
+            }
             // Without a network slot no wait has a socket to become ready.
             let net = self.net.as_deref();
             if !waits
@@ -756,7 +974,8 @@ impl Services {
         #[cfg(not(target_family = "wasm"))]
         {
             let started = self.telemetry.enabled.then(std::time::Instant::now);
-            let stats = self.wait_for_host(waits, deadline, ready_out)?;
+            let stats = self.wait_for_host(waits, deadline, ready_out, wake_sinks)?;
+            self.coop.polls_since_reactor = 0;
             if let Some(t0) = started {
                 self.telemetry.on_wait(false, t0.elapsed());
                 if stats.polls > 0 || stats.registrations > 0 || stats.events > 0 {
@@ -768,18 +987,120 @@ impl Services {
     }
 
     #[cfg(not(target_family = "wasm"))]
+    fn poll_host_nonblocking(
+        &mut self,
+        waits: &[Wait],
+        ready_out: Option<&mut Vec<usize>>,
+        wake_sinks: &[Arc<dyn WakeSink>],
+    ) -> io::Result<()> {
+        let now = std::time::Instant::now();
+        let sources: Vec<(i64, bool)> = waits.iter().filter_map(|w| w.source()).collect();
+        #[cfg(unix)]
+        let signals: Vec<i64> = waits
+            .iter()
+            .filter(|w| w.op == Op::SignalWait)
+            .map(|w| w.id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if let Some(net) = self.net.as_deref_mut()
+            && !sources.is_empty()
+        {
+            #[cfg(unix)]
+            let sig_fds: Vec<_> = signals
+                .iter()
+                .map(|&id| (usize::MAX - id as usize, self.signals.fd(id)))
+                .collect();
+            let stats = net.wait(
+                &sources,
+                #[cfg(unix)]
+                &sig_fds,
+                Some(now),
+                ready_out,
+                wake_sinks,
+            )?;
+            if stats.polls > 0 || stats.registrations > 0 || stats.events > 0 {
+                self.telemetry.on_reactor_wait(stats);
+            }
+            return Ok(());
+        }
+        #[cfg(unix)]
+        if !signals.is_empty() {
+            self.signals
+                .wait_with_wakes(&signals, Some(now), wake_sinks)?;
+            if let Some(out) = ready_out {
+                for &id in &signals {
+                    out.push(usize::MAX - id as usize);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Performs a single non-blocking reactor and timer readiness service pass for the active
+    /// scope without advancing virtual time or blocking on OS I/O.
+    fn service_reactor_nonblocking(&mut self) {
+        self.coop.polls_since_reactor = 0;
+        let Some(s) = self.scope.as_ref() else {
+            return;
+        };
+        let has_waits = match &s.kind {
+            ScopeKind::Group(g) => g.pool.in_flight_io() > 0 || g.producer.wait.is_some(),
+            ScopeKind::Static { pool, .. } => pool.in_flight_io() > 0,
+        };
+        if !has_waits {
+            return;
+        }
+        let mut waits = Vec::new();
+        s.waits(&mut waits);
+        if waits.is_empty() {
+            return;
+        }
+        let mut ready_tokens = Vec::new();
+        #[cfg(not(target_family = "wasm"))]
+        if !self.is_sim() {
+            let mut exec_bridges = Vec::new();
+            s.collect_exec_bridges(&mut exec_bridges);
+            let wake_sinks: Vec<Arc<dyn WakeSink>> =
+                exec_bridges.iter().map(|b| b.wake_sink()).collect();
+            let has_io = waits
+                .iter()
+                .any(|w| w.source().is_some() || w.op == Op::SignalWait);
+            if has_io {
+                let _ = self.poll_host_nonblocking(&waits, Some(&mut ready_tokens), &wake_sinks);
+            }
+        }
+        let now = self.now_for_wait();
+        let is_sim = self.is_sim();
+        let net = self.net.as_deref();
+        if let Some(scope) = self.scope.as_mut() {
+            let woken = scope.mark_ready_after_wait(now, is_sim, net, &ready_tokens);
+            for _ in 0..woken {
+                self.telemetry.on_wakeup();
+            }
+        }
+        self.telemetry.on_coop_reactor_service();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     fn wait_for_host(
         &mut self,
         waits: &[Wait],
         deadline: Duration,
         ready_out: Option<&mut Vec<usize>>,
+        wake_sinks: &[Arc<dyn WakeSink>],
     ) -> io::Result<crate::telemetry::ReactorWaitStats> {
         use std::time::Instant;
+        if wake_sinks.iter().any(|s| s.has_pending()) {
+            return Ok(crate::telemetry::ReactorWaitStats::default());
+        }
         let remaining =
             deadline.saturating_sub(self.monotonic().ok_or(io::ErrorKind::Unsupported)?);
-        if waits
-            .iter()
-            .all(|w| matches!(w.op, Op::ClockSleep | Op::ClockSleepNs))
+        if wake_sinks.is_empty()
+            && !waits.is_empty()
+            && waits
+                .iter()
+                .all(|w| matches!(w.op, Op::ClockSleep | Op::ClockSleepNs))
         {
             // A timer-only wait need not round up to the OS poller's millisecond timeout.
             std::thread::sleep(remaining);
@@ -804,6 +1125,14 @@ impl Services {
                     .ok_or(io::ErrorKind::InvalidInput)?,
             )
         };
+        #[cfg(unix)]
+        let has_signals = !signals.is_empty();
+        #[cfg(not(unix))]
+        let has_signals = false;
+        if sources.is_empty() && !has_signals && !wake_sinks.is_empty() {
+            wait_on_wake_sinks(wake_sinks, end);
+            return Ok(crate::telemetry::ReactorWaitStats::default());
+        }
         // Socket readiness needs the network's reactor, which only the network slot reaches.
         if let Some(net) = self.net.as_deref_mut() {
             #[cfg(unix)]
@@ -817,6 +1146,7 @@ impl Services {
                 &signals,
                 end,
                 ready_out,
+                wake_sinks,
             );
         }
         if !sources.is_empty() {
@@ -825,7 +1155,7 @@ impl Services {
         }
         #[cfg(unix)]
         {
-            self.signals.wait(&signals, end)?;
+            self.signals.wait_with_wakes(&signals, end, wake_sinks)?;
             if let Some(out) = ready_out {
                 for &id in &signals {
                     out.push(usize::MAX - id as usize);
@@ -868,7 +1198,7 @@ impl Services {
             return 0;
         }
         if code == Op::ScopePark as i64 {
-            let deadline = if id > 0 {
+            let mut deadline = if id > 0 {
                 self.now_for_wait()
                     .map(|now| now.saturating_add(Duration::from_millis(id as u64)))
                     .unwrap_or(Duration::MAX)
@@ -881,6 +1211,11 @@ impl Services {
             let Some(child) = self.scope.take() else {
                 return -1;
             };
+            let child_runnable = child.has_runnable_work();
+            if child_runnable {
+                deadline = Duration::ZERO;
+            }
+            self.coop.inherited_remaining = None;
             parent.active_task_mut().nested = Some(child);
             self.scope = Some(parent);
             self.suspend(Wait {
@@ -889,6 +1224,31 @@ impl Services {
                 id: 0,
                 pending_socket: None,
             });
+            if child_runnable {
+                let now = self.telemetry_now();
+                if let Some(scope) = self.scope.as_mut() {
+                    match &mut scope.kind {
+                        ScopeKind::Group(g) => {
+                            if let Some(idx) = g.active_slot {
+                                let id = SlotId {
+                                    index: idx as u32,
+                                    generation: g.slots[idx].generation,
+                                };
+                                if g.enqueue_ready(idx, now) {
+                                    self.telemetry.on_ready_enqueued(id.pack() as u64);
+                                }
+                                g.active_slot = None;
+                            }
+                        }
+                        ScopeKind::Static { task, tasks, .. } => {
+                            let idx = *task;
+                            tasks[idx].ready = true;
+                            tasks[idx].woken_at = now;
+                            self.telemetry.on_ready_enqueued(idx as u64);
+                        }
+                    }
+                }
+            }
             return 0;
         }
         if code == Op::ScopeResume as i64 {
@@ -966,6 +1326,29 @@ impl Services {
         0
     }
 
+    pub(crate) fn on_budget_rejected(&mut self) {
+        self.telemetry.on_budget_rejected();
+    }
+
+    pub(crate) fn on_transfer_failed(&mut self) {
+        self.telemetry.on_transfer_failed();
+    }
+
+    /// Checks whether `raw_slot_id` is a live `Reserved` slot in the active dynamic task group
+    /// without mutating any slot or handle ownership state.
+    pub(crate) fn group_can_attach_handle(&self, raw_slot_id: i64) -> bool {
+        let Some(Scope {
+            kind: ScopeKind::Group(g),
+        }) = self.scope.as_ref()
+        else {
+            return false;
+        };
+        let Some((idx, _)) = g.validate_slot(raw_slot_id) else {
+            return false;
+        };
+        g.slots[idx].state == SlotState::Reserved
+    }
+
     /// Attaches a uniquely owned linear handle to a reserved dynamic group slot,
     /// removing it from the producer's handle set so cleanup has exactly one owner.
     pub(crate) fn group_attach_handle(&mut self, raw_slot_id: i64, handle_id: i64) -> bool {
@@ -976,6 +1359,7 @@ impl Services {
             return false;
         };
         let Some((idx, _)) = g.validate_slot(raw_slot_id) else {
+            g.pool.record_stale_wake_rejected();
             self.telemetry.on_stale_wake_rejected();
             return false;
         };
@@ -992,24 +1376,56 @@ impl Services {
 
     /// Executes a dynamic task-group runtime operation (`Op::GroupBegin..=Op::GroupQuery`).
     /// Returns `(status_or_slot_id, handles_to_close)`.
-    pub(crate) fn group_operation(&mut self, code: i64, arg: i64, extra: usize) -> (i64, Vec<i64>) {
+    pub(crate) fn group_operation_with_budget(
+        &mut self,
+        code: i64,
+        arg: i64,
+        extra: usize,
+        explicit_budget: Option<u64>,
+    ) -> (i64, Vec<i64>) {
         let mut handles_to_close = Vec::new();
         if code == Op::GroupBegin as i64 {
             let Ok(cap) = usize::try_from(arg) else {
                 self.telemetry.on_admission_stall();
                 return (GROUP_ERR_INVALID_CAPACITY, handles_to_close);
             };
-            let Some(scope) = Scope::new_group(cap, extra) else {
-                self.telemetry.on_admission_stall();
-                return (GROUP_ERR_INVALID_CAPACITY, handles_to_close);
+            let scope = match Scope::new_group(cap, extra, explicit_budget) {
+                Ok(s) => s,
+                Err(ReserveError::BudgetExceeded) => {
+                    self.telemetry.on_budget_rejected();
+                    return (GROUP_ERR_BUDGET_EXCEEDED, handles_to_close);
+                }
+                Err(_) => {
+                    self.telemetry.on_admission_stall();
+                    return (GROUP_ERR_INVALID_CAPACITY, handles_to_close);
+                }
             };
-            let reserved_bytes = scope.reserved_bytes();
+            let (frame_bytes, runtime_bytes) = match &scope.kind {
+                ScopeKind::Group(g) => (g.budget.total_frames_bytes, g.budget.total_runtime_bytes),
+                ScopeKind::Static { reserved_bytes, .. } => (0, *reserved_bytes),
+            };
             if let Some(parent) = self.scope.replace(scope) {
                 self.scope_parents.push(parent);
             }
-            self.telemetry.on_group_begin(reserved_bytes);
+            self.telemetry
+                .on_group_begin_detailed(frame_bytes, runtime_bytes);
             self.record(|| format!("async.group.begin {cap}"));
             return (0, handles_to_close);
+        }
+        if code == Op::GroupPopReady as i64 && self.coop.enabled {
+            if self.coop.consecutive_polls >= self.coop.config.max_consecutive_polls as u64 {
+                self.coop.consecutive_polls = 0;
+                if let Some(Scope {
+                    kind: ScopeKind::Group(g),
+                }) = self.scope.as_mut()
+                {
+                    g.active_slot = None;
+                }
+                return (0, handles_to_close);
+            }
+            if self.coop.polls_since_reactor >= self.coop.config.reactor_cadence as u64 {
+                self.service_reactor_nonblocking();
+            }
         }
         let now = self.telemetry_now();
         let is_sim = self.is_sim();
@@ -1030,27 +1446,42 @@ impl Services {
                 } else if g.closed {
                     self.telemetry.on_admission_stall();
                     GROUP_ERR_CLOSED
-                } else if let Some(idx) = g.free_queue.pop_front() {
-                    if g.pool.try_spawn_slot().is_err() {
-                        let _ = g.free_queue.push_back(idx);
-                        self.telemetry.on_admission_stall();
-                        GROUP_ERR_FULL
-                    } else {
-                        let slot = &mut g.slots[idx as usize];
-                        slot.state = SlotState::Reserved;
-                        slot.task = Task::default();
-                        slot.in_ready_queue = false;
-                        slot.in_cancel_queue = false;
-                        g.reserved_count += 1;
-                        SlotId {
-                            index: idx,
-                            generation: slot.generation,
-                        }
-                        .pack()
-                    }
-                } else {
+                } else if g.free_queue.is_empty() {
                     self.telemetry.on_admission_stall();
                     GROUP_ERR_FULL
+                } else {
+                    // Reserve budget and slot atomically: check budget before popping free_queue.
+                    match g.pool.try_reserve_slot_budget() {
+                        Ok(()) => {
+                            let idx = g
+                                .free_queue
+                                .pop_front()
+                                .expect("free_queue checked non-empty");
+                            let slot = &mut g.slots[idx as usize];
+                            slot.state = SlotState::Reserved;
+                            slot.task = Task::default();
+                            slot.in_ready_queue = false;
+                            slot.in_cancel_queue = false;
+                            g.reserved_count += 1;
+                            SlotId {
+                                index: idx,
+                                generation: slot.generation,
+                            }
+                            .pack()
+                        }
+                        Err(ReserveError::BudgetExceeded) => {
+                            self.telemetry.on_budget_rejected();
+                            GROUP_ERR_BUDGET_EXCEEDED
+                        }
+                        Err(ReserveError::Full) => {
+                            self.telemetry.on_admission_stall();
+                            GROUP_ERR_FULL
+                        }
+                        Err(ReserveError::Overflow) => {
+                            self.telemetry.on_budget_rejected();
+                            GROUP_ERR_INVALID_CAPACITY
+                        }
+                    }
                 }
             }
             c if c == Op::GroupReleasePermit as i64 => {
@@ -1091,8 +1522,9 @@ impl Services {
                 slot.task.woken_at = None;
                 g.reserved_count -= 1;
                 g.running_count += 1;
-                if g.ready_queue.push_back(id) {
+                if g.exec_bridge.is_none() && g.ready_queue.push_back(id) {
                     slot.in_ready_queue = true;
+                    self.telemetry.on_ready_enqueued(id.pack() as u64);
                 }
                 self.telemetry.on_group_admit();
                 self.record(|| format!("async.group.spawn {idx}"));
@@ -1114,6 +1546,7 @@ impl Services {
             c if c == Op::GroupPopReady as i64 => loop {
                 let Some(id) = g.ready_queue.pop_front() else {
                     g.active_slot = None;
+                    self.coop.consecutive_polls = 0;
                     break 0;
                 };
                 let idx = id.index as usize;
@@ -1123,11 +1556,15 @@ impl Services {
                 if !valid {
                     g.pool.record_stale_wake_rejected();
                     self.telemetry.on_stale_wake_rejected();
+                    self.telemetry.on_ready_cleared(id.pack() as u64);
                     continue;
                 }
                 g.slots[idx].in_ready_queue = false;
                 g.active_slot = Some(idx);
+                self.coop.consecutive_polls = self.coop.consecutive_polls.saturating_add(1);
+                self.coop.polls_since_reactor = self.coop.polls_since_reactor.saturating_add(1);
                 self.telemetry.on_poll();
+                self.telemetry.on_ready_polled(id.pack() as u64);
                 let woken_at = g.slots[idx].task.woken_at.take();
                 if let (Some(ts), Some(now)) = (woken_at, now) {
                     self.telemetry
@@ -1189,6 +1626,9 @@ impl Services {
                     let discarded = g.discard_completed(true, &mut handles_to_close);
                     for _ in 0..discarded {
                         self.telemetry.on_group_slot_reclaimed();
+                    }
+                    if let Some(bridge) = g.exec_bridge.clone() {
+                        bridge.cancel_and_wait_all();
                     }
                 } else {
                     handles_to_close.extend(std::mem::take(&mut g.slots[idx].task.handles));
@@ -1290,6 +1730,7 @@ impl Services {
                         let was_ready = std::mem::replace(&mut g.slots[idx].task.ready, false);
                         g.slots[idx].task.woken_at = None;
                         self.telemetry.on_cancel_requested(was_ready);
+                        self.telemetry.on_ready_cleared(id.pack() as u64);
                     }
                     self.record(|| format!("async.cancel {idx}"));
                     if let Some(hid) = self.current_wait().and_then(Wait::abort_handle) {
@@ -1362,6 +1803,9 @@ impl Services {
                     self.telemetry.on_group_slot_reclaimed();
                 }
                 g.ready_queue.clear();
+                if let Some(bridge) = g.exec_bridge.clone() {
+                    bridge.cancel_and_wait_all();
+                }
                 // Also abort any in-flight wait on the producer itself if present.
                 let prod_abort = g.producer.wait.and_then(Wait::abort_handle);
                 let prod_had_wait = g.producer.wait.is_some();
@@ -1386,6 +1830,11 @@ impl Services {
                 GROUP_QUERY_HAS_ERROR => {
                     i64::from(g.first_error_slot.is_some() && !g.error_delivered)
                 }
+                GROUP_QUERY_FRAME_BYTES => g.budget.frame_bytes_per_slot as i64,
+                GROUP_QUERY_SLOT_BYTES => g.budget.per_slot_bytes as i64,
+                GROUP_QUERY_SHARED_BYTES => g.budget.shared_group_bytes as i64,
+                GROUP_QUERY_RESERVED_BYTES => g.live_reserved_bytes() as i64,
+                GROUP_QUERY_BUDGET_BYTES => g.budget.budget_limit_bytes as i64,
                 GROUP_QUERY_RESERVE_STATUS => {
                     if g.cancelled {
                         GROUP_ERR_CANCELLED
@@ -1394,7 +1843,13 @@ impl Services {
                     } else if g.closed {
                         GROUP_ERR_CLOSED
                     } else if !g.free_queue.is_empty() {
-                        0
+                        if g.pool.can_reserve_budget() {
+                            0
+                        } else if g.completed_count > 0 {
+                            GROUP_ERR_DRAIN_REQUIRED
+                        } else {
+                            GROUP_ERR_BUDGET_EXCEEDED
+                        }
                     } else if g.completed_count > 0 {
                         GROUP_ERR_DRAIN_REQUIRED
                     } else {
@@ -1406,6 +1861,126 @@ impl Services {
             _ => GROUP_ERR_INVALID_CAPACITY,
         };
         (res, handles_to_close)
+    }
+
+    /// Handles cooperative execution budget operations (`Op::CoopYield..=Op::CoopGetConfig`).
+    pub fn coop_operation(&mut self, code: i64, buf: &[u8], arg: i64) -> i64 {
+        match code {
+            c if c == Op::CoopYield as i64 => {
+                let explicit = arg == 0;
+                let units = if arg < 0 {
+                    self.coop.config.task_budget.max(0) as u64
+                } else {
+                    arg as u64
+                };
+                if self.scope.is_none() {
+                    self.telemetry.on_coop_yield(explicit, units);
+                    return 0;
+                }
+                if let Some(w) = self.current_wait() {
+                    if w.op == Op::CoopYield {
+                        self.ack();
+                        return 0;
+                    }
+                    // Active task already holds another wait; do not overwrite it.
+                    return 0;
+                }
+                self.telemetry.on_coop_yield(explicit, units);
+                self.coop.inherited_remaining = None;
+                let now = self.telemetry_now();
+                if !self.suspend(Wait {
+                    deadline: Duration::ZERO,
+                    op: Op::CoopYield,
+                    id: 0,
+                    pending_socket: None,
+                }) {
+                    return 0;
+                }
+                let label = self.scope.as_ref().map_or(0, Scope::active_index_label);
+                self.record(|| format!("async.coop.yield {label}"));
+                if let Some(scope) = self.scope.as_mut() {
+                    match &mut scope.kind {
+                        ScopeKind::Group(g) => {
+                            if let Some(idx) = g.active_slot {
+                                let id = SlotId {
+                                    index: idx as u32,
+                                    generation: g.slots[idx].generation,
+                                };
+                                g.slots[idx].task.ready = true;
+                                g.slots[idx].task.woken_at = now;
+                                if !g.slots[idx].in_ready_queue && g.ready_queue.push_back(id) {
+                                    g.slots[idx].in_ready_queue = true;
+                                    self.telemetry.on_ready_enqueued(id.pack() as u64);
+                                }
+                                g.active_slot = None;
+                            }
+                        }
+                        ScopeKind::Static { task, tasks, .. } => {
+                            let idx = *task;
+                            tasks[idx].ready = true;
+                            tasks[idx].woken_at = now;
+                            self.telemetry.on_ready_enqueued(idx as u64);
+                        }
+                    }
+                }
+                crate::standard_io::IO_PENDING
+            }
+            c if c == Op::CoopTurnBudget as i64 => self.coop.turn_budget(),
+            c if c == Op::CoopBudgetSync as i64 => {
+                if arg < 0 {
+                    self.coop.inherited_remaining = None;
+                    0
+                } else {
+                    if self.coop.enabled && arg < self.coop.config.task_budget {
+                        let used = (self.coop.config.task_budget - arg).max(0) as u64;
+                        self.telemetry.on_coop_checkpoint_gap(used);
+                    }
+                    self.coop.inherited_remaining = if arg > 0 { Some(arg) } else { None };
+                    0
+                }
+            }
+            c if c == Op::CoopSetConfig as i64 => {
+                if arg == 1 {
+                    self.coop.enabled = false;
+                    self.coop.consecutive_polls = 0;
+                    self.coop.polls_since_reactor = 0;
+                    self.coop.inherited_remaining = None;
+                    return 0;
+                }
+                if buf.len() != 24 {
+                    return -1;
+                }
+                let task_budget = i64::from_le_bytes(buf[0..8].try_into().unwrap());
+                let max_consecutive = i64::from_le_bytes(buf[8..16].try_into().unwrap());
+                let reactor_cadence = i64::from_le_bytes(buf[16..24].try_into().unwrap());
+                let Some(cfg) = crate::services::CoopConfig::validate(
+                    task_budget,
+                    max_consecutive,
+                    reactor_cadence,
+                ) else {
+                    return -1;
+                };
+                self.coop.enabled = true;
+                self.coop.config = cfg;
+                self.coop.consecutive_polls = 0;
+                self.coop.polls_since_reactor = 0;
+                self.coop.inherited_remaining = None;
+                0
+            }
+            c if c == Op::CoopGetConfig as i64 => match arg {
+                0 => {
+                    if self.coop.enabled {
+                        self.coop.config.task_budget
+                    } else {
+                        0
+                    }
+                }
+                1 => self.coop.config.max_consecutive_polls,
+                2 => self.coop.config.reactor_cadence,
+                _ => -1,
+            },
+            _ => -1,
+        }
     }
 
     pub fn schedule(&mut self, op: Op, arg: i64) -> i64 {
@@ -1438,7 +2013,9 @@ impl Services {
                 };
                 *task = idx;
                 if op == Op::ScopeTask {
+                    self.coop.polls_since_reactor = self.coop.polls_since_reactor.saturating_add(1);
                     self.telemetry.on_poll();
+                    self.telemetry.on_ready_polled(idx as u64);
                     let woken_at = tasks[idx].woken_at.take();
                     if let (Some(ts), Some(now)) = (woken_at, now) {
                         self.telemetry
@@ -1451,6 +2028,7 @@ impl Services {
                         let was_ready = std::mem::replace(&mut tasks[idx].ready, false);
                         tasks[idx].woken_at = None;
                         self.telemetry.on_cancel_requested(was_ready);
+                        self.telemetry.on_ready_cleared(idx as u64);
                     }
                     self.record(|| format!("async.cancel {idx}"));
                     if let Some(id) = self.current_wait().and_then(Wait::abort_handle) {
@@ -1476,8 +2054,17 @@ impl Services {
                 };
                 let is_group = matches!(s.kind, ScopeKind::Group(_));
                 let has_group = s.has_group();
+                let has_runnable = s.has_runnable_work();
+                if is_group && has_runnable {
+                    // Ready slots remain after hitting `max_consecutive_polls`; service pending
+                    // reactor/timers non-blockingly and return immediately without blocking.
+                    self.service_reactor_nonblocking();
+                    return 0;
+                }
                 let mut waits = Vec::new();
                 s.waits(&mut waits);
+                let mut exec_bridges = Vec::new();
+                s.collect_exec_bridges(&mut exec_bridges);
                 if is_group
                     && arg > 0
                     && let Some(now) = self.now_for_wait()
@@ -1490,14 +2077,27 @@ impl Services {
                         pending_socket: None,
                     });
                 }
-                if waits.is_empty() {
+                if waits.is_empty() && exec_bridges.is_empty() {
                     return -1;
                 }
+                #[cfg(not(target_family = "wasm"))]
+                let wake_sinks: Vec<Arc<dyn WakeSink>> =
+                    exec_bridges.iter().map(|b| b.wake_sink()).collect();
                 let mut ready_tokens = Vec::new();
                 let result = if has_group {
-                    self.wait_for_ready(&waits, Some(&mut ready_tokens))
+                    self.wait_for_ready_with_wakes(
+                        &waits,
+                        Some(&mut ready_tokens),
+                        #[cfg(not(target_family = "wasm"))]
+                        &wake_sinks,
+                    )
                 } else {
-                    self.wait_for(&waits)
+                    self.wait_for_ready_with_wakes(
+                        &waits,
+                        None,
+                        #[cfg(not(target_family = "wasm"))]
+                        &wake_sinks,
+                    )
                 };
                 if result.is_err() {
                     return -1;
@@ -1580,6 +2180,7 @@ impl Services {
                             || g.producer.wait.is_some()
                             || g.producer.nested.is_some()
                             || g.slots.iter().any(|s| s.task.nested.is_some())
+                            || g.exec_bridge.as_ref().is_some_and(|b| b.has_live_jobs())
                             || g.pool.try_reclaim_scope().is_err()
                         {
                             self.telemetry.on_premature_reclaim_rejected();
@@ -1591,7 +2192,8 @@ impl Services {
                         else {
                             unreachable!();
                         };
-                        let reserved_bytes = g.reserved_bytes;
+                        let (frame_bytes, runtime_bytes) =
+                            (g.budget.total_frames_bytes, g.budget.total_runtime_bytes);
                         self.scope = self.scope_parents.pop();
                         if let Some(parent) = &mut self.scope {
                             parent
@@ -1599,7 +2201,8 @@ impl Services {
                                 .handles
                                 .append(&mut g.producer.handles);
                         }
-                        self.telemetry.on_group_end(reserved_bytes);
+                        self.telemetry
+                            .on_group_end_detailed(frame_bytes, runtime_bytes);
                         self.record(|| "async.reclaim".into());
                     }
                 }
@@ -1625,10 +2228,62 @@ impl Services {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+fn wait_on_wake_sinks(wake_sinks: &[Arc<dyn WakeSink>], end: Option<std::time::Instant>) {
+    if wake_sinks.len() == 1 {
+        wake_sinks[0].wait_until(end);
+        return;
+    }
+    let state = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let s2 = Arc::clone(&state);
+    let trigger: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let mut fired = s2.0.lock().unwrap();
+        *fired = true;
+        s2.1.notify_one();
+    });
+    let mut armed = 0usize;
+    let mut already_pending = false;
+    for sink in wake_sinks {
+        if sink.arm(Arc::clone(&trigger)) {
+            already_pending = true;
+            break;
+        }
+        armed += 1;
+    }
+    if !already_pending {
+        let mut g = state.0.lock().unwrap();
+        while !*g {
+            match end {
+                None => {
+                    g = state.1.wait(g).unwrap();
+                }
+                Some(deadline) => {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let (next, res) = state
+                        .1
+                        .wait_timeout(g, deadline.saturating_duration_since(now))
+                        .unwrap();
+                    g = next;
+                    if res.timed_out() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    for sink in &wake_sinks[..armed] {
+        sink.disarm();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::standard_io::{FileTable, IO_PENDING, process, replay};
+    use crate::task_pool::{GROUP_ERR_TRANSFER_FAILED, MAX_GROUP_CAPACITY};
 
     #[test]
     fn a_pending_operation_must_ack_before_reclaim() {
@@ -1973,8 +2628,13 @@ mod tests {
         table.enable_telemetry(true);
         assert_eq!(table.input(Op::GroupBegin as i64, &[], 3, 64), 0);
 
-        // Open a virtual socket owned by producer pool address 0x1000, transfer to slot 1.
-        let sock = table.input(Op::NetUdpBind as i64, b"127.0.0.1:0", 0, 0x1000);
+        // Open a virtual TCP listener and connect a stream owned by producer pool 0x1000,
+        // then transfer the connected stream to slot 1.
+        let listener = table.input(Op::NetListen as i64, b"127.0.0.1:8080", 0, 0x0800);
+        assert!(listener > 0);
+        let client = table.input(Op::NetConnect as i64, b"127.0.0.1:8080", 100, 0x0800);
+        assert!(client > 0);
+        let sock = table.input(Op::NetAccept as i64, &[], listener, 0x1000);
         assert!(sock > 0);
 
         let p0 = table.input(Op::GroupReserve as i64, &[], 0, 0);
@@ -1989,7 +2649,7 @@ mod tests {
         );
         // Releasing producer pool 0x1000 MUST NOT close `sock` because p1 owns it now!
         table.release(0x1000, 64);
-        assert!(table.active() >= 2); // scope + sock
+        assert!(table.active() >= 4); // scope + listener + client + sock
 
         // Spawn p0 and p1; leave p2 reserved (will be released on fail-fast).
         assert_eq!(table.input(Op::GroupSpawnReserved as i64, &[], p0, 0), 0);
@@ -2022,6 +2682,8 @@ mod tests {
         assert_eq!(table.input(Op::GroupTakeErrorSlot as i64, &[], 0, 0), 0);
         assert_eq!(table.input(Op::GroupReclaimSlot as i64, &[], p0, 0), 0);
         assert_eq!(table.input(Op::ScopeEnd as i64, &[], 0, 0), 0);
+        // Clean up test listener + client owned by 0x0800.
+        table.release(0x0800, 64);
 
         // Zero leaked handles or scopes!
         assert_eq!(table.active(), 0);
@@ -2033,8 +2695,8 @@ mod tests {
         assert_eq!(snap.live_tasks, 0);
         assert_eq!(snap.cancellations_requested, 1);
         assert_eq!(snap.cancellations_acked, 1);
-        assert_eq!(snap.handles_acquired, 1);
-        assert_eq!(snap.handles_released, 1);
+        assert_eq!(snap.handles_acquired, 3);
+        assert_eq!(snap.handles_released, 3);
         assert_eq!(snap.handles_live, 0);
     }
 
@@ -2062,5 +2724,260 @@ mod tests {
         assert_eq!(snap.tasks_admitted, 1);
         assert_eq!(snap.tasks_cancelled, 1);
         assert!(snap.stale_wakes_rejected >= 1);
+    }
+
+    #[test]
+    fn group_budget_separates_budget_exceeded_from_full_and_rejects_pinned_handles() {
+        let mut table = FileTable::simulated();
+        table.enable_telemetry(true);
+
+        let slot_rt = runtime_slot_bookkeeping_bytes();
+        let shared = shared_group_bookkeeping_bytes();
+        let frame_bytes = 128u64;
+        let per_slot = frame_bytes + slot_rt;
+
+        // 1 byte short of fitting even 1 slot must fail GroupBegin with GROUP_ERR_BUDGET_EXCEEDED.
+        let too_small = (shared + per_slot - 1) as i64;
+        assert_eq!(
+            table.input(
+                Op::GroupBegin as i64,
+                &too_small.to_le_bytes(),
+                4,
+                frame_bytes as usize
+            ),
+            GROUP_ERR_BUDGET_EXCEEDED
+        );
+
+        // Exact fit for 2 live slots inside a 4-slot group.
+        let budget_for_2 = (shared + 2 * per_slot) as i64;
+        assert_eq!(
+            table.input(
+                Op::GroupBegin as i64,
+                &budget_for_2.to_le_bytes(),
+                4,
+                frame_bytes as usize
+            ),
+            0
+        );
+        assert_eq!(
+            table.input(Op::GroupQuery as i64, &[], GROUP_QUERY_FRAME_BYTES, 0),
+            frame_bytes as i64
+        );
+        assert_eq!(
+            table.input(Op::GroupQuery as i64, &[], GROUP_QUERY_SLOT_BYTES, 0),
+            per_slot as i64
+        );
+        assert_eq!(
+            table.input(Op::GroupQuery as i64, &[], GROUP_QUERY_SHARED_BYTES, 0),
+            shared as i64
+        );
+        assert_eq!(
+            table.input(Op::GroupQuery as i64, &[], GROUP_QUERY_BUDGET_BYTES, 0),
+            budget_for_2
+        );
+        assert_eq!(
+            table.input(Op::GroupQuery as i64, &[], GROUP_QUERY_RESERVED_BYTES, 0),
+            shared as i64
+        );
+
+        // Reserve 2 slots: succeeds, live reserved bytes == budget_for_2.
+        let p0 = table.input(Op::GroupReserve as i64, &[], 0, 0);
+        let p1 = table.input(Op::GroupReserve as i64, &[], 0, 0);
+        assert!(p0 > 0 && p1 > 0);
+        assert_eq!(
+            table.input(Op::GroupQuery as i64, &[], GROUP_QUERY_RESERVED_BYTES, 0),
+            budget_for_2
+        );
+
+        // 3rd reserve has 2 free slots left, so it MUST return GROUP_ERR_BUDGET_EXCEEDED (not Full)!
+        assert_eq!(
+            table.input(Op::GroupReserve as i64, &[], 0, 0),
+            GROUP_ERR_BUDGET_EXCEEDED
+        );
+        assert_eq!(
+            table.input(Op::GroupQuery as i64, &[], GROUP_QUERY_RESERVE_STATUS, 0),
+            GROUP_ERR_BUDGET_EXCEEDED
+        );
+
+        // Attempting to transfer a scheduler-pinned listener or UDP socket fails with TRANSFER_FAILED.
+        let listener = table.input(Op::NetListen as i64, b"127.0.0.1:9090", 0, 0x3000);
+        let udp = table.input(Op::NetUdpBind as i64, b"127.0.0.1:0", 0, 0x3000);
+        assert!(listener > 0 && udp > 0);
+        assert_eq!(
+            table.input(
+                Op::GroupReownHandle as i64,
+                &listener.to_le_bytes(),
+                p0,
+                0x4000
+            ),
+            GROUP_ERR_TRANSFER_FAILED
+        );
+        assert_eq!(
+            table.input(Op::GroupReownHandle as i64, &udp.to_le_bytes(), p0, 0x4000),
+            GROUP_ERR_TRANSFER_FAILED
+        );
+        // Invalid handle id also fails cleanly.
+        assert_eq!(
+            table.input(
+                Op::GroupReownHandle as i64,
+                &999999i64.to_le_bytes(),
+                p0,
+                0x4000
+            ),
+            GROUP_ERR_TRANSFER_FAILED
+        );
+
+        // Release p1 -> frees its byte budget so a new slot can be reserved immediately.
+        assert_eq!(table.input(Op::GroupReleasePermit as i64, &[], p1, 0), 0);
+        assert_eq!(
+            table.input(Op::GroupQuery as i64, &[], GROUP_QUERY_RESERVED_BYTES, 0),
+            (shared + per_slot) as i64
+        );
+        let p2 = table.input(Op::GroupReserve as i64, &[], 0, 0);
+        assert!(p2 > 0);
+        assert_eq!(table.input(Op::GroupReleasePermit as i64, &[], p0, 0), 0);
+        assert_eq!(table.input(Op::GroupReleasePermit as i64, &[], p2, 0), 0);
+        assert_eq!(table.input(Op::ScopeEnd as i64, &[], 0, 0), 0);
+        table.release(0x3000, 64);
+
+        let snap = table.telemetry_snapshot();
+        assert!(snap.is_reconciled());
+        assert_eq!(snap.reserved_bytes_live, 0);
+        assert_eq!(snap.reserved_frame_bytes_live, 0);
+        assert_eq!(snap.reserved_runtime_bytes_live, 0);
+        assert!(snap.reserved_frame_bytes_peak >= 4 * frame_bytes);
+        assert!(snap.reserved_runtime_bytes_peak >= shared + 4 * slot_rt);
+        assert!(snap.budget_rejections >= 2);
+        assert_eq!(snap.transfer_failures, 3);
+        assert_eq!(snap.handles_live, 0);
+    }
+
+    #[test]
+    fn coop_config_validation_and_fifo_fairness_bounds() {
+        let mut table = FileTable::simulated();
+        table.enable_telemetry(true);
+
+        // Default config is active.
+        assert_eq!(
+            table.input(Op::CoopGetConfig as i64, &[], 0, 0),
+            crate::services::DEFAULT_COOP_BUDGET
+        );
+        assert_eq!(
+            table.input(Op::CoopTurnBudget as i64, &[], 0, 0),
+            crate::services::DEFAULT_COOP_BUDGET
+        );
+
+        // Zero / negative / oversized config values are rejected without mutating active config.
+        let encode = |b: i64, c: i64, r: i64| {
+            let mut out = [0u8; 24];
+            out[0..8].copy_from_slice(&b.to_le_bytes());
+            out[8..16].copy_from_slice(&c.to_le_bytes());
+            out[16..24].copy_from_slice(&r.to_le_bytes());
+            out
+        };
+        assert_eq!(
+            table.input(Op::CoopSetConfig as i64, &encode(0, 64, 64), 0, 0),
+            -1
+        );
+        assert_eq!(
+            table.input(Op::CoopSetConfig as i64, &encode(-1, 64, 64), 0, 0),
+            -1
+        );
+        assert_eq!(
+            table.input(
+                Op::CoopSetConfig as i64,
+                &encode(crate::services::MAX_COOP_BUDGET + 1, 64, 64),
+                0,
+                0
+            ),
+            -1
+        );
+        assert_eq!(
+            table.input(Op::CoopSetConfig as i64, &encode(16, 0, 64), 0, 0),
+            -1
+        );
+        assert_eq!(
+            table.input(Op::CoopSetConfig as i64, &encode(16, 64, 0), 0, 0),
+            -1
+        );
+        assert_eq!(table.input(Op::CoopSetConfig as i64, &[0u8; 8], 0, 0), -1);
+        assert_eq!(
+            table.input(Op::CoopGetConfig as i64, &[], 0, 0),
+            crate::services::DEFAULT_COOP_BUDGET
+        );
+
+        // Explicitly disable budgets via mode=1.
+        assert_eq!(
+            table.input(Op::CoopSetConfig as i64, &encode(16, 4, 2), 1, 0),
+            0
+        );
+        assert_eq!(table.input(Op::CoopGetConfig as i64, &[], 0, 0), 0);
+        assert_eq!(table.input(Op::CoopTurnBudget as i64, &[], 0, 0), 0);
+
+        // Re-enable with small budget=8, max_consecutive_polls=2, reactor_cadence=2.
+        assert_eq!(
+            table.input(Op::CoopSetConfig as i64, &encode(8, 2, 2), 0, 0),
+            0
+        );
+        assert_eq!(table.input(Op::CoopGetConfig as i64, &[], 0, 0), 8);
+        assert_eq!(table.input(Op::CoopGetConfig as i64, &[], 1, 0), 2);
+        assert_eq!(table.input(Op::CoopGetConfig as i64, &[], 2, 0), 2);
+
+        // Spawn 4 runnable slots in a group and verify FIFO tail requeue + max_consecutive_polls=2.
+        assert_eq!(table.input(Op::GroupBegin as i64, &[], 4, 4), 0);
+        let mut slots = Vec::new();
+        for _ in 0..4 {
+            let p = table.input(Op::GroupReserve as i64, &[], 0, 0);
+            assert!(p > 0);
+            assert_eq!(table.input(Op::GroupSpawnReserved as i64, &[], p, 0), 0);
+            slots.push(p);
+        }
+
+        // First drain batch caps at max_consecutive_polls=2: pops slots[0], slots[1], then returns 0.
+        assert_eq!(table.input(Op::GroupPopReady as i64, &[], 0, 0), slots[0]);
+        assert_eq!(
+            table.input(Op::CoopYield as i64, &[], -1, 0),
+            crate::standard_io::IO_PENDING
+        );
+        assert_eq!(table.input(Op::GroupPopReady as i64, &[], 0, 0), slots[1]);
+        assert_eq!(
+            table.input(Op::CoopYield as i64, &[], 0, 0),
+            crate::standard_io::IO_PENDING
+        );
+        assert_eq!(table.input(Op::GroupPopReady as i64, &[], 0, 0), 0);
+
+        // ScopeWait with runnable slots remaining services reactor non-blockingly and returns 0.
+        assert_eq!(table.input(Op::ScopeWait as i64, &[], 0, 0), 0);
+
+        // Next batch pops slots[2], slots[3] (strict FIFO before requeued slots[0], slots[1]).
+        assert_eq!(table.input(Op::GroupPopReady as i64, &[], 0, 0), slots[2]);
+        assert_eq!(table.input(Op::GroupCompleteOk as i64, &[], slots[2], 0), 0);
+        assert_eq!(table.input(Op::GroupPopReady as i64, &[], 0, 0), slots[3]);
+        assert_eq!(table.input(Op::GroupCompleteOk as i64, &[], slots[3], 0), 0);
+        assert_eq!(table.input(Op::GroupPopReady as i64, &[], 0, 0), 0);
+
+        // Next batch pops requeued slots[0], slots[1] in FIFO order, acks their yields, and completes them.
+        assert_eq!(table.input(Op::GroupPopReady as i64, &[], 0, 0), slots[0]);
+        assert_eq!(table.input(Op::CoopYield as i64, &[], -1, 0), 0);
+        assert_eq!(table.input(Op::GroupCompleteOk as i64, &[], slots[0], 0), 0);
+        assert_eq!(table.input(Op::GroupPopReady as i64, &[], 0, 0), slots[1]);
+        assert_eq!(table.input(Op::CoopYield as i64, &[], 0, 0), 0);
+        assert_eq!(table.input(Op::GroupCompleteOk as i64, &[], slots[1], 0), 0);
+        assert_eq!(table.input(Op::GroupPopReady as i64, &[], 0, 0), 0);
+
+        for _ in 0..4 {
+            let done = table.input(Op::GroupPopNext as i64, &[], 0, 0);
+            assert!(done > 0);
+            assert_eq!(table.input(Op::GroupReclaimSlot as i64, &[], done, 0), 0);
+        }
+        assert_eq!(table.input(Op::ScopeEnd as i64, &[], 0, 0), 0);
+
+        let snap = table.telemetry_snapshot();
+        assert!(snap.is_reconciled());
+        assert_eq!(snap.coop_budget_yields, 1);
+        assert_eq!(snap.coop_explicit_yields, 1);
+        assert!(snap.coop_reactor_services >= 1);
+        assert_eq!(snap.coop_max_checkpoint_gap, 8);
+        assert!(snap.coop_ready_turns_max <= 3);
     }
 }

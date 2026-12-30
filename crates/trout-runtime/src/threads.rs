@@ -1,5 +1,10 @@
 //! Scoped, value-only workers and pool-owned synchronization objects.
-use crate::standard_io::{CoreCtx, Op, Subsystem, SubsystemState, process};
+use crate::executor::{
+    EXEC_ERR_CLOSED, EXEC_ERR_INVALID, EXEC_ERR_QUEUE_FULL, EXEC_ERR_UNSUPPORTED, EXEC_OUTCOME_OK,
+    EXEC_QUERY_IS_CLOSED, ExecGroupBridge, ExecutorConfig, PersistentExecutor,
+};
+use crate::services::ExecBridge;
+use crate::standard_io::{CoreCtx, FileTable, Op, Subsystem, SubsystemState, process};
 use crate::telemetry::ThreadDispatchStats;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
@@ -13,35 +18,54 @@ const WOULD_BLOCK: i64 = -5;
 const DEADLOCK: i64 = -6;
 const SPAWN_FAILED: i64 = -7;
 const OPS: &[(Op, &str)] = &[
-    (Op::ThreadSupported, "supported"),
-    (Op::ThreadAtomicNew, "atomic_new"),
-    (Op::ThreadAtomicLoad, "atomic_load"),
-    (Op::ThreadAtomicStore, "atomic_store"),
-    (Op::ThreadAtomicSwap, "atomic_swap"),
-    (Op::ThreadAtomicAdd, "atomic_add"),
-    (Op::ThreadAtomicCas, "atomic_cas"),
-    (Op::ThreadMutexNew, "mutex_new"),
-    (Op::ThreadRwNew, "rw_new"),
-    (Op::ThreadLockRead, "lock_read"),
-    (Op::ThreadLockWrite, "lock_write"),
-    (Op::ThreadUnlock, "unlock"),
-    (Op::ThreadValueGet, "value_get"),
-    (Op::ThreadValueSet, "value_set"),
-    (Op::ThreadSemaphoreNew, "semaphore_new"),
-    (Op::ThreadAcquire, "acquire"),
-    (Op::ThreadTryAcquire, "try_acquire"),
-    (Op::ThreadRelease, "release"),
-    (Op::ThreadBarrierNew, "barrier_new"),
-    (Op::ThreadWait, "wait"),
-    (Op::ThreadYield, "yield"),
+    (Op::ThreadSupported, "thread_supported"),
+    (Op::ThreadAtomicNew, "thread_atomic_new"),
+    (Op::ThreadAtomicLoad, "thread_atomic_load"),
+    (Op::ThreadAtomicStore, "thread_atomic_store"),
+    (Op::ThreadAtomicSwap, "thread_atomic_swap"),
+    (Op::ThreadAtomicAdd, "thread_atomic_add"),
+    (Op::ThreadAtomicCas, "thread_atomic_cas"),
+    (Op::ThreadMutexNew, "thread_mutex_new"),
+    (Op::ThreadRwNew, "thread_rw_new"),
+    (Op::ThreadLockRead, "thread_lock_read"),
+    (Op::ThreadLockWrite, "thread_lock_write"),
+    (Op::ThreadUnlock, "thread_unlock"),
+    (Op::ThreadValueGet, "thread_value_get"),
+    (Op::ThreadValueSet, "thread_value_set"),
+    (Op::ThreadSemaphoreNew, "thread_semaphore_new"),
+    (Op::ThreadAcquire, "thread_acquire"),
+    (Op::ThreadTryAcquire, "thread_try_acquire"),
+    (Op::ThreadRelease, "thread_release"),
+    (Op::ThreadBarrierNew, "thread_barrier_new"),
+    (Op::ThreadWait, "thread_wait"),
+    (Op::ThreadYield, "thread_yield"),
+    (Op::ExecutorNew, "executor_new"),
+    (Op::ExecutorWarmUp, "executor_warm_up"),
+    (Op::ExecutorShutdown, "executor_shutdown"),
+    (Op::ExecutorQuery, "executor_query"),
+    (Op::ExecutorGroupAttach, "executor_group_attach"),
+    (Op::ExecutorGroupPoll, "executor_group_poll"),
+    (Op::ExecutorGroupCancel, "executor_group_cancel"),
 ];
 pub fn named(s: &str) -> Option<Op> {
-    let suffix = s.strip_prefix("core::thread_")?;
+    let suffix = s.strip_prefix("core::")?;
     OPS.iter().find(|(_, n)| *n == suffix).map(|(op, _)| *op)
 }
 pub fn operation(n: i64) -> Option<Op> {
     let i = n.checked_sub(Op::ThreadSupported as i64)?;
     OPS.get(usize::try_from(i).ok()?).map(|(op, _)| *op)
+}
+pub(crate) fn is_executor_op(op: Op) -> bool {
+    matches!(
+        op,
+        Op::ExecutorNew
+            | Op::ExecutorWarmUp
+            | Op::ExecutorShutdown
+            | Op::ExecutorQuery
+            | Op::ExecutorGroupAttach
+            | Op::ExecutorGroupPoll
+            | Op::ExecutorGroupCancel
+    )
 }
 pub fn output_op(op: Op) -> bool {
     matches!(
@@ -61,6 +85,7 @@ pub fn creates(op: Op) -> bool {
             | Op::ThreadRwNew
             | Op::ThreadSemaphoreNew
             | Op::ThreadBarrierNew
+            | Op::ExecutorNew
     )
 }
 #[derive(Debug)]
@@ -85,7 +110,7 @@ struct Store {
     objects: BTreeMap<i64, Object>,
 }
 #[derive(Debug, Default)]
-struct Registry {
+pub(crate) struct Registry {
     store: Mutex<Store>,
     changed: Condvar,
 }
@@ -93,6 +118,8 @@ struct Registry {
 pub(crate) struct Resources {
     registry: Arc<Registry>,
     owned: BTreeMap<i64, usize>,
+    next_executor: i64,
+    executors: BTreeMap<i64, (usize, Arc<PersistentExecutor>)>,
 }
 #[derive(Default)]
 struct DispatchMetrics {
@@ -192,9 +219,23 @@ impl Resources {
         worker().map_or_else(|| self.registry.clone(), |w| w.registry)
     }
     pub(crate) fn active(&self) -> usize {
-        self.owned.len()
+        self.owned.len() + self.executors.len()
     }
     pub(crate) fn release(&mut self, start: usize, extent: usize) {
+        if !self.executors.is_empty() {
+            let mut to_stop = Vec::new();
+            self.executors.retain(|_, (o, exec)| {
+                if o.checked_sub(start).is_some_and(|n| n < extent) {
+                    to_stop.push(Arc::clone(exec));
+                    false
+                } else {
+                    true
+                }
+            });
+            for exec in to_stop {
+                let _ = exec.shutdown();
+            }
+        }
         if self.owned.is_empty() {
             return;
         }
@@ -585,6 +626,280 @@ pub fn pair(
         });
     }
     code
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn run_with_worker_registry(index: usize, registry: &Arc<Registry>, f: impl FnOnce()) {
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            WORKER.set(None);
+        }
+    }
+    WORKER.set(Some(Worker {
+        registry: Arc::clone(registry),
+        schedule: None,
+        metrics: None,
+        index,
+    }));
+    let _guard = ResetGuard;
+    f();
+}
+
+pub(crate) fn executor_input(
+    files: &mut FileTable,
+    op: Op,
+    buf: &[u8],
+    arg: i64,
+    owner: usize,
+) -> i64 {
+    if cfg!(target_family = "wasm") {
+        return EXEC_ERR_UNSUPPORTED;
+    }
+    match op {
+        Op::ExecutorNew => {
+            let Some(queue_cap) = word(buf) else {
+                return EXEC_ERR_INVALID;
+            };
+            let cfg = match ExecutorConfig::validate(arg, queue_cap) {
+                Ok(c) => c,
+                Err(e) => return e,
+            };
+            let is_sim = files.services.is_sim();
+            let res = files.slot_mut::<Resources>();
+            let Some(id) = res.next_executor.checked_add(1) else {
+                return EXEC_ERR_INVALID;
+            };
+            res.next_executor = id;
+            let registry = res.registry();
+            let exec = Arc::new(PersistentExecutor::new(id, cfg, is_sim, registry));
+            res.executors.insert(id, (owner, exec));
+            files.services.telemetry.on_handle_acquired();
+            id
+        }
+        Op::ExecutorWarmUp => {
+            let Some(exec) = files
+                .slot_mut::<Resources>()
+                .executors
+                .get(&arg)
+                .map(|(_, e)| Arc::clone(e))
+            else {
+                return EXEC_ERR_INVALID;
+            };
+            match exec.ensure_started() {
+                Ok(spawned) => {
+                    files.services.telemetry.on_executor_started(spawned);
+                    0
+                }
+                Err(code) => code,
+            }
+        }
+        Op::ExecutorShutdown => {
+            let Some((_, exec)) = files.slot_mut::<Resources>().executors.remove(&arg) else {
+                return EXEC_ERR_CLOSED;
+            };
+            let joined = exec.shutdown();
+            files.services.telemetry.on_executor_shutdown(joined);
+            files.services.telemetry.on_handles_released(1);
+            0
+        }
+        Op::ExecutorQuery => {
+            let Some(selector) = word(buf) else {
+                return EXEC_ERR_INVALID;
+            };
+            let exec = files
+                .slot_mut::<Resources>()
+                .executors
+                .get(&arg)
+                .map(|(_, e)| Arc::clone(e));
+            match exec {
+                Some(e) => e.query(selector),
+                None if selector == EXEC_QUERY_IS_CLOSED => 1,
+                None => EXEC_ERR_INVALID,
+            }
+        }
+        Op::ExecutorGroupAttach => {
+            let Some(exec) = files
+                .slot_mut::<Resources>()
+                .executors
+                .get(&arg)
+                .map(|(_, e)| Arc::clone(e))
+            else {
+                return EXEC_ERR_INVALID;
+            };
+            if exec.is_closed() {
+                return EXEC_ERR_CLOSED;
+            }
+            let bridge: Arc<dyn ExecBridge> = Arc::new(ExecGroupBridge::new(exec));
+            if files.services.attach_exec_bridge(bridge) {
+                0
+            } else {
+                EXEC_ERR_INVALID
+            }
+        }
+        Op::ExecutorGroupPoll => {
+            let Some(bridge) = files.services.active_exec_bridge() else {
+                return 0;
+            };
+            let mut done = Vec::new();
+            bridge.drain_completions(&mut done);
+            let mut delivered = 0i64;
+            for (slot_id, outcome) in done {
+                files.services.telemetry.on_executor_job_completed();
+                let code = if outcome == EXEC_OUTCOME_OK {
+                    Op::GroupCompleteOk as i64
+                } else {
+                    Op::GroupCompleteErr as i64
+                };
+                let _ = files.group_operation(code, &[], slot_id, 0);
+                delivered += 1;
+                if files.services.active_group_failed_or_cancelled() {
+                    break;
+                }
+            }
+            delivered
+        }
+        Op::ExecutorGroupCancel => {
+            if let Some(bridge) = files.services.active_exec_bridge() {
+                bridge.cancel_and_wait_all();
+            }
+            0
+        }
+        _ => EXEC_ERR_INVALID,
+    }
+}
+
+fn lookup_exec_and_bridge(
+    files: &mut FileTable,
+    exec_id: i64,
+) -> Result<(Arc<PersistentExecutor>, Arc<dyn ExecBridge>), i64> {
+    let Some(exec) = files
+        .slot_mut::<Resources>()
+        .executors
+        .get(&exec_id)
+        .map(|(_, e)| Arc::clone(e))
+    else {
+        return Err(EXEC_ERR_CLOSED);
+    };
+    let Some(bridge_dyn) = files.services.active_exec_bridge() else {
+        return Err(EXEC_ERR_INVALID);
+    };
+    let Some(bridge) = bridge_dyn.as_any().downcast_ref::<ExecGroupBridge>() else {
+        return Err(EXEC_ERR_INVALID);
+    };
+    if !Arc::ptr_eq(&bridge.exec, &exec) {
+        return Err(EXEC_ERR_INVALID);
+    }
+    Ok((exec, bridge_dyn))
+}
+
+fn record_executor_submit_result(files: &mut FileTable, result: Result<u64, i64>) -> i64 {
+    match result {
+        Ok(spawned) => {
+            files.services.telemetry.on_executor_started(spawned);
+            files.services.telemetry.on_executor_job_submitted();
+            0
+        }
+        Err(code) => {
+            if code == EXEC_ERR_QUEUE_FULL {
+                files.services.telemetry.on_executor_queue_full();
+            }
+            code
+        }
+    }
+}
+
+/// Submits one compiled `TaskGroup` slot frame to a persistent executor against an explicit `FileTable`.
+pub fn executor_submit_table(
+    files: &mut FileTable,
+    exec_id: i64,
+    slot_id: i64,
+    func: Option<extern "C" fn(*mut i64, i64) -> i64>,
+    frame_addr: usize,
+) -> i64 {
+    if cfg!(target_family = "wasm") {
+        return EXEC_ERR_UNSUPPORTED;
+    }
+    let Some(func) = func else {
+        return EXEC_ERR_INVALID;
+    };
+    if frame_addr == 0 || !frame_addr.is_multiple_of(std::mem::align_of::<i64>()) {
+        return EXEC_ERR_INVALID;
+    }
+    let (exec, bridge_dyn) = match lookup_exec_and_bridge(files, exec_id) {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+    let Some(bridge) = bridge_dyn.as_any().downcast_ref::<ExecGroupBridge>() else {
+        return EXEC_ERR_INVALID;
+    };
+    let result = exec.submit_compiled(bridge, slot_id, func, frame_addr);
+    record_executor_submit_result(files, result)
+}
+
+/// ABI entry point for `trout_rt_executor_submit`: submits one TaskGroup slot frame to a persistent executor.
+pub fn executor_submit(
+    exec_id: i64,
+    slot_id: i64,
+    func: Option<extern "C" fn(*mut i64, i64) -> i64>,
+    frame_addr: usize,
+) -> i64 {
+    if cfg!(target_family = "wasm") {
+        return EXEC_ERR_UNSUPPORTED;
+    }
+    let Some(func) = func else {
+        return EXEC_ERR_INVALID;
+    };
+    if frame_addr == 0 || !frame_addr.is_multiple_of(std::mem::align_of::<i64>()) {
+        return EXEC_ERR_INVALID;
+    }
+    let (exec, bridge_dyn) = match process(|p| lookup_exec_and_bridge(p, exec_id)) {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+    let Some(bridge) = bridge_dyn.as_any().downcast_ref::<ExecGroupBridge>() else {
+        return EXEC_ERR_INVALID;
+    };
+    // Invoke outside `process(...)` so simulated inline workers that call back into the
+    // runtime (e.g. `StackPool::virtual` or thread-sync primitives) never re-enter `PROCESS`.
+    let result = exec.submit_compiled(bridge, slot_id, func, frame_addr);
+    process(|p| record_executor_submit_result(p, result))
+}
+
+/// Runs one interpreted TaskGroup slot inline against `files`'s attached executor bridge.
+pub fn executor_submit_inline(
+    files: &mut FileTable,
+    exec_id: i64,
+    slot_id: i64,
+    run: impl FnOnce() -> i64,
+) -> i64 {
+    if cfg!(target_family = "wasm") {
+        return EXEC_ERR_UNSUPPORTED;
+    }
+    let Some(exec) = files
+        .slot_mut::<Resources>()
+        .executors
+        .get(&exec_id)
+        .map(|(_, e)| Arc::clone(e))
+    else {
+        return EXEC_ERR_CLOSED;
+    };
+    let Some(bridge_dyn) = files.services.active_exec_bridge() else {
+        return EXEC_ERR_INVALID;
+    };
+    let Some(bridge) = bridge_dyn.as_any().downcast_ref::<ExecGroupBridge>() else {
+        return EXEC_ERR_INVALID;
+    };
+    if !Arc::ptr_eq(&bridge.exec, &exec) {
+        return EXEC_ERR_INVALID;
+    }
+    match exec.submit_inline(bridge, slot_id, run) {
+        Ok(()) => {
+            files.services.telemetry.on_executor_job_submitted();
+            0
+        }
+        Err(code) => code,
+    }
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]

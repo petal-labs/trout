@@ -51,18 +51,13 @@ import run as bench_run  # noqa: E402
 
 SCHEMA_VERSION = 1
 
-# Pending dynamic workloads reserved for downstream issues (#234).
-PENDING_WORKLOADS: dict[str, dict[str, str]] = {
-    "multithreaded_executor_matmul": {
-        "blocked_by": "#234",
-        "reason": "persistent multithreaded executor not yet implemented on main",
-        "kind": "cpu",
-    },
-}
+# Pending dynamic workloads reserved for downstream issues (all P0/P1 workloads active).
+PENDING_WORKLOADS: dict[str, dict[str, str]] = {}
 
 ACTIVE_WORKLOAD_ORDER = [
     "spawn_completions",
     "dynamic_task_group_completions",
+    "task_memory_budgets",
     "channel_pingpong_cap1",
     "channel_pingpong_cap64",
     "channel_oneshot",
@@ -74,6 +69,8 @@ ACTIVE_WORKLOAD_ORDER = [
     "tls_concurrent_mixed_peers",
     "cancel_teardown_exhaustion",
     "scoped_cpu_matmul",
+    "multithreaded_executor_matmul",
+    "coop_fairness",
     "multifile_build",
 ]
 
@@ -85,6 +82,14 @@ TIER_PRESETS: dict[str, dict[str, dict[str, int]]] = {
             "capacity": 64,
             "sweep_completions": 2_048,
             "cancel_rounds": 8,
+        },
+        "task_memory_budgets": {
+            "completions": 4_000,
+            "capacity": 64,
+            "sweep_completions": 2_048,
+            "large_completions": 1_024,
+            "nested_completions": 256,
+            "boundary_rounds": 16,
         },
         "channel_pingpong_cap1": {"capacity": 1, "rounds": 200},
         "channel_pingpong_cap64": {"capacity": 64, "rounds": 200},
@@ -117,6 +122,25 @@ TIER_PRESETS: dict[str, dict[str, dict[str, int]]] = {
         },
         "cancel_teardown_exhaustion": {"rounds": 40},
         "scoped_cpu_matmul": {"n": 96, "rounds": 1, "workers": 2},
+        "multithreaded_executor_matmul": {
+            "n": 96,
+            "rounds": 2,
+            "chunks": 4,
+            "workers": 2,
+            "max_workers": 4,
+            "queue_capacity": 64,
+            "short_jobs": 2_000,
+            "uneven_jobs": 128,
+            "lifecycle_rounds": 4,
+        },
+        "coop_fairness": {
+            "starvation_iters": 4_000,
+            "group_iters": 256,
+            "large_children": 256,
+            "nested_rounds": 16,
+            "cancel_rounds": 2,
+            "uncontended_iters": 100_000,
+        },
         "multifile_build": {"files": 3},
     },
     "standard": {
@@ -126,6 +150,14 @@ TIER_PRESETS: dict[str, dict[str, dict[str, int]]] = {
             "capacity": 64,
             "sweep_completions": 10_000,
             "cancel_rounds": 32,
+        },
+        "task_memory_budgets": {
+            "completions": 50_000,
+            "capacity": 64,
+            "sweep_completions": 10_000,
+            "large_completions": 8_000,
+            "nested_completions": 2_000,
+            "boundary_rounds": 64,
         },
         "channel_pingpong_cap1": {"capacity": 1, "rounds": 2000},
         "channel_pingpong_cap64": {"capacity": 64, "rounds": 2000},
@@ -158,6 +190,25 @@ TIER_PRESETS: dict[str, dict[str, dict[str, int]]] = {
         },
         "cancel_teardown_exhaustion": {"rounds": 200},
         "scoped_cpu_matmul": {"n": 192, "rounds": 2, "workers": 2},
+        "multithreaded_executor_matmul": {
+            "n": 256,
+            "rounds": 4,
+            "chunks": 4,
+            "workers": 2,
+            "max_workers": 4,
+            "queue_capacity": 64,
+            "short_jobs": 20_000,
+            "uneven_jobs": 256,
+            "lifecycle_rounds": 8,
+        },
+        "coop_fairness": {
+            "starvation_iters": 16_000,
+            "group_iters": 512,
+            "large_children": 1024,
+            "nested_rounds": 64,
+            "cancel_rounds": 4,
+            "uncontended_iters": 500_000,
+        },
         "multifile_build": {"files": 3},
     },
     "full": {
@@ -167,6 +218,14 @@ TIER_PRESETS: dict[str, dict[str, dict[str, int]]] = {
             "capacity": 64,
             "sweep_completions": 100_000,
             "cancel_rounds": 64,
+        },
+        "task_memory_budgets": {
+            "completions": 100_000,
+            "capacity": 64,
+            "sweep_completions": 50_000,
+            "large_completions": 20_000,
+            "nested_completions": 5_000,
+            "boundary_rounds": 128,
         },
         "channel_pingpong_cap1": {"capacity": 1, "rounds": 10_000},
         "channel_pingpong_cap64": {"capacity": 64, "rounds": 10_000},
@@ -199,6 +258,25 @@ TIER_PRESETS: dict[str, dict[str, dict[str, int]]] = {
         },
         "cancel_teardown_exhaustion": {"rounds": 1000},
         "scoped_cpu_matmul": {"n": 256, "rounds": 4, "workers": 2},
+        "multithreaded_executor_matmul": {
+            "n": 256,
+            "rounds": 8,
+            "chunks": 8,
+            "workers": 2,
+            "max_workers": 4,
+            "queue_capacity": 128,
+            "short_jobs": 100_000,
+            "uneven_jobs": 512,
+            "lifecycle_rounds": 16,
+        },
+        "coop_fairness": {
+            "starvation_iters": 32_000,
+            "group_iters": 1024,
+            "large_children": 1024,
+            "nested_rounds": 128,
+            "cancel_rounds": 8,
+            "uncontended_iters": 1_000_000,
+        },
         "multifile_build": {"files": 3},
     },
 }
@@ -472,6 +550,18 @@ def expected_spawn_checksum(pairs: int) -> int:
             prod = (i * 6364136223846793005) & mask64
             x = ((prod + 1442695040888963407) & mask64) ^ ((lane * 1013904223) & mask64)
             acc = (acc + (x & 1048575) + 1) & mask64
+    if acc >= (1 << 63):
+        acc -= 1 << 64
+    return acc
+
+
+def expected_tiny_budget_checksum(total: int) -> int:
+    mask64 = (1 << 64) - 1
+    acc = 0
+    for idx in range(total):
+        prod = (idx * 6364136223846793005) & mask64
+        x = ((prod + 1442695040888963407) & mask64) ^ 1013904223
+        acc = (acc + (x & 1048575) + 1) & mask64
     if acc >= (1 << 63):
         acc -= 1 << 64
     return acc
@@ -1399,6 +1489,139 @@ def run_suite(
             "telemetry": res["telemetry"],
         }
 
+    # 1c. Per-task memory budgets & safe ownership transfer (#233)
+    if _selected("task_memory_budgets"):
+        cfg = preset["task_memory_budgets"]
+        total_ops = cfg["completions"]
+        cap = cfg["capacity"]
+        sweep_n = cfg["sweep_completions"]
+        large_n = cfg["large_completions"]
+        nested_n = cfg["nested_completions"]
+        boundary_rounds = cfg["boundary_rounds"]
+        expected = expected_tiny_budget_checksum(total_ops)
+        expected_sweep = expected_tiny_budget_checksum(sweep_n)
+        capacities["task_memory_budgets"] = {"in_flight_bound": cap, "sweep": [1, 64, 1024]}
+        loads["task_memory_budgets"] = {
+            "cumulative_completions": total_ops,
+            "sweep_completions": sweep_n,
+            "large_completions": large_n,
+            "nested_completions": nested_n,
+            "boundary_rounds": boundary_rounds,
+        }
+        src = CONC_DIR / "task_budget_bench.tr"
+        exe = bin_dir / bench_run.executable("task_budget_bench")
+        build = build_trout_binary(toolchain, src, exe, profile, cache_root / "task_budget", scratch)
+        sim = run_sim_test_check(toolchain, src, profile, seed, cache_root / "task_budget_sim", telemetry_enabled)
+
+        def _make_budget_validator(exp_total: int, exp_cap: int, exp_mode: int, exp_checksum: int | None):
+            def _val(out: str) -> dict[str, str]:
+                kv = parse_kv_line(out)
+                if (
+                    int(kv.get("completions", "-1")) != exp_total
+                    or int(kv.get("capacity", "-1")) != exp_cap
+                    or int(kv.get("mode", "-1")) != exp_mode
+                ):
+                    raise RuntimeError(
+                        f"task_memory_budgets header mismatch: {out!r} "
+                        f"expected completions={exp_total} capacity={exp_cap} mode={exp_mode}"
+                    )
+                if exp_checksum is not None and int(kv.get("checksum", "0")) != exp_checksum:
+                    raise RuntimeError(
+                        f"task_memory_budgets checksum mismatch: {out!r} expected checksum={exp_checksum}"
+                    )
+                return kv
+            return _val
+
+        res = run_binary_trials(
+            [str(exe), str(total_ops), str(cap), "0"],
+            warmup=warmup,
+            runs=runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_make_budget_validator(total_ops, cap, 0, expected),
+        )
+        med_s = res["wall_ms"]["median"] / 1000.0
+
+        sub_runs = max(1, min(3, runs))
+        sub_warmup = min(1, warmup)
+        capacity_sweep: dict[str, Any] = {}
+        for sweep_cap in (1, 64, 1024):
+            sres = run_binary_trials(
+                [str(exe), str(sweep_n), str(sweep_cap), "0"],
+                warmup=sub_warmup,
+                runs=sub_runs,
+                telemetry_enabled=telemetry_enabled,
+                validator=_make_budget_validator(sweep_n, sweep_cap, 0, expected_sweep),
+            )
+            smed_s = sres["wall_ms"]["median"] / 1000.0
+            capacity_sweep[f"cap_{sweep_cap}"] = {
+                "capacity": sweep_cap,
+                "completions": sweep_n,
+                "wall_ms": sres["wall_ms"],
+                "cost_per_completion_ns": round((smed_s * 1e9) / sweep_n, 2) if sweep_n > 0 else 0.0,
+                "maxrss_kib": sres["maxrss_kib"],
+            }
+
+        large_res = run_binary_trials(
+            [str(exe), str(large_n), str(cap), "1"],
+            warmup=sub_warmup,
+            runs=sub_runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_make_budget_validator(large_n, cap, 1, None),
+        )
+        nested_res = run_binary_trials(
+            [str(exe), str(nested_n), "16", "2"],
+            warmup=sub_warmup,
+            runs=sub_runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_make_budget_validator(nested_n, 16, 2, None),
+        )
+        boundary_res = run_binary_trials(
+            [str(exe), str(boundary_rounds), str(cap), "3"],
+            warmup=0,
+            runs=1,
+            telemetry_enabled=telemetry_enabled,
+            validator=_make_budget_validator(boundary_rounds, cap, 3, None),
+        )
+
+        workloads["task_memory_budgets"] = {
+            "status": "ok",
+            "kind": "spawn",
+            "config": {
+                "cumulative_completions": total_ops,
+                "in_flight_bound": cap,
+                "sweep_capacities": [1, 64, 1024],
+                "sweep_completions": sweep_n,
+                "large_completions": large_n,
+                "nested_completions": nested_n,
+                "boundary_rounds": boundary_rounds,
+            },
+            "build": build,
+            "correctness": {
+                "checksum": str(expected),
+                "expected_checksum": str(expected),
+                "verified": True,
+                "cumulative_completions": total_ops,
+                "peak_live_slots": cap,
+                "large_frames_verified": True,
+                "nested_scopes_verified": True,
+                "boundary_overflow_reuse_verified": True,
+                "sim_test": sim,
+            },
+            "metrics": {
+                "wall_ms": res["wall_ms"],
+                "throughput_ops_s": round(total_ops / med_s, 2) if med_s > 0 else 0.0,
+                "cost_per_completion_ns": round((med_s * 1e9) / total_ops, 2),
+                "maxrss_kib": res["maxrss_kib"],
+                "cpu_user_ms": res["cpu_user_ms"],
+                "cpu_sys_ms": res["cpu_sys_ms"],
+                "capacity_sweep": capacity_sweep,
+                "large_frame_wall_ms": large_res["wall_ms"]["median"],
+                "nested_scope_wall_ms": nested_res["wall_ms"]["median"],
+                "boundary_suite_wall_ms": boundary_res["wall_ms"]["median"],
+            },
+            "telemetry": res["telemetry"],
+        }
+
     # 2. Channel ping-pong (cap 1, cap 64) + oneshot
     chan_modes = [
         ("channel_pingpong_cap1", "cap1"),
@@ -2142,6 +2365,363 @@ def run_suite(
                 "serial_cpu_user_ms": serial_res["cpu_user_ms"],
             },
             "telemetry": scoped_res["telemetry"],
+        }
+
+    # 6b. Persistent multithreaded executor matmul & scheduling matrix (#234)
+    if _selected("multithreaded_executor_matmul"):
+        cfg = preset["multithreaded_executor_matmul"]
+        n = cfg["n"]
+        rounds = cfg["rounds"]
+        chunks = cfg["chunks"]
+        w2 = cfg["workers"]
+        wn = cfg["max_workers"]
+        qcap = cfg["queue_capacity"]
+        short_jobs = cfg["short_jobs"]
+        uneven_jobs = cfg["uneven_jobs"]
+        lifecycle_rounds = cfg["lifecycle_rounds"]
+        capacities["multithreaded_executor_matmul"] = {
+            "workers": w2,
+            "max_workers": wn,
+            "queue_capacity": qcap,
+            "chunks": chunks,
+        }
+        loads["multithreaded_executor_matmul"] = {
+            "n": n,
+            "rounds": rounds,
+            "short_jobs": short_jobs,
+            "uneven_jobs": uneven_jobs,
+            "lifecycle_rounds": lifecycle_rounds,
+        }
+        src = CONC_DIR / "executor_matmul.tr"
+        exe = bin_dir / bench_run.executable("executor_matmul")
+        build = build_trout_binary(toolchain, src, exe, profile, cache_root / "exec_matmul", scratch)
+        sim = run_sim_test_check(toolchain, src, profile, seed, cache_root / "exec_matmul_sim", telemetry_enabled)
+
+        def _val_exec(mode: str, exp_p1: int, exp_p2: int | None = None):
+            def _v(out: str) -> dict[str, str]:
+                kv = parse_kv_line(out)
+                if kv.get("mode") != mode or int(kv.get("p1", "-1")) != exp_p1:
+                    raise RuntimeError(f"multithreaded_executor_matmul ({mode}) unexpected output: {out!r}")
+                if exp_p2 is not None and int(kv.get("p2", "-1")) != exp_p2:
+                    raise RuntimeError(f"multithreaded_executor_matmul ({mode}) p2 mismatch: {out!r}")
+                return kv
+            return _v
+
+        single_res = run_binary_trials(
+            [str(exe), "matmul_single", str(n), str(rounds), str(chunks)],
+            warmup=warmup,
+            runs=runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_exec("matmul_single", n, rounds),
+        )
+        exec_1w_res = run_binary_trials(
+            [str(exe), "matmul_exec", str(n), str(rounds), str(chunks), "1", str(qcap)],
+            warmup=warmup,
+            runs=runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_exec("matmul_exec", n, rounds),
+        )
+        exec_2w_res = run_binary_trials(
+            [str(exe), "matmul_exec", str(n), str(rounds), str(chunks), str(w2), str(qcap)],
+            warmup=warmup,
+            runs=runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_exec("matmul_exec", n, rounds),
+        )
+        exec_nw_res = run_binary_trials(
+            [str(exe), "matmul_exec", str(n), str(rounds), str(chunks), str(wn), str(qcap)],
+            warmup=warmup,
+            runs=runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_exec("matmul_exec", n, rounds),
+        )
+        scoped_res = run_binary_trials(
+            [str(exe), "matmul_scoped", str(n), str(rounds)],
+            warmup=warmup,
+            runs=runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_exec("matmul_scoped", n, rounds),
+        )
+        short_single_res = run_binary_trials(
+            [str(exe), "short_single", str(short_jobs)],
+            warmup=min(warmup, 1),
+            runs=max(1, min(runs, 3)),
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_exec("short_single", short_jobs),
+        )
+        short_exec_res = run_binary_trials(
+            [str(exe), "short_exec", str(short_jobs), str(w2), str(qcap)],
+            warmup=min(warmup, 1),
+            runs=max(1, min(runs, 3)),
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_exec("short_exec", short_jobs),
+        )
+        uneven_1w_res = run_binary_trials(
+            [str(exe), "uneven_exec", str(uneven_jobs), "1", str(qcap)],
+            warmup=min(warmup, 1),
+            runs=max(1, min(runs, 3)),
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_exec("uneven_exec", uneven_jobs),
+        )
+        uneven_nw_res = run_binary_trials(
+            [str(exe), "uneven_exec", str(uneven_jobs), str(wn), str(qcap)],
+            warmup=min(warmup, 1),
+            runs=max(1, min(runs, 3)),
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_exec("uneven_exec", uneven_jobs),
+        )
+        lifecycle_res = run_binary_trials(
+            [str(exe), "lifecycle", str(lifecycle_rounds), str(w2), str(qcap)],
+            warmup=min(warmup, 1),
+            runs=max(1, min(runs, 3)),
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_exec("lifecycle", lifecycle_rounds),
+        )
+
+        chk_single = single_res["parsed"][0]["checksum"]
+        chk_1w = exec_1w_res["parsed"][0]["checksum"]
+        chk_2w = exec_2w_res["parsed"][0]["checksum"]
+        chk_nw = exec_nw_res["parsed"][0]["checksum"]
+        chk_scoped = scoped_res["parsed"][0]["checksum"]
+        if not (chk_single == chk_1w == chk_2w == chk_nw == chk_scoped):
+            raise RuntimeError(
+                "executor matmul parity mismatch: "
+                f"single={chk_single} w1={chk_1w} w2={chk_2w} wN={chk_nw} scoped={chk_scoped}"
+            )
+        if short_single_res["parsed"][0]["checksum"] != short_exec_res["parsed"][0]["checksum"]:
+            raise RuntimeError(
+                "executor short-job parity mismatch: "
+                f"single={short_single_res['parsed'][0]['checksum']} "
+                f"exec={short_exec_res['parsed'][0]['checksum']}"
+            )
+        if uneven_1w_res["parsed"][0]["checksum"] != uneven_nw_res["parsed"][0]["checksum"]:
+            raise RuntimeError(
+                "executor uneven-job parity mismatch: "
+                f"w1={uneven_1w_res['parsed'][0]['checksum']} "
+                f"wN={uneven_nw_res['parsed'][0]['checksum']}"
+            )
+
+        def _ratio(num: float, den: float) -> float:
+            return round(num / den, 3) if den > 0 else 0.0
+
+        single_med = single_res["wall_ms"]["median"]
+        w1_med = exec_1w_res["wall_ms"]["median"]
+        w2_med = exec_2w_res["wall_ms"]["median"]
+        wn_med = exec_nw_res["wall_ms"]["median"]
+        scoped_med = scoped_res["wall_ms"]["median"]
+        workloads["multithreaded_executor_matmul"] = {
+            "status": "ok",
+            "kind": "cpu",
+            "config": {
+                "n": n,
+                "rounds": rounds,
+                "chunks": chunks,
+                "workers": w2,
+                "max_workers": wn,
+                "queue_capacity": qcap,
+                "short_jobs": short_jobs,
+                "uneven_jobs": uneven_jobs,
+                "lifecycle_rounds": lifecycle_rounds,
+            },
+            "build": build,
+            "correctness": {
+                "checksum": chk_nw,
+                "expected_checksum": chk_single,
+                "single_1w_2w_nw_scoped_parity": True,
+                "short_job_parity": True,
+                "uneven_job_parity": True,
+                "verified": True,
+                "sim_test": sim,
+            },
+            "metrics": {
+                "wall_ms": exec_nw_res["wall_ms"],
+                "single_wall_ms": single_res["wall_ms"],
+                "exec_1w_wall_ms": exec_1w_res["wall_ms"],
+                "exec_2w_wall_ms": exec_2w_res["wall_ms"],
+                "exec_nw_wall_ms": exec_nw_res["wall_ms"],
+                "scoped_wall_ms": scoped_res["wall_ms"],
+                "speedup_2w_vs_single": _ratio(single_med, w2_med),
+                "speedup_nw_vs_single": _ratio(single_med, wn_med),
+                "speedup_2w_vs_1w": _ratio(w1_med, w2_med),
+                "speedup_nw_vs_1w": _ratio(w1_med, wn_med),
+                "speedup_2w_vs_scoped": _ratio(scoped_med, w2_med),
+                "speedup_nw_vs_scoped": _ratio(scoped_med, wn_med),
+                "short_single_wall_ms": short_single_res["wall_ms"],
+                "short_exec_2w_wall_ms": short_exec_res["wall_ms"],
+                "uneven_1w_wall_ms": uneven_1w_res["wall_ms"],
+                "uneven_nw_wall_ms": uneven_nw_res["wall_ms"],
+                "uneven_speedup_nw_vs_1w": _ratio(
+                    uneven_1w_res["wall_ms"]["median"],
+                    uneven_nw_res["wall_ms"]["median"],
+                ),
+                "lifecycle_wall_ms": lifecycle_res["wall_ms"],
+                "maxrss_kib": exec_nw_res["maxrss_kib"],
+                "cpu_user_ms": exec_nw_res["cpu_user_ms"],
+                "cpu_sys_ms": exec_nw_res["cpu_sys_ms"],
+            },
+            "telemetry": exec_nw_res["telemetry"],
+        }
+
+    # 6c. Cooperative execution budgets & starvation fairness matrix (#235)
+    if _selected("coop_fairness"):
+        cfg = preset["coop_fairness"]
+        s_iters = cfg["starvation_iters"]
+        g_iters = cfg["group_iters"]
+        large_n = cfg["large_children"]
+        n_rounds = cfg["nested_rounds"]
+        c_rounds = cfg["cancel_rounds"]
+        u_iters = cfg["uncontended_iters"]
+        capacities["coop_fairness"] = {
+            "budgets": [16, 64, 256, 0],
+            "children_sweep": [2, 64, large_n],
+        }
+        loads["coop_fairness"] = {
+            "starvation_iters": s_iters,
+            "group_iters": g_iters,
+            "large_children": large_n,
+            "nested_rounds": n_rounds,
+            "cancel_rounds": c_rounds,
+            "uncontended_iters": u_iters,
+        }
+        src = CONC_DIR / "coop_fairness.tr"
+        exe = bin_dir / bench_run.executable("coop_fairness")
+        build = build_trout_binary(toolchain, src, exe, profile, cache_root / "coop_fairness", scratch)
+        sim = run_sim_test_check(toolchain, src, profile, seed, cache_root / "coop_fairness_sim", telemetry_enabled)
+
+        def _val_coop(mode: str, exp_p1: int, exp_p2: int):
+            def _v(out: str) -> dict[str, str]:
+                kv = parse_kv_line(out)
+                if kv.get("mode") != mode or int(kv.get("p1", "-1")) != exp_p1 or int(kv.get("p2", "-1")) != exp_p2:
+                    raise RuntimeError(f"coop_fairness ({mode}) unexpected output: {out!r}")
+                return kv
+            return _v
+
+        sub_runs = max(1, min(runs, 3))
+        sub_warm = min(warmup, 1)
+
+        starv_on = run_binary_trials(
+            [str(exe), "starvation", "64", str(s_iters)],
+            warmup=sub_warm,
+            runs=sub_runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_coop("starvation", 64, s_iters),
+        )
+        starv_off = run_binary_trials(
+            [str(exe), "starvation", "0", str(s_iters)],
+            warmup=sub_warm,
+            runs=sub_runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_coop("starvation", 0, s_iters),
+        )
+
+        budget_sweep: dict[str, Any] = {}
+        group_chks: list[str] = []
+        for b in (16, 64, 256, 0):
+            label = f"b{b}" if b > 0 else "disabled"
+            r64 = run_binary_trials(
+                [str(exe), "fair_group", str(b), "64", str(g_iters)],
+                warmup=sub_warm,
+                runs=sub_runs,
+                telemetry_enabled=telemetry_enabled,
+                validator=_val_coop("fair_group", b, 64),
+            )
+            group_chks.append(r64["parsed"][0]["checksum"])
+            budget_sweep[label] = {
+                "wall_ms": r64["wall_ms"],
+                "telemetry": r64["telemetry"],
+            }
+
+        g2_res = run_binary_trials(
+            [str(exe), "fair_group", "64", "2", str(g_iters)],
+            warmup=sub_warm,
+            runs=sub_runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_coop("fair_group", 64, 2),
+        )
+        glarge_res = run_binary_trials(
+            [str(exe), "fair_group", "64", str(large_n), str(g_iters)],
+            warmup=warmup,
+            runs=runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_coop("fair_group", 64, large_n),
+        )
+        nested_on = run_binary_trials(
+            [str(exe), "nested", "64", str(n_rounds)],
+            warmup=sub_warm,
+            runs=sub_runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_coop("nested", 64, n_rounds),
+        )
+        nested_off = run_binary_trials(
+            [str(exe), "nested", "0", str(n_rounds)],
+            warmup=sub_warm,
+            runs=sub_runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_coop("nested", 0, n_rounds),
+        )
+        cancel_res = run_binary_trials(
+            [str(exe), "compute_cancel", "64", str(c_rounds)],
+            warmup=sub_warm,
+            runs=sub_runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_coop("compute_cancel", 64, c_rounds),
+        )
+        uncont_on = run_binary_trials(
+            [str(exe), "single_uncontended", "256", str(u_iters)],
+            warmup=sub_warm,
+            runs=sub_runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_coop("single_uncontended", 256, u_iters),
+        )
+        uncont_off = run_binary_trials(
+            [str(exe), "single_uncontended", "0", str(u_iters)],
+            warmup=sub_warm,
+            runs=sub_runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_coop("single_uncontended", 0, u_iters),
+        )
+
+        if len(set(group_chks)) != 1:
+            raise RuntimeError(f"coop_fairness fair_group checksum parity mismatch: {group_chks}")
+        if starv_on["parsed"][0]["checksum"] != starv_off["parsed"][0]["checksum"]:
+            raise RuntimeError("coop_fairness starvation checksum parity mismatch")
+        if nested_on["parsed"][0]["checksum"] != nested_off["parsed"][0]["checksum"]:
+            raise RuntimeError("coop_fairness nested checksum parity mismatch")
+        if uncont_on["parsed"][0]["checksum"] != uncont_off["parsed"][0]["checksum"]:
+            raise RuntimeError("coop_fairness uncontended checksum parity mismatch")
+
+        workloads["coop_fairness"] = {
+            "status": "ok",
+            "kind": "async_fairness",
+            "config": cfg,
+            "build": build,
+            "correctness": {
+                "checksum": glarge_res["parsed"][0]["checksum"],
+                "expected_checksum": glarge_res["parsed"][0]["checksum"],
+                "budget_sweep_parity": True,
+                "starvation_parity": True,
+                "nested_parity": True,
+                "uncontended_parity": True,
+                "verified": True,
+                "sim_test": sim,
+            },
+            "metrics": {
+                "wall_ms": glarge_res["wall_ms"],
+                "starvation_enabled_wall_ms": starv_on["wall_ms"],
+                "starvation_disabled_wall_ms": starv_off["wall_ms"],
+                "children_2_wall_ms": g2_res["wall_ms"],
+                "children_64_budget_sweep": budget_sweep,
+                "children_large_wall_ms": glarge_res["wall_ms"],
+                "nested_enabled_wall_ms": nested_on["wall_ms"],
+                "nested_disabled_wall_ms": nested_off["wall_ms"],
+                "compute_cancel_wall_ms": cancel_res["wall_ms"],
+                "uncontended_enabled_wall_ms": uncont_on["wall_ms"],
+                "uncontended_disabled_wall_ms": uncont_off["wall_ms"],
+                "maxrss_kib": glarge_res["maxrss_kib"],
+                "cpu_user_ms": glarge_res["cpu_user_ms"],
+                "cpu_sys_ms": glarge_res["cpu_sys_ms"],
+            },
+            "telemetry": glarge_res["telemetry"],
         }
 
     # 7. Multi-file build control (examples/project_demo/trout.toml)

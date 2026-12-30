@@ -907,7 +907,7 @@ fn trout_describe_diagnostics_catalogs_codes_variants_and_round_trips_real_emiss
     let results = json_obj_get(&doc, "results").unwrap();
     assert!(matches!(
         json_obj_get(results, "diagnostics"),
-        Some(JsonVal::Array(ds)) if ds.len() == 88
+        Some(JsonVal::Array(ds)) if ds.len() == 89
     ));
     assert!(matches!(
         json_obj_get(results, "retired_exclusions"),
@@ -916,7 +916,7 @@ fn trout_describe_diagnostics_catalogs_codes_variants_and_round_trips_real_emiss
 
     // Exact code lookups across checker, verifier, lock, runtime, and registry families.
     for code in [
-        "E0001", "E0109", "E0305", "E0316", "E0412", "E0514", "L0101", "V0104",
+        "E0001", "E0109", "E0305", "E0316", "E0321", "E0412", "E0514", "L0101", "V0104",
     ] {
         let out = run_in(&dir, &["describe", "diagnostics", code, "--json"]);
         assert!(out.status.success(), "describe diagnostics {code} failed");

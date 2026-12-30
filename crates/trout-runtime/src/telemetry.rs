@@ -82,13 +82,24 @@ pub struct TelemetrySnapshot {
     pub peak_tasks: u64,
     pub slots_reclaimed: u64,
     pub admission_stalls: u64,
+    pub budget_rejections: u64,
+    pub transfer_failures: u64,
     pub reserved_bytes_live: u64,
     pub reserved_bytes_peak: u64,
+    pub reserved_frame_bytes_live: u64,
+    pub reserved_frame_bytes_peak: u64,
+    pub reserved_runtime_bytes_live: u64,
+    pub reserved_runtime_bytes_peak: u64,
     // Scheduling & queues
     pub ready_depth_current: u64,
     pub ready_depth_peak: u64,
     pub poll_count: u64,
     pub wakeups: u64,
+    pub coop_budget_yields: u64,
+    pub coop_explicit_yields: u64,
+    pub coop_reactor_services: u64,
+    pub coop_ready_turns_max: u64,
+    pub coop_max_checkpoint_gap: u64,
     // Cancellations & acknowledgements
     pub cancellations_requested: u64,
     pub cancellations_acked: u64,
@@ -110,6 +121,10 @@ pub struct TelemetrySnapshot {
     pub thread_scopes_completed: u64,
     pub thread_yields: u64,
     pub thread_parks: u64,
+    pub executor_jobs_submitted: u64,
+    pub executor_jobs_completed: u64,
+    pub executor_queue_full: u64,
+    pub executor_wakeups: u64,
     pub handles_acquired: u64,
     pub handles_released: u64,
     pub handles_live: u64,
@@ -132,7 +147,7 @@ impl TelemetrySnapshot {
 
     /// Formats the snapshot as compact, self-contained JSON without external dependencies.
     pub fn to_json_string(&self) -> String {
-        let mut s = String::with_capacity(1024);
+        let mut s = String::with_capacity(1408);
         let domain = if self.is_sim { "sim" } else { "native" };
         let _ = write!(
             s,
@@ -141,8 +156,13 @@ impl TelemetrySnapshot {
                 "\"scopes_started\":{},\"scopes_completed\":{},\"live_scopes\":{},\"peak_scopes\":{},",
                 "\"tasks_admitted\":{},\"tasks_completed\":{},\"tasks_failed\":{},\"tasks_cancelled\":{},",
                 "\"live_tasks\":{},\"peak_tasks\":{},\"slots_reclaimed\":{},\"admission_stalls\":{},",
+                "\"budget_rejections\":{},\"transfer_failures\":{},",
                 "\"reserved_bytes_live\":{},\"reserved_bytes_peak\":{},",
+                "\"reserved_frame_bytes_live\":{},\"reserved_frame_bytes_peak\":{},",
+                "\"reserved_runtime_bytes_live\":{},\"reserved_runtime_bytes_peak\":{},",
                 "\"ready_depth_current\":{},\"ready_depth_peak\":{},\"poll_count\":{},\"wakeups\":{},",
+                "\"coop_budget_yields\":{},\"coop_explicit_yields\":{},\"coop_reactor_services\":{},",
+                "\"coop_ready_turns_max\":{},\"coop_max_checkpoint_gap\":{},",
                 "\"cancellations_requested\":{},\"cancellations_acked\":{},\"acks_total\":{},",
                 "\"premature_reclaim_rejections\":{},\"stale_wakes_rejected\":{},",
                 "\"outstanding_io_current\":{},\"outstanding_io_peak\":{},",
@@ -150,6 +170,8 @@ impl TelemetrySnapshot {
                 "\"threads_spawned\":{},\"threads_live\":{},\"threads_peak\":{},",
                 "\"thread_scopes_started\":{},\"thread_scopes_completed\":{},",
                 "\"thread_yields\":{},\"thread_parks\":{},",
+                "\"executor_jobs_submitted\":{},\"executor_jobs_completed\":{},",
+                "\"executor_queue_full\":{},\"executor_wakeups\":{},",
                 "\"handles_acquired\":{},\"handles_released\":{},\"handles_live\":{},\"handles_peak\":{},",
                 "\"sim_time\":"
             ),
@@ -168,12 +190,23 @@ impl TelemetrySnapshot {
             self.peak_tasks,
             self.slots_reclaimed,
             self.admission_stalls,
+            self.budget_rejections,
+            self.transfer_failures,
             self.reserved_bytes_live,
             self.reserved_bytes_peak,
+            self.reserved_frame_bytes_live,
+            self.reserved_frame_bytes_peak,
+            self.reserved_runtime_bytes_live,
+            self.reserved_runtime_bytes_peak,
             self.ready_depth_current,
             self.ready_depth_peak,
             self.poll_count,
             self.wakeups,
+            self.coop_budget_yields,
+            self.coop_explicit_yields,
+            self.coop_reactor_services,
+            self.coop_ready_turns_max,
+            self.coop_max_checkpoint_gap,
             self.cancellations_requested,
             self.cancellations_acked,
             self.acks_total,
@@ -192,6 +225,10 @@ impl TelemetrySnapshot {
             self.thread_scopes_completed,
             self.thread_yields,
             self.thread_parks,
+            self.executor_jobs_submitted,
+            self.executor_jobs_completed,
+            self.executor_queue_full,
+            self.executor_wakeups,
             self.handles_acquired,
             self.handles_released,
             self.handles_live,
@@ -236,6 +273,8 @@ pub(crate) struct SchedulerTelemetry {
     pub(crate) enabled: bool,
     #[cfg(not(target_family = "wasm"))]
     pub(crate) out_path: Option<std::path::PathBuf>,
+    poll_epoch: u64,
+    ready_enqueued_epoch: std::collections::BTreeMap<u64, u64>,
     snapshot: TelemetrySnapshot,
 }
 
@@ -245,6 +284,8 @@ impl SchedulerTelemetry {
             enabled: false,
             #[cfg(not(target_family = "wasm"))]
             out_path: None,
+            poll_epoch: 0,
+            ready_enqueued_epoch: std::collections::BTreeMap::new(),
             snapshot: TelemetrySnapshot {
                 enabled: false,
                 is_sim: false,
@@ -260,12 +301,23 @@ impl SchedulerTelemetry {
                 peak_tasks: 0,
                 slots_reclaimed: 0,
                 admission_stalls: 0,
+                budget_rejections: 0,
+                transfer_failures: 0,
                 reserved_bytes_live: 0,
                 reserved_bytes_peak: 0,
+                reserved_frame_bytes_live: 0,
+                reserved_frame_bytes_peak: 0,
+                reserved_runtime_bytes_live: 0,
+                reserved_runtime_bytes_peak: 0,
                 ready_depth_current: 0,
                 ready_depth_peak: 0,
                 poll_count: 0,
                 wakeups: 0,
+                coop_budget_yields: 0,
+                coop_explicit_yields: 0,
+                coop_reactor_services: 0,
+                coop_ready_turns_max: 0,
+                coop_max_checkpoint_gap: 0,
                 cancellations_requested: 0,
                 cancellations_acked: 0,
                 acks_total: 0,
@@ -284,6 +336,10 @@ impl SchedulerTelemetry {
                 thread_scopes_completed: 0,
                 thread_yields: 0,
                 thread_parks: 0,
+                executor_jobs_submitted: 0,
+                executor_jobs_completed: 0,
+                executor_queue_full: 0,
+                executor_wakeups: 0,
                 handles_acquired: 0,
                 handles_released: 0,
                 handles_live: 0,
@@ -545,7 +601,23 @@ impl SchedulerTelemetry {
     }
 
     #[inline]
-    pub(crate) fn on_group_begin(&mut self, reserved_bytes: u64) {
+    pub(crate) fn on_budget_rejected(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        self.snapshot.budget_rejections = self.snapshot.budget_rejections.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn on_transfer_failed(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        self.snapshot.transfer_failures = self.snapshot.transfer_failures.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn on_group_begin_detailed(&mut self, frame_bytes: u64, runtime_bytes: u64) {
         if !self.enabled {
             return;
         }
@@ -555,9 +627,18 @@ impl SchedulerTelemetry {
         if s.live_scopes > s.peak_scopes {
             s.peak_scopes = s.live_scopes;
         }
-        s.reserved_bytes_live = s.reserved_bytes_live.saturating_add(reserved_bytes);
+        let total = frame_bytes.saturating_add(runtime_bytes);
+        s.reserved_bytes_live = s.reserved_bytes_live.saturating_add(total);
         if s.reserved_bytes_live > s.reserved_bytes_peak {
             s.reserved_bytes_peak = s.reserved_bytes_live;
+        }
+        s.reserved_frame_bytes_live = s.reserved_frame_bytes_live.saturating_add(frame_bytes);
+        if s.reserved_frame_bytes_live > s.reserved_frame_bytes_peak {
+            s.reserved_frame_bytes_peak = s.reserved_frame_bytes_live;
+        }
+        s.reserved_runtime_bytes_live = s.reserved_runtime_bytes_live.saturating_add(runtime_bytes);
+        if s.reserved_runtime_bytes_live > s.reserved_runtime_bytes_peak {
+            s.reserved_runtime_bytes_peak = s.reserved_runtime_bytes_live;
         }
     }
 
@@ -604,14 +685,17 @@ impl SchedulerTelemetry {
     }
 
     #[inline]
-    pub(crate) fn on_group_end(&mut self, reserved_bytes: u64) {
+    pub(crate) fn on_group_end_detailed(&mut self, frame_bytes: u64, runtime_bytes: u64) {
         if !self.enabled {
             return;
         }
         let s = &mut self.snapshot;
         s.scopes_completed = s.scopes_completed.saturating_add(1);
         s.live_scopes = s.live_scopes.saturating_sub(1);
-        s.reserved_bytes_live = s.reserved_bytes_live.saturating_sub(reserved_bytes);
+        let total = frame_bytes.saturating_add(runtime_bytes);
+        s.reserved_bytes_live = s.reserved_bytes_live.saturating_sub(total);
+        s.reserved_frame_bytes_live = s.reserved_frame_bytes_live.saturating_sub(frame_bytes);
+        s.reserved_runtime_bytes_live = s.reserved_runtime_bytes_live.saturating_sub(runtime_bytes);
     }
 
     #[inline]
@@ -668,6 +752,56 @@ impl SchedulerTelemetry {
     }
 
     #[inline]
+    pub(crate) fn on_executor_started(&mut self, workers: u64) {
+        if !self.enabled || workers == 0 {
+            return;
+        }
+        let s = &mut self.snapshot;
+        s.threads_spawned = s.threads_spawned.saturating_add(workers);
+        s.threads_live = s.threads_live.saturating_add(workers);
+        if s.threads_live > s.threads_peak {
+            s.threads_peak = s.threads_live;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn on_executor_shutdown(&mut self, workers: u64) {
+        if !self.enabled || workers == 0 {
+            return;
+        }
+        self.snapshot.threads_live = self.snapshot.threads_live.saturating_sub(workers);
+    }
+
+    #[inline]
+    pub(crate) fn on_executor_job_submitted(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        self.snapshot.executor_jobs_submitted =
+            self.snapshot.executor_jobs_submitted.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn on_executor_job_completed(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        let s = &mut self.snapshot;
+        s.executor_jobs_completed = s.executor_jobs_completed.saturating_add(1);
+        s.executor_wakeups = s.executor_wakeups.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn on_executor_queue_full(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        let s = &mut self.snapshot;
+        s.executor_queue_full = s.executor_queue_full.saturating_add(1);
+        s.admission_stalls = s.admission_stalls.saturating_add(1);
+    }
+
+    #[inline]
     pub(crate) fn on_handle_acquired(&mut self) {
         if !self.enabled {
             return;
@@ -688,5 +822,71 @@ impl SchedulerTelemetry {
         let s = &mut self.snapshot;
         s.handles_released = s.handles_released.saturating_add(count);
         s.handles_live = s.handles_live.saturating_sub(count);
+    }
+
+    #[inline]
+    pub(crate) fn on_coop_yield(&mut self, explicit: bool, units: u64) {
+        if !self.enabled {
+            return;
+        }
+        let s = &mut self.snapshot;
+        if explicit {
+            s.coop_explicit_yields = s.coop_explicit_yields.saturating_add(1);
+        } else {
+            s.coop_budget_yields = s.coop_budget_yields.saturating_add(1);
+        }
+        if units > s.coop_max_checkpoint_gap {
+            s.coop_max_checkpoint_gap = units;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn on_coop_checkpoint_gap(&mut self, units: u64) {
+        if !self.enabled {
+            return;
+        }
+        if units > self.snapshot.coop_max_checkpoint_gap {
+            self.snapshot.coop_max_checkpoint_gap = units;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn on_coop_reactor_service(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        self.snapshot.coop_reactor_services = self.snapshot.coop_reactor_services.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn on_ready_enqueued(&mut self, key: u64) {
+        if !self.enabled {
+            return;
+        }
+        self.ready_enqueued_epoch
+            .entry(key)
+            .or_insert(self.poll_epoch);
+    }
+
+    #[inline]
+    pub(crate) fn on_ready_polled(&mut self, key: u64) {
+        if !self.enabled {
+            return;
+        }
+        if let Some(enq) = self.ready_enqueued_epoch.remove(&key) {
+            let waited = self.poll_epoch.saturating_sub(enq);
+            if waited > self.snapshot.coop_ready_turns_max {
+                self.snapshot.coop_ready_turns_max = waited;
+            }
+        }
+        self.poll_epoch = self.poll_epoch.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn on_ready_cleared(&mut self, key: u64) {
+        if !self.enabled {
+            return;
+        }
+        self.ready_enqueued_epoch.remove(&key);
     }
 }

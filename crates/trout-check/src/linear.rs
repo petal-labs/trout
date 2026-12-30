@@ -62,6 +62,7 @@ pub fn linear_handle(name: &str) -> bool {
             | "std__tls__TlsListener"
             | "std__task__Permit"
             | "std__task__TaskGroup"
+            | "std__task__Executor"
     )
 }
 fn resource_kind(t: &TypeExpr) -> Lin {
@@ -81,6 +82,7 @@ fn resource_kind(t: &TypeExpr) -> Lin {
         TypeKind::Tuple(es) => es
             .iter()
             .fold(Lin::None, |acc, e| acc.merge(resource_kind(e))),
+        TypeKind::Array { elem, .. } => resource_kind(elem),
         _ => Lin::None,
     }
 }
@@ -212,6 +214,16 @@ impl Check<'_> {
                 )
             }
             ExprKind::Path(p)
+                if (p.display_str().starts_with("core::executor_")
+                    || p.display_str().starts_with("core::coop_"))
+                    && !self.task_library =>
+            {
+                self.fail(
+                    e.span,
+                    "executor intrinsics must be accessed through std::task",
+                )
+            }
+            ExprKind::Path(p)
                 if p.display_str().starts_with("core::process_") && !self.process_library =>
             {
                 self.fail(
@@ -303,13 +315,39 @@ impl Check<'_> {
                     && matches!(&target.kind, ExprKind::Ident(s) if Some(s) == self.scope.as_ref())
                     && matches!(
                         name.as_str(),
-                        "spawn" | "try_join" | "race" | "group" | "group_with"
+                        "spawn"
+                            | "try_join"
+                            | "race"
+                            | "group"
+                            | "group_with"
+                            | "group_budgeted"
+                            | "group_with_budget"
+                            | "group_on"
+                            | "group_with_on"
+                            | "group_budgeted_on"
+                            | "group_with_budget_on"
                     )
                 {
-                    let is_group = matches!(name.as_str(), "group" | "group_with");
+                    let is_group = matches!(
+                        name.as_str(),
+                        "group"
+                            | "group_with"
+                            | "group_budgeted"
+                            | "group_with_budget"
+                            | "group_on"
+                            | "group_with_on"
+                            | "group_budgeted_on"
+                            | "group_with_budget_on"
+                    );
+                    let exec_idx = match name.as_str() {
+                        "group_on" | "group_with_on" => Some(2usize),
+                        "group_budgeted_on" | "group_with_budget_on" => Some(3usize),
+                        _ => None,
+                    };
                     let mut linear = if is_group { Lin::Group } else { Lin::None };
-                    for a in args {
-                        let ak = self.expr(&a.expr, env, true);
+                    for (idx, a) in args.iter().enumerate() {
+                        let take_arg = exec_idx != Some(idx);
+                        let ak = self.expr(&a.expr, env, take_arg);
                         if !is_group {
                             linear = linear.merge(ak);
                         }
@@ -376,16 +414,8 @@ impl Check<'_> {
                 let method_receiver_in_callee = matches!(&base.kind, ExprKind::Field { .. })
                     && sig
                         .is_some_and(|s| matches!(s.params.first(), Some(Param::Receiver { .. })));
-                if let ExprKind::Field { target, .. } = &base.kind {
-                    let receiver_move = sig.is_some_and(|s| {
-                        matches!(
-                            s.params.first(),
-                            Some(Param::Receiver {
-                                mode: ParamMode::Move,
-                                ..
-                            })
-                        )
-                    });
+                if let ExprKind::Field { target, name } = &base.kind {
+                    let receiver_move = self.sigs.receiver_moves(name, args.len());
                     let r = self.expr(target, env, receiver_move);
                     if r == Lin::Handle
                         && let Some(s) = sig
@@ -406,6 +436,7 @@ impl Check<'_> {
                             | "Ok"
                             | "Err"
                             | "SpawnFull"
+                            | "SpawnBudgetExceeded"
                             | "SpawnDrainRequired"
                             | "SpawnClosed"
                             | "SpawnFailed"

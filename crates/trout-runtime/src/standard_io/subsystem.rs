@@ -168,7 +168,12 @@ impl Op {
             | Self::GroupClose
             | Self::GroupCancelAll
             | Self::GroupQuery
-            | Self::GroupReownHandle => Core,
+            | Self::GroupReownHandle
+            | Self::CoopYield
+            | Self::CoopTurnBudget
+            | Self::CoopBudgetSync
+            | Self::CoopSetConfig
+            | Self::CoopGetConfig => Core,
 
             Self::FileOpen
             | Self::FileCreate
@@ -454,7 +459,14 @@ impl Op {
             | Self::ThreadRelease
             | Self::ThreadBarrierNew
             | Self::ThreadWait
-            | Self::ThreadYield => Thread,
+            | Self::ThreadYield
+            | Self::ExecutorNew
+            | Self::ExecutorWarmUp
+            | Self::ExecutorShutdown
+            | Self::ExecutorQuery
+            | Self::ExecutorGroupAttach
+            | Self::ExecutorGroupPoll
+            | Self::ExecutorGroupCancel => Thread,
         }
     }
 }

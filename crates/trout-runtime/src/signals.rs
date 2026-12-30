@@ -56,18 +56,53 @@ impl Signals {
         self.0[&id].read.as_raw_fd()
     }
 
-    /// Blocks until one of `ids` has a pending notification or `end` passes. Without the
-    /// network, signals are the only descriptors a wait can be on, so this needs no reactor.
-    pub fn wait(&self, ids: &[i64], end: Option<Instant>) -> io::Result<()> {
+    /// Blocks until one of `ids` has a pending notification, one of `wake_sinks` fires,
+    /// or `end` passes. Uses plain `poll(2)` with an optional nonblocking self-pipe so
+    /// non-network binaries never link `mio`.
+    pub fn wait_with_wakes(
+        &self,
+        ids: &[i64],
+        end: Option<Instant>,
+        wake_sinks: &[std::sync::Arc<dyn crate::services::WakeSink>],
+    ) -> io::Result<()> {
         use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        use std::io::Write;
+        use std::sync::Arc;
+
+        let wake_pipe = if wake_sinks.is_empty() {
+            None
+        } else {
+            let (read, write) = UnixStream::pair()?;
+            read.set_nonblocking(true)?;
+            write.set_nonblocking(true)?;
+            let writer = Arc::new(write);
+            let trigger: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                let _ = (&*writer).write(&[1u8]);
+            });
+            let mut armed = 0usize;
+            for sink in wake_sinks {
+                if sink.arm(Arc::clone(&trigger)) {
+                    for prev in &wake_sinks[..armed] {
+                        prev.disarm();
+                    }
+                    return Ok(());
+                }
+                armed += 1;
+            }
+            Some((read, armed))
+        };
+
         let mut fds: Vec<_> = ids
             .iter()
             .map(|id| PollFd::new(&self.0[id].read, PollFlags::IN))
             .collect();
+        if let Some((ref read, _)) = wake_pipe {
+            fds.push(PollFd::new(read, PollFlags::IN));
+        }
         // poll(2) takes whole milliseconds in a C int. A longer wait returns early, and every
         // caller retries its operation and waits again.
         let longest = std::time::Duration::from_millis(i32::MAX as u64);
-        loop {
+        let outcome = loop {
             let timeout = end
                 .map(|end| {
                     Timespec::try_from(end.saturating_duration_since(Instant::now()).min(longest))
@@ -76,8 +111,14 @@ impl Signals {
                 .map_err(|_| io::ErrorKind::InvalidInput)?;
             match poll(&mut fds, timeout.as_ref()) {
                 Err(rustix::io::Errno::INTR) => continue,
-                result => return result.map(drop).map_err(io::Error::from),
+                result => break result.map(drop).map_err(io::Error::from),
+            }
+        };
+        if let Some((_, armed)) = wake_pipe {
+            for sink in &wake_sinks[..armed] {
+                sink.disarm();
             }
         }
+        outcome
     }
 }
