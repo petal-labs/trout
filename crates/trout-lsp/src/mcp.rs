@@ -931,6 +931,12 @@ fn dispatch_tool(name: &str, args: Option<&JsonVal>) -> Result<JsonVal, String> 
                         "obligation_count".into(),
                         JsonVal::Int(r.total_obligations() as i128),
                     );
+                    if r.runtime_checked_obligations() > 0 {
+                        o.insert(
+                            "runtime_checked_count".into(),
+                            JsonVal::Int(r.runtime_checked_obligations() as i128),
+                        );
+                    }
                     o.insert("has_obligations".into(), JsonVal::Bool(r.has_obligations()));
                     o.insert(
                         "spec_closure_hash".into(),
@@ -948,6 +954,9 @@ fn dispatch_tool(name: &str, args: Option<&JsonVal>) -> Result<JsonVal, String> 
                                     m.insert("kind".into(), JsonVal::Str(ob.kind.into()));
                                     m.insert("status".into(), JsonVal::Str(ob.status.tag().into()));
                                     m.insert("message".into(), JsonVal::Str(ob.message.clone()));
+                                    if ob.is_runtime_checked() {
+                                        m.insert("runtime_checked".into(), JsonVal::Bool(true));
+                                    }
                                     JsonVal::Object(m)
                                 })
                                 .collect(),

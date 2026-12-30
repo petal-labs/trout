@@ -71,6 +71,35 @@ fn visit(e: &Expr, f: &mut impl FnMut(&Expr)) {
     }
 }
 
+/// A function without `req`/`ens` on its spec or implementation signature and without
+/// `inv`/`dec` on any loop promises nothing beyond running its code, whose plain index
+/// accesses carry a runtime bounds check.
+pub(super) fn contract_free(sig: &FnSig, decl: &FnDecl, impl_sig: Option<&FnSig>) -> bool {
+    // `visit` does not enter match arms, so loops there are found here.
+    fn loop_contract(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::For { contracts, .. } | ExprKind::While { contracts, .. } => {
+                !contracts.is_empty()
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let mut found = false;
+                visit(scrutinee, &mut |x| found |= loop_contract(x));
+                for arm in arms {
+                    visit(&arm.body, &mut |x| found |= loop_contract(x));
+                }
+                found
+            }
+            _ => false,
+        }
+    }
+    if !sig.contracts.is_empty() || impl_sig.is_some_and(|s| !s.contracts.is_empty()) {
+        return false;
+    }
+    let mut found = false;
+    visit_block(&decl.body, &mut |e| found |= loop_contract(e));
+    !found
+}
+
 fn matches_callee(
     callee: &Expr,
     callees: &Callees<'_>,
@@ -776,6 +805,19 @@ impl Engine<'_> {
         if let Some(cond) = cond {
             trout_syntax::visit::expr(cond, &mut effects);
         }
+        // Only a place in scope at loop entry carries a value across
+        // iterations. A variable declared in the body is fresh on each
+        // iteration and its `let` binds it there (#212).
+        modified.retain(|k| {
+            let root = k.split('.').next().unwrap_or(k);
+            let prefix = format!("{root}.");
+            s.env.contains_key(root)
+                || s.env.keys().any(|p| p.starts_with(&prefix))
+                || s.pools.contains_key(root)
+                || s.arrays.contains_key(root)
+                || s.types.contains_key(root)
+                || s.callbacks.contains_key(root)
+        });
         if modified.iter().any(|k| s.arrays.contains_key(k)) {
             self.havoc_arrays(&mut s);
         }
@@ -812,20 +854,25 @@ impl Engine<'_> {
         assume(&mut s, &test)?;
         // A call inside an unannotated while loop must hold on an arbitrary
         // iteration. Modified places were forgotten above. No termination
-        // claim is needed to check just the preconditions.
-        let before =
-            if self.calls_only && self.depth == 0 && interval.is_none() && contracts.is_empty() {
-                None
-            } else {
-                let metric = self.metric(&mut s, dec, interval.as_ref())?;
-                self.prove(
-                    &s,
-                    &le(&LinExpr::from_const(0), &metric)?,
-                    "loop_nonnegative",
-                    span,
-                )?;
-                Some(metric)
-            };
+        // claim is needed to check just the preconditions. A contract-free
+        // function promises no termination either, so its own unannotated
+        // while loops (no `dec`, hence no metric) skip the measure too (#212).
+        let before = if (self.calls_only || self.runtime_bounds)
+            && self.depth == 0
+            && interval.is_none()
+            && contracts.is_empty()
+        {
+            None
+        } else {
+            let metric = self.metric(&mut s, dec, interval.as_ref())?;
+            self.prove(
+                &s,
+                &le(&LinExpr::from_const(0), &metric)?,
+                "loop_nonnegative",
+                span,
+            )?;
+            Some(metric)
+        };
         let mut exits = vec![exit];
         for mut path in self.block(body, vec![s], false)? {
             match path.control {

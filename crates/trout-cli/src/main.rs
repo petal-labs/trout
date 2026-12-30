@@ -1370,7 +1370,9 @@ fn cmd_verify(args: &[String]) -> ExitCode {
                 r.spec_closure_hash
             );
             for ob in &r.obligations {
-                if !ob.status.is_proven() {
+                if ob.is_runtime_checked() {
+                    println!("  [{}] {}: {}", ob.code, ob.kind, ob.message);
+                } else if !ob.status.is_proven() {
                     eprintln!("  [{}] {}: {}", ob.code, ob.kind, ob.message);
                 }
             }
@@ -1591,7 +1593,6 @@ fn cmd_build(args: &[String]) -> ExitCode {
     }
 
     let reports = verify_with_cache(&mut db);
-    let mut proven = BTreeMap::new();
     for r in &reports {
         if !r.overall.is_proven() && !allow_unverified {
             eprintln!(
@@ -1601,8 +1602,8 @@ fn cmd_build(args: &[String]) -> ExitCode {
             );
             return ExitCode::FAILURE;
         }
-        proven.insert(r.symbol.clone(), r.overall.is_proven());
     }
+    let proven = mir_proven_map(&reports);
 
     let mir = match lower_to_mir("trout_module", &files, &proven) {
         Ok(m) => m,
@@ -1962,7 +1963,6 @@ fn cmd_run(args: &[String]) -> ExitCode {
     }
 
     let reports = verify_with_cache(&mut db);
-    let mut proven = BTreeMap::new();
     for r in &reports {
         if !r.overall.is_proven() && !options.allow_unverified {
             eprintln!(
@@ -1972,8 +1972,8 @@ fn cmd_run(args: &[String]) -> ExitCode {
             );
             return ExitCode::FAILURE;
         }
-        proven.insert(r.symbol.clone(), r.overall.is_proven());
     }
+    let proven = mir_proven_map(&reports);
 
     let mir = match lower_to_mir("trout_run_mod", &files, &proven) {
         Ok(m) => m,
@@ -2144,7 +2144,6 @@ fn cmd_test(args: &[String]) -> ExitCode {
     }
 
     let reports = verify_with_cache(&mut db);
-    let mut proven = BTreeMap::new();
     for r in &reports {
         if !r.overall.is_proven() && !options.allow_unverified {
             eprintln!(
@@ -2154,8 +2153,8 @@ fn cmd_test(args: &[String]) -> ExitCode {
             );
             return ExitCode::FAILURE;
         }
-        proven.insert(r.symbol.clone(), r.overall.is_proven());
     }
+    let proven = mir_proven_map(&reports);
 
     // Discover `@test` and `@sim_test` functions across the workspace
     let mut unit_test_names: Vec<String> = Vec::new();
@@ -2584,10 +2583,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
     };
     let files = db.files();
     let reports = verify_workspace(&files, &db.trust_modules, &db.policy);
-    let mut proven = BTreeMap::new();
-    for r in &reports {
-        proven.insert(r.symbol.clone(), r.overall.is_proven());
-    }
+    let proven = mir_proven_map(&reports);
     let mir = match lower_to_mir("trout_bench", &files, &proven) {
         Ok(m) => m,
         Err(e) => {
@@ -2998,6 +2994,15 @@ fn cmd_query(args: &[String]) -> ExitCode {
     }
 }
 
+/// The proven map handed to MIR lowering: a function is `true` only when nothing in it is
+/// left to a runtime check, so code generation never assumes a runtime-checked index is safe.
+fn mir_proven_map(reports: &[VerificationReport]) -> BTreeMap<String, bool> {
+    reports
+        .iter()
+        .map(|r| (r.symbol.clone(), r.fully_proven()))
+        .collect()
+}
+
 fn format_verify_status(r: &VerificationReport) -> String {
     let total = r.total_obligations();
     let noun = if total == 1 {
@@ -3007,7 +3012,10 @@ fn format_verify_status(r: &VerificationReport) -> String {
     };
     match &r.overall {
         ProofStatus::Proven { .. } if !r.has_obligations() => "checked (0 obligations)".to_string(),
-        ProofStatus::Proven { .. } => format!("proven ({total} {noun})"),
+        ProofStatus::Proven { .. } => match r.runtime_checked_obligations() {
+            0 => format!("proven ({total} {noun})"),
+            k => format!("proven ({total} {noun}, {k} runtime-checked)"),
+        },
         ProofStatus::Refuted { .. } => {
             let failed = r.refuted_obligations();
             if failed == total {
@@ -3093,6 +3101,12 @@ fn report_to_json(r: &VerificationReport) -> JsonVal {
         "obligation_count".into(),
         JsonVal::Int(r.total_obligations() as i128),
     );
+    if r.runtime_checked_obligations() > 0 {
+        obj.insert(
+            "runtime_checked_count".into(),
+            JsonVal::Int(r.runtime_checked_obligations() as i128),
+        );
+    }
     obj.insert("has_obligations".into(), JsonVal::Bool(r.has_obligations()));
     obj.insert(
         "spec_closure_hash".into(),
@@ -3158,6 +3172,9 @@ fn report_to_json(r: &VerificationReport) -> JsonVal {
                     ob.insert("kind".into(), JsonVal::Str(o.kind.into()));
                     ob.insert("status".into(), JsonVal::Str(o.status.tag().into()));
                     ob.insert("message".into(), JsonVal::Str(o.message.clone()));
+                    if o.is_runtime_checked() {
+                        ob.insert("runtime_checked".into(), JsonVal::Bool(true));
+                    }
                     JsonVal::Object(ob)
                 })
                 .collect(),
@@ -3221,5 +3238,32 @@ mod tests {
                 "dep: 2/3 proven, 0 trust-exempt"
             ]
         );
+    }
+
+    #[test]
+    fn mir_proven_map_excludes_runtime_checked() {
+        let ob = |kind: &'static str| trout_verify::ObligationResult {
+            code: "V0104",
+            kind,
+            message: String::new(),
+            span: Default::default(),
+            contract_span: None,
+            status: ProofStatus::Proven { cert: None },
+        };
+        let report = |symbol: &str, obligations| VerificationReport {
+            symbol: symbol.into(),
+            spec_closure_hash: String::new(),
+            obligations,
+            overall: ProofStatus::Proven { cert: None },
+            spec_gap: None,
+            package: String::new(),
+        };
+        let reports = [
+            report("checked", vec![ob(trout_verify::RUNTIME_CHECKED_KIND)]),
+            report("full", vec![ob("index_bounds")]),
+        ];
+        let map = mir_proven_map(&reports);
+        assert_eq!(map.get("checked"), Some(&false));
+        assert_eq!(map.get("full"), Some(&true));
     }
 }
