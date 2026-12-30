@@ -549,13 +549,14 @@ fn verifier_checks_each_swap_access_and_split_point() {
         "missing swap access proofs"
     );
     assert!(out.contains("std__slice__split_point"));
-    let mut bad = include_str!("../../../std/slice.tr").to_owned();
-    bad = bad.replace("i >= xs.len", "i > xs.len");
-    p.write("library/slice.tr", &bad);
+    // Unmutated std proves every bound it declares.
     assert!(
         !out.contains("runtime_checked"),
         "std must prove its bounds"
     );
+    let mut bad = include_str!("../../../std/slice.tr").to_owned();
+    bad = bad.replace("i >= xs.len", "i > xs.len");
+    p.write("library/slice.tr", &bad);
     // `swap` has no contract, so the weakened guard is no longer proven: the verifier
     // reports its index as runtime-checked (trap 105) instead of proving it.
     let mutant = p.cmd(
@@ -563,7 +564,12 @@ fn verifier_checks_each_swap_access_and_split_point() {
         Some(&p.0.join("library")),
     );
     let report = String::from_utf8_lossy(&mutant.stdout).into_owned();
-    assert!(report.contains("runtime-checked"), "{report}");
+    assert!(mutant.status.success(), "{report}");
+    let swap = report
+        .lines()
+        .find(|l| l.starts_with("std__slice__swap ->"))
+        .unwrap_or_else(|| panic!("no swap line: {report}"));
+    assert!(swap.contains("runtime-checked"), "{swap}");
 }
 
 #[test]

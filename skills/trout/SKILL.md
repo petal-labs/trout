@@ -138,7 +138,7 @@ All dynamic memory lives in explicit, region-scoped pools.
 
 Each generated obligation has a verdict of `proven`, `refuted` (validated counterexample), or `unknown`. In the generated API, `✓ proven (N)` counts discharged obligations. The CLI displays `checked (0 obligations)` when it generated none for a symbol. For example, inspect `slice::find` for its index and value guarantees. A caller can have zero obligations even when a helper it calls proves a property.
 
-Use `trout verify --strict --json` and read `has_obligations`, `obligation_count`, and the individual `obligations` alongside the symbol's status. Report symbols with and without obligations separately. Strict verification fails on an unknown or refuted obligation. An index bound that a contract-free function cannot prove is reported as `proven (N obligations, K runtime-checked)` (`V0104 index_bounds_runtime_checked`); it traps with code 105 at run time, and the JSON obligation carries `"runtime_checked": true`.
+Use `trout verify --strict --json` and read `has_obligations`, `obligation_count`, and the individual `obligations` alongside the symbol's status. Report symbols with and without obligations separately. Strict verification fails on an unknown or refuted obligation. An index bound that a contract-free function cannot prove is reported as `proven (N obligations, K runtime-checked)` (`V0104 index_bounds_runtime_checked`); it traps with code 105 at run time (only for `Slice`, `MutSlice`, `Str` and `Bytes` indexing; fixed arrays and indexes out of range on every path stay `unknown`), and the JSON obligation carries `"runtime_checked": true`.
 
 ### Contract Rules That Verify Smoothly
 

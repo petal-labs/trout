@@ -1102,7 +1102,7 @@ pub fn good_group() -> i64 ! Async {\n\
                 kind: "index_bounds_runtime_checked",
                 severity: "info",
                 status: Some("proven"),
-                summary: "Index bound the verifier could not prove in a contract-free function (no `req`/`ens`, no loop `inv`/`dec`); the generated code checks it at run time and traps with code 105. `trout run` and `trout build` proceed.",
+                summary: "Index bound the verifier could not prove in a contract-free function (no `req`/`ens`, no loop `inv`/`dec`); the generated code checks it at run time and traps with code 105. `trout run` and `trout build` proceed. Applies only to indexing a `Slice`, `MutSlice`, `Str` or `Bytes`; an index into a fixed-size array, or an index out of range on every path, stays `unknown`.",
             },
             DiagnosticVariant {
                 kind: "arithmetic_range",

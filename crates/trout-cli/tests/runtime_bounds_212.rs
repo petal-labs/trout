@@ -209,11 +209,15 @@ fn main() -> i64 ! IO {
         so.contains("helper -> proven (1 obligation, 1 runtime-checked)"),
         "{so}"
     );
-    let caller = so.lines().find(|l| l.starts_with("caller ->")).unwrap();
-    assert!(
-        caller.contains("-> proven (") && !caller.contains("runtime-checked"),
-        "{caller}"
-    );
+    // Same status as on main@f8090c4: a helper's runtime check never leaks into `caller`.
+    let caller = so
+        .lines()
+        .find(|l| l.starts_with("caller ->"))
+        .unwrap()
+        .split(" (sha256")
+        .next()
+        .unwrap();
+    assert_eq!(caller, "caller -> proven (1 obligation)");
 }
 
 #[test]

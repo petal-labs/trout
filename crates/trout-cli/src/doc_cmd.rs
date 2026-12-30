@@ -51,6 +51,7 @@ struct DocItem {
     fields_or_variants: Vec<String>,
     proof_status: String,
     obligation_count: Option<usize>,
+    runtime_checked: usize,
     has_obligations: Option<bool>,
     proof_detail: Option<String>,
     spec_closure_hash: Option<String>,
@@ -495,6 +496,7 @@ fn format_type(ty: &TypeExpr, std_mod: Option<&str>) -> String {
 struct ProofFields {
     status: String,
     obligation_count: Option<usize>,
+    runtime_checked: usize,
     has_obligations: Option<bool>,
     detail: Option<String>,
     spec_closure_hash: Option<String>,
@@ -510,6 +512,7 @@ fn proof_fields_for(
         return ProofFields {
             status: "unverified".into(),
             obligation_count: None,
+            runtime_checked: 0,
             has_obligations: None,
             detail: Some("Marked @unverified".into()),
             spec_closure_hash: None,
@@ -522,6 +525,7 @@ fn proof_fields_for(
         return ProofFields {
             status: "test".into(),
             obligation_count: None,
+            runtime_checked: 0,
             has_obligations: None,
             detail: None,
             spec_closure_hash: None,
@@ -559,6 +563,7 @@ fn proof_fields_for(
         return ProofFields {
             status: rep.overall.tag().to_string(),
             obligation_count: Some(count),
+            runtime_checked: rep.runtime_checked_obligations(),
             has_obligations: Some(has_obs),
             detail,
             spec_closure_hash: Some(rep.spec_closure_hash.clone()),
@@ -567,6 +572,7 @@ fn proof_fields_for(
     ProofFields {
         status: "unchecked".into(),
         obligation_count: None,
+        runtime_checked: 0,
         has_obligations: None,
         detail: None,
         spec_closure_hash: None,
@@ -635,6 +641,7 @@ fn extract_module_items(
                     fields_or_variants: Vec::new(),
                     proof_status: pf.status,
                     obligation_count: pf.obligation_count,
+                    runtime_checked: pf.runtime_checked,
                     has_obligations: pf.has_obligations,
                     proof_detail: pf.detail,
                     spec_closure_hash: pf.spec_closure_hash,
@@ -656,6 +663,7 @@ fn extract_module_items(
                     fields_or_variants: Vec::new(),
                     proof_status: "ghost".into(),
                     obligation_count: None,
+                    runtime_checked: 0,
                     has_obligations: None,
                     proof_detail: Some(
                         "Specification-only mathematical helper (erased at codegen)".into(),
@@ -698,6 +706,7 @@ fn extract_module_items(
                     fields_or_variants: fields,
                     proof_status: "type".into(),
                     obligation_count: None,
+                    runtime_checked: 0,
                     has_obligations: None,
                     proof_detail: None,
                     spec_closure_hash: None,
@@ -744,6 +753,7 @@ fn extract_module_items(
                     fields_or_variants: variants,
                     proof_status: "type".into(),
                     obligation_count: None,
+                    runtime_checked: 0,
                     has_obligations: None,
                     proof_detail: None,
                     spec_closure_hash: None,
@@ -769,6 +779,7 @@ fn extract_module_items(
                     fields_or_variants: Vec::new(),
                     proof_status: "type".into(),
                     obligation_count: None,
+                    runtime_checked: 0,
                     has_obligations: None,
                     proof_detail: None,
                     spec_closure_hash: None,
@@ -792,6 +803,7 @@ fn extract_module_items(
                     fields_or_variants: Vec::new(),
                     proof_status: "const".into(),
                     obligation_count: None,
+                    runtime_checked: 0,
                     has_obligations: None,
                     proof_detail: None,
                     spec_closure_hash: None,
@@ -811,6 +823,7 @@ fn extract_module_items(
                     fields_or_variants: Vec::new(),
                     proof_status: "spec".into(),
                     obligation_count: None,
+                    runtime_checked: 0,
                     has_obligations: None,
                     proof_detail: None,
                     spec_closure_hash: None,
@@ -826,6 +839,7 @@ fn extract_module_items(
                                 ProofFields {
                                     status: "spec".into(),
                                     obligation_count: None,
+                                    runtime_checked: 0,
                                     has_obligations: None,
                                     detail: None,
                                     spec_closure_hash: None,
@@ -843,6 +857,7 @@ fn extract_module_items(
                                 fields_or_variants: Vec::new(),
                                 proof_status: pf.status,
                                 obligation_count: pf.obligation_count,
+                                runtime_checked: pf.runtime_checked,
                                 has_obligations: pf.has_obligations,
                                 proof_detail: pf.detail,
                                 spec_closure_hash: pf.spec_closure_hash,
@@ -861,6 +876,7 @@ fn extract_module_items(
                                 fields_or_variants: Vec::new(),
                                 proof_status: "ghost".into(),
                                 obligation_count: None,
+                                runtime_checked: 0,
                                 has_obligations: None,
                                 proof_detail: None,
                                 spec_closure_hash: None,
@@ -905,6 +921,7 @@ fn extract_module_items(
                             fields_or_variants: Vec::new(),
                             proof_status: pf.status,
                             obligation_count: pf.obligation_count,
+                            runtime_checked: pf.runtime_checked,
                             has_obligations: pf.has_obligations,
                             proof_detail: pf.detail,
                             spec_closure_hash: pf.spec_closure_hash,
@@ -930,6 +947,7 @@ fn extract_module_items(
                         fields_or_variants: Vec::new(),
                         proof_status: "trusted_ffi".into(),
                         obligation_count: None,
+                        runtime_checked: 0,
                         has_obligations: None,
                         proof_detail: Some(format!("Quarantined C ABI ({})", eb.abi)),
                         spec_closure_hash: None,
@@ -996,10 +1014,22 @@ fn module_to_json(m: &DocModule) -> JsonVal {
     JsonVal::Object(o)
 }
 
-fn md_badge(status: &str, obligation_count: Option<usize>) -> String {
+/// `, K runtime-checked` when K > 0, so a badge never counts a runtime-checked bound as proved.
+fn runtime_checked_suffix(k: usize) -> String {
+    if k == 0 {
+        String::new()
+    } else {
+        format!(", {k} runtime-checked")
+    }
+}
+
+fn md_badge(status: &str, obligation_count: Option<usize>, runtime_checked: usize) -> String {
     match (status, obligation_count) {
         ("proven", Some(0)) => "`○ 0 obligations`".into(),
-        ("proven", Some(n)) => format!("`✓ proven ({n})`"),
+        ("proven", Some(n)) => format!(
+            "`✓ proven ({n}{})`",
+            runtime_checked_suffix(runtime_checked)
+        ),
         ("proven", None) => "`✓ proven`".into(),
         ("refuted", _) => "`✗ refuted`".into(),
         ("unknown", _) => "`? unknown`".into(),
@@ -1043,7 +1073,7 @@ fn render_markdown_module(m: &DocModule) -> String {
     }
 
     for it in &m.items {
-        let badge = md_badge(&it.proof_status, it.obligation_count);
+        let badge = md_badge(&it.proof_status, it.obligation_count, it.runtime_checked);
         if badge.is_empty() {
             let _ = writeln!(out, "## `{}` ({})\n", it.qualified_name, it.kind);
         } else {
@@ -1132,10 +1162,13 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .meta strong { color: var(--fg); }
 "#;
 
-fn html_badge(status: &str, obligation_count: Option<usize>) -> String {
+fn html_badge(status: &str, obligation_count: Option<usize>, runtime_checked: usize) -> String {
     let (cls, label): (&str, String) = match (status, obligation_count) {
         ("proven", Some(0)) => ("badge-other", "○ 0 obligations".into()),
-        ("proven", Some(n)) => ("badge-proven", format!("✓ proven ({n})")),
+        ("proven", Some(n)) => (
+            "badge-proven",
+            format!("✓ proven ({n}{})", runtime_checked_suffix(runtime_checked)),
+        ),
         ("proven", None) => ("badge-proven", "✓ proven".into()),
         ("refuted", _) => ("badge-refuted", "✗ refuted".into()),
         ("unknown", _) => ("badge-unknown", "? unknown".into()),
@@ -1181,7 +1214,11 @@ fn render_html_items(m: &DocModule) -> String {
     for it in &m.items {
         out.push_str(r#"<article class="item"><div class="item-head">"#);
         let _ = write!(out, "<h3>{}</h3>", html_escape(&it.qualified_name));
-        out.push_str(&html_badge(&it.proof_status, it.obligation_count));
+        out.push_str(&html_badge(
+            &it.proof_status,
+            it.obligation_count,
+            it.runtime_checked,
+        ));
         out.push_str("</div>");
         let _ = write!(
             out,
@@ -1287,4 +1324,20 @@ fn render_html_combined(modules: &[DocModule]) -> String {
         &render_html_nav(modules, true),
         &body,
     )
+}
+
+#[cfg(test)]
+mod badge_tests {
+    use super::*;
+
+    #[test]
+    fn badges_count_runtime_checked_bounds() {
+        assert_eq!(
+            md_badge("proven", Some(3), 1),
+            "`✓ proven (3, 1 runtime-checked)`"
+        );
+        assert_eq!(md_badge("proven", Some(3), 0), "`✓ proven (3)`");
+        assert!(html_badge("proven", Some(3), 2).contains("✓ proven (3, 2 runtime-checked)"));
+        assert!(html_badge("proven", Some(3), 0).contains("✓ proven (3)"));
+    }
 }
