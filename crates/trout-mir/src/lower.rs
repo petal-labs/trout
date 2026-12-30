@@ -3986,6 +3986,7 @@ impl<'a> FnLowerer<'a> {
         self.loop_stack
             .push((hdr_bb.clone(), exit_bb.clone(), self.regions.scopes.len()));
         self.start_block(body_bb);
+        self.emit_coop_checkpoint();
         let _ = self.lower_block(body, None)?;
         if !self.terminated {
             self.terminate(MirTerminator::Jump(hdr_bb));
@@ -4051,6 +4052,7 @@ impl<'a> FnLowerer<'a> {
         self.loop_stack
             .push((step_bb.clone(), exit_bb.clone(), self.regions.scopes.len()));
         self.start_block(body_bb);
+        self.emit_coop_checkpoint();
         let _ = self.lower_block(body, None)?;
         if !self.terminated {
             self.terminate(MirTerminator::Jump(step_bb.clone()));

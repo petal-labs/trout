@@ -69,6 +69,7 @@ pub(super) fn host_effects(n: &str) -> &'static [&'static str] {
         | "core::ml_dsa87_generate"
         | "core::secret_generate" => &["Rand"],
         "core::channel_wait_send" | "core::channel_wait_recv" => &["Async"],
+        n if n.starts_with("core::coop_") => &["Async"],
         "core::clock_sleep" | "core::clock_sleep_ns" => &["Clock", "Async"],
         n if n.starts_with("core::process_") => &["Process"],
         "println" => &["IO"],

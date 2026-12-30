@@ -70,6 +70,7 @@ ACTIVE_WORKLOAD_ORDER = [
     "cancel_teardown_exhaustion",
     "scoped_cpu_matmul",
     "multithreaded_executor_matmul",
+    "coop_fairness",
     "multifile_build",
 ]
 
@@ -132,6 +133,14 @@ TIER_PRESETS: dict[str, dict[str, dict[str, int]]] = {
             "uneven_jobs": 128,
             "lifecycle_rounds": 4,
         },
+        "coop_fairness": {
+            "starvation_iters": 4_000,
+            "group_iters": 256,
+            "large_children": 256,
+            "nested_rounds": 16,
+            "cancel_rounds": 2,
+            "uncontended_iters": 100_000,
+        },
         "multifile_build": {"files": 3},
     },
     "standard": {
@@ -192,6 +201,14 @@ TIER_PRESETS: dict[str, dict[str, dict[str, int]]] = {
             "uneven_jobs": 256,
             "lifecycle_rounds": 8,
         },
+        "coop_fairness": {
+            "starvation_iters": 16_000,
+            "group_iters": 512,
+            "large_children": 1024,
+            "nested_rounds": 64,
+            "cancel_rounds": 4,
+            "uncontended_iters": 500_000,
+        },
         "multifile_build": {"files": 3},
     },
     "full": {
@@ -251,6 +268,14 @@ TIER_PRESETS: dict[str, dict[str, dict[str, int]]] = {
             "short_jobs": 100_000,
             "uneven_jobs": 512,
             "lifecycle_rounds": 16,
+        },
+        "coop_fairness": {
+            "starvation_iters": 32_000,
+            "group_iters": 1024,
+            "large_children": 1024,
+            "nested_rounds": 128,
+            "cancel_rounds": 8,
+            "uncontended_iters": 1_000_000,
         },
         "multifile_build": {"files": 3},
     },
@@ -2535,6 +2560,168 @@ def run_suite(
                 "cpu_sys_ms": exec_nw_res["cpu_sys_ms"],
             },
             "telemetry": exec_nw_res["telemetry"],
+        }
+
+    # 6c. Cooperative execution budgets & starvation fairness matrix (#235)
+    if _selected("coop_fairness"):
+        cfg = preset["coop_fairness"]
+        s_iters = cfg["starvation_iters"]
+        g_iters = cfg["group_iters"]
+        large_n = cfg["large_children"]
+        n_rounds = cfg["nested_rounds"]
+        c_rounds = cfg["cancel_rounds"]
+        u_iters = cfg["uncontended_iters"]
+        capacities["coop_fairness"] = {
+            "budgets": [16, 64, 256, 0],
+            "children_sweep": [2, 64, large_n],
+        }
+        loads["coop_fairness"] = {
+            "starvation_iters": s_iters,
+            "group_iters": g_iters,
+            "large_children": large_n,
+            "nested_rounds": n_rounds,
+            "cancel_rounds": c_rounds,
+            "uncontended_iters": u_iters,
+        }
+        src = CONC_DIR / "coop_fairness.tr"
+        exe = bin_dir / bench_run.executable("coop_fairness")
+        build = build_trout_binary(toolchain, src, exe, profile, cache_root / "coop_fairness", scratch)
+        sim = run_sim_test_check(toolchain, src, profile, seed, cache_root / "coop_fairness_sim", telemetry_enabled)
+
+        def _val_coop(mode: str, exp_p1: int, exp_p2: int):
+            def _v(out: str) -> dict[str, str]:
+                kv = parse_kv_line(out)
+                if kv.get("mode") != mode or int(kv.get("p1", "-1")) != exp_p1 or int(kv.get("p2", "-1")) != exp_p2:
+                    raise RuntimeError(f"coop_fairness ({mode}) unexpected output: {out!r}")
+                return kv
+            return _v
+
+        sub_runs = max(1, min(runs, 3))
+        sub_warm = min(warmup, 1)
+
+        starv_on = run_binary_trials(
+            [str(exe), "starvation", "64", str(s_iters)],
+            warmup=sub_warm,
+            runs=sub_runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_coop("starvation", 64, s_iters),
+        )
+        starv_off = run_binary_trials(
+            [str(exe), "starvation", "0", str(s_iters)],
+            warmup=sub_warm,
+            runs=sub_runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_coop("starvation", 0, s_iters),
+        )
+
+        budget_sweep: dict[str, Any] = {}
+        group_chks: list[str] = []
+        for b in (16, 64, 256, 0):
+            label = f"b{b}" if b > 0 else "disabled"
+            r64 = run_binary_trials(
+                [str(exe), "fair_group", str(b), "64", str(g_iters)],
+                warmup=sub_warm,
+                runs=sub_runs,
+                telemetry_enabled=telemetry_enabled,
+                validator=_val_coop("fair_group", b, 64),
+            )
+            group_chks.append(r64["parsed"][0]["checksum"])
+            budget_sweep[label] = {
+                "wall_ms": r64["wall_ms"],
+                "telemetry": r64["telemetry"],
+            }
+
+        g2_res = run_binary_trials(
+            [str(exe), "fair_group", "64", "2", str(g_iters)],
+            warmup=sub_warm,
+            runs=sub_runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_coop("fair_group", 64, 2),
+        )
+        glarge_res = run_binary_trials(
+            [str(exe), "fair_group", "64", str(large_n), str(g_iters)],
+            warmup=warmup,
+            runs=runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_coop("fair_group", 64, large_n),
+        )
+        nested_on = run_binary_trials(
+            [str(exe), "nested", "64", str(n_rounds)],
+            warmup=sub_warm,
+            runs=sub_runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_coop("nested", 64, n_rounds),
+        )
+        nested_off = run_binary_trials(
+            [str(exe), "nested", "0", str(n_rounds)],
+            warmup=sub_warm,
+            runs=sub_runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_coop("nested", 0, n_rounds),
+        )
+        cancel_res = run_binary_trials(
+            [str(exe), "compute_cancel", "64", str(c_rounds)],
+            warmup=sub_warm,
+            runs=sub_runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_coop("compute_cancel", 64, c_rounds),
+        )
+        uncont_on = run_binary_trials(
+            [str(exe), "single_uncontended", "256", str(u_iters)],
+            warmup=sub_warm,
+            runs=sub_runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_coop("single_uncontended", 256, u_iters),
+        )
+        uncont_off = run_binary_trials(
+            [str(exe), "single_uncontended", "0", str(u_iters)],
+            warmup=sub_warm,
+            runs=sub_runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_coop("single_uncontended", 0, u_iters),
+        )
+
+        if len(set(group_chks)) != 1:
+            raise RuntimeError(f"coop_fairness fair_group checksum parity mismatch: {group_chks}")
+        if starv_on["parsed"][0]["checksum"] != starv_off["parsed"][0]["checksum"]:
+            raise RuntimeError("coop_fairness starvation checksum parity mismatch")
+        if nested_on["parsed"][0]["checksum"] != nested_off["parsed"][0]["checksum"]:
+            raise RuntimeError("coop_fairness nested checksum parity mismatch")
+        if uncont_on["parsed"][0]["checksum"] != uncont_off["parsed"][0]["checksum"]:
+            raise RuntimeError("coop_fairness uncontended checksum parity mismatch")
+
+        workloads["coop_fairness"] = {
+            "status": "ok",
+            "kind": "async_fairness",
+            "config": cfg,
+            "build": build,
+            "correctness": {
+                "checksum": glarge_res["parsed"][0]["checksum"],
+                "expected_checksum": glarge_res["parsed"][0]["checksum"],
+                "budget_sweep_parity": True,
+                "starvation_parity": True,
+                "nested_parity": True,
+                "uncontended_parity": True,
+                "verified": True,
+                "sim_test": sim,
+            },
+            "metrics": {
+                "wall_ms": glarge_res["wall_ms"],
+                "starvation_enabled_wall_ms": starv_on["wall_ms"],
+                "starvation_disabled_wall_ms": starv_off["wall_ms"],
+                "children_2_wall_ms": g2_res["wall_ms"],
+                "children_64_budget_sweep": budget_sweep,
+                "children_large_wall_ms": glarge_res["wall_ms"],
+                "nested_enabled_wall_ms": nested_on["wall_ms"],
+                "nested_disabled_wall_ms": nested_off["wall_ms"],
+                "compute_cancel_wall_ms": cancel_res["wall_ms"],
+                "uncontended_enabled_wall_ms": uncont_on["wall_ms"],
+                "uncontended_disabled_wall_ms": uncont_off["wall_ms"],
+                "maxrss_kib": glarge_res["maxrss_kib"],
+                "cpu_user_ms": glarge_res["cpu_user_ms"],
+                "cpu_sys_ms": glarge_res["cpu_sys_ms"],
+            },
+            "telemetry": glarge_res["telemetry"],
         }
 
     # 7. Multi-file build control (examples/project_demo/trout.toml)

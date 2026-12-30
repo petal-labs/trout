@@ -167,6 +167,7 @@ Peak RSS (`maxrss_kib`) and CPU time (`--rusage`) are measured by a small C laun
 | `cancel_teardown_exhaustion` | Cancellation, pool exhaustion, repeated teardown | `StackPool` exhaustion + eager `try_join` UDP cleanup + 3-way `race` teardown + `@sim_test` |
 | `scoped_cpu_matmul` | Scoped CPU work + serial matrix multiplication | Serial vs 2-worker `std::thread::scope` matmul with exact checksum parity, speedup, and CPU time |
 | `multithreaded_executor_matmul` | Opt-in persistent multithreaded executor scaling matrix | Single-thread `s.group_with` vs 1/2/N persistent workers (`s.group_with_on`) vs `thread::scope` matmul, short jobs, uneven jobs, repeated startup/shutdown lifecycle, and zero-thread `@sim_test` (#234) |
+| `coop_fairness` | Cooperative execution budgets & starvation fairness matrix | Always-ready producer beside timer/channel/TCP loopback, 2/64/1024 runnable children sweeping budgets (`16`, `64`, `256`, `disabled`), nested scopes, cancellation under load, single uncontended overhead, and `@sim_test` (#235) |
 | `multifile_build` | Multi-file build control | Cold and incremental builds of `examples/project_demo/trout.toml` |
 
 All planned P0/P1 concurrency workloads (#230–#234) are now active in `ACTIVE_WORKLOAD_ORDER`.

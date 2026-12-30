@@ -30,8 +30,8 @@ pub mod telemetry;
 pub mod threads;
 
 pub use async_sim::{
-    CompiledScopeOutcome, ContextResult, FetchErr, SIM_SCHEDULER_VERSION, SimEndpointRule, SimRng,
-    SimRuntime, SimTrace, TaskPool, run_canonical_planner_sim,
+    COOP_TRACE_VERSION, CompiledScopeOutcome, ContextResult, FetchErr, SIM_SCHEDULER_VERSION,
+    SimEndpointRule, SimRng, SimRuntime, SimTrace, TaskPool, run_canonical_planner_sim,
 };
 pub use executor::{
     EXEC_ERR_CLOSED, EXEC_ERR_INVALID, EXEC_ERR_QUEUE_FULL, EXEC_ERR_SPAWN_FAILED,
@@ -49,6 +49,10 @@ pub use pools::{
     SlicePoolMark, SlotPool, StackPool, SubPool,
 };
 pub use scheduler::{runtime_slot_bookkeeping_bytes, shared_group_bookkeeping_bytes};
+pub use services::{
+    CoopConfig, DEFAULT_COOP_BUDGET, DEFAULT_MAX_CONSECUTIVE_POLLS, DEFAULT_REACTOR_CADENCE,
+    MAX_CONSECUTIVE_POLLS, MAX_COOP_BUDGET, MAX_REACTOR_CADENCE,
+};
 pub use task_graph::{TaskGraph, TaskNode};
 pub use task_pool::{
     MAX_GROUP_CAPACITY, ReserveError, RingBuf, SlotId, SlotState, TaskGroupBudgetSpec,

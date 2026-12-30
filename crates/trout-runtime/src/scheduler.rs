@@ -43,7 +43,8 @@ impl Wait {
             | Op::SignalWait
             | Op::ScopePark
             | Op::ChannelWaitSend
-            | Op::ChannelWaitRecv => None,
+            | Op::ChannelWaitRecv
+            | Op::CoopYield => None,
             Op::NetConnect | Op::NetUnixConnect => self.pending_socket.map(|id| (id, true)),
             // Once TCP is accepted, wait on the new connection for the handshake.
             Op::TlsAccept => Some((self.pending_socket.unwrap_or(self.id), false)),
@@ -352,6 +353,26 @@ impl TaskGroupRuntime {
         })
     }
 
+    fn has_runnable_work(&self) -> bool {
+        if !self.ready_queue.is_empty() {
+            return true;
+        }
+        if self.producer.wait.is_some_and(|w| w.op == Op::CoopYield)
+            || self
+                .producer
+                .nested
+                .as_ref()
+                .is_some_and(Scope::has_runnable_work)
+        {
+            return true;
+        }
+        self.slots.iter().any(|s| {
+            s.state == SlotState::Running
+                && (s.task.wait.is_some_and(|w| w.op == Op::CoopYield)
+                    || s.task.nested.as_ref().is_some_and(Scope::has_runnable_work))
+        })
+    }
+
     fn first_waiter(&self, id: i64, op: Option<Op>) -> Option<u64> {
         let prod = if let Some(s) = &self.producer.nested {
             s.first_waiter(id, op)
@@ -630,6 +651,16 @@ impl Scope {
         }
     }
 
+    fn has_runnable_work(&self) -> bool {
+        match &self.kind {
+            ScopeKind::Static { tasks, .. } => tasks.iter().any(|t| {
+                t.wait.is_some_and(|w| w.op == Op::CoopYield)
+                    || t.nested.as_ref().is_some_and(Scope::has_runnable_work)
+            }),
+            ScopeKind::Group(g) => g.has_runnable_work(),
+        }
+    }
+
     fn first_waiter(&self, id: i64, op: Option<Op>) -> Option<u64> {
         match &self.kind {
             ScopeKind::Static { tasks, .. } => tasks
@@ -894,6 +925,19 @@ impl Services {
             };
         }
         if deadline == Duration::ZERO {
+            #[cfg(not(target_family = "wasm"))]
+            if !self.is_sim() && self.coop.enabled {
+                let has_io = waits
+                    .iter()
+                    .any(|w| w.source().is_some() || w.op == Op::SignalWait);
+                let due = self.coop.polls_since_reactor >= self.coop.config.reactor_cadence as u64
+                    || waits.iter().any(|w| w.op == Op::CoopYield);
+                if has_io && due {
+                    let _ = self.poll_host_nonblocking(waits, ready_out, wake_sinks);
+                    self.coop.polls_since_reactor = 0;
+                    self.telemetry.on_coop_reactor_service();
+                }
+            }
             return Ok(());
         }
         if self.is_sim() {
@@ -931,6 +975,7 @@ impl Services {
         {
             let started = self.telemetry.enabled.then(std::time::Instant::now);
             let stats = self.wait_for_host(waits, deadline, ready_out, wake_sinks)?;
+            self.coop.polls_since_reactor = 0;
             if let Some(t0) = started {
                 self.telemetry.on_wait(false, t0.elapsed());
                 if stats.polls > 0 || stats.registrations > 0 || stats.events > 0 {
@@ -939,6 +984,102 @@ impl Services {
             }
             Ok(())
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn poll_host_nonblocking(
+        &mut self,
+        waits: &[Wait],
+        ready_out: Option<&mut Vec<usize>>,
+        wake_sinks: &[Arc<dyn WakeSink>],
+    ) -> io::Result<()> {
+        let now = std::time::Instant::now();
+        let sources: Vec<(i64, bool)> = waits.iter().filter_map(|w| w.source()).collect();
+        #[cfg(unix)]
+        let signals: Vec<i64> = waits
+            .iter()
+            .filter(|w| w.op == Op::SignalWait)
+            .map(|w| w.id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if let Some(net) = self.net.as_deref_mut()
+            && !sources.is_empty()
+        {
+            #[cfg(unix)]
+            let sig_fds: Vec<_> = signals
+                .iter()
+                .map(|&id| (usize::MAX - id as usize, self.signals.fd(id)))
+                .collect();
+            let stats = net.wait(
+                &sources,
+                #[cfg(unix)]
+                &sig_fds,
+                Some(now),
+                ready_out,
+                wake_sinks,
+            )?;
+            if stats.polls > 0 || stats.registrations > 0 || stats.events > 0 {
+                self.telemetry.on_reactor_wait(stats);
+            }
+            return Ok(());
+        }
+        #[cfg(unix)]
+        if !signals.is_empty() {
+            self.signals
+                .wait_with_wakes(&signals, Some(now), wake_sinks)?;
+            if let Some(out) = ready_out {
+                for &id in &signals {
+                    out.push(usize::MAX - id as usize);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Performs a single non-blocking reactor and timer readiness service pass for the active
+    /// scope without advancing virtual time or blocking on OS I/O.
+    fn service_reactor_nonblocking(&mut self) {
+        self.coop.polls_since_reactor = 0;
+        let Some(s) = self.scope.as_ref() else {
+            return;
+        };
+        let has_waits = match &s.kind {
+            ScopeKind::Group(g) => g.pool.in_flight_io() > 0 || g.producer.wait.is_some(),
+            ScopeKind::Static { pool, .. } => pool.in_flight_io() > 0,
+        };
+        if !has_waits {
+            return;
+        }
+        let mut waits = Vec::new();
+        s.waits(&mut waits);
+        if waits.is_empty() {
+            return;
+        }
+        let mut ready_tokens = Vec::new();
+        #[cfg(not(target_family = "wasm"))]
+        if !self.is_sim() {
+            let mut exec_bridges = Vec::new();
+            s.collect_exec_bridges(&mut exec_bridges);
+            let wake_sinks: Vec<Arc<dyn WakeSink>> =
+                exec_bridges.iter().map(|b| b.wake_sink()).collect();
+            let has_io = waits
+                .iter()
+                .any(|w| w.source().is_some() || w.op == Op::SignalWait);
+            if has_io {
+                let _ = self.poll_host_nonblocking(&waits, Some(&mut ready_tokens), &wake_sinks);
+            }
+        }
+        let now = self.now_for_wait();
+        let is_sim = self.is_sim();
+        let net = self.net.as_deref();
+        if let Some(scope) = self.scope.as_mut() {
+            let woken = scope.mark_ready_after_wait(now, is_sim, net, &ready_tokens);
+            for _ in 0..woken {
+                self.telemetry.on_wakeup();
+            }
+        }
+        self.telemetry.on_coop_reactor_service();
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -1057,7 +1198,7 @@ impl Services {
             return 0;
         }
         if code == Op::ScopePark as i64 {
-            let deadline = if id > 0 {
+            let mut deadline = if id > 0 {
                 self.now_for_wait()
                     .map(|now| now.saturating_add(Duration::from_millis(id as u64)))
                     .unwrap_or(Duration::MAX)
@@ -1070,6 +1211,11 @@ impl Services {
             let Some(child) = self.scope.take() else {
                 return -1;
             };
+            let child_runnable = child.has_runnable_work();
+            if child_runnable {
+                deadline = Duration::ZERO;
+            }
+            self.coop.inherited_remaining = None;
             parent.active_task_mut().nested = Some(child);
             self.scope = Some(parent);
             self.suspend(Wait {
@@ -1078,6 +1224,31 @@ impl Services {
                 id: 0,
                 pending_socket: None,
             });
+            if child_runnable {
+                let now = self.telemetry_now();
+                if let Some(scope) = self.scope.as_mut() {
+                    match &mut scope.kind {
+                        ScopeKind::Group(g) => {
+                            if let Some(idx) = g.active_slot {
+                                let id = SlotId {
+                                    index: idx as u32,
+                                    generation: g.slots[idx].generation,
+                                };
+                                if g.enqueue_ready(idx, now) {
+                                    self.telemetry.on_ready_enqueued(id.pack() as u64);
+                                }
+                                g.active_slot = None;
+                            }
+                        }
+                        ScopeKind::Static { task, tasks, .. } => {
+                            let idx = *task;
+                            tasks[idx].ready = true;
+                            tasks[idx].woken_at = now;
+                            self.telemetry.on_ready_enqueued(idx as u64);
+                        }
+                    }
+                }
+            }
             return 0;
         }
         if code == Op::ScopeResume as i64 {
@@ -1241,6 +1412,21 @@ impl Services {
             self.record(|| format!("async.group.begin {cap}"));
             return (0, handles_to_close);
         }
+        if code == Op::GroupPopReady as i64 && self.coop.enabled {
+            if self.coop.consecutive_polls >= self.coop.config.max_consecutive_polls as u64 {
+                self.coop.consecutive_polls = 0;
+                if let Some(Scope {
+                    kind: ScopeKind::Group(g),
+                }) = self.scope.as_mut()
+                {
+                    g.active_slot = None;
+                }
+                return (0, handles_to_close);
+            }
+            if self.coop.polls_since_reactor >= self.coop.config.reactor_cadence as u64 {
+                self.service_reactor_nonblocking();
+            }
+        }
         let now = self.telemetry_now();
         let is_sim = self.is_sim();
         let Some(Scope {
@@ -1338,6 +1524,7 @@ impl Services {
                 g.running_count += 1;
                 if g.exec_bridge.is_none() && g.ready_queue.push_back(id) {
                     slot.in_ready_queue = true;
+                    self.telemetry.on_ready_enqueued(id.pack() as u64);
                 }
                 self.telemetry.on_group_admit();
                 self.record(|| format!("async.group.spawn {idx}"));
@@ -1359,6 +1546,7 @@ impl Services {
             c if c == Op::GroupPopReady as i64 => loop {
                 let Some(id) = g.ready_queue.pop_front() else {
                     g.active_slot = None;
+                    self.coop.consecutive_polls = 0;
                     break 0;
                 };
                 let idx = id.index as usize;
@@ -1368,11 +1556,15 @@ impl Services {
                 if !valid {
                     g.pool.record_stale_wake_rejected();
                     self.telemetry.on_stale_wake_rejected();
+                    self.telemetry.on_ready_cleared(id.pack() as u64);
                     continue;
                 }
                 g.slots[idx].in_ready_queue = false;
                 g.active_slot = Some(idx);
+                self.coop.consecutive_polls = self.coop.consecutive_polls.saturating_add(1);
+                self.coop.polls_since_reactor = self.coop.polls_since_reactor.saturating_add(1);
                 self.telemetry.on_poll();
+                self.telemetry.on_ready_polled(id.pack() as u64);
                 let woken_at = g.slots[idx].task.woken_at.take();
                 if let (Some(ts), Some(now)) = (woken_at, now) {
                     self.telemetry
@@ -1538,6 +1730,7 @@ impl Services {
                         let was_ready = std::mem::replace(&mut g.slots[idx].task.ready, false);
                         g.slots[idx].task.woken_at = None;
                         self.telemetry.on_cancel_requested(was_ready);
+                        self.telemetry.on_ready_cleared(id.pack() as u64);
                     }
                     self.record(|| format!("async.cancel {idx}"));
                     if let Some(hid) = self.current_wait().and_then(Wait::abort_handle) {
@@ -1670,6 +1863,126 @@ impl Services {
         (res, handles_to_close)
     }
 
+    /// Handles cooperative execution budget operations (`Op::CoopYield..=Op::CoopGetConfig`).
+    pub fn coop_operation(&mut self, code: i64, buf: &[u8], arg: i64) -> i64 {
+        match code {
+            c if c == Op::CoopYield as i64 => {
+                let explicit = arg == 0;
+                let units = if arg < 0 {
+                    self.coop.config.task_budget.max(0) as u64
+                } else {
+                    arg as u64
+                };
+                if self.scope.is_none() {
+                    self.telemetry.on_coop_yield(explicit, units);
+                    return 0;
+                }
+                if let Some(w) = self.current_wait() {
+                    if w.op == Op::CoopYield {
+                        self.ack();
+                        return 0;
+                    }
+                    // Active task already holds another wait; do not overwrite it.
+                    return 0;
+                }
+                self.telemetry.on_coop_yield(explicit, units);
+                self.coop.inherited_remaining = None;
+                let now = self.telemetry_now();
+                if !self.suspend(Wait {
+                    deadline: Duration::ZERO,
+                    op: Op::CoopYield,
+                    id: 0,
+                    pending_socket: None,
+                }) {
+                    return 0;
+                }
+                let label = self.scope.as_ref().map_or(0, Scope::active_index_label);
+                self.record(|| format!("async.coop.yield {label}"));
+                if let Some(scope) = self.scope.as_mut() {
+                    match &mut scope.kind {
+                        ScopeKind::Group(g) => {
+                            if let Some(idx) = g.active_slot {
+                                let id = SlotId {
+                                    index: idx as u32,
+                                    generation: g.slots[idx].generation,
+                                };
+                                g.slots[idx].task.ready = true;
+                                g.slots[idx].task.woken_at = now;
+                                if !g.slots[idx].in_ready_queue && g.ready_queue.push_back(id) {
+                                    g.slots[idx].in_ready_queue = true;
+                                    self.telemetry.on_ready_enqueued(id.pack() as u64);
+                                }
+                                g.active_slot = None;
+                            }
+                        }
+                        ScopeKind::Static { task, tasks, .. } => {
+                            let idx = *task;
+                            tasks[idx].ready = true;
+                            tasks[idx].woken_at = now;
+                            self.telemetry.on_ready_enqueued(idx as u64);
+                        }
+                    }
+                }
+                crate::standard_io::IO_PENDING
+            }
+            c if c == Op::CoopTurnBudget as i64 => self.coop.turn_budget(),
+            c if c == Op::CoopBudgetSync as i64 => {
+                if arg < 0 {
+                    self.coop.inherited_remaining = None;
+                    0
+                } else {
+                    if self.coop.enabled && arg < self.coop.config.task_budget {
+                        let used = (self.coop.config.task_budget - arg).max(0) as u64;
+                        self.telemetry.on_coop_checkpoint_gap(used);
+                    }
+                    self.coop.inherited_remaining = if arg > 0 { Some(arg) } else { None };
+                    0
+                }
+            }
+            c if c == Op::CoopSetConfig as i64 => {
+                if arg == 1 {
+                    self.coop.enabled = false;
+                    self.coop.consecutive_polls = 0;
+                    self.coop.polls_since_reactor = 0;
+                    self.coop.inherited_remaining = None;
+                    return 0;
+                }
+                if buf.len() != 24 {
+                    return -1;
+                }
+                let task_budget = i64::from_le_bytes(buf[0..8].try_into().unwrap());
+                let max_consecutive = i64::from_le_bytes(buf[8..16].try_into().unwrap());
+                let reactor_cadence = i64::from_le_bytes(buf[16..24].try_into().unwrap());
+                let Some(cfg) = crate::services::CoopConfig::validate(
+                    task_budget,
+                    max_consecutive,
+                    reactor_cadence,
+                ) else {
+                    return -1;
+                };
+                self.coop.enabled = true;
+                self.coop.config = cfg;
+                self.coop.consecutive_polls = 0;
+                self.coop.polls_since_reactor = 0;
+                self.coop.inherited_remaining = None;
+                0
+            }
+            c if c == Op::CoopGetConfig as i64 => match arg {
+                0 => {
+                    if self.coop.enabled {
+                        self.coop.config.task_budget
+                    } else {
+                        0
+                    }
+                }
+                1 => self.coop.config.max_consecutive_polls,
+                2 => self.coop.config.reactor_cadence,
+                _ => -1,
+            },
+            _ => -1,
+        }
+    }
+
     pub fn schedule(&mut self, op: Op, arg: i64) -> i64 {
         match op {
             Op::ScopeBegin => {
@@ -1700,7 +2013,9 @@ impl Services {
                 };
                 *task = idx;
                 if op == Op::ScopeTask {
+                    self.coop.polls_since_reactor = self.coop.polls_since_reactor.saturating_add(1);
                     self.telemetry.on_poll();
+                    self.telemetry.on_ready_polled(idx as u64);
                     let woken_at = tasks[idx].woken_at.take();
                     if let (Some(ts), Some(now)) = (woken_at, now) {
                         self.telemetry
@@ -1713,6 +2028,7 @@ impl Services {
                         let was_ready = std::mem::replace(&mut tasks[idx].ready, false);
                         tasks[idx].woken_at = None;
                         self.telemetry.on_cancel_requested(was_ready);
+                        self.telemetry.on_ready_cleared(idx as u64);
                     }
                     self.record(|| format!("async.cancel {idx}"));
                     if let Some(id) = self.current_wait().and_then(Wait::abort_handle) {
@@ -1738,6 +2054,13 @@ impl Services {
                 };
                 let is_group = matches!(s.kind, ScopeKind::Group(_));
                 let has_group = s.has_group();
+                let has_runnable = s.has_runnable_work();
+                if is_group && has_runnable {
+                    // Ready slots remain after hitting `max_consecutive_polls`; service pending
+                    // reactor/timers non-blockingly and return immediately without blocking.
+                    self.service_reactor_nonblocking();
+                    return 0;
+                }
                 let mut waits = Vec::new();
                 s.waits(&mut waits);
                 let mut exec_bridges = Vec::new();
@@ -2527,5 +2850,134 @@ mod tests {
         assert!(snap.budget_rejections >= 2);
         assert_eq!(snap.transfer_failures, 3);
         assert_eq!(snap.handles_live, 0);
+    }
+
+    #[test]
+    fn coop_config_validation_and_fifo_fairness_bounds() {
+        let mut table = FileTable::simulated();
+        table.enable_telemetry(true);
+
+        // Default config is active.
+        assert_eq!(
+            table.input(Op::CoopGetConfig as i64, &[], 0, 0),
+            crate::services::DEFAULT_COOP_BUDGET
+        );
+        assert_eq!(
+            table.input(Op::CoopTurnBudget as i64, &[], 0, 0),
+            crate::services::DEFAULT_COOP_BUDGET
+        );
+
+        // Zero / negative / oversized config values are rejected without mutating active config.
+        let encode = |b: i64, c: i64, r: i64| {
+            let mut out = [0u8; 24];
+            out[0..8].copy_from_slice(&b.to_le_bytes());
+            out[8..16].copy_from_slice(&c.to_le_bytes());
+            out[16..24].copy_from_slice(&r.to_le_bytes());
+            out
+        };
+        assert_eq!(
+            table.input(Op::CoopSetConfig as i64, &encode(0, 64, 64), 0, 0),
+            -1
+        );
+        assert_eq!(
+            table.input(Op::CoopSetConfig as i64, &encode(-1, 64, 64), 0, 0),
+            -1
+        );
+        assert_eq!(
+            table.input(
+                Op::CoopSetConfig as i64,
+                &encode(crate::services::MAX_COOP_BUDGET + 1, 64, 64),
+                0,
+                0
+            ),
+            -1
+        );
+        assert_eq!(
+            table.input(Op::CoopSetConfig as i64, &encode(16, 0, 64), 0, 0),
+            -1
+        );
+        assert_eq!(
+            table.input(Op::CoopSetConfig as i64, &encode(16, 64, 0), 0, 0),
+            -1
+        );
+        assert_eq!(table.input(Op::CoopSetConfig as i64, &[0u8; 8], 0, 0), -1);
+        assert_eq!(
+            table.input(Op::CoopGetConfig as i64, &[], 0, 0),
+            crate::services::DEFAULT_COOP_BUDGET
+        );
+
+        // Explicitly disable budgets via mode=1.
+        assert_eq!(
+            table.input(Op::CoopSetConfig as i64, &encode(16, 4, 2), 1, 0),
+            0
+        );
+        assert_eq!(table.input(Op::CoopGetConfig as i64, &[], 0, 0), 0);
+        assert_eq!(table.input(Op::CoopTurnBudget as i64, &[], 0, 0), 0);
+
+        // Re-enable with small budget=8, max_consecutive_polls=2, reactor_cadence=2.
+        assert_eq!(
+            table.input(Op::CoopSetConfig as i64, &encode(8, 2, 2), 0, 0),
+            0
+        );
+        assert_eq!(table.input(Op::CoopGetConfig as i64, &[], 0, 0), 8);
+        assert_eq!(table.input(Op::CoopGetConfig as i64, &[], 1, 0), 2);
+        assert_eq!(table.input(Op::CoopGetConfig as i64, &[], 2, 0), 2);
+
+        // Spawn 4 runnable slots in a group and verify FIFO tail requeue + max_consecutive_polls=2.
+        assert_eq!(table.input(Op::GroupBegin as i64, &[], 4, 4), 0);
+        let mut slots = Vec::new();
+        for _ in 0..4 {
+            let p = table.input(Op::GroupReserve as i64, &[], 0, 0);
+            assert!(p > 0);
+            assert_eq!(table.input(Op::GroupSpawnReserved as i64, &[], p, 0), 0);
+            slots.push(p);
+        }
+
+        // First drain batch caps at max_consecutive_polls=2: pops slots[0], slots[1], then returns 0.
+        assert_eq!(table.input(Op::GroupPopReady as i64, &[], 0, 0), slots[0]);
+        assert_eq!(
+            table.input(Op::CoopYield as i64, &[], -1, 0),
+            crate::standard_io::IO_PENDING
+        );
+        assert_eq!(table.input(Op::GroupPopReady as i64, &[], 0, 0), slots[1]);
+        assert_eq!(
+            table.input(Op::CoopYield as i64, &[], 0, 0),
+            crate::standard_io::IO_PENDING
+        );
+        assert_eq!(table.input(Op::GroupPopReady as i64, &[], 0, 0), 0);
+
+        // ScopeWait with runnable slots remaining services reactor non-blockingly and returns 0.
+        assert_eq!(table.input(Op::ScopeWait as i64, &[], 0, 0), 0);
+
+        // Next batch pops slots[2], slots[3] (strict FIFO before requeued slots[0], slots[1]).
+        assert_eq!(table.input(Op::GroupPopReady as i64, &[], 0, 0), slots[2]);
+        assert_eq!(table.input(Op::GroupCompleteOk as i64, &[], slots[2], 0), 0);
+        assert_eq!(table.input(Op::GroupPopReady as i64, &[], 0, 0), slots[3]);
+        assert_eq!(table.input(Op::GroupCompleteOk as i64, &[], slots[3], 0), 0);
+        assert_eq!(table.input(Op::GroupPopReady as i64, &[], 0, 0), 0);
+
+        // Next batch pops requeued slots[0], slots[1] in FIFO order, acks their yields, and completes them.
+        assert_eq!(table.input(Op::GroupPopReady as i64, &[], 0, 0), slots[0]);
+        assert_eq!(table.input(Op::CoopYield as i64, &[], -1, 0), 0);
+        assert_eq!(table.input(Op::GroupCompleteOk as i64, &[], slots[0], 0), 0);
+        assert_eq!(table.input(Op::GroupPopReady as i64, &[], 0, 0), slots[1]);
+        assert_eq!(table.input(Op::CoopYield as i64, &[], 0, 0), 0);
+        assert_eq!(table.input(Op::GroupCompleteOk as i64, &[], slots[1], 0), 0);
+        assert_eq!(table.input(Op::GroupPopReady as i64, &[], 0, 0), 0);
+
+        for _ in 0..4 {
+            let done = table.input(Op::GroupPopNext as i64, &[], 0, 0);
+            assert!(done > 0);
+            assert_eq!(table.input(Op::GroupReclaimSlot as i64, &[], done, 0), 0);
+        }
+        assert_eq!(table.input(Op::ScopeEnd as i64, &[], 0, 0), 0);
+
+        let snap = table.telemetry_snapshot();
+        assert!(snap.is_reconciled());
+        assert_eq!(snap.coop_budget_yields, 1);
+        assert_eq!(snap.coop_explicit_yields, 1);
+        assert!(snap.coop_reactor_services >= 1);
+        assert_eq!(snap.coop_max_checkpoint_gap, 8);
+        assert!(snap.coop_ready_turns_max <= 3);
     }
 }

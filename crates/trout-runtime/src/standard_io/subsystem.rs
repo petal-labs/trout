@@ -168,7 +168,12 @@ impl Op {
             | Self::GroupClose
             | Self::GroupCancelAll
             | Self::GroupQuery
-            | Self::GroupReownHandle => Core,
+            | Self::GroupReownHandle
+            | Self::CoopYield
+            | Self::CoopTurnBudget
+            | Self::CoopBudgetSync
+            | Self::CoopSetConfig
+            | Self::CoopGetConfig => Core,
 
             Self::FileOpen
             | Self::FileCreate

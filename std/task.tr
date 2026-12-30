@@ -22,6 +22,67 @@ pub const MAX_EXECUTOR_QUEUE: i64 = 65536
 /// Explicit native OS stack size per persistent worker thread (2 MiB).
 pub const EXECUTOR_WORKER_STACK_BYTES: i64 = 2097152
 
+/// Default cooperative work units per task poll turn.
+pub const DEFAULT_COOP_BUDGET: i64 = 256
+
+/// Maximum cooperative work units per task poll turn.
+pub const MAX_COOP_BUDGET: i64 = 1048576
+
+/// Default maximum consecutive runnable child polls before servicing reactor/producer.
+pub const DEFAULT_MAX_CONSECUTIVE_POLLS: i64 = 64
+
+/// Maximum consecutive runnable child polls accepted by `CoopConfig`.
+pub const MAX_CONSECUTIVE_POLLS: i64 = 65536
+
+/// Default non-blocking reactor and timer service cadence (in polls).
+pub const DEFAULT_REACTOR_CADENCE: i64 = 64
+
+/// Maximum reactor service cadence accepted by `CoopConfig`.
+pub const MAX_REACTOR_CADENCE: i64 = 65536
+
+/// Cooperative execution budget and reactor service cadence configuration.
+pub struct CoopConfig {
+    pub task_budget: i64,
+    pub max_consecutive_polls: i64,
+    pub reactor_cadence: i64,
+}
+
+/// Errors returned by cooperative budget configuration.
+pub enum CoopError {
+    CoopInvalidConfig,
+}
+
+/// Default cooperative fairness configuration (`task_budget = 256`, `max_consecutive_polls = 64`, `reactor_cadence = 64`).
+pub fn default_coop_config() -> CoopConfig {
+    CoopConfig { task_budget: DEFAULT_COOP_BUDGET, max_consecutive_polls: DEFAULT_MAX_CONSECUTIVE_POLLS, reactor_cadence: DEFAULT_REACTOR_CADENCE }
+}
+
+/// Applies a validated cooperative execution budget configuration to the current scheduler.
+/// Returns `Err(CoopInvalidConfig)` without mutating active settings if any field is `<= 0` or exceeds its bound.
+pub fn set_coop_config(cfg: CoopConfig) -> Result[bool, CoopError] ! Async {
+    if core::coop_set_config(cfg, 0) < 0 {
+        Err(CoopInvalidConfig)
+    } else {
+        Ok(true)
+    }
+}
+
+/// Explicitly disables cooperative budget enforcement on the current scheduler.
+pub fn disable_coop_budget() -> bool ! Async {
+    core::coop_set_config(default_coop_config(), 1) == 0
+}
+
+/// Queries the active cooperative execution budget configuration (`task_budget == 0` when disabled).
+pub fn coop_config() -> CoopConfig ! Async {
+    CoopConfig { task_budget: core::coop_get_config("", 0), max_consecutive_polls: core::coop_get_config("", 1), reactor_cadence: core::coop_get_config("", 2) }
+}
+
+/// Explicitly yields the current async task to the tail of the ready queue, servicing
+/// pending siblings, timers, I/O readiness, and cancellation before resuming.
+pub fn yield_now() -> bool ! Async {
+    core::coop_yield("", 0) == 0
+}
+
 /// Explicit configuration for an opt-in persistent multithreaded executor.
 pub struct ExecutorConfig {
     pub workers: i64,
@@ -409,4 +470,15 @@ fn default_executor_config_bounds() {
     assert(cfg.workers > 0 && cfg.workers <= MAX_EXECUTOR_WORKERS)
     assert(cfg.queue_capacity > 0 && cfg.queue_capacity <= MAX_EXECUTOR_QUEUE)
     assert(EXECUTOR_WORKER_STACK_BYTES == 2097152)
+}
+
+@test
+fn default_coop_config_bounds() {
+    let cfg = default_coop_config()
+    assert(cfg.task_budget == DEFAULT_COOP_BUDGET)
+    assert(cfg.max_consecutive_polls == DEFAULT_MAX_CONSECUTIVE_POLLS)
+    assert(cfg.reactor_cadence == DEFAULT_REACTOR_CADENCE)
+    assert(cfg.task_budget > 0 && cfg.task_budget <= MAX_COOP_BUDGET)
+    assert(cfg.max_consecutive_polls > 0 && cfg.max_consecutive_polls <= MAX_CONSECUTIVE_POLLS)
+    assert(cfg.reactor_cadence > 0 && cfg.reactor_cadence <= MAX_REACTOR_CADENCE)
 }

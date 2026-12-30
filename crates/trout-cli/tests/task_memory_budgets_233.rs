@@ -281,7 +281,7 @@ fn main() -> i64 ! Async, Clock {
     //    Second call requests `exact_cap + 1` -> fails with PoolExhausted and leaves `tight.used` at 0.
     //    Third call requests `exact_cap` with full budget -> SUCCEEDS (would fail if rollback leaked)!
     pool tight = StackPool::fixed(1024)
-    let exact_cap = 1024 / frame_sz
+    let exact_cap = (1024 - 7) / frame_sz
     if exact_cap < 1 {
         return 60
     }

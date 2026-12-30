@@ -488,6 +488,26 @@ impl FnLowerer<'_> {
                 ty: ResolvedTy::Int(IntKind::I64),
             });
         }
+        if op == Op::CoopSetConfig {
+            let [cfg_arg, mode_arg] = args else {
+                return Err(err("core::coop_set_config expects (cfg, mode)"));
+            };
+            let LoweredVal::AggregatePtr { ptr_local, ty } =
+                self.lower_expr(&cfg_arg.expr, None)?
+            else {
+                return Err(err("core::coop_set_config expects CoopConfig struct"));
+            };
+            if self.index.word_count(&ty)? != 3 {
+                return Err(err(
+                    "core::coop_set_config expects 3-word CoopConfig struct",
+                ));
+            }
+            let mode = self.int_expr(&mode_arg.expr)?;
+            return Ok(LoweredVal::Scalar {
+                op: self.call_buffer(Op::CoopSetConfig, ptr_local, C(24), mode, C(0)),
+                ty: ResolvedTy::Int(IntKind::I64),
+            });
+        }
         if matches!(op, Op::FileReadAt | Op::FileWriteAt) {
             let [handle, offset, buf] = args else {
                 return Err(err(

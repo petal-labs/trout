@@ -6,6 +6,9 @@ use std::collections::BTreeMap;
 use trout_core::JsonVal;
 
 pub const SIM_SCHEDULER_VERSION: &str = "trout-sim-sched-0.1.0";
+/// Trace compatibility version for deterministic cooperative budget yield events (`async.coop.yield`).
+/// Programs without cooperative yields emit bit-identical `trout-sim-sched-0.1.0` traces.
+pub const COOP_TRACE_VERSION: &str = "trout-coop-trace-1";
 
 /// Deterministic SplitMix64 PRNG (zero external deps, bit-identical across all platforms).
 #[derive(Debug, Clone)]
@@ -151,6 +154,42 @@ impl SimRuntime {
 
     pub fn telemetry_snapshot(&self) -> crate::telemetry::TelemetrySnapshot {
         self.files.telemetry_snapshot()
+    }
+
+    /// Configures deterministic cooperative execution budgets for this simulated runtime.
+    pub fn set_coop_config(&mut self, cfg: crate::services::CoopConfig) -> bool {
+        if crate::services::CoopConfig::validate(
+            cfg.task_budget,
+            cfg.max_consecutive_polls,
+            cfg.reactor_cadence,
+        )
+        .is_none()
+        {
+            return false;
+        }
+        self.files.services.coop.enabled = true;
+        self.files.services.coop.config = cfg;
+        self.files.services.coop.consecutive_polls = 0;
+        self.files.services.coop.polls_since_reactor = 0;
+        self.files.services.coop.inherited_remaining = None;
+        true
+    }
+
+    /// Explicitly disables cooperative budget enforcement on this simulated runtime.
+    pub fn disable_coop_budget(&mut self) {
+        self.files.services.coop.enabled = false;
+        self.files.services.coop.consecutive_polls = 0;
+        self.files.services.coop.polls_since_reactor = 0;
+        self.files.services.coop.inherited_remaining = None;
+    }
+
+    /// Returns the active cooperative configuration (`None` if disabled).
+    pub fn coop_config(&self) -> Option<crate::services::CoopConfig> {
+        self.files
+            .services
+            .coop
+            .enabled
+            .then_some(self.files.services.coop.config)
     }
 
     pub fn seeded(seed: u64) -> Self {

@@ -25,6 +25,8 @@ pub(super) struct Child {
     pub(super) assembled: String,
     pub(super) depth: usize,
     pub(super) sites: Vec<(String, String)>,
+    pub(super) budget: Option<String>,
+    pub(super) budget_used: bool,
 }
 struct Payload {
     ptr: String,
@@ -237,6 +239,111 @@ impl FnLowerer<'_> {
             val: C(value),
         });
     }
+    pub(super) fn call_coop_turn_budget(&mut self) -> MirOperand {
+        self.runtime_call(
+            Subsystem::symbol_for(Op::CoopTurnBudget),
+            MirType::I64,
+            vec![
+                (C(Op::CoopTurnBudget as i64), MirType::I64),
+                (C(0), MirType::PtrI64),
+                (C(0), MirType::I64),
+                (C(0), MirType::I64),
+                (C(0), MirType::PtrI64),
+            ],
+        )
+    }
+
+    pub(super) fn call_coop_budget_sync(&mut self, rem: MirOperand) {
+        let _ = self.runtime_call(
+            Subsystem::symbol_for(Op::CoopBudgetSync),
+            MirType::I64,
+            vec![
+                (C(Op::CoopBudgetSync as i64), MirType::I64),
+                (C(0), MirType::PtrI64),
+                (C(0), MirType::I64),
+                (rem, MirType::I64),
+                (C(0), MirType::PtrI64),
+            ],
+        );
+    }
+
+    /// Emits a zero-overhead cooperative execution budget checkpoint inside an active async task.
+    ///
+    /// Fast path is one wrapping subtraction (`budget -= 1`) and a branch on `budget == 0`.
+    /// When budgets are disabled (`budget` starts at `0`), the first decrement produces `-1` and
+    /// never triggers the yield slow path. Ordinary synchronous functions (`self.task.is_none()`)
+    /// and persistent multithreaded executor workers (`budget.is_none()`) emit no instructions.
+    pub(super) fn emit_coop_checkpoint(&mut self) {
+        if self.terminated {
+            return;
+        }
+        let Some(budget_local) = self.task.as_ref().and_then(|t| t.budget.clone()) else {
+            return;
+        };
+        self.task.as_mut().unwrap().budget_used = true;
+        let dec = self.math(MirBinOp::Sub, Local(budget_local.clone()), C(1));
+        self.emit(MirStmt::Assign {
+            dst: budget_local.clone(),
+            val: dec,
+        });
+        let exhausted = self.compare(Local(budget_local), MirCmp::Eq, C(0));
+        let yield_bb = self.fresh_bb("coop_yield");
+        let resume_bb = self.fresh_bb("resume_coop");
+        let cancel_bb = self.fresh_bb("drop_coop");
+        let pending_bb = self.fresh_bb("coop_pending");
+        let cont_bb = self.fresh_bb("coop_cont");
+        self.branch(exhausted, &yield_bb, &cont_bb);
+
+        let task = self.task.as_mut().unwrap();
+        task.sites.push((resume_bb.clone(), cancel_bb.clone()));
+        let (site, pc, next, depth, assembled) = (
+            task.sites.len() as i64,
+            task.pc.clone(),
+            task.next.clone(),
+            task.depth,
+            task.assembled.clone(),
+        );
+
+        self.start_block(yield_bb);
+        let y = self.runtime_call(
+            Subsystem::symbol_for(Op::CoopYield),
+            MirType::I64,
+            vec![
+                (C(Op::CoopYield as i64), MirType::I64),
+                (C(0), MirType::PtrI64),
+                (C(0), MirType::I64),
+                (C(-1), MirType::I64),
+                (C(0), MirType::PtrI64),
+            ],
+        );
+        let is_pending = self.compare(y, MirCmp::Eq, C(trout_runtime::standard_io::IO_PENDING));
+        self.branch(is_pending, &pending_bb, &cont_bb);
+
+        self.start_block(pending_bb);
+        self.set_pc(&pc, site);
+        self.jump(&next);
+
+        self.start_block(resume_bb);
+        let _ = self.runtime_call(
+            Subsystem::symbol_for(Op::CoopYield),
+            MirType::I64,
+            vec![
+                (C(Op::CoopYield as i64), MirType::I64),
+                (C(0), MirType::PtrI64),
+                (C(0), MirType::I64),
+                (C(-1), MirType::I64),
+                (C(0), MirType::PtrI64),
+            ],
+        );
+        self.jump(&cont_bb);
+
+        self.start_block(cancel_bb);
+        self.drop_scopes_from(depth);
+        self.jump(&assembled);
+
+        self.start_block(cont_bb);
+    }
+
     pub(super) fn suspendable_call(
         &mut self,
         op: Op,
@@ -280,6 +387,15 @@ impl FnLowerer<'_> {
         self.drop_scopes_from(depth);
         self.jump(&assembled);
         self.start_block(ready);
+        if op != Op::CoopYield && self.task.as_ref().is_some_and(|t| t.budget.is_some()) {
+            let res_local = self.fresh_local("io_ready_res", MirType::I64);
+            self.emit(MirStmt::Assign {
+                dst: res_local.clone(),
+                val: n,
+            });
+            self.emit_coop_checkpoint();
+            return Local(res_local);
+        }
         n
     }
     pub(super) fn lower_scope(
@@ -404,9 +520,17 @@ impl FnLowerer<'_> {
                 assembled: self.fresh_bb("candidate_dropped"),
                 depth: self.regions.scopes.len(),
                 sites: Vec::new(),
+                budget: Some(self.fresh_local("coop_rem", MirType::I64)),
+                budget_used: false,
             };
             self.set_pc(&c.pc, 0);
             children.push(c);
+        }
+        if let Some(p) = parent.as_deref_mut()
+            && let Some(pb) = p.budget.clone()
+        {
+            p.budget_used = true;
+            self.call_coop_budget_sync(Local(pb));
         }
         self.jump(&dispatch[0]);
         for (i, (c, expr)) in children.iter_mut().zip(branches).enumerate() {
@@ -421,10 +545,25 @@ impl FnLowerer<'_> {
                 return Err(err("race branches must return the same type"));
             }
             values.push(value);
+            if parent.is_some()
+                && c.budget_used
+                && let Some(b) = &c.budget
+            {
+                self.call_coop_budget_sync(Local(b.clone()));
+            }
             self.set_pc(&winner, i as i64);
             self.jump(&cleanup);
             self.start_block(c.dispatch.clone());
             self.schedule(Op::ScopeTask, C(i as i64));
+            if c.budget_used
+                && let Some(b) = &c.budget
+            {
+                let turn = self.call_coop_turn_budget();
+                self.emit(MirStmt::Assign {
+                    dst: b.clone(),
+                    val: turn,
+                });
+            }
             self.dispatch(c, false);
         }
         self.start_block(round);
@@ -468,6 +607,11 @@ impl FnLowerer<'_> {
             self.drop_scopes_from(p.depth);
             self.jump(&p.assembled);
             self.start_block(deliver);
+            if let Some(pb) = p.budget.clone() {
+                let rem = self.call_coop_turn_budget();
+                self.emit(MirStmt::Assign { dst: pb, val: rem });
+                self.call_coop_budget_sync(C(-1));
+            }
         }
         self.load_val_from_words(&ptr, 0, &ty)
     }
@@ -524,6 +668,8 @@ impl FnLowerer<'_> {
             },
             depth: self.regions.scopes.len(),
             sites: Vec::new(),
+            budget: Some(self.fresh_local("coop_rem", MirType::I64)),
+            budget_used: false,
         });
         for c in &children {
             self.set_pc(&c.pc, 0);
@@ -539,9 +685,16 @@ impl FnLowerer<'_> {
         } else {
             self.schedule(Op::ScopeBegin, capacity);
         }
+        if let Some(p) = parent.as_deref_mut()
+            && let Some(pb) = p.budget.clone()
+        {
+            p.budget_used = true;
+            self.call_coop_budget_sync(Local(pb));
+        }
         self.jump(&dispatch[0]);
-        let first = self.lower_child(&mut children[0], exprs[0])?;
-        let second = self.lower_child(&mut children[1], exprs[1])?;
+        let nested = parent.is_some();
+        let first = self.lower_child(&mut children[0], exprs[0], nested)?;
+        let second = self.lower_child(&mut children[1], exprs[1], nested)?;
         if first.error != second.error {
             return Err(err("try_join children must have the same error type"));
         }
@@ -553,7 +706,7 @@ impl FnLowerer<'_> {
         let wait = self.fresh_bb("wait_ready");
         self.branch(done, &assembled, &wait);
         self.start_block(wait);
-        if let (Some(p), Some(aborting)) = (parent.as_mut(), aborting) {
+        if let (Some(p), Some(aborting)) = (parent.as_deref_mut(), aborting) {
             let abort = self.fresh_bb("abort_nested_join");
             self.park_scope(p, &abort);
             self.jump(&dispatch[0]);
@@ -576,6 +729,13 @@ impl FnLowerer<'_> {
         }
         self.start_block(assembled);
         self.schedule(Op::ScopeEnd, C(0));
+        if let Some(p) = parent
+            && let Some(pb) = p.budget.clone()
+        {
+            let rem = self.call_coop_turn_budget();
+            self.emit(MirStmt::Assign { dst: pb, val: rem });
+            self.call_coop_budget_sync(C(-1));
+        }
         self.join_value(&children, [first, second], swapped)
     }
     fn child_dispatchers(&mut self, children: &[Child; 2]) {
@@ -583,6 +743,15 @@ impl FnLowerer<'_> {
             let c = &children[i];
             self.start_block(c.dispatch.clone());
             self.schedule(Op::ScopeTask, C(i as i64));
+            if c.budget_used
+                && let Some(b) = &c.budget
+            {
+                let turn = self.call_coop_turn_budget();
+                self.emit(MirStmt::Assign {
+                    dst: b.clone(),
+                    val: turn,
+                });
+            }
             self.dispatch(c, false);
             self.start_block(c.failed.clone());
             self.set_pc(&c.pc, FAILED);
@@ -590,7 +759,12 @@ impl FnLowerer<'_> {
             self.dispatch(&children[1 - i], true);
         }
     }
-    fn lower_child(&mut self, c: &mut Child, expr: &Expr) -> Result<Payload, LowerError> {
+    fn lower_child(
+        &mut self,
+        c: &mut Child,
+        expr: &Expr,
+        nested: bool,
+    ) -> Result<Payload, LowerError> {
         self.start_block(c.start.clone());
         self.task = Some(c.clone());
         let result = self.lower_expr(expr, None)?;
@@ -607,6 +781,12 @@ impl FnLowerer<'_> {
         };
         if name != "Result" {
             return Err(err("spawned futures must return Result"));
+        }
+        if nested
+            && c.budget_used
+            && let Some(b) = &c.budget
+        {
+            self.call_coop_budget_sync(Local(b.clone()));
         }
         let tag = self.word(&ptr_local, 0);
         self.set_pc(&c.pc, COMPLETE);

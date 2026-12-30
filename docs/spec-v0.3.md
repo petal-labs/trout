@@ -146,6 +146,27 @@ Applications that need multi-core CPU parallelism across dynamic task groups wit
   - **Deterministic simulation (`@sim_test` / `SimRuntime`) & MIR interpreter:** Spawns **0 OS threads** (`active_workers() == 0`, `threads_spawned == 0`) and runs submitted jobs inline through the identical validation, queue-bound, completion-bridge, and cancellation state machine for repeatable replay.
   - **WebAssembly (`wasm32-unknown-unknown`, `wasm32-wasip1`):** `task::executor_start` returns `Err(ExecUnsupported)` (`-4`) deterministically without trapping or linking native thread code.
 
+### 1.8 Cooperative Execution Budgets & Starvation Prevention (`std::task`)
+
+To prevent runnable async tasks (always-ready channel/I/O loops, tight compute loops inside `async scope`, or large dynamic `TaskGroup`s) from starving sibling tasks, timers, I/O readiness, or cancellation, Trout enforces deterministic cooperative execution budgets on single-threaded async schedulers (`OsRuntime`, `SimRuntime`, MIR interpreter, and WebAssembly):
+
+- **Work unit, checkpoints, and zero-cost synchronous boundary:**
+  - **1 work unit** is charged at each compiler-inserted safe cooperative checkpoint inside an active async task: immediately-ready `await`/I/O/timer completions (placed *after* completion so completed I/O or channel operations are never re-executed on resume), `while` and `for` loop backedges inside async tasks (including inlined `! Async` helpers such as `std::channel::send`/`recv`), and explicit `task::yield_now()` (`! Async`).
+  - **Safe-point invariant:** Checkpoints are never inserted inside unsafe lifetimes, cleanup/cancellation transitions, or multi-step staged runtime calls. Ordinary synchronous functions (`self.task.is_none()`) and `#234` persistent multithreaded executor workers (`s.group_on` / `s.group_with_on`) emit **zero** cooperative budget checks.
+  - **Opaque callbacks / uninstrumented regions:** Cooperative budgeting only preempts at compiler-inserted Trout checkpoints and explicit `task::yield_now()`; opaque FFI callbacks or straight-line non-looping synchronous calls without checkpoints are not preempted mid-call.
+- **Budget configuration, bounds, and explicit disable mode:**
+  - `task::CoopConfig { task_budget, max_consecutive_polls, reactor_cadence }` configures per-turn work units (`DEFAULT_COOP_BUDGET = 256`, `1..=MAX_COOP_BUDGET` = `1_048_576`), maximum consecutive runnable child polls per `TaskGroup` drain batch (`DEFAULT_MAX_CONSECUTIVE_POLLS = 64`, `1..=65_536`), and non-blocking reactor/timer service cadence in polls (`DEFAULT_REACTOR_CADENCE = 64`, `1..=65_536`).
+  - `task::set_coop_config(cfg)` (`! Async`) validates all three fields and returns `Err(task::CoopInvalidConfig)` without mutating active settings if any field is `<= 0` or exceeds its maximum.
+  - `task::disable_coop_budget()` (`! Async`) explicitly disables automatic budget yields (`task::coop_config().task_budget == 0`), while keeping explicit `task::yield_now()` active. On native `OsRuntime`, `TROUT_COOP_BUDGET=off|0|<N>` may override the initial startup budget; seeded `@sim_test` (`SimRuntime`) strictly ignores host environment variables for bit-reproducible replay.
+- **Exhaustion semantics, FIFO fairness, nested inheritance & reactor cadence:**
+  - When a task's turn budget reaches `0`, its continuation is saved once, the task is suspended on `Op::CoopYield` (deadline `Duration::ZERO`), and it is requeued at the **FIFO tail** of the ready queue (preserving `#116` FIFO channel notification order and ordered first-ready `s.race` tie-breaking).
+  - **Bounded ready-turn fairness:** Across `N` runnable tasks in a `TaskGroup`, a ready task waits at most `N - 1` sibling turns before its next poll (bounded by `max_consecutive_polls` per drain pass before servicing pending reactor/timer readiness and returning control to the producer or outer scope).
+  - **Reactor/timer service:** Every `reactor_cadence` polls (or on `Op::ScopeWait` while runnable tasks remain), the scheduler performs a non-blocking readiness check for armed OS sockets/signals and expired timers (O(1) no-op with zero allocations or syscalls when `in_flight_io() == 0`) without blocking or advancing simulated `virtual_time`.
+  - **Cancellation & nested scopes:** Yielded tasks observe sibling/outer cancellation immediately at their checkpoint and run lexical scope cleanup before frame reclaim. Inlined `! Async` calls share the caller's budget local directly, and nested `async scope` / nested `TaskGroup` entries inherit the parent's remaining budget (`Op::CoopBudgetSync`) so nested calls or scopes never grant a fresh unlimited budget.
+- **Determinism, trace compatibility & opt-in telemetry:**
+  - All scheduling decisions use deterministic integer counters (never wall-clock timestamps in simulated execution). Simulation traces without cooperative yields remain bit-identical to `SIM_TRACE_VERSION` (`trout-sim-sched-0.1.0`); traces containing `async.coop.yield` events follow `COOP_TRACE_VERSION = "trout-coop-trace-1"`.
+  - Opt-in `TROUT_TELEMETRY_OUT` adds `coop_budget_yields`, `coop_explicit_yields`, `coop_reactor_services`, `coop_ready_turns_max`, and `coop_max_checkpoint_gap` with zero overhead when telemetry is disabled.
+
 ---
 
 ## 2. Cross-OS Standalone Binary Linking (`trout build --bin --target`)

@@ -1,0 +1,483 @@
+use std::channel
+
+use std::clock
+
+use std::env
+
+use std::fmt
+
+use std::net
+
+use std::task
+
+fn configure_budget(budget: i64) -> bool ! Async {
+    if budget <= 0 {
+        task::disable_coop_budget()
+    } else {
+        match task::set_coop_config(task::CoopConfig { task_budget: budget, max_consecutive_polls: 64, reactor_cadence: 32 }) {
+            Ok(true) => true,
+            _ => false,
+        }
+    }
+}
+
+fn busy_producer(mut ch: channel::Channel[i64], iters: i64) -> Result[i64, i64] ! Async {
+    let mut i: i64 = 0
+    let mut acc: i64 = 0
+    let step = if iters >= 32 {
+        iters / 32
+    } else {
+        1
+    }
+    while i < iters {
+        acc += (i % 7)
+        if i % step == 0 {
+            match ch.send(i) {
+                Ok(_) => {
+                },
+                Err(_) => return Err(-1),
+            }
+        }
+        i += 1
+    }
+    let _ = ch.close()
+    Ok(acc)
+}
+
+fn timer_chan_tcp_sibling(mut ch: channel::Channel[i64]) -> Result[i64, i64] ! Async, Net, Clock {
+    pool lp = StackPool::fixed(8192)
+    let mut listener = match net::listen(mut lp, "127.0.0.1:0") {
+        Ok(l) => l,
+        Err(_) => return Err(-10),
+    }
+    let mut abuf = match Bytes::try_alloc(mut lp, 64, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = net::close_listener(move listener)
+            return Err(-11)
+        },
+    }
+    let an = match net::listener_addr(listener, mut abuf) {
+        Ok(n) => n,
+        Err(_) => {
+            let _ = net::close_listener(move listener)
+            return Err(-12)
+        },
+    }
+    let abytes = match core::view(abuf, 0, an) {
+        Some(b) => b,
+        None => {
+            let _ = net::close_listener(move listener)
+            return Err(-13)
+        },
+    }
+    let addr = match Str::from_bytes(mut lp, abytes) {
+        Ok(a) => a,
+        Err(_) => {
+            let _ = net::close_listener(move listener)
+            return Err(-14)
+        },
+    }
+    let mut client = match net::connect(mut lp, addr, 5000).await {
+        Ok(c) => c,
+        Err(_) => {
+            let _ = net::close_listener(move listener)
+            return Err(-15)
+        },
+    }
+    let mut server = match net::accept(mut lp, mut listener, 5000).await {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = net::close_stream(move client)
+            let _ = net::close_listener(move listener)
+            return Err(-16)
+        },
+    }
+    let payload = match Bytes::try_alloc(mut lp, 16, 65) {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = net::close_stream(move client)
+            let _ = net::close_stream(move server)
+            let _ = net::close_listener(move listener)
+            return Err(-17)
+        },
+    }
+    let sent = match net::send(mut client, payload, 5000).await {
+        Ok(k) => k,
+        Err(_) => {
+            let _ = net::close_stream(move client)
+            let _ = net::close_stream(move server)
+            let _ = net::close_listener(move listener)
+            return Err(-18)
+        },
+    }
+    let mut rbuf = match Bytes::try_alloc(mut lp, 16, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = net::close_stream(move client)
+            let _ = net::close_stream(move server)
+            let _ = net::close_listener(move listener)
+            return Err(-19)
+        },
+    }
+    let recvd = match net::receive(mut server, mut rbuf, 5000).await {
+        Ok(k) => k,
+        Err(_) => {
+            let _ = net::close_stream(move client)
+            let _ = net::close_stream(move server)
+            let _ = net::close_listener(move listener)
+            return Err(-20)
+        },
+    }
+    let _ = net::close_stream(move client)
+    let _ = net::close_stream(move server)
+    let _ = net::close_listener(move listener)
+    let _ = clock::sleep_ms(1).await
+    let mut received: i64 = 0
+    while true {
+        match ch.recv() {
+            Ok(Some(_)) => {
+                received += 1
+            },
+            Ok(None) => break,
+            Err(_) => return Err(-21),
+        }
+    }
+    Ok(sent + recvd + received)
+}
+
+fn run_starvation(budget: i64, iters: i64) -> Result[i64, i64] ! Async, Net, Clock {
+    if !configure_budget(budget) {
+        return Err(-100)
+    }
+    pool cp = StackPool::fixed(16384)
+    let ch = match channel::bounded[i64](mut cp, 16) {
+        Ok(c) => c,
+        Err(_) => return Err(-101),
+    }
+    let mut tasks = TaskPool::fixed(8)
+    let res = async scope(mut tasks) |s| {
+        let prod = s.spawn(busy_producer(ch, iters))
+        let sib = s.spawn(timer_chan_tcp_sibling(ch))
+        s.try_join(prod, sib).await
+    }
+    match res {
+        Ok((acc, total)) => Ok(acc + total),
+        Err(e) => Err(e),
+    }
+}
+
+struct FairCtx {
+    iters: i64,
+}
+
+fn fair_worker(ctx: FairCtx, id: i64) -> Result[i64, i64] ! Async {
+    let mut i: i64 = 0
+    let mut sum: i64 = id
+    while i < ctx.iters {
+        sum += 1
+        i += 1
+    }
+    Ok(sum)
+}
+
+fn run_fair_group(budget: i64, children: i64, iters: i64) -> Result[i64, i64] ! Async, Mem {
+    if !configure_budget(budget) {
+        return Err(-200)
+    }
+    let mut tasks = TaskPool::fixed(1024)
+    pool frames = StackPool::virtual(children * 256 + 16384)
+    let ctx = FairCtx { iters: iters }
+    async scope(mut tasks) |s| {
+        let mut g = match s.group_with(mut frames, children, ctx, fair_worker) {
+            Ok(gr) => gr,
+            Err(_) => return Err(-201),
+        }
+        let mut i: i64 = 0
+        while i < children {
+            match g.try_spawn(i) {
+                Ok(_) => {
+                },
+                Err(_) => {
+                    let _ = g.drain().await
+                    return Err(-202)
+                },
+            }
+            i += 1
+        }
+        let _ = g.close()
+        let mut total: i64 = 0
+        while true {
+            match g.next().await {
+                Ok(Some(v)) => {
+                    total += v
+                },
+                Ok(None) => break,
+                Err(_) => {
+                    let _ = g.drain().await
+                    return Err(-203)
+                },
+            }
+        }
+        let _ = g.drain().await
+        Ok(total)
+    }
+}
+
+fn inner_step(x: i64) -> i64 ! Async {
+    let mut i: i64 = 0
+    let mut acc: i64 = x
+    while i < 16 {
+        acc += 1
+        i += 1
+    }
+    acc
+}
+
+fn nested_branch(seed: i64, rounds: i64) -> Result[i64, i64] ! Async {
+    let mut inner_tasks = TaskPool::fixed(4)
+    let mut r: i64 = 0
+    let mut acc: i64 = 0
+    while r < rounds {
+        let pair = async scope(mut inner_tasks) |s| {
+            let a = s.spawn(Ok(inner_step(seed + r)))
+            let b = s.spawn(Ok(inner_step(seed + r + 1)))
+            s.try_join(a, b).await
+        }
+        match pair {
+            Ok((u, v)) => {
+                acc += u + v
+            },
+            Err(e) => return Err(e),
+        }
+        r += 1
+    }
+    Ok(acc)
+}
+
+fn run_nested(budget: i64, rounds: i64) -> Result[i64, i64] ! Async {
+    if !configure_budget(budget) {
+        return Err(-300)
+    }
+    let mut tasks = TaskPool::fixed(8)
+    let res = async scope(mut tasks) |s| {
+        let a = s.spawn(nested_branch(1, rounds))
+        let b = s.spawn(nested_branch(100, rounds))
+        s.try_join(a, b).await
+    }
+    match res {
+        Ok((u, v)) => Ok(u + v),
+        Err(e) => Err(e),
+    }
+}
+
+fn busy_cancellable() -> Result[i64, i64] ! Async {
+    let mut i: i64 = 0
+    while i < 100000000 {
+        i += 1
+    }
+    Ok(i)
+}
+
+fn short_timer() -> Result[i64, i64] ! Async, Clock {
+    let _ = clock::sleep_ms(2).await
+    Ok(1)
+}
+
+fn run_compute_cancel(budget: i64, rounds: i64) -> Result[i64, i64] ! Async, Clock {
+    if !configure_budget(budget) {
+        return Err(-400)
+    }
+    let mut tasks = TaskPool::fixed(4)
+    let mut r: i64 = 0
+    let mut wins: i64 = 0
+    while r < rounds {
+        let winner = async scope(mut tasks) |s| {
+            let busy = s.spawn(busy_cancellable())
+            let timer = s.spawn(short_timer())
+            s.race(busy, timer).await
+        }
+        match winner {
+            Ok(v) => {
+                wins += v
+            },
+            Err(e) => return Err(e),
+        }
+        r += 1
+    }
+    Ok(wins)
+}
+
+fn uncontended_worker(iters: i64) -> Result[i64, i64] ! Async {
+    let mut i: i64 = 0
+    let mut acc: i64 = 0
+    while i < iters {
+        acc += (i % 13)
+        i += 1
+    }
+    Ok(acc)
+}
+
+fn run_single_uncontended(budget: i64, iters: i64) -> Result[i64, i64] ! Async {
+    if !configure_budget(budget) {
+        return Err(-500)
+    }
+    let mut tasks = TaskPool::fixed(4)
+    pool frames = StackPool::fixed(4096)
+    async scope(mut tasks) |s| {
+        let mut g = match s.group(mut frames, 1, uncontended_worker) {
+            Ok(gr) => gr,
+            Err(_) => return Err(-501),
+        }
+        match g.try_spawn(iters) {
+            Ok(_) => {
+            },
+            Err(_) => {
+                let _ = g.drain().await
+                return Err(-502)
+            },
+        }
+        let _ = g.close()
+        let out = match g.next().await {
+            Ok(Some(v)) => v,
+            _ => {
+                let _ = g.drain().await
+                return Err(-503)
+            },
+        }
+        let _ = g.drain().await
+        Ok(out)
+    }
+}
+
+@sim_test(42)
+fn deterministic_coop_fairness_bench() ! Async, Mem {
+    let f16 = match run_fair_group(16, 16, 64) {
+        Ok(v) => v,
+        Err(_) => -1,
+    }
+    let f64 = match run_fair_group(64, 16, 64) {
+        Ok(v) => v,
+        Err(_) => -2,
+    }
+    let f0 = match run_fair_group(0, 16, 64) {
+        Ok(v) => v,
+        Err(_) => -3,
+    }
+    assert_eq(f16, 120 + 16 * 64)
+    assert_eq(f16, f64)
+    assert_eq(f16, f0)
+    let n16 = match run_nested(16, 8) {
+        Ok(v) => v,
+        Err(_) => -4,
+    }
+    let n0 = match run_nested(0, 8) {
+        Ok(v) => v,
+        Err(_) => -5,
+    }
+    assert(n16 > 0)
+    assert_eq(n16, n0)
+}
+
+fn parse_arg_i64(s: Str, fallback: i64) -> i64 {
+    match fmt::parse_i64(s) {
+        Some(v) => if v >= 0 {
+            v
+        } else {
+            fallback
+        },
+        None => fallback,
+    }
+}
+
+pub fn main() -> i64 ! Async, Clock, Env, IO, Mem, Net {
+    pool arg_pool = StackPool::fixed(4096)
+    let mut mode = "fair_group"
+    let mut p1: i64 = 64
+    let mut p2: i64 = 64
+    let mut p3: i64 = 256
+    match env::args(mut arg_pool, 128) {
+        Ok(args) => {
+            if args.len > 1 {
+                mode = args[1]
+            }
+            if args.len > 2 {
+                p1 = parse_arg_i64(args[2], p1)
+            }
+            if args.len > 3 {
+                p2 = parse_arg_i64(args[3], p2)
+            }
+            if args.len > 4 {
+                p3 = parse_arg_i64(args[4], p3)
+            }
+        },
+        Err(_) => {
+        },
+    }
+    let res = if mode.eq("starvation") {
+        run_starvation(p1, p2)
+    } else if mode.eq("fair_group") {
+        run_fair_group(p1, p2, p3)
+    } else if mode.eq("nested") {
+        run_nested(p1, p2)
+    } else if mode.eq("compute_cancel") {
+        run_compute_cancel(p1, p2)
+    } else if mode.eq("single_uncontended") {
+        run_single_uncontended(p1, p2)
+    } else {
+        Err(-999)
+    }
+    match res {
+        Ok(chk) => {
+            pool out_pool = StackPool::fixed(1024)
+            let mut line = ""
+            line = match fmt::concat(mut out_pool, line, "mode=") {
+                Ok(s) => s,
+                Err(_) => return 2,
+            }
+            line = match fmt::concat(mut out_pool, line, mode) {
+                Ok(s) => s,
+                Err(_) => return 2,
+            }
+            line = match fmt::concat(mut out_pool, line, " p1=") {
+                Ok(s) => s,
+                Err(_) => return 2,
+            }
+            let s1 = match fmt::format_i64(mut out_pool, p1) {
+                Ok(s) => s,
+                Err(_) => return 2,
+            }
+            line = match fmt::concat(mut out_pool, line, s1) {
+                Ok(s) => s,
+                Err(_) => return 2,
+            }
+            line = match fmt::concat(mut out_pool, line, " p2=") {
+                Ok(s) => s,
+                Err(_) => return 2,
+            }
+            let s2 = match fmt::format_i64(mut out_pool, p2) {
+                Ok(s) => s,
+                Err(_) => return 2,
+            }
+            line = match fmt::concat(mut out_pool, line, s2) {
+                Ok(s) => s,
+                Err(_) => return 2,
+            }
+            line = match fmt::concat(mut out_pool, line, " checksum=") {
+                Ok(s) => s,
+                Err(_) => return 2,
+            }
+            let sc = match fmt::format_i64(mut out_pool, chk) {
+                Ok(s) => s,
+                Err(_) => return 2,
+            }
+            line = match fmt::concat(mut out_pool, line, sc) {
+                Ok(s) => s,
+                Err(_) => return 2,
+            }
+            println(line)
+            0
+        },
+        Err(_) => 1,
+    }
+}
