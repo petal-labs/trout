@@ -51,7 +51,10 @@ pub(super) fn host_effects(n: &str) -> &'static [&'static str] {
         | "core::net_tls_client_ca_file" => &["Net", "FS"],
         "core::net_tls_key_file" => &["Net", "FS", "Rand"],
         "core::net_tls_name" | "core::net_tls_key" => &["Net", "Rand"],
-        "core::net_tls_connect" | "core::net_tls_accept" => &["Async", "Net", "Rand", "Clock"],
+        "core::net_tls_connect"
+        | "core::net_tls_accept"
+        | "core::net_tls_accept_raw"
+        | "core::net_tls_handshake" => &["Async", "Net", "Rand", "Clock"],
         "core::net_tls_send"
         | "core::net_tls_recv"
         | "core::net_tls_close"

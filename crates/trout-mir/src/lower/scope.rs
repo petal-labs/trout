@@ -475,9 +475,18 @@ impl FnLowerer<'_> {
     // Nested frames yield to their parent round, preserving child PCs. Restore
     // the same parked scope before normal resumption or cancellation cleanup.
     pub(super) fn park_scope(&mut self, parent: &mut Child, cancel_nested: &str) {
+        self.park_scope_with_timeout(parent, cancel_nested, C(0));
+    }
+
+    pub(super) fn park_scope_with_timeout(
+        &mut self,
+        parent: &mut Child,
+        cancel_nested: &str,
+        timeout_ms: MirOperand,
+    ) {
         let resume = self.fresh_bb("resume_scope");
         let cancel = self.fresh_bb("cancel_scope");
-        self.schedule(Op::ScopePark, C(0));
+        self.schedule(Op::ScopePark, timeout_ms);
         parent.sites.push((resume.clone(), cancel.clone()));
         self.set_pc(&parent.pc, parent.sites.len() as i64);
         self.jump(&parent.next);

@@ -146,7 +146,7 @@ pub(crate) fn error_status(op: Op, error: &io::Error) -> i64 {
                 CertificateError::ApplicationVerificationFailure,
             )) => -8,
             Some(rustls::Error::AlertReceived(AlertDescription::AccessDenied))
-                if op != Op::TlsAccept =>
+                if !matches!(op, Op::TlsAccept | Op::TlsHandshake) =>
             {
                 -8
             }
@@ -163,7 +163,7 @@ pub(crate) fn error_status(op: Op, error: &io::Error) -> i64 {
                 | AlertDescription::CertificateExpired
                 | AlertDescription::CertificateRevoked
                 | AlertDescription::CertificateUnknown,
-            )) if op != Op::TlsAccept => -6,
+            )) if !matches!(op, Op::TlsAccept | Op::TlsHandshake) => -6,
             _ => -7,
         },
         _ => -1,

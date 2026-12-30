@@ -114,6 +114,14 @@ impl[In, Out, E] TaskGroup[In, Out, E] {
         Ok(None)
     }
 
+    /// Drives active children for at most one bounded wait of `timeout_ms` milliseconds,
+    /// waking immediately when any child becomes ready. Returns `Ok(Some(out))` if a child
+    /// completed, `Err(first_error)` on fail-fast error, or `Ok(None)` when empty or no
+    /// completion arrived within this wait step.
+    pub fn next_timeout(mut self, timeout_ms: i64) -> Result[Option[Out], E] ! Async {
+        Ok(None)
+    }
+
     /// Closes admission so subsequent reservations/spawns fail with `Closed`; active children finish normally.
     pub fn close(mut self) -> bool {
         false

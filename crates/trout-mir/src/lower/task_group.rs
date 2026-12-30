@@ -470,6 +470,14 @@ impl FnLowerer<'_> {
     }
 
     fn emit_group_wait_or_park(&mut self, active: &ActiveGroup) {
+        self.emit_group_wait_or_park_with_timeout(active, C(0));
+    }
+
+    fn emit_group_wait_or_park_with_timeout(
+        &mut self,
+        active: &ActiveGroup,
+        timeout_ms: MirOperand,
+    ) {
         let has_parent = self
             .group_scope
             .as_ref()
@@ -480,7 +488,7 @@ impl FnLowerer<'_> {
             let mut parent = self.group_scope.as_mut().unwrap().parent.take().unwrap();
             let parent_depth = parent.depth;
             let parent_assembled = parent.assembled.clone();
-            self.park_scope(&mut parent, &abort_bb);
+            self.park_scope_with_timeout(&mut parent, &abort_bb, timeout_ms);
             self.group_scope.as_mut().unwrap().parent = Some(parent);
             self.terminate(MirTerminator::Jump(cont_bb.clone()));
 
@@ -501,7 +509,7 @@ impl FnLowerer<'_> {
 
             self.start_block(cont_bb);
         } else {
-            let rc = self.group_rt_call(Op::ScopeWait, C(0));
+            let rc = self.group_rt_call(Op::ScopeWait, timeout_ms);
             let ok = self.compare(rc, MirCmp::Eq, C(0));
             self.emit_trap_if_zero(ok, 106);
         }
@@ -1666,6 +1674,13 @@ impl FnLowerer<'_> {
             }
             "try_next" => self.lower_group_try_next(&active),
             "next" => self.lower_group_next_wait(&active),
+            "next_timeout" => {
+                let [ms_arg] = args else {
+                    return Err(err("next_timeout expects 1 argument (timeout_ms)"));
+                };
+                let ms_op = self.int_expr(&ms_arg.expr)?;
+                self.lower_group_next_timeout(&active, ms_op)
+            }
             "drain" => self.lower_group_drain(&active),
             _ => Err(err(format!("unknown TaskGroup method `{method}`"))),
         }
@@ -2218,6 +2233,99 @@ impl FnLowerer<'_> {
 
         self.start_block(wait_bb);
         self.emit_group_wait_or_park(active);
+        self.terminate(MirTerminator::Jump(loop_bb));
+
+        self.start_block(none_bb);
+        self.put_word(&out_ptr, 0, C(1)); // Result::Ok
+        self.put_word(&out_ptr, 1, C(0)); // Option::None
+        self.terminate(MirTerminator::Jump(done_bb.clone()));
+
+        self.start_block(done_bb);
+        Ok(LoweredVal::AggregatePtr {
+            ptr_local: out_ptr,
+            ty: res_ty,
+        })
+    }
+
+    fn lower_group_next_timeout(
+        &mut self,
+        active: &ActiveGroup,
+        timeout_ms: MirOperand,
+    ) -> Result<LoweredVal, LowerError> {
+        let opt_ty = ResolvedTy::Enum {
+            name: "Option".into(),
+            type_args: vec![active.out_ty.clone()],
+        };
+        let res_ty = ResolvedTy::Enum {
+            name: "Result".into(),
+            type_args: vec![opt_ty, active.err_ty.clone()],
+        };
+        let out_ptr = self.alloc_aggregate("tg_next_to", &res_ty)?;
+        let waited = self.fresh_local("tg_nxto_waited", MirType::I64);
+        self.emit(MirStmt::Assign {
+            dst: waited.clone(),
+            val: C(0),
+        });
+
+        let loop_bb = self.fresh_bb("tg_nxto_loop");
+        let got_slot_bb = self.fresh_bb("tg_nxto_slot");
+        let check_err_bb = self.fresh_bb("tg_nxto_chkerr");
+        let failed_bb = self.fresh_bb("tg_nxto_failed");
+        let check_empty_bb = self.fresh_bb("tg_nxto_chkempty");
+        let wait_bb = self.fresh_bb("tg_nxto_wait");
+        let none_bb = self.fresh_bb("tg_nxto_none");
+        let done_bb = self.fresh_bb("tg_nxto_done");
+
+        self.terminate(MirTerminator::Jump(loop_bb.clone()));
+
+        self.start_block(loop_bb.clone());
+        self.emit(MirStmt::Call {
+            dst: None,
+            callee: active.poll_ready_fn.clone(),
+            args: vec![(Local(active.frames_base.clone()), MirType::PtrI64)],
+        });
+        let raw = self.group_rt_call(Op::GroupPopNext, C(0));
+        let is_slot = self.compare(raw.clone(), MirCmp::Gt, C(0));
+        self.branch(is_slot, &got_slot_bb, &check_err_bb);
+
+        self.start_block(got_slot_bb);
+        let slot_ptr = self.slot_frame_ptr(&active.frames_base, raw.clone(), active.frame_words);
+        let ok_val = self.load_val_from_words(&slot_ptr, active.out_off + 1, &active.out_ty)?;
+        let _ = self.group_rt_call(Op::GroupReclaimSlot, raw.clone());
+        self.put_word(&out_ptr, 0, C(1)); // Result::Ok
+        self.put_word(&out_ptr, 1, C(1)); // Option::Some
+        self.store_val_into_words(&ok_val, &out_ptr, 2)?;
+        self.terminate(MirTerminator::Jump(done_bb.clone()));
+
+        self.start_block(check_err_bb);
+        let is_fail = self.compare(raw.clone(), MirCmp::Eq, C(GROUP_ERR_FAILED));
+        self.branch(is_fail, &failed_bb, &check_empty_bb);
+
+        self.start_block(failed_bb);
+        let err_slot = self.group_rt_call(Op::GroupTakeErrorSlot, C(0));
+        let err_slot_ptr =
+            self.slot_frame_ptr(&active.frames_base, err_slot.clone(), active.frame_words);
+        let err_val =
+            self.load_val_from_words(&err_slot_ptr, active.out_off + 1, &active.err_ty)?;
+        let _ = self.group_rt_call(Op::GroupReclaimSlot, err_slot);
+        self.put_word(&out_ptr, 0, C(0)); // Result::Err(first_error)
+        self.store_val_into_words(&err_val, &out_ptr, 1)?;
+        self.terminate(MirTerminator::Jump(done_bb.clone()));
+
+        self.start_block(check_empty_bb);
+        let is_empty = self.compare(raw, MirCmp::Eq, C(GROUP_ERR_EMPTY));
+        let not_waited = self.compare(Local(waited.clone()), MirCmp::Eq, C(0));
+        let pos_timeout = self.compare(timeout_ms.clone(), MirCmp::Gt, C(0));
+        let can_wait1 = self.math(MirBinOp::BitAnd, is_empty, not_waited);
+        let can_wait = self.math(MirBinOp::BitAnd, can_wait1, pos_timeout);
+        self.branch(can_wait, &wait_bb, &none_bb);
+
+        self.start_block(wait_bb);
+        self.emit(MirStmt::Assign {
+            dst: waited,
+            val: C(1),
+        });
+        self.emit_group_wait_or_park_with_timeout(active, timeout_ms);
         self.terminate(MirTerminator::Jump(loop_bb));
 
         self.start_block(none_bb);
@@ -3130,5 +3238,80 @@ fn main() -> i64 ! Async, Clock {
         assert!(uses.contains("pl"));
         assert!(defs.contains("a"));
         assert!(defs.contains("pa_ptr"));
+    }
+
+    #[test]
+    fn next_timeout_lowers_and_runs_completion_timeout_error_and_empty() {
+        let src = r#"
+use std::clock
+use std::task
+
+fn slow_or_fast(x: i64) -> Result[i64, i64] ! Async, Clock {
+    if x < 0 {
+        return Err(0 - x)
+    }
+    if x == 100 {
+        clock::sleep_ns(50000000).await
+        return Ok(100)
+    }
+    Ok(x * 2)
+}
+
+fn main() -> i64 ! Async, Clock {
+    let mut tasks = TaskPool::fixed(4)
+    pool frames = StackPool::fixed(16384)
+    let r1 = async scope(mut tasks) |s| {
+        let mut g = match s.group(mut frames, 4, slow_or_fast) {
+            Ok(gr) => gr,
+            Err(_) => return -1,
+        }
+        let _ = g.try_spawn(7)
+        let _ = g.try_spawn(100)
+        // Fast task completes immediately on next_timeout
+        let first = match g.next_timeout(200).await {
+            Ok(Some(v)) => v,
+            _ => -10,
+        }
+        // Slow task sleeps 50ms, so 1ms timeout returns Ok(None) while live == 1
+        let timed_none = match g.next_timeout(1).await {
+            Ok(None) => 1,
+            _ => -20,
+        }
+        let still_live = g.live()
+        // Wait for slow task to finish
+        let second = match g.next_timeout(500).await {
+            Ok(Some(v)) => v,
+            _ => -30,
+        }
+        let _ = g.close()
+        // Closed and empty returns Ok(None) immediately
+        let empty = match g.next_timeout(50).await {
+            Ok(None) => 1,
+            _ => -40,
+        }
+        let _ = g.drain().await
+        first + timed_none * 1000 + still_live * 10000 + second + empty * 100000
+    }
+    // Error propagation path through next_timeout
+    let r2 = async scope(mut tasks) |s| {
+        let mut g = match s.group(mut frames, 2, slow_or_fast) {
+            Ok(gr) => gr,
+            Err(_) => return -2,
+        }
+        let _ = g.try_spawn(-9)
+        let e = match g.next_timeout(100).await {
+            Err(code) => code,
+            _ => -50,
+        }
+        let _ = g.drain().await
+        e
+    }
+    r1 + r2 * 1000000
+}
+"#;
+        let main_ast = parse_source(src).expect("parse");
+        let mir = lower_to_mir("tg_next_timeout", &[main_ast], &BTreeMap::new()).expect("lower");
+        let out = run_mir_main(&mir, 1_000_000).expect("interp").ret_i64;
+        assert_eq!(out, 9_111_114);
     }
 }

@@ -603,6 +603,7 @@ impl FnLowerer<'_> {
                 | Op::TlsMutualRootFile
                 | Op::TlsPrepareListener
                 | Op::TlsAccept
+                | Op::TlsAcceptRaw
                 | Op::ZstdEncode
                 | Op::ZstdDecode
                 | Op::BrotliEncode

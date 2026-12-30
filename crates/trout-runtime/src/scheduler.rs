@@ -23,7 +23,9 @@ pub(crate) struct Wait {
 impl Wait {
     pub(crate) fn abort_handle(self) -> Option<i64> {
         match self.op {
-            Op::TlsConnect | Op::TlsSend | Op::TlsRecv | Op::TlsClose => Some(self.id),
+            Op::TlsConnect | Op::TlsHandshake | Op::TlsSend | Op::TlsRecv | Op::TlsClose => {
+                Some(self.id)
+            }
             _ => self.pending_socket,
         }
     }
@@ -484,12 +486,26 @@ impl Scope {
         }
     }
 
+    fn has_group(&self) -> bool {
+        match &self.kind {
+            ScopeKind::Group(_) => true,
+            ScopeKind::Static { tasks, .. } => tasks
+                .iter()
+                .any(|t| t.nested.as_ref().is_some_and(Scope::has_group)),
+        }
+    }
+
     fn waits(&self, out: &mut Vec<Wait>) {
         match &self.kind {
             ScopeKind::Static { tasks, .. } => {
                 for t in tasks {
                     if let Some(s) = &t.nested {
                         s.waits(out);
+                        if let Some(w) = t.wait
+                            && w.deadline < Duration::MAX
+                        {
+                            out.push(w);
+                        }
                     } else if let Some(w) = t.wait {
                         out.push(w);
                     }
@@ -563,6 +579,14 @@ impl Scope {
                             net,
                             ready_tokens,
                         ));
+                        if let Some(w) = t.wait
+                            && now.is_some_and(|n| w.deadline <= n)
+                            && !t.ready
+                        {
+                            t.ready = true;
+                            t.woken_at = now;
+                            woken = woken.saturating_add(1);
+                        }
                     } else if let Some(w) = t.wait
                         && now.is_some_and(|n| w.deadline <= n)
                         && !t.ready
@@ -844,6 +868,13 @@ impl Services {
             return 0;
         }
         if code == Op::ScopePark as i64 {
+            let deadline = if id > 0 {
+                self.now_for_wait()
+                    .map(|now| now.saturating_add(Duration::from_millis(id as u64)))
+                    .unwrap_or(Duration::MAX)
+            } else {
+                Duration::MAX
+            };
             let Some(mut parent) = self.scope_parents.pop() else {
                 return -1;
             };
@@ -853,7 +884,7 @@ impl Services {
             parent.active_task_mut().nested = Some(child);
             self.scope = Some(parent);
             self.suspend(Wait {
-                deadline: Duration::MAX,
+                deadline,
                 op: Op::ScopePark,
                 id: 0,
                 pending_socket: None,
@@ -1444,13 +1475,26 @@ impl Services {
                     return -1;
                 };
                 let is_group = matches!(s.kind, ScopeKind::Group(_));
+                let has_group = s.has_group();
                 let mut waits = Vec::new();
                 s.waits(&mut waits);
+                if is_group
+                    && arg > 0
+                    && let Some(now) = self.now_for_wait()
+                {
+                    let cap_deadline = now.saturating_add(Duration::from_millis(arg as u64));
+                    waits.push(Wait {
+                        op: Op::ClockSleep,
+                        id: 0,
+                        deadline: cap_deadline,
+                        pending_socket: None,
+                    });
+                }
                 if waits.is_empty() {
                     return -1;
                 }
                 let mut ready_tokens = Vec::new();
-                let result = if is_group {
+                let result = if has_group {
                     self.wait_for_ready(&waits, Some(&mut ready_tokens))
                 } else {
                     self.wait_for(&waits)
@@ -1458,7 +1502,7 @@ impl Services {
                 if result.is_err() {
                     return -1;
                 }
-                let now = if is_group {
+                let now = if has_group {
                     self.now_for_wait()
                 } else {
                     self.telemetry_now()

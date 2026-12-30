@@ -276,6 +276,8 @@ impl Op {
             | Self::TlsKey
             | Self::TlsKeyFile
             | Self::TlsAccept
+            | Self::TlsAcceptRaw
+            | Self::TlsHandshake
             | Self::TlsMutualRoot
             | Self::TlsMutualRootFile
             | Self::TlsClientCa
