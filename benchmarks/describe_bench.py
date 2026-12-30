@@ -502,6 +502,92 @@ def _validate_describe_diag_unknown(run_res: dict[str, Any]) -> tuple[bool, str,
     return ok, sha256_text(json.dumps(norm, sort_keys=True)), "ok" if ok else "unknown diag JSON mismatch"
 
 
+BIT_INTRINSICS_SOURCE = """\
+pub fn main() -> i64 ! IO {
+    let mut acc: u64 = 0x123456789ABCDEF0 as u64
+    let mut i: i64 = 0
+    while i < 200000 {
+        let a: u64 = acc.rotate_left((i & 31) + 1)
+        let b: u64 = core::rotate_right(a, (i & 15) + 3)
+        let c: u64 = b.swap_bytes()
+        let d: i64 = c.count_ones() + core::leading_zeros(c) + core::trailing_zeros(a)
+        acc = (c ^ (d as u64)) +% 0x9E3779B97F4A7C15 as u64
+        i = i + 1
+    }
+    println(acc as i64)
+    0
+}
+"""
+
+
+def _validate_describe_builtins_text(run_res: dict[str, Any]) -> tuple[bool, str, str]:
+    ok = (
+        run_res["returncode"] == 0
+        and run_res["stderr"] == ""
+        and "PUBLIC BUILTINS & INTRINSICS" in run_res["stdout"]
+        and "rotate_left" in run_res["stdout"]
+    )
+    return ok, sha256_text(run_res["stdout"]), "ok" if ok else "builtins text mismatch"
+
+
+def _validate_describe_builtins_json(run_res: dict[str, Any]) -> tuple[bool, str, str]:
+    if run_res["returncode"] != 0 or run_res["stderr"] != "":
+        return False, "", f"rc={run_res['returncode']} stderr={run_res['stderr']!r}"
+    try:
+        doc = json.loads(run_res["stdout"])
+    except json.JSONDecodeError as exc:
+        return False, "", f"invalid JSON: {exc}"
+    res = doc.get("results") if isinstance(doc, dict) else None
+    ok = (
+        isinstance(doc, dict)
+        and doc.get("schema_version") == 1
+        and doc.get("kind") == "topic"
+        and doc.get("topic") == "builtins"
+        and isinstance(res, dict)
+        and isinstance(res.get("builtins"), list)
+        and len(res["builtins"]) >= 25
+    )
+    norm = {k: v for k, v in doc.items() if k != "toolchain"} if isinstance(doc, dict) else doc
+    return ok, sha256_text(json.dumps(norm, sort_keys=True)), "ok" if ok else "builtins JSON mismatch"
+
+
+def _validate_describe_builtin_item(expected_id: str) -> Callable[[dict[str, Any]], tuple[bool, str, str]]:
+    def _val(run_res: dict[str, Any]) -> tuple[bool, str, str]:
+        if run_res["returncode"] != 0 or run_res["stderr"] != "":
+            return False, "", f"rc={run_res['returncode']} stderr={run_res['stderr']!r}"
+        try:
+            doc = json.loads(run_res["stdout"])
+        except json.JSONDecodeError as exc:
+            return False, "", f"invalid JSON: {exc}"
+        res = doc.get("results") if isinstance(doc, dict) else None
+        ok = (
+            isinstance(doc, dict)
+            and doc.get("schema_version") == 1
+            and doc.get("kind") == "item"
+            and doc.get("topic") == "builtins"
+            and doc.get("selector") == expected_id
+            and isinstance(res, dict)
+            and res.get("entry_kind") == "builtin"
+        )
+        norm = {k: v for k, v in doc.items() if k != "toolchain"} if isinstance(doc, dict) else doc
+        return ok, sha256_text(json.dumps(norm, sort_keys=True)), "ok" if ok else f"builtin {expected_id} mismatch"
+
+    return _val
+
+
+def _validate_describe_builtin_unknown(run_res: dict[str, Any]) -> tuple[bool, str, str]:
+    if run_res["returncode"] != 1 or run_res["stderr"] != "":
+        return False, "", f"rc={run_res['returncode']} stderr={run_res['stderr']!r}"
+    try:
+        doc = json.loads(run_res["stdout"])
+    except json.JSONDecodeError as exc:
+        return False, "", f"invalid JSON: {exc}"
+    err = doc.get("error") if isinstance(doc, dict) else None
+    ok = isinstance(err, dict) and err.get("code") == "unknown_item"
+    norm = {k: v for k, v in doc.items() if k != "toolchain"} if isinstance(doc, dict) else doc
+    return ok, sha256_text(json.dumps(norm, sort_keys=True)), "ok" if ok else "unknown builtin JSON mismatch"
+
+
 DESCRIBE_CASES: list[DescribeCase] = [
     DescribeCase(
         case_id="describe_index_text",
@@ -718,6 +804,60 @@ DESCRIBE_CASES: list[DescribeCase] = [
         expected_exit=1,
         budget_p95_ms=10.0,
         validator=_validate_describe_diag_unknown,
+    ),
+    DescribeCase(
+        case_id="describe_builtins_text",
+        args=("describe", "builtins"),
+        fmt="text",
+        kind="list",
+        expected_exit=0,
+        budget_p95_ms=25.0,
+        validator=_validate_describe_builtins_text,
+    ),
+    DescribeCase(
+        case_id="describe_builtins_json",
+        args=("describe", "builtins", "--json"),
+        fmt="json",
+        kind="list",
+        expected_exit=0,
+        budget_p95_ms=25.0,
+        validator=_validate_describe_builtins_json,
+    ),
+    DescribeCase(
+        case_id="describe_builtins_method_json",
+        args=("describe", "builtins", "rotate_left", "--json"),
+        fmt="json",
+        kind="lookup",
+        expected_exit=0,
+        budget_p95_ms=10.0,
+        validator=_validate_describe_builtin_item("rotate_left"),
+    ),
+    DescribeCase(
+        case_id="describe_builtins_qualified_json",
+        args=("describe", "builtins", "core::rotate_left", "--json"),
+        fmt="json",
+        kind="lookup",
+        expected_exit=0,
+        budget_p95_ms=10.0,
+        validator=_validate_describe_builtin_item("rotate_left"),
+    ),
+    DescribeCase(
+        case_id="describe_builtins_verify_json",
+        args=("describe", "builtins", "old", "--json"),
+        fmt="json",
+        kind="lookup",
+        expected_exit=0,
+        budget_p95_ms=10.0,
+        validator=_validate_describe_builtin_item("old"),
+    ),
+    DescribeCase(
+        case_id="describe_builtins_unknown_json",
+        args=("describe", "builtins", "core::fs_open", "--json"),
+        fmt="json",
+        kind="error",
+        expected_exit=1,
+        budget_p95_ms=10.0,
+        validator=_validate_describe_builtin_unknown,
     ),
 ]
 
@@ -964,13 +1104,16 @@ def _measure_executable_control(
     *,
     runs: int,
     warmup: int,
+    src_path: Path = SIEVE_SRC,
+    fixture_label: str = "benchmarks/trout/sieve.tr",
+    exe_stem: str = "sieve_control",
 ) -> dict[str, Any]:
-    """Build and run `benchmarks/trout/sieve.tr`, separating compiler and generated program metrics."""
+    """Build and run a Trout executable control, separating compiler and generated program metrics."""
     env = _build_env(rt_archive)
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         cache_dir = tmp_path / "cache"
-        exe_path = tmp_path / bench_run.executable("sieve_control")
+        exe_path = tmp_path / bench_run.executable(exe_stem)
         build_cmd = [
             str(trout_bin),
             "build",
@@ -981,7 +1124,7 @@ def _measure_executable_control(
             str(cache_dir),
             "-o",
             str(exe_path),
-            str(SIEVE_SRC),
+            str(src_path),
         ]
 
         build_res = measure_command(build_cmd, cwd=REPO, env=env)
@@ -993,26 +1136,26 @@ def _measure_executable_control(
 
         first_exec = measure_command([str(exe_path)], cwd=tmp_path)
         if first_exec["returncode"] != 0 or not first_exec["stdout"].strip():
-            raise RuntimeError(f"sieve control failed ({first_exec['returncode']}): {first_exec['stderr']}")
+            raise RuntimeError(f"{exe_stem} failed ({first_exec['returncode']}): {first_exec['stderr']}")
         checksum = first_exec["stdout"].strip()
 
         for _ in range(max(warmup - 1, 0)):
             w_res = measure_command([str(exe_path)], cwd=tmp_path)
             if w_res["returncode"] != 0 or w_res["stdout"].strip() != checksum:
-                raise RuntimeError("sieve warmup checksum mismatch")
+                raise RuntimeError(f"{exe_stem} warmup checksum mismatch")
 
         exec_wall: list[float] = []
         exec_rss: list[float] = []
         for _ in range(runs):
             r = measure_command([str(exe_path)], cwd=tmp_path)
             if r["returncode"] != 0 or r["stdout"].strip() != checksum:
-                raise RuntimeError(f"sieve checksum mismatch: {r['stdout'].strip()!r} != {checksum!r}")
+                raise RuntimeError(f"{exe_stem} checksum mismatch: {r['stdout'].strip()!r} != {checksum!r}")
             exec_wall.append(r["wall_ms"])
             exec_rss.append(float(r["maxrss_kib"]))
 
         return {
             "status": "ok",
-            "fixture": "benchmarks/trout/sieve.tr",
+            "fixture": fixture_label,
             "compiler": {
                 "build_ms": round(build_res["wall_ms"], 4),
                 "build_maxrss_kib": build_res["maxrss_kib"],
@@ -1152,6 +1295,18 @@ def capture_report(
         controls["exec_control_sieve"] = _measure_executable_control(
             bin_path, rt_path, runs=control_runs, warmup=warmup
         )
+        with tempfile.TemporaryDirectory() as fix_tmp:
+            bit_src = Path(fix_tmp) / "bit_intrinsics.tr"
+            bit_src.write_text(BIT_INTRINSICS_SOURCE, encoding="utf-8")
+            controls["exec_control_bit_intrinsics"] = _measure_executable_control(
+                bin_path,
+                rt_path,
+                runs=control_runs,
+                warmup=warmup,
+                src_path=bit_src,
+                fixture_label="inline:bit_intrinsics.tr",
+                exe_stem="bit_intrinsics_control",
+            )
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -1364,8 +1519,11 @@ def _measure_paired_executable_control(
     *,
     runs: int,
     warmup: int,
+    src_path: Path = SIEVE_SRC,
+    fixture_label: str = "benchmarks/trout/sieve.tr",
+    exe_stem: str = "sieve_control",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Build `sieve.tr` with both compilers and run alternating AB/BA executions."""
+    """Build an executable control with both compilers and run alternating AB/BA executions."""
     base_env = _build_env(base_rt)
     cand_env = _build_env(cand_rt)
     with tempfile.TemporaryDirectory() as tmp:
@@ -1374,7 +1532,7 @@ def _measure_paired_executable_control(
         def _compile(tag: str, trout_bin: Path, rt: Path | None, env: dict[str, str]) -> tuple[Path, dict[str, Any], int, int]:
             sub = tmp_path / tag
             sub.mkdir(parents=True)
-            exe = sub / bench_run.executable("sieve_control")
+            exe = sub / bench_run.executable(exe_stem)
             cmd = [
                 str(trout_bin),
                 "build",
@@ -1385,11 +1543,11 @@ def _measure_paired_executable_control(
                 str(sub / "cache"),
                 "-o",
                 str(exe),
-                str(SIEVE_SRC),
+                str(src_path),
             ]
             res = measure_command(cmd, cwd=REPO, env=env)
             if res["returncode"] != 0 or not exe.is_file():
-                raise RuntimeError(f"{tag} sieve build failed ({res['returncode']}): {res['stderr']}")
+                raise RuntimeError(f"{tag} {exe_stem} build failed ({res['returncode']}): {res['stderr']}")
             return exe, res, exe.stat().st_size, bench_run.stripped_size(exe, sub)
 
         b_exe, b_build, b_raw, b_strip = _compile("base", base_bin, base_rt, base_env)
@@ -1398,17 +1556,17 @@ def _measure_paired_executable_control(
         b_first = measure_command([str(b_exe)], cwd=tmp_path)
         c_first = measure_command([str(c_exe)], cwd=tmp_path)
         if b_first["returncode"] != 0 or c_first["returncode"] != 0:
-            raise RuntimeError("sieve control execution failed")
+            raise RuntimeError(f"{exe_stem} execution failed")
         checksum = b_first["stdout"].strip()
         if not checksum or c_first["stdout"].strip() != checksum:
-            raise RuntimeError(f"sieve checksum mismatch: {b_first['stdout']!r} != {c_first['stdout']!r}")
+            raise RuntimeError(f"{exe_stem} checksum mismatch: {b_first['stdout']!r} != {c_first['stdout']!r}")
 
         for i in range(max(warmup - 1, 0)):
             order = (b_exe, c_exe) if i % 2 == 0 else (c_exe, b_exe)
             for exe in order:
                 r = measure_command([str(exe)], cwd=tmp_path)
                 if r["returncode"] != 0 or r["stdout"].strip() != checksum:
-                    raise RuntimeError("sieve warmup checksum mismatch")
+                    raise RuntimeError(f"{exe_stem} warmup checksum mismatch")
 
         b_wall, b_rss, c_wall, c_rss = [], [], [], []
         for i in range(runs):
@@ -1419,9 +1577,9 @@ def _measure_paired_executable_control(
                 rc = measure_command([str(c_exe)], cwd=tmp_path)
                 rb = measure_command([str(b_exe)], cwd=tmp_path)
             if rb["returncode"] != 0 or rb["stdout"].strip() != checksum:
-                raise RuntimeError("base sieve trial checksum mismatch")
+                raise RuntimeError(f"base {exe_stem} trial checksum mismatch")
             if rc["returncode"] != 0 or rc["stdout"].strip() != checksum:
-                raise RuntimeError("cand sieve trial checksum mismatch")
+                raise RuntimeError(f"cand {exe_stem} trial checksum mismatch")
             b_wall.append(rb["wall_ms"])
             b_rss.append(float(rb["maxrss_kib"]))
             c_wall.append(rc["wall_ms"])
@@ -1430,7 +1588,7 @@ def _measure_paired_executable_control(
         def _pack(build_res: dict[str, Any], raw_b: int, strip_b: int, first: dict[str, Any], wall: list[float], rss: list[float]) -> dict[str, Any]:
             return {
                 "status": "ok",
-                "fixture": "benchmarks/trout/sieve.tr",
+                "fixture": fixture_label,
                 "compiler": {
                     "build_ms": round(build_res["wall_ms"], 4),
                     "build_maxrss_kib": build_res["maxrss_kib"],
@@ -1564,6 +1722,23 @@ def run_ab_capture(
         b_ctrl["exec_control_sieve"], c_ctrl["exec_control_sieve"] = _measure_paired_executable_control(
             b_bin, b_rt, c_bin, c_rt, runs=control_runs, warmup=warmup
         )
+        with tempfile.TemporaryDirectory() as fix_tmp:
+            bit_src = Path(fix_tmp) / "bit_intrinsics.tr"
+            bit_src.write_text(BIT_INTRINSICS_SOURCE, encoding="utf-8")
+            (
+                b_ctrl["exec_control_bit_intrinsics"],
+                c_ctrl["exec_control_bit_intrinsics"],
+            ) = _measure_paired_executable_control(
+                b_bin,
+                b_rt,
+                c_bin,
+                c_rt,
+                runs=control_runs,
+                warmup=warmup,
+                src_path=bit_src,
+                fixture_label="inline:bit_intrinsics.tr",
+                exe_stem="bit_intrinsics_control",
+            )
 
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     git_meta = conc.git_info(REPO)

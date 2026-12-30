@@ -544,6 +544,7 @@ fn trout_describe_works_as_isolated_binary_without_manifest_std_or_tools() {
     // Compare output of the isolated binary against the original binary with no PATH/std/tools.
     for args in [
         &["describe", "--json"][..],
+        &["describe", "builtins", "--json"][..],
         &["describe", "features", "--json"][..],
         &["describe", "syntax", "--json"][..],
         &["describe", "types", "--json"][..],
@@ -991,6 +992,145 @@ fn trout_describe_diagnostics_catalogs_codes_variants_and_round_trips_real_emiss
             Some("unknown_item")
         );
     }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn trout_describe_builtins_catalogs_intrinsics_overloads_and_cross_backend_parity() {
+    let dir = fresh_temp_dir("describe_builtins");
+
+    // Topic list (text + JSON) agrees on public builtins and excludes private ABI names.
+    let list_txt = run_in(&dir, &["describe", "builtins"]);
+    assert!(list_txt.status.success());
+    assert!(list_txt.stderr.is_empty());
+    let txt_str = String::from_utf8_lossy(&list_txt.stdout);
+    assert!(
+        txt_str.contains("PUBLIC BUILTINS & INTRINSICS"),
+        "{txt_str}"
+    );
+    assert!(txt_str.contains("rotate_left"), "{txt_str}");
+    assert!(txt_str.contains("core::rotate_left"), "{txt_str}");
+    assert!(!txt_str.contains("trout_rt_"), "{txt_str}");
+
+    let list_json = run_in(&dir, &["describe", "builtins", "--json"]);
+    assert!(list_json.status.success());
+    assert!(list_json.stderr.is_empty());
+    let list_str = std::str::from_utf8(&list_json.stdout).unwrap();
+    assert!(!list_str.contains("trout_rt_"));
+    assert!(!list_str.contains("__trout_"));
+    let parsed = parse_json(list_str).unwrap();
+    let results = json_obj_get(&parsed, "results").unwrap();
+    let JsonVal::Array(builtins) = json_obj_get(results, "builtins").unwrap() else {
+        panic!("expected builtins array");
+    };
+    assert!(builtins.len() >= 25);
+
+    // Method & qualified lookups agree identically for all 6 bit intrinsics.
+    for name in [
+        "leading_zeros",
+        "trailing_zeros",
+        "count_ones",
+        "swap_bytes",
+        "rotate_left",
+        "rotate_right",
+    ] {
+        let a = run_in(&dir, &["describe", "builtins", name, "--json"]);
+        let b = run_in(
+            &dir,
+            &["describe", "builtins", &format!("core::{name}"), "--json"],
+        );
+        assert!(a.status.success(), "{name} lookup failed");
+        assert!(b.status.success(), "core::{name} lookup failed");
+        assert_eq!(a.stdout, b.stdout);
+    }
+
+    // Ambiguous aliases fail deterministically with sorted candidates.
+    let ambig = run_in(&dir, &["describe", "builtins", "len", "--json"]);
+    assert!(!ambig.status.success());
+    assert!(ambig.stderr.is_empty());
+    let ambig_doc = parse_json(std::str::from_utf8(&ambig.stdout).unwrap()).unwrap();
+    let err = json_obj_get(&ambig_doc, "error").unwrap();
+    assert_eq!(
+        json_obj_get(err, "code").and_then(json_str),
+        Some("ambiguous_alias")
+    );
+    let JsonVal::Array(cands) = json_obj_get(err, "candidates").unwrap() else {
+        panic!("expected candidates");
+    };
+    let cand_strs: Vec<&str> = cands.iter().filter_map(json_str).collect();
+    assert_eq!(cand_strs, vec!["Bytes::len", "Str::len"]);
+
+    // Private/internal runtime ops must fail cleanly with `unknown_item`.
+    for hidden in [
+        "core::fs_open",
+        "core::net_connect",
+        "trout_rt_input",
+        "print_i64",
+    ] {
+        let out = run_in(&dir, &["describe", "builtins", hidden, "--json"]);
+        assert!(!out.status.success(), "expected {hidden} to fail lookup");
+        assert!(out.stderr.is_empty());
+        let d = parse_json(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+        let e = json_obj_get(&d, "error").unwrap();
+        assert_eq!(
+            json_obj_get(e, "code").and_then(json_str),
+            Some("unknown_item")
+        );
+    }
+
+    // Cross-backend parity: run all 6 bit intrinsics in both spellings on Cranelift and LLVM.
+    let prog = dir.join("bit_parity.tr");
+    fs::write(
+        &prog,
+        "pub fn main() -> i64 ! IO {\n\
+             let x: u32 = 0x12345678 as u32\n\
+             let a1: i64 = x.leading_zeros()\n\
+             let a2: i64 = core::leading_zeros(x)\n\
+             let b1: i64 = x.trailing_zeros()\n\
+             let b2: i64 = core::trailing_zeros(x)\n\
+             let c1: i64 = x.count_ones()\n\
+             let c2: i64 = core::count_ones(x)\n\
+             let d1: u32 = x.swap_bytes()\n\
+             let d2: u32 = core::swap_bytes(x)\n\
+             let e1: u32 = x.rotate_left(13)\n\
+             let e2: u32 = core::rotate_left(x, 13)\n\
+             let f1: u32 = x.rotate_right(7)\n\
+             let f2: u32 = core::rotate_right(x, 7)\n\
+             assert_eq(a1, a2)\n\
+             assert_eq(b1, b2)\n\
+             assert_eq(c1, c2)\n\
+             assert_eq(d1, d2)\n\
+             assert_eq(e1, e2)\n\
+             assert_eq(f1, f2)\n\
+             let w: u128 = 0x0102030405060708 as u128\n\
+             let wc: i64 = w.count_ones()\n\
+             assert_eq(wc, core::count_ones(w))\n\
+             let wr: u128 = w.rotate_left(16)\n\
+             assert_eq(wr, core::rotate_left(w, 16))\n\
+             let total: i64 = a1 + b1 + c1 + wc + (d1 as i64) + (e1 as i64) + (f1 as i64)\n\
+             println(total)\n\
+             0\n\
+         }\n",
+    )
+    .unwrap();
+    let cl = run_in(&dir, &["run", "--backend", "cranelift", "bit_parity.tr"]);
+    assert!(
+        cl.status.success(),
+        "cranelift failed: {}",
+        String::from_utf8_lossy(&cl.stderr)
+    );
+    let ll = run_in(
+        &dir,
+        &["run", "--backend", "llvm", "--release", "bit_parity.tr"],
+    );
+    assert!(
+        ll.status.success(),
+        "llvm failed: {}",
+        String::from_utf8_lossy(&ll.stderr)
+    );
+    assert_eq!(cl.stdout, ll.stdout);
+    assert!(!cl.stdout.is_empty());
 
     let _ = fs::remove_dir_all(&dir);
 }

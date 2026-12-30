@@ -205,6 +205,7 @@ struct CommandOutput {
 /// Only implemented topics are listed here; subsequent epic issues (#272–#276) register
 /// their handlers directly in this table.
 const REGISTERED_TOPICS: &[TopicHandler] = &[
+    crate::describe_builtins::TOPIC_HANDLER,
     crate::describe_diagnostics::TOPIC_HANDLER,
     crate::describe_features::TOPIC_HANDLER,
     crate::describe_syntax::TOPIC_HANDLER,

@@ -57,6 +57,9 @@ class CliContracts(unittest.TestCase):
         planner = EXAMPLES / "fetch_context"
         cases = {
             "check": invoke("check", self.taint, status=1),
+            "describe_builtins": invoke("describe", "builtins", cwd=self.tmp),
+            "describe_builtins_item": invoke("describe", "builtins", "rotate_left", cwd=self.tmp),
+            "describe_builtins_qualified": invoke("describe", "builtins", "core::rotate_left", cwd=self.tmp),
             "describe_index": invoke("describe", cwd=self.tmp),
             "describe_diagnostics": invoke("describe", "diagnostics", cwd=self.tmp),
             "describe_diagnostics_item": invoke("describe", "diagnostics", "V0104", cwd=self.tmp),
@@ -193,6 +196,15 @@ class CliContracts(unittest.TestCase):
 
 # Extensible topic matrix for `trout describe`. P1 topics (such as `builtins`) register here.
 DESCRIBE_TOPIC_MATRIX = (
+    {
+        "topic": "builtins",
+        "text_marker": "PUBLIC BUILTINS & INTRINSICS",
+        "list_keys": ("builtins", "excluded_internal_categories"),
+        "item": "rotate_left",
+        "item_entry_kind": "builtin",
+        "alias": "core::rotate_left",
+        "unknown": "core::fs_open",
+    },
     {
         "topic": "features",
         "text_marker": "TARGETS:",
@@ -447,6 +459,17 @@ class DescribeOfflineContract(unittest.TestCase):
             for rel in construct["related_ids"]:
                 res = self._exec(TROUT, ["describe", "syntax", rel, "--json"], cwd=ROOT)
                 self._assert_v1_json(res, 0)
+
+        types_doc = self._assert_v1_json(
+            self._exec(TROUT, ["describe", "types", "--json"], cwd=ROOT), 0
+        )
+        known_type_ids = {t["id"] for t in types_doc["results"]["types"]}
+        builtins_doc = self._assert_v1_json(
+            self._exec(TROUT, ["describe", "builtins", "--json"], cwd=ROOT), 0
+        )
+        for b in builtins_doc["results"]["builtins"]:
+            for tid in b["referenced_type_ids"]:
+                self.assertIn(tid, known_type_ids, f"builtin {b['id']} references unknown type {tid}")
 
     def test_live_check_and_verify_diagnostics_round_trip(self):
         with tempfile.TemporaryDirectory() as td:

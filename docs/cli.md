@@ -197,6 +197,7 @@ See the [manifest example](book/src/packages-and-workspaces.md) and [registry pr
 - `trout describe syntax [item] [--json]` lists the 40 reserved keywords, contextual forms, Pratt operator precedence table, grammar constructs, and compiler-checked examples (for example `trout describe syntax match`, `trout describe syntax contracts`, `trout describe syntax +%`, or `trout describe syntax -- -`).
 - `trout describe types [id] [--json]` reports built-in scalars, verification-only `int`/`real`, region-tagged views (`Str`, `Bytes`, `Slice`, `MutSlice`), `Option`/`Result`, pools, concurrency types, exact decimal bounds (including 128-bit extremes), and compiler-derived layouts across all target profiles.
 - `trout describe diagnostics [code] [--json]` lists all active `E*`, `V*`, and `L*` diagnostic codes, retired exclusions, multi-variant meanings (such as `E0316`), conditional proof obligation verdicts (such as `V0104` proven vs refuted vs runtime trap), corrective guidance, and failing/fixed examples.
+- `trout describe builtins [item] [--json]` lists audited public language builtins, compiler bit intrinsics (both method and `core::` spellings, such as `rotate_left` / `core::rotate_left` and `count_ones` / `core::count_ones`), pool/view primitives, verification-only intrinsics (`old`, `forall`, `exists`), and reviewed internal exclusion categories without publishing private ABI symbols.
 
 ### Exit codes and JSON schema evolution
 
@@ -217,6 +218,8 @@ trout describe syntax --json -- -
 trout describe types i64 --json
 trout describe diagnostics E0305 --json
 trout describe diagnostics V0104 --json
+trout describe builtins rotate_left --json
+trout describe builtins core::rotate_left --json
 
 # Run the offline CLI contract matrix against the built binary (or set TROUT_BIN)
 cargo build --locked -p trout-cli

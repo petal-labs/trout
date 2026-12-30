@@ -38,9 +38,10 @@ Before reading or editing a Trout codebase, coding agents and users can query th
 trout describe --json
 trout describe features --json
 
-# Inspect exact syntax, operator precedence, built-in type layouts, or diagnostic codes
+# Inspect exact syntax, operator precedence, built-in type layouts, builtins, or diagnostic codes
 trout describe syntax match --json
 trout describe types i64 --json
+trout describe builtins rotate_left --json
 trout describe diagnostics V0104 --json
 ```
 

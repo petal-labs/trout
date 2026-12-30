@@ -29,6 +29,1287 @@
       "symbol": "string"
     }
   ],
+  "describe_builtins": {
+    "kind": "string",
+    "results": {
+      "builtins": [
+        {
+          "aliases": [
+            "string"
+          ],
+          "availability": "string",
+          "call_forms": [
+            {
+              "form": "string",
+              "receiver": "null",
+              "spelling": "string"
+            },
+            {
+              "form": "string",
+              "receiver": "string",
+              "spelling": "string"
+            }
+          ],
+          "category": "string",
+          "constraints": "string",
+          "effects": [],
+          "examples": [
+            {
+              "code": "string",
+              "expected": "string",
+              "expected_code": "null",
+              "kind": "string",
+              "title": "string"
+            },
+            {
+              "code": "string",
+              "expected": "string",
+              "expected_code": "string",
+              "kind": "string",
+              "title": "string"
+            }
+          ],
+          "id": "string",
+          "notes": [
+            "string"
+          ],
+          "overloads": [
+            {
+              "form": "string",
+              "params": [],
+              "receiver": "string",
+              "return_note": "string",
+              "return_type": "string"
+            },
+            {
+              "form": "string",
+              "params": [
+                {
+                  "mode": "string",
+                  "name": "string",
+                  "type_expr": "string"
+                }
+              ],
+              "receiver": "null",
+              "return_note": "string",
+              "return_type": "string"
+            }
+          ],
+          "referenced_type_ids": [
+            "string"
+          ],
+          "status": "string",
+          "summary": "string",
+          "target_restrictions": [],
+          "trap_behavior": "string",
+          "verification_restrictions": "string"
+        },
+        {
+          "aliases": [
+            "string"
+          ],
+          "availability": "string",
+          "call_forms": [
+            {
+              "form": "string",
+              "receiver": "null",
+              "spelling": "string"
+            },
+            {
+              "form": "string",
+              "receiver": "string",
+              "spelling": "string"
+            }
+          ],
+          "category": "string",
+          "constraints": "string",
+          "effects": [],
+          "examples": [
+            {
+              "code": "string",
+              "expected": "string",
+              "expected_code": "null",
+              "kind": "string",
+              "title": "string"
+            },
+            {
+              "code": "string",
+              "expected": "string",
+              "expected_code": "string",
+              "kind": "string",
+              "title": "string"
+            }
+          ],
+          "id": "string",
+          "notes": [
+            "string"
+          ],
+          "overloads": [
+            {
+              "form": "string",
+              "params": [
+                {
+                  "mode": "string",
+                  "name": "string",
+                  "type_expr": "string"
+                }
+              ],
+              "receiver": "null",
+              "return_note": "string",
+              "return_type": "string"
+            },
+            {
+              "form": "string",
+              "params": [
+                {
+                  "mode": "string",
+                  "name": "string",
+                  "type_expr": "string"
+                }
+              ],
+              "receiver": "string",
+              "return_note": "string",
+              "return_type": "string"
+            }
+          ],
+          "referenced_type_ids": [
+            "string"
+          ],
+          "status": "string",
+          "summary": "string",
+          "target_restrictions": [],
+          "trap_behavior": "string",
+          "verification_restrictions": "string"
+        },
+        {
+          "aliases": [
+            "string"
+          ],
+          "availability": "string",
+          "call_forms": [
+            {
+              "form": "string",
+              "receiver": "null",
+              "spelling": "string"
+            },
+            {
+              "form": "string",
+              "receiver": "string",
+              "spelling": "string"
+            }
+          ],
+          "category": "string",
+          "constraints": "string",
+          "effects": [],
+          "examples": [
+            {
+              "code": "string",
+              "expected": "string",
+              "expected_code": "null",
+              "kind": "string",
+              "title": "string"
+            }
+          ],
+          "id": "string",
+          "notes": [
+            "string"
+          ],
+          "overloads": [
+            {
+              "form": "string",
+              "params": [],
+              "receiver": "string",
+              "return_note": "string",
+              "return_type": "string"
+            },
+            {
+              "form": "string",
+              "params": [
+                {
+                  "mode": "string",
+                  "name": "string",
+                  "type_expr": "string"
+                }
+              ],
+              "receiver": "null",
+              "return_note": "string",
+              "return_type": "string"
+            }
+          ],
+          "referenced_type_ids": [
+            "string"
+          ],
+          "status": "string",
+          "summary": "string",
+          "target_restrictions": [],
+          "trap_behavior": "string",
+          "verification_restrictions": "string"
+        },
+        {
+          "aliases": [
+            "string"
+          ],
+          "availability": "string",
+          "call_forms": [
+            {
+              "form": "string",
+              "receiver": "null",
+              "spelling": "string"
+            },
+            {
+              "form": "string",
+              "receiver": "string",
+              "spelling": "string"
+            }
+          ],
+          "category": "string",
+          "constraints": "string",
+          "effects": [],
+          "examples": [
+            {
+              "code": "string",
+              "expected": "string",
+              "expected_code": "null",
+              "kind": "string",
+              "title": "string"
+            }
+          ],
+          "id": "string",
+          "notes": [
+            "string"
+          ],
+          "overloads": [
+            {
+              "form": "string",
+              "params": [
+                {
+                  "mode": "string",
+                  "name": "string",
+                  "type_expr": "string"
+                }
+              ],
+              "receiver": "null",
+              "return_note": "string",
+              "return_type": "string"
+            },
+            {
+              "form": "string",
+              "params": [
+                {
+                  "mode": "string",
+                  "name": "string",
+                  "type_expr": "string"
+                }
+              ],
+              "receiver": "string",
+              "return_note": "string",
+              "return_type": "string"
+            }
+          ],
+          "referenced_type_ids": [
+            "string"
+          ],
+          "status": "string",
+          "summary": "string",
+          "target_restrictions": [],
+          "trap_behavior": "string",
+          "verification_restrictions": "string"
+        },
+        {
+          "aliases": [
+            "string"
+          ],
+          "availability": "string",
+          "call_forms": [
+            {
+              "form": "string",
+              "receiver": "null",
+              "spelling": "string"
+            },
+            {
+              "form": "string",
+              "receiver": "string",
+              "spelling": "string"
+            }
+          ],
+          "category": "string",
+          "constraints": "string",
+          "effects": [],
+          "examples": [
+            {
+              "code": "string",
+              "expected": "string",
+              "expected_code": "null",
+              "kind": "string",
+              "title": "string"
+            }
+          ],
+          "id": "string",
+          "notes": [],
+          "overloads": [
+            {
+              "form": "string",
+              "params": [],
+              "receiver": "string",
+              "return_note": "string",
+              "return_type": "string"
+            },
+            {
+              "form": "string",
+              "params": [
+                {
+                  "mode": "string",
+                  "name": "string",
+                  "type_expr": "string"
+                }
+              ],
+              "receiver": "null",
+              "return_note": "string",
+              "return_type": "string"
+            }
+          ],
+          "referenced_type_ids": [
+            "string"
+          ],
+          "status": "string",
+          "summary": "string",
+          "target_restrictions": [],
+          "trap_behavior": "string",
+          "verification_restrictions": "string"
+        },
+        {
+          "aliases": [
+            "string"
+          ],
+          "availability": "string",
+          "call_forms": [
+            {
+              "form": "string",
+              "receiver": "null",
+              "spelling": "string"
+            }
+          ],
+          "category": "string",
+          "constraints": "string",
+          "effects": [
+            "string"
+          ],
+          "examples": [],
+          "id": "string",
+          "notes": [
+            "string"
+          ],
+          "overloads": [
+            {
+              "form": "string",
+              "params": [
+                {
+                  "mode": "string",
+                  "name": "string",
+                  "type_expr": "string"
+                }
+              ],
+              "receiver": "null",
+              "return_note": "string",
+              "return_type": "string"
+            }
+          ],
+          "referenced_type_ids": [
+            "string"
+          ],
+          "status": "string",
+          "summary": "string",
+          "target_restrictions": [],
+          "trap_behavior": "string",
+          "verification_restrictions": "string"
+        },
+        {
+          "aliases": [
+            "string"
+          ],
+          "availability": "string",
+          "call_forms": [
+            {
+              "form": "string",
+              "receiver": "null",
+              "spelling": "string"
+            }
+          ],
+          "category": "string",
+          "constraints": "string",
+          "effects": [
+            "string"
+          ],
+          "examples": [],
+          "id": "string",
+          "notes": [],
+          "overloads": [
+            {
+              "form": "string",
+              "params": [
+                {
+                  "mode": "string",
+                  "name": "string",
+                  "type_expr": "string"
+                }
+              ],
+              "receiver": "null",
+              "return_note": "string",
+              "return_type": "string"
+            }
+          ],
+          "referenced_type_ids": [
+            "string"
+          ],
+          "status": "string",
+          "summary": "string",
+          "target_restrictions": [
+            "string"
+          ],
+          "trap_behavior": "string",
+          "verification_restrictions": "string"
+        },
+        {
+          "aliases": [
+            "string"
+          ],
+          "availability": "string",
+          "call_forms": [
+            {
+              "form": "string",
+              "receiver": "null",
+              "spelling": "string"
+            }
+          ],
+          "category": "string",
+          "constraints": "string",
+          "effects": [],
+          "examples": [],
+          "id": "string",
+          "notes": [
+            "string"
+          ],
+          "overloads": [
+            {
+              "form": "string",
+              "params": [
+                {
+                  "mode": "string",
+                  "name": "string",
+                  "type_expr": "string"
+                }
+              ],
+              "receiver": "null",
+              "return_note": "string",
+              "return_type": "string"
+            }
+          ],
+          "referenced_type_ids": [
+            "string"
+          ],
+          "status": "string",
+          "summary": "string",
+          "target_restrictions": [],
+          "trap_behavior": "string",
+          "verification_restrictions": "string"
+        },
+        {
+          "aliases": [
+            "string"
+          ],
+          "availability": "string",
+          "call_forms": [
+            {
+              "form": "string",
+              "receiver": "null",
+              "spelling": "string"
+            }
+          ],
+          "category": "string",
+          "constraints": "string",
+          "effects": [],
+          "examples": [],
+          "id": "string",
+          "notes": [],
+          "overloads": [
+            {
+              "form": "string",
+              "params": [
+                {
+                  "mode": "string",
+                  "name": "string",
+                  "type_expr": "string"
+                }
+              ],
+              "receiver": "null",
+              "return_note": "string",
+              "return_type": "string"
+            }
+          ],
+          "referenced_type_ids": [
+            "string"
+          ],
+          "status": "string",
+          "summary": "string",
+          "target_restrictions": [],
+          "trap_behavior": "string",
+          "verification_restrictions": "string"
+        },
+        {
+          "aliases": [
+            "string"
+          ],
+          "availability": "string",
+          "call_forms": [
+            {
+              "form": "string",
+              "receiver": "string",
+              "spelling": "string"
+            }
+          ],
+          "category": "string",
+          "constraints": "string",
+          "effects": [
+            "string"
+          ],
+          "examples": [],
+          "id": "string",
+          "notes": [
+            "string"
+          ],
+          "overloads": [
+            {
+              "form": "string",
+              "params": [
+                {
+                  "mode": "string",
+                  "name": "string",
+                  "type_expr": "string"
+                }
+              ],
+              "receiver": "string",
+              "return_note": "string",
+              "return_type": "string"
+            }
+          ],
+          "referenced_type_ids": [
+            "string"
+          ],
+          "status": "string",
+          "summary": "string",
+          "target_restrictions": [],
+          "trap_behavior": "string",
+          "verification_restrictions": "string"
+        },
+        {
+          "aliases": [
+            "string"
+          ],
+          "availability": "string",
+          "call_forms": [
+            {
+              "form": "string",
+              "receiver": "string",
+              "spelling": "string"
+            }
+          ],
+          "category": "string",
+          "constraints": "string",
+          "effects": [
+            "string"
+          ],
+          "examples": [],
+          "id": "string",
+          "notes": [],
+          "overloads": [
+            {
+              "form": "string",
+              "params": [
+                {
+                  "mode": "string",
+                  "name": "string",
+                  "type_expr": "string"
+                }
+              ],
+              "receiver": "string",
+              "return_note": "string",
+              "return_type": "string"
+            }
+          ],
+          "referenced_type_ids": [
+            "string"
+          ],
+          "status": "string",
+          "summary": "string",
+          "target_restrictions": [],
+          "trap_behavior": "string",
+          "verification_restrictions": "string"
+        },
+        {
+          "aliases": [
+            "string"
+          ],
+          "availability": "string",
+          "call_forms": [
+            {
+              "form": "string",
+              "receiver": "string",
+              "spelling": "string"
+            }
+          ],
+          "category": "string",
+          "constraints": "string",
+          "effects": [],
+          "examples": [],
+          "id": "string",
+          "notes": [
+            "string"
+          ],
+          "overloads": [
+            {
+              "form": "string",
+              "params": [],
+              "receiver": "string",
+              "return_note": "string",
+              "return_type": "string"
+            }
+          ],
+          "referenced_type_ids": [
+            "string"
+          ],
+          "status": "string",
+          "summary": "string",
+          "target_restrictions": [],
+          "trap_behavior": "string",
+          "verification_restrictions": "string"
+        },
+        {
+          "aliases": [
+            "string"
+          ],
+          "availability": "string",
+          "call_forms": [
+            {
+              "form": "string",
+              "receiver": "string",
+              "spelling": "string"
+            }
+          ],
+          "category": "string",
+          "constraints": "string",
+          "effects": [],
+          "examples": [],
+          "id": "string",
+          "notes": [
+            "string"
+          ],
+          "overloads": [
+            {
+              "form": "string",
+              "params": [
+                {
+                  "mode": "string",
+                  "name": "string",
+                  "type_expr": "string"
+                }
+              ],
+              "receiver": "string",
+              "return_note": "string",
+              "return_type": "string"
+            }
+          ],
+          "referenced_type_ids": [
+            "string"
+          ],
+          "status": "string",
+          "summary": "string",
+          "target_restrictions": [],
+          "trap_behavior": "string",
+          "verification_restrictions": "string"
+        },
+        {
+          "aliases": [
+            "string"
+          ],
+          "availability": "string",
+          "call_forms": [
+            {
+              "form": "string",
+              "receiver": "string",
+              "spelling": "string"
+            }
+          ],
+          "category": "string",
+          "constraints": "string",
+          "effects": [],
+          "examples": [],
+          "id": "string",
+          "notes": [],
+          "overloads": [
+            {
+              "form": "string",
+              "params": [],
+              "receiver": "string",
+              "return_note": "string",
+              "return_type": "string"
+            }
+          ],
+          "referenced_type_ids": [
+            "string"
+          ],
+          "status": "string",
+          "summary": "string",
+          "target_restrictions": [],
+          "trap_behavior": "string",
+          "verification_restrictions": "string"
+        },
+        {
+          "aliases": [],
+          "availability": "string",
+          "call_forms": [
+            {
+              "form": "string",
+              "receiver": "null",
+              "spelling": "string"
+            }
+          ],
+          "category": "string",
+          "constraints": "string",
+          "effects": [
+            "string"
+          ],
+          "examples": [],
+          "id": "string",
+          "notes": [
+            "string"
+          ],
+          "overloads": [
+            {
+              "form": "string",
+              "params": [
+                {
+                  "mode": "string",
+                  "name": "string",
+                  "type_expr": "string"
+                }
+              ],
+              "receiver": "null",
+              "return_note": "string",
+              "return_type": "string"
+            }
+          ],
+          "referenced_type_ids": [
+            "string"
+          ],
+          "status": "string",
+          "summary": "string",
+          "target_restrictions": [],
+          "trap_behavior": "string",
+          "verification_restrictions": "string"
+        },
+        {
+          "aliases": [],
+          "availability": "string",
+          "call_forms": [
+            {
+              "form": "string",
+              "receiver": "null",
+              "spelling": "string"
+            }
+          ],
+          "category": "string",
+          "constraints": "string",
+          "effects": [
+            "string"
+          ],
+          "examples": [],
+          "id": "string",
+          "notes": [],
+          "overloads": [
+            {
+              "form": "string",
+              "params": [
+                {
+                  "mode": "string",
+                  "name": "string",
+                  "type_expr": "string"
+                }
+              ],
+              "receiver": "null",
+              "return_note": "string",
+              "return_type": "string"
+            }
+          ],
+          "referenced_type_ids": [
+            "string"
+          ],
+          "status": "string",
+          "summary": "string",
+          "target_restrictions": [],
+          "trap_behavior": "string",
+          "verification_restrictions": "string"
+        },
+        {
+          "aliases": [],
+          "availability": "string",
+          "call_forms": [
+            {
+              "form": "string",
+              "receiver": "null",
+              "spelling": "string"
+            }
+          ],
+          "category": "string",
+          "constraints": "string",
+          "effects": [
+            "string"
+          ],
+          "examples": [
+            {
+              "code": "string",
+              "expected": "string",
+              "expected_code": "string",
+              "kind": "string",
+              "title": "string"
+            }
+          ],
+          "id": "string",
+          "notes": [
+            "string"
+          ],
+          "overloads": [
+            {
+              "form": "string",
+              "params": [
+                {
+                  "mode": "string",
+                  "name": "string",
+                  "type_expr": "string"
+                }
+              ],
+              "receiver": "null",
+              "return_note": "string",
+              "return_type": "string"
+            }
+          ],
+          "referenced_type_ids": [
+            "string"
+          ],
+          "status": "string",
+          "summary": "string",
+          "target_restrictions": [
+            "string"
+          ],
+          "trap_behavior": "string",
+          "verification_restrictions": "string"
+        },
+        {
+          "aliases": [],
+          "availability": "string",
+          "call_forms": [
+            {
+              "form": "string",
+              "receiver": "null",
+              "spelling": "string"
+            }
+          ],
+          "category": "string",
+          "constraints": "string",
+          "effects": [],
+          "examples": [],
+          "id": "string",
+          "notes": [
+            "string"
+          ],
+          "overloads": [
+            {
+              "form": "string",
+              "params": [
+                {
+                  "mode": "string",
+                  "name": "string",
+                  "type_expr": "string"
+                }
+              ],
+              "receiver": "null",
+              "return_note": "string",
+              "return_type": "string"
+            }
+          ],
+          "referenced_type_ids": [
+            "string"
+          ],
+          "status": "string",
+          "summary": "string",
+          "target_restrictions": [
+            "string"
+          ],
+          "trap_behavior": "string",
+          "verification_restrictions": "string"
+        },
+        {
+          "aliases": [],
+          "availability": "string",
+          "call_forms": [
+            {
+              "form": "string",
+              "receiver": "null",
+              "spelling": "string"
+            }
+          ],
+          "category": "string",
+          "constraints": "string",
+          "effects": [],
+          "examples": [],
+          "id": "string",
+          "notes": [
+            "string"
+          ],
+          "overloads": [
+            {
+              "form": "string",
+              "params": [
+                {
+                  "mode": "string",
+                  "name": "string",
+                  "type_expr": "string"
+                }
+              ],
+              "receiver": "null",
+              "return_note": "string",
+              "return_type": "string"
+            }
+          ],
+          "referenced_type_ids": [
+            "string"
+          ],
+          "status": "string",
+          "summary": "string",
+          "target_restrictions": [],
+          "trap_behavior": "string",
+          "verification_restrictions": "string"
+        },
+        {
+          "aliases": [],
+          "availability": "string",
+          "call_forms": [
+            {
+              "form": "string",
+              "receiver": "null",
+              "spelling": "string"
+            }
+          ],
+          "category": "string",
+          "constraints": "string",
+          "effects": [],
+          "examples": [],
+          "id": "string",
+          "notes": [],
+          "overloads": [
+            {
+              "form": "string",
+              "params": [
+                {
+                  "mode": "string",
+                  "name": "string",
+                  "type_expr": "string"
+                }
+              ],
+              "receiver": "null",
+              "return_note": "string",
+              "return_type": "string"
+            }
+          ],
+          "referenced_type_ids": [
+            "string"
+          ],
+          "status": "string",
+          "summary": "string",
+          "target_restrictions": [
+            "string"
+          ],
+          "trap_behavior": "string",
+          "verification_restrictions": "string"
+        },
+        {
+          "aliases": [],
+          "availability": "string",
+          "call_forms": [
+            {
+              "form": "string",
+              "receiver": "null",
+              "spelling": "string"
+            }
+          ],
+          "category": "string",
+          "constraints": "string",
+          "effects": [],
+          "examples": [],
+          "id": "string",
+          "notes": [],
+          "overloads": [
+            {
+              "form": "string",
+              "params": [
+                {
+                  "mode": "string",
+                  "name": "string",
+                  "type_expr": "string"
+                }
+              ],
+              "receiver": "null",
+              "return_note": "string",
+              "return_type": "string"
+            }
+          ],
+          "referenced_type_ids": [
+            "string"
+          ],
+          "status": "string",
+          "summary": "string",
+          "target_restrictions": [],
+          "trap_behavior": "string",
+          "verification_restrictions": "string"
+        },
+        {
+          "aliases": [],
+          "availability": "string",
+          "call_forms": [
+            {
+              "form": "string",
+              "receiver": "null",
+              "spelling": "string"
+            }
+          ],
+          "category": "string",
+          "constraints": "string",
+          "effects": [],
+          "examples": [
+            {
+              "code": "string",
+              "expected": "string",
+              "expected_code": "null",
+              "kind": "string",
+              "title": "string"
+            }
+          ],
+          "id": "string",
+          "notes": [
+            "string"
+          ],
+          "overloads": [
+            {
+              "form": "string",
+              "params": [
+                {
+                  "mode": "string",
+                  "name": "string",
+                  "type_expr": "string"
+                }
+              ],
+              "receiver": "null",
+              "return_note": "string",
+              "return_type": "string"
+            }
+          ],
+          "referenced_type_ids": [
+            "string"
+          ],
+          "status": "string",
+          "summary": "string",
+          "target_restrictions": [],
+          "trap_behavior": "string",
+          "verification_restrictions": "string"
+        }
+      ],
+      "excluded_internal_categories": [
+        {
+          "category": "string",
+          "public_alternative": "string",
+          "reason": "string",
+          "scope": "string"
+        }
+      ]
+    },
+    "schema_version": "integer",
+    "selector": "null",
+    "toolchain": "string",
+    "topic": "string"
+  },
+  "describe_builtins_item": {
+    "kind": "string",
+    "results": {
+      "builtin": {
+        "aliases": [
+          "string"
+        ],
+        "availability": "string",
+        "call_forms": [
+          {
+            "form": "string",
+            "receiver": "null",
+            "spelling": "string"
+          },
+          {
+            "form": "string",
+            "receiver": "string",
+            "spelling": "string"
+          }
+        ],
+        "category": "string",
+        "constraints": "string",
+        "effects": [],
+        "examples": [
+          {
+            "code": "string",
+            "expected": "string",
+            "expected_code": "null",
+            "kind": "string",
+            "title": "string"
+          },
+          {
+            "code": "string",
+            "expected": "string",
+            "expected_code": "string",
+            "kind": "string",
+            "title": "string"
+          }
+        ],
+        "id": "string",
+        "notes": [
+          "string"
+        ],
+        "overloads": [
+          {
+            "form": "string",
+            "params": [
+              {
+                "mode": "string",
+                "name": "string",
+                "type_expr": "string"
+              }
+            ],
+            "receiver": "null",
+            "return_note": "string",
+            "return_type": "string"
+          },
+          {
+            "form": "string",
+            "params": [
+              {
+                "mode": "string",
+                "name": "string",
+                "type_expr": "string"
+              }
+            ],
+            "receiver": "string",
+            "return_note": "string",
+            "return_type": "string"
+          }
+        ],
+        "referenced_type_ids": [
+          "string"
+        ],
+        "status": "string",
+        "summary": "string",
+        "target_restrictions": [],
+        "trap_behavior": "string",
+        "verification_restrictions": "string"
+      },
+      "entry_kind": "string"
+    },
+    "schema_version": "integer",
+    "selector": "string",
+    "toolchain": "string",
+    "topic": "string"
+  },
+  "describe_builtins_qualified": {
+    "kind": "string",
+    "results": {
+      "builtin": {
+        "aliases": [
+          "string"
+        ],
+        "availability": "string",
+        "call_forms": [
+          {
+            "form": "string",
+            "receiver": "null",
+            "spelling": "string"
+          },
+          {
+            "form": "string",
+            "receiver": "string",
+            "spelling": "string"
+          }
+        ],
+        "category": "string",
+        "constraints": "string",
+        "effects": [],
+        "examples": [
+          {
+            "code": "string",
+            "expected": "string",
+            "expected_code": "null",
+            "kind": "string",
+            "title": "string"
+          },
+          {
+            "code": "string",
+            "expected": "string",
+            "expected_code": "string",
+            "kind": "string",
+            "title": "string"
+          }
+        ],
+        "id": "string",
+        "notes": [
+          "string"
+        ],
+        "overloads": [
+          {
+            "form": "string",
+            "params": [
+              {
+                "mode": "string",
+                "name": "string",
+                "type_expr": "string"
+              }
+            ],
+            "receiver": "null",
+            "return_note": "string",
+            "return_type": "string"
+          },
+          {
+            "form": "string",
+            "params": [
+              {
+                "mode": "string",
+                "name": "string",
+                "type_expr": "string"
+              }
+            ],
+            "receiver": "string",
+            "return_note": "string",
+            "return_type": "string"
+          }
+        ],
+        "referenced_type_ids": [
+          "string"
+        ],
+        "status": "string",
+        "summary": "string",
+        "target_restrictions": [],
+        "trap_behavior": "string",
+        "verification_restrictions": "string"
+      },
+      "entry_kind": "string"
+    },
+    "schema_version": "integer",
+    "selector": "string",
+    "toolchain": "string",
+    "topic": "string"
+  },
   "describe_diagnostics": {
     "kind": "string",
     "results": {
