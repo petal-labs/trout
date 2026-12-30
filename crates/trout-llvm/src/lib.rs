@@ -831,6 +831,12 @@ fn emit_fn(
                                 MirOperand::Local(n) => {
                                     load_ptr(out, n, &mfn.locals, &mut next_tmp)
                                 }
+                                MirOperand::ConstI64(0) => "null".to_string(),
+                                MirOperand::ConstI64(n) => {
+                                    let p = next_tmp();
+                                    let _ = writeln!(out, "  {p} = inttoptr i64 {n} to ptr");
+                                    p
+                                }
                                 _ => "null".to_string(),
                             }
                         } else {

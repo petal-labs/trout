@@ -912,18 +912,45 @@ impl FileTable {
     fn group_operation(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
         if op == Op::GroupReownHandle as i64 {
             let Ok(bytes) = <[u8; 8]>::try_from(buf) else {
-                return crate::task_pool::GROUP_ERR_INVALID_CAPACITY;
+                self.services.on_transfer_failed();
+                return crate::task_pool::GROUP_ERR_TRANSFER_FAILED;
             };
             let handle_id = i64::from_le_bytes(bytes);
-            if !self.services.group_attach_handle(arg, handle_id) {
-                return crate::task_pool::GROUP_ERR_STALE;
+            if handle_id <= 0 || !self.services.group_can_attach_handle(arg) {
+                self.services.on_transfer_failed();
+                return crate::task_pool::GROUP_ERR_TRANSFER_FAILED;
             }
-            if let Some(net) = self.services.net.as_mut() {
-                let _ = net.reown(handle_id, owner);
+            let reowned = self
+                .services
+                .net
+                .as_mut()
+                .is_some_and(|net| net.reown(handle_id, owner));
+            if !reowned {
+                self.services.on_transfer_failed();
+                return crate::task_pool::GROUP_ERR_TRANSFER_FAILED;
+            }
+            if !self.services.group_attach_handle(arg, handle_id) {
+                self.services.on_transfer_failed();
+                return crate::task_pool::GROUP_ERR_TRANSFER_FAILED;
             }
             return 0;
         }
-        let (result, handles) = self.services.group_operation(op, arg, owner);
+        let explicit_budget = if op == Op::GroupBegin as i64 && buf.len() == 8 {
+            let Ok(bytes) = <[u8; 8]>::try_from(buf) else {
+                return crate::task_pool::GROUP_ERR_INVALID_CAPACITY;
+            };
+            let b = i64::from_le_bytes(bytes);
+            if b <= 0 {
+                self.services.on_budget_rejected();
+                return crate::task_pool::GROUP_ERR_BUDGET_EXCEEDED;
+            }
+            Some(b as u64)
+        } else {
+            None
+        };
+        let (result, handles) =
+            self.services
+                .group_operation_with_budget(op, arg, owner, explicit_budget);
         for id in handles.into_iter().rev() {
             self.release_handle(id);
         }

@@ -8,6 +8,7 @@ pub struct TaskPoolTelemetry {
     pub live_slots: u64,
     pub peak_slots: u64,
     pub admission_stalls: u64,
+    pub budget_rejections: u64,
     pub reserved_bytes_live: u64,
     pub reserved_bytes_peak: u64,
     pub outstanding_io_current: u64,
@@ -15,6 +16,105 @@ pub struct TaskPoolTelemetry {
     pub io_acks: u64,
     pub premature_reclaim_rejections: u64,
     pub stale_wakes_rejected: u64,
+}
+
+/// Reason a bounded slot + budget reservation was refused without mutating pool state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReserveError {
+    /// All slot indices are currently occupied (temporarily full group).
+    Full,
+    /// Slot capacity remains available, but admitting another slot would exceed the byte budget.
+    BudgetExceeded,
+    /// Capacity, frame size, or total budget calculation overflowed.
+    Overflow,
+}
+
+/// Exact overflow-checked budget specification for a homogeneous dynamic `TaskGroup`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskGroupBudgetSpec {
+    pub capacity: usize,
+    pub frame_bytes_per_slot: u64,
+    pub runtime_slot_bytes: u64,
+    pub per_slot_bytes: u64,
+    pub shared_group_bytes: u64,
+    pub total_frames_bytes: u64,
+    pub total_runtime_bytes: u64,
+    pub total_max_bytes: u64,
+    pub budget_limit_bytes: u64,
+}
+
+impl TaskGroupBudgetSpec {
+    /// Validates and computes exact group memory accounting with overflow checks before every
+    /// multiplication or alignment. Distinguishes `ReserveError::Overflow` from
+    /// `ReserveError::BudgetExceeded`.
+    pub fn compute(
+        capacity: usize,
+        frame_bytes: usize,
+        runtime_slot_bytes: u64,
+        shared_group_bytes: u64,
+        explicit_budget: Option<u64>,
+    ) -> Result<Self, ReserveError> {
+        if capacity == 0 || capacity > MAX_GROUP_CAPACITY {
+            return Err(ReserveError::Overflow);
+        }
+        let raw_frame = u64::try_from(frame_bytes).map_err(|_| ReserveError::Overflow)?;
+        if raw_frame == 0 {
+            return Err(ReserveError::Overflow);
+        }
+        let rem = raw_frame % 8;
+        let frame_bytes_per_slot = if rem == 0 {
+            raw_frame
+        } else {
+            raw_frame
+                .checked_add(8 - rem)
+                .ok_or(ReserveError::Overflow)?
+        };
+        let per_slot_bytes = frame_bytes_per_slot
+            .checked_add(runtime_slot_bytes)
+            .ok_or(ReserveError::Overflow)?;
+        let cap_u64 = capacity as u64;
+        let total_frames_bytes = cap_u64
+            .checked_mul(frame_bytes_per_slot)
+            .ok_or(ReserveError::Overflow)?;
+        let runtime_slots_bytes = cap_u64
+            .checked_mul(runtime_slot_bytes)
+            .ok_or(ReserveError::Overflow)?;
+        let total_runtime_bytes = shared_group_bytes
+            .checked_add(runtime_slots_bytes)
+            .ok_or(ReserveError::Overflow)?;
+        let total_max_bytes = total_frames_bytes
+            .checked_add(total_runtime_bytes)
+            .ok_or(ReserveError::Overflow)?;
+        if i64::try_from(total_max_bytes).is_err() {
+            return Err(ReserveError::Overflow);
+        }
+        let min_one_slot = shared_group_bytes
+            .checked_add(per_slot_bytes)
+            .ok_or(ReserveError::Overflow)?;
+        let budget_limit_bytes = match explicit_budget {
+            Some(limit) => {
+                if i64::try_from(limit).is_err() {
+                    return Err(ReserveError::Overflow);
+                }
+                if limit < min_one_slot {
+                    return Err(ReserveError::BudgetExceeded);
+                }
+                limit
+            }
+            None => total_max_bytes,
+        };
+        Ok(Self {
+            capacity,
+            frame_bytes_per_slot,
+            runtime_slot_bytes,
+            per_slot_bytes,
+            shared_group_bytes,
+            total_frames_bytes,
+            total_runtime_bytes,
+            total_max_bytes,
+            budget_limit_bytes,
+        })
+    }
 }
 
 /// Platform-enforced upper bound on a single homogeneous dynamic task group's capacity.
@@ -31,6 +131,8 @@ pub const GROUP_ERR_CANCELLED: i64 = -6;
 pub const GROUP_ERR_STALE: i64 = -7;
 pub const GROUP_ERR_EMPTY: i64 = -8;
 pub const GROUP_ERR_PREMATURE_RECLAIM: i64 = -9;
+pub const GROUP_ERR_BUDGET_EXCEEDED: i64 = -10;
+pub const GROUP_ERR_TRANSFER_FAILED: i64 = -11;
 
 /// Query selectors for `Op::GroupQuery`.
 pub const GROUP_QUERY_CAPACITY: i64 = 0;
@@ -41,6 +143,11 @@ pub const GROUP_QUERY_IS_FAILED: i64 = 4;
 pub const GROUP_QUERY_IS_CANCELLED: i64 = 5;
 pub const GROUP_QUERY_RESERVE_STATUS: i64 = 6;
 pub const GROUP_QUERY_HAS_ERROR: i64 = 7;
+pub const GROUP_QUERY_FRAME_BYTES: i64 = 8;
+pub const GROUP_QUERY_SLOT_BYTES: i64 = 9;
+pub const GROUP_QUERY_SHARED_BYTES: i64 = 10;
+pub const GROUP_QUERY_RESERVED_BYTES: i64 = 11;
+pub const GROUP_QUERY_BUDGET_BYTES: i64 = 12;
 
 /// Generation-checked slot identifier for dynamic task groups.
 ///
@@ -188,7 +295,9 @@ pub struct TaskPool {
     capacity_slots: usize,
     active_slots: usize,
     in_flight_io: usize,
-    slot_bytes: usize,
+    slot_bytes: u64,
+    budget_bytes: Option<u64>,
+    reserved_bytes_live: u64,
     telemetry: Option<TaskPoolTelemetry>,
 }
 
@@ -199,6 +308,21 @@ impl TaskPool {
             active_slots: 0,
             in_flight_io: 0,
             slot_bytes: 0,
+            budget_bytes: None,
+            reserved_bytes_live: 0,
+            telemetry: None,
+        }
+    }
+
+    /// Creates a `TaskPool` enforcing both fixed slot capacity and an optional byte budget.
+    pub fn with_budget(capacity_slots: usize, slot_bytes: u64, budget_bytes: Option<u64>) -> Self {
+        Self {
+            capacity_slots,
+            active_slots: 0,
+            in_flight_io: 0,
+            slot_bytes,
+            budget_bytes,
+            reserved_bytes_live: 0,
             telemetry: None,
         }
     }
@@ -209,16 +333,19 @@ impl TaskPool {
             capacity_slots,
             active_slots: 0,
             in_flight_io: 0,
-            slot_bytes,
+            slot_bytes: slot_bytes as u64,
+            budget_bytes: None,
+            reserved_bytes_live: 0,
             telemetry: Some(TaskPoolTelemetry::default()),
         }
     }
 
     pub fn enable_telemetry(&mut self, slot_bytes: usize) {
-        self.slot_bytes = slot_bytes;
+        self.slot_bytes = slot_bytes as u64;
+        self.reserved_bytes_live = (self.active_slots as u64).saturating_mul(self.slot_bytes);
         if self.telemetry.is_none() {
             let live_slots = self.active_slots as u64;
-            let live_bytes = live_slots.saturating_mul(slot_bytes as u64);
+            let live_bytes = self.reserved_bytes_live;
             let live_io = self.in_flight_io as u64;
             self.telemetry = Some(TaskPoolTelemetry {
                 slots_admitted: live_slots,
@@ -253,21 +380,59 @@ impl TaskPool {
         self.capacity_slots.saturating_sub(self.active_slots)
     }
 
-    pub fn try_spawn_slot(&mut self) -> Result<(), PoolFull> {
+    pub fn reserved_bytes_live(&self) -> u64 {
+        self.reserved_bytes_live
+    }
+
+    pub fn budget_bytes(&self) -> Option<u64> {
+        self.budget_bytes
+    }
+
+    /// Returns `true` iff reserving one additional slot fits inside the configured byte budget.
+    pub fn can_reserve_budget(&self) -> bool {
+        match self.budget_bytes {
+            Some(limit) => self
+                .reserved_bytes_live
+                .checked_add(self.slot_bytes)
+                .is_some_and(|next| next <= limit),
+            None => self
+                .reserved_bytes_live
+                .checked_add(self.slot_bytes)
+                .is_some(),
+        }
+    }
+
+    /// Atomically reserves one slot and its per-slot byte budget.
+    /// On failure (`Full`, `BudgetExceeded`, or `Overflow`), neither `active_slots` nor
+    /// `reserved_bytes_live` is modified.
+    pub fn try_reserve_slot_budget(&mut self) -> Result<(), ReserveError> {
         if self.remaining() == 0 {
             if let Some(t) = &mut self.telemetry {
                 t.admission_stalls = t.admission_stalls.saturating_add(1);
             }
-            return Err(PoolFull);
+            return Err(ReserveError::Full);
+        }
+        let next_bytes = self
+            .reserved_bytes_live
+            .checked_add(self.slot_bytes)
+            .ok_or(ReserveError::Overflow)?;
+        if let Some(limit) = self.budget_bytes
+            && next_bytes > limit
+        {
+            if let Some(t) = &mut self.telemetry {
+                t.budget_rejections = t.budget_rejections.saturating_add(1);
+            }
+            return Err(ReserveError::BudgetExceeded);
         }
         self.active_slots += 1;
+        self.reserved_bytes_live = next_bytes;
         if let Some(t) = &mut self.telemetry {
             t.slots_admitted = t.slots_admitted.saturating_add(1);
             t.live_slots = self.active_slots as u64;
             if t.live_slots > t.peak_slots {
                 t.peak_slots = t.live_slots;
             }
-            t.reserved_bytes_live = t.live_slots.saturating_mul(self.slot_bytes as u64);
+            t.reserved_bytes_live = self.reserved_bytes_live;
             if t.reserved_bytes_live > t.reserved_bytes_peak {
                 t.reserved_bytes_peak = t.reserved_bytes_live;
             }
@@ -275,16 +440,21 @@ impl TaskPool {
         Ok(())
     }
 
-    /// Reclaims one completed or cancelled slot back to the pool once its I/O is acknowledged.
+    pub fn try_spawn_slot(&mut self) -> Result<(), PoolFull> {
+        self.try_reserve_slot_budget().map_err(|_| PoolFull)
+    }
+
+    /// Reclaims one completed or cancelled slot and its reserved byte budget once I/O is acknowledged.
     pub fn release_slot(&mut self) -> bool {
         if self.active_slots == 0 {
             return false;
         }
         self.active_slots -= 1;
+        self.reserved_bytes_live = self.reserved_bytes_live.saturating_sub(self.slot_bytes);
         if let Some(t) = &mut self.telemetry {
             t.slots_reclaimed = t.slots_reclaimed.saturating_add(1);
             t.live_slots = self.active_slots as u64;
-            t.reserved_bytes_live = t.live_slots.saturating_mul(self.slot_bytes as u64);
+            t.reserved_bytes_live = self.reserved_bytes_live;
         }
         true
     }
@@ -325,6 +495,7 @@ impl TaskPool {
         }
         let reclaimed = self.active_slots as u64;
         self.active_slots = 0;
+        self.reserved_bytes_live = 0;
         if let Some(t) = &mut self.telemetry {
             t.slots_reclaimed = t.slots_reclaimed.saturating_add(reclaimed);
             t.live_slots = 0;
@@ -385,5 +556,95 @@ mod tests {
         assert_eq!(t.slots_reclaimed, 1);
         assert_eq!(t.peak_slots, 2);
         assert_eq!(t.admission_stalls, 1);
+    }
+
+    #[test]
+    fn budget_spec_checks_exact_fit_one_byte_short_and_overflow() {
+        let spec = TaskGroupBudgetSpec::compute(4, 128, 248, 448, None).unwrap();
+        assert_eq!(spec.per_slot_bytes, 376);
+        assert_eq!(spec.total_frames_bytes, 512);
+        assert_eq!(spec.total_runtime_bytes, 448 + 4 * 248);
+        assert_eq!(spec.total_max_bytes, 512 + 448 + 4 * 248);
+        assert_eq!(spec.budget_limit_bytes, spec.total_max_bytes);
+
+        // Exact fit at 2 slots out of 4 capacity.
+        let exact_2 = TaskGroupBudgetSpec::compute(4, 128, 248, 448, Some(448 + 2 * 376)).unwrap();
+        assert_eq!(exact_2.budget_limit_bytes, 448 + 2 * 376);
+        assert!(
+            exact_2.shared_group_bytes + 2 * exact_2.per_slot_bytes <= exact_2.budget_limit_bytes
+        );
+        assert!(
+            exact_2.shared_group_bytes + 3 * exact_2.per_slot_bytes > exact_2.budget_limit_bytes
+        );
+
+        // 1 byte short of 2 slots -> only 1 slot fits.
+        let short_2 =
+            TaskGroupBudgetSpec::compute(4, 128, 248, 448, Some(448 + 2 * 376 - 1)).unwrap();
+        assert!(short_2.shared_group_bytes + short_2.per_slot_bytes <= short_2.budget_limit_bytes);
+        assert!(
+            short_2.shared_group_bytes + 2 * short_2.per_slot_bytes > short_2.budget_limit_bytes
+        );
+
+        // 1 byte short of 1 slot -> creation fails with BudgetExceeded.
+        assert_eq!(
+            TaskGroupBudgetSpec::compute(4, 128, 248, 448, Some(448 + 376 - 1)),
+            Err(ReserveError::BudgetExceeded)
+        );
+
+        // Zero capacity, above max capacity, and arithmetic overflow return Overflow.
+        assert_eq!(
+            TaskGroupBudgetSpec::compute(0, 128, 248, 448, None),
+            Err(ReserveError::Overflow)
+        );
+        assert_eq!(
+            TaskGroupBudgetSpec::compute(MAX_GROUP_CAPACITY + 1, 128, 248, 448, None),
+            Err(ReserveError::Overflow)
+        );
+        assert_eq!(
+            TaskGroupBudgetSpec::compute(4, usize::MAX, 248, 448, None),
+            Err(ReserveError::Overflow)
+        );
+        assert_eq!(
+            TaskGroupBudgetSpec::compute(4, (i64::MAX as usize) / 2, 248, 448, None),
+            Err(ReserveError::Overflow)
+        );
+    }
+
+    #[test]
+    fn task_pool_separates_budget_exceeded_from_full_and_rolls_back_atomically() {
+        let mut pool = TaskPool::with_budget(4, 256, Some(512));
+        pool.enable_telemetry(256);
+        assert_eq!(pool.budget_bytes(), Some(512));
+        assert!(pool.can_reserve_budget());
+        assert_eq!(pool.try_reserve_slot_budget(), Ok(()));
+        assert_eq!(pool.try_reserve_slot_budget(), Ok(()));
+        assert!(!pool.can_reserve_budget());
+        // Capacity still has 2 free slots, so failure MUST be BudgetExceeded (not Full) and leave state untouched.
+        assert_eq!(
+            pool.try_reserve_slot_budget(),
+            Err(ReserveError::BudgetExceeded)
+        );
+        assert_eq!(pool.active_slots(), 2);
+        assert_eq!(pool.reserved_bytes_live(), 512);
+        let t = pool.telemetry().unwrap();
+        assert_eq!(t.budget_rejections, 1);
+        assert_eq!(t.admission_stalls, 0);
+
+        // Releasing one slot frees 256 bytes so another admission succeeds.
+        assert!(pool.release_slot());
+        assert!(pool.can_reserve_budget());
+        assert_eq!(pool.try_reserve_slot_budget(), Ok(()));
+        assert_eq!(pool.active_slots(), 2);
+        assert_eq!(pool.reserved_bytes_live(), 512);
+
+        // When budget allows all slots, exceeding capacity returns Full (not BudgetExceeded).
+        let mut full_pool = TaskPool::with_budget(2, 64, Some(1024));
+        full_pool.enable_telemetry(64);
+        assert_eq!(full_pool.try_reserve_slot_budget(), Ok(()));
+        assert_eq!(full_pool.try_reserve_slot_budget(), Ok(()));
+        assert_eq!(full_pool.try_reserve_slot_budget(), Err(ReserveError::Full));
+        let ft = full_pool.telemetry().unwrap();
+        assert_eq!(ft.admission_stalls, 1);
+        assert_eq!(ft.budget_rejections, 0);
     }
 }

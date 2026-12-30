@@ -124,6 +124,22 @@ pub fn apply_parts(
     }
 }
 
+/// Reads the current live generation of slot `index` without mutating the table.
+pub fn generation_of(table: &[i64], index: i64) -> Option<i64> {
+    let (head, slots) = table.split_at_checked(HEADER as usize)?;
+    if !(0..head[3]).contains(&index) {
+        return None;
+    }
+    let offset = usize::try_from(index).ok()?.checked_mul(2)?;
+    let pair = slots.get(offset..offset + 2)?;
+    (pair[0] == LIVE).then_some(pair[1])
+}
+
+/// Returns the number of permanently retired slots whose generation reached `u32::MAX`.
+pub fn retired_count(table: &[i64]) -> Option<i64> {
+    table.get(5).copied()
+}
+
 fn slot(slots: &mut [i64], index: i64) -> Option<&mut [i64; 2]> {
     let offset = usize::try_from(index).ok()?.checked_mul(2)?;
     slots.get_mut(offset..)?.first_chunk_mut()
@@ -137,12 +153,17 @@ mod tests {
         let mut table = [0; 8];
         assert!(apply(&mut table, INIT, 1, 0).is_some());
         assert_eq!(apply(&mut table, INSERT, 0, 0), Some(0));
+        assert_eq!(generation_of(&table, 0), Some(1));
         table[7] = u32::MAX.into();
+        assert_eq!(generation_of(&table, 0), Some(u32::MAX.into()));
         assert_eq!(apply(&mut table, REMOVE, 0, 0), None);
         assert_eq!(apply(&mut table, REMOVE, 0, u32::MAX.into()), Some(0));
-        assert_eq!(table[5], 1);
+        assert_eq!(retired_count(&table), Some(1));
+        assert_eq!(generation_of(&table, 0), None);
+        assert_eq!(generation_of(&table, 99), None);
         assert_eq!(apply(&mut table, INSERT, 0, 0), None);
         assert_eq!(apply(&mut table, GET, 0, u32::MAX.into()), None);
         assert_eq!(apply(&mut [], INIT, 1, 0), None);
+        assert_eq!(retired_count(&[]), None);
     }
 }

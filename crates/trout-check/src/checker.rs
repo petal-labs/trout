@@ -4,7 +4,7 @@
 
 mod task_group;
 mod threads;
-pub use task_group::group_connection_handle;
+pub use task_group::{TransferClass, group_connection_handle};
 pub use threads::thread_handle;
 
 use crate::layout::{
@@ -1286,8 +1286,12 @@ impl ValueType {
                     .map(|t| Self::from_ast(t, bindings))
                     .collect::<Option<_>>()?,
             }),
+            TypeKind::Array { elem, .. } => Some(Self {
+                name: "[]".into(),
+                args: vec![Self::from_ast(elem, bindings)?],
+            }),
             TypeKind::Dyn(path) => Some(Self::named(&format!("dyn {}", path.last_ident()))),
-            _ => None,
+            TypeKind::Fn { .. } => Some(Self::named("fn")),
         }
     }
 
@@ -2076,7 +2080,10 @@ impl CallChecker<'_> {
         };
         if let ExprKind::Field { target: recv, name } = &target.kind
             && matches!(&recv.kind, ExprKind::Ident(s) if Some(s) == self.scope_var.as_ref())
-            && matches!(name.as_str(), "group" | "group_with")
+            && matches!(
+                name.as_str(),
+                "group" | "group_with" | "group_budgeted" | "group_with_budget"
+            )
         {
             return self.check_task_group_call(call_span, name, explicit, args);
         }

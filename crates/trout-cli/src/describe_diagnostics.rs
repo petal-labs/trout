@@ -117,8 +117,8 @@ const fn simple_diag(
     }
 }
 
-/// Non-registry active diagnostics (66 entries); combined with the 22 `ErrorKind::ALL`
-/// registry diagnostics (`E0500`–`E0521`) to form all 88 audited active codes.
+/// Non-registry active diagnostics (67 entries); combined with the 22 `ErrorKind::ALL`
+/// registry diagnostics (`E0500`–`E0521`) to form all 89 audited active codes.
 const CORE_DIAGNOSTICS: &[DiagnosticEntry] = &[
     // --- Lexer (E0001-E0003) ---
     simple_diag(
@@ -857,8 +857,60 @@ pub fn good_split(mut tasks: TaskPool, mut p: @stack) -> Result[(i64, i64), Pool
                 "Buffer freeze (`into_str`) or mapped-bytes borrow violated exclusivity or escaped.",
             ),
         ],
-        &["E0304", "E0310"],
+        &["E0304", "E0310", "E0321"],
     ),
+    DiagnosticEntry {
+        code: "E0321",
+        subsystem: "checker",
+        phase: "check",
+        default_severity: "error",
+        summary: "Disallowed ownership transfer or capture across a task-group or worker boundary.",
+        explanation: "A `TaskGroup` context, input, result, or closure attempted to transfer a borrowed view (`Str`, `Bytes`, `Slice`, `@p` struct), a shared pool cursor or disjoint subpool (`StackPool`, `Chunk`), a scheduler-pinned resource (`TcpListener`, `File`, `Channel`), a linear handle hidden inside a record, an implicit outer capture, or a connection handle without `move`.",
+        guidance: "Pass pure copied values or sealed sync handles across task boundaries, transfer accepted connection streams (`TcpStream`, `TlsStream`, `UnixStream`) directly with `move`, allocate disjoint local `StackPool::fixed(...)` pools inside each worker, and return pure copied results.",
+        variants: &[
+            single_error_variant(
+                "borrowed_view_or_pool_crossing_task",
+                "A borrowed view, region-bound struct, or pool cursor crossed a task-group input, context, or result boundary.",
+            ),
+            single_error_variant(
+                "scheduler_pinned_or_hidden_handle",
+                "A scheduler-pinned handle or linear handle hidden inside a record/container crossed a task boundary.",
+            ),
+            single_error_variant(
+                "disallowed_task_closure_capture",
+                "A task-group worker closure implicitly captured an outer binding or `self`.",
+            ),
+        ],
+        related_codes: &["E0305", "E0310", "E0320"],
+        example: Some(DiagnosticFixExample {
+            title: "Pass copied values instead of borrowed `Str` across a task group",
+            failing: "use std::task\n\
+fn bad_worker(s: Str) -> Result[i64, i64] { Ok(s.len) }\n\
+pub fn bad_group() -> i64 ! Async {\n\
+    let mut tasks = TaskPool::fixed(2)\n\
+    pool frames = StackPool::fixed(4096)\n\
+    async scope(mut tasks) |s| {\n\
+        let _ = s.group(mut frames, 2, bad_worker)\n\
+        0\n\
+    }\n\
+}\n",
+            corrected: "use std::task\n\
+fn good_worker(n: i64) -> Result[i64, i64] { Ok(n + 1) }\n\
+pub fn good_group() -> i64 ! Async {\n\
+    let mut tasks = TaskPool::fixed(2)\n\
+    pool frames = StackPool::fixed(4096)\n\
+    async scope(mut tasks) |s| {\n\
+        let mut g = match s.group(mut frames, 2, good_worker) {\n\
+            Ok(gr) => gr,\n\
+            Err(_) => return -1,\n\
+        }\n\
+        let _ = g.try_spawn(41)\n\
+        let _ = g.drain().await\n\
+        0\n\
+    }\n\
+}\n",
+        }),
+    },
     // --- Runtime inline code (E0412) ---
     simple_diag(
         "E0412",
@@ -1589,7 +1641,7 @@ mod tests {
     #[test]
     fn all_active_diagnostics_are_unique_cross_linked_and_exclude_retired_codes() {
         let all = all_diagnostics();
-        assert_eq!(all.len(), 88);
+        assert_eq!(all.len(), 89);
 
         let codes: BTreeSet<&str> = all.iter().map(|d| d.code).collect();
         assert_eq!(codes.len(), all.len(), "duplicate diagnostic code");
@@ -1786,5 +1838,42 @@ mod tests {
         // 9. Runtime inline code E0412 resolves in catalog.
         let e0412 = find_diagnostic("E0412").unwrap();
         assert_eq!(e0412.subsystem, "runtime");
+
+        // 10. E0321 failing and corrected task-group ownership-transfer examples.
+        let e0321 = find_diagnostic("E0321").unwrap();
+        assert!(e0321.variants.len() >= 3);
+        let ex_321 = e0321.example.unwrap();
+        let bad_321_ast = parse_source(ex_321.failing).unwrap();
+        let bad_321_linked: Vec<_> = trout_check::stdlib::link(vec![(
+            "e0321_bad.tr".into(),
+            ex_321.failing.into(),
+            bad_321_ast,
+        )])
+        .unwrap()
+        .into_iter()
+        .map(|(_, _, f)| f)
+        .collect();
+        let bad_321 = check_workspace(&bad_321_linked, &[], CheckOptions::default());
+        assert!(
+            bad_321.diagnostics.iter().any(|d| d.code == "E0321"),
+            "expected E0321, got {:?}",
+            bad_321.diagnostics
+        );
+        let good_321_ast = parse_source(ex_321.corrected).unwrap();
+        let good_321_linked: Vec<_> = trout_check::stdlib::link(vec![(
+            "e0321_good.tr".into(),
+            ex_321.corrected.into(),
+            good_321_ast,
+        )])
+        .unwrap()
+        .into_iter()
+        .map(|(_, _, f)| f)
+        .collect();
+        let good_321 = check_workspace(&good_321_linked, &[], CheckOptions::default());
+        assert!(
+            good_321.diagnostics.is_empty(),
+            "corrected E0321 example should check cleanly, got {:?}",
+            good_321.diagnostics
+        );
     }
 }

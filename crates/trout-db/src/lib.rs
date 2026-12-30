@@ -14,7 +14,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use trout_check::{
     AsyncFrameLayout, CheckOptions, CheckOutput, PackagePolicy, ResolvedProject, TargetProfile,
-    VerifierPolicy, check_workspace_with_policy, compute_spec_lock,
+    TaskMemoryBudget, VerifierPolicy, check_workspace_with_policy, compute_spec_lock,
+    compute_task_group_budget,
 };
 use trout_core::{Sha256, sha256_prefixed};
 use trout_kernel::{KERNEL_VERSION, ProofStatus, ProofTier};
@@ -272,7 +273,8 @@ impl TroutDb {
         mir_fingerprint: &str,
     ) -> String {
         let mut h = Sha256::new();
-        h.update(b"trout-object-cache-v4\0");
+        // v5: per-task memory budgets, atomic frames-pool rollback, and runtime transfer guards (#233).
+        h.update(b"trout-object-cache-v5\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
         h.update(triple.as_bytes());
@@ -599,15 +601,21 @@ impl TroutDb {
             strict_verify: false,
         });
         let computed = out.async_frames.get(fn_name)?.clone();
-        let key = (self.target_triple(), fn_name.to_owned());
+        let triple = self.target_triple();
+        let key = (triple, fn_name.to_owned());
         let dep_hash = {
             let mut h = Sha256::new();
-            h.update(b"trout-layout-graph-v2\0");
+            // v3: includes target triple, child StackPool::fixed frame bytes, and frame alignment (#233).
+            h.update(b"trout-layout-graph-v3\0");
+            h.update(triple.as_bytes());
+            h.update(b"\0");
             h.update(self.policy.target_arith.as_bytes());
             h.update(b"\0");
             h.update(fn_name.as_bytes());
             h.update(b"\0");
             h.update(&computed.total_size.to_le_bytes());
+            h.update(&computed.child_pool_bytes.to_le_bytes());
+            h.update(&computed.align.to_le_bytes());
             for (k, sz) in &computed.captured_locals {
                 h.update(k.as_bytes());
                 h.update(&sz.to_le_bytes());
@@ -631,6 +639,21 @@ impl TroutDb {
         self.metrics.layout_rebuilds += 1;
         self.layout_cache.insert(key, (dep_hash, computed.clone()));
         Some(computed)
+    }
+
+    /// Queries the overflow-checked per-task and group memory budget for a dynamic `TaskGroup`
+    /// executing `fn_name` at `capacity` slots on the currently selected `TargetProfile`.
+    pub fn query_task_group_budget(
+        &mut self,
+        fn_name: &str,
+        capacity: u64,
+    ) -> Option<TaskMemoryBudget> {
+        let frame = self.query_async_frame_layout(fn_name)?;
+        let target = self
+            .selected_target
+            .or_else(|| TargetProfile::host().ok())
+            .unwrap_or(TargetProfile::LINUX_X64);
+        compute_task_group_budget(&frame, capacity, target)
     }
 }
 
@@ -1180,5 +1203,68 @@ mod tests {
         write_proof_entry(&cache_dir, V3_TAG, "none", "sha256:c", "sha256:k");
         assert_eq!(disk_proof_is_hit(&cache_dir), None);
         let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn task_group_budget_query_tracks_target_and_child_pool_invalidation() {
+        let mut db = TroutDb::new();
+        let spec_src = r#"
+            spec work.svc {
+                pub fn handle(x: i64) -> i64 ! Async
+                  ens ret >= x
+            }
+        "#;
+        let impl_v1 = r#"
+            impl work.svc {
+                pub fn handle(x: i64) -> i64 ! Async {
+                    pool scratch = StackPool::fixed(512)
+                    let y: i64 = ping(x).await
+                    y
+                }
+            }
+        "#;
+        let worker_src = r#"
+            pub fn parent_worker(x: i64) -> i64 ! Async {
+                let r: i64 = handle(x).await
+                r
+            }
+        "#;
+        db.set_file("svc.spec.tr", spec_src).unwrap();
+        db.set_file("impl.tr", impl_v1).unwrap();
+        db.set_file("worker.tr", worker_src).unwrap();
+
+        db.set_target(TargetProfile::LINUX_X64);
+        let b64 = db.query_task_group_budget("parent_worker", 16).unwrap();
+        assert_eq!(b64.pointer_bytes, 8);
+        assert!(b64.child_pool_bytes_per_slot >= 512);
+
+        db.set_target(TargetProfile::WASM32_WASIP1);
+        let b32 = db.query_task_group_budget("parent_worker", 16).unwrap();
+        assert_eq!(b32.pointer_bytes, 4);
+        assert!(b32.total_runtime_bytes < b64.total_runtime_bytes);
+
+        // Proof stays cached while editing the callee's internal child StackPool invalidates layout.
+        db.set_target(TargetProfile::LINUX_X64);
+        let p1 = db.query_proof("parent_worker", worker_src, &["work.svc".into()], || {
+            ProofStatus::proven("sha256:p1", ProofTier::Tier0Builtin, "sha256:k1")
+        });
+        let impl_v2 = r#"
+            impl work.svc {
+                pub fn handle(x: i64) -> i64 ! Async {
+                    pool scratch = StackPool::fixed(2048)
+                    let y: i64 = ping(x).await
+                    y
+                }
+            }
+        "#;
+        db.set_file("impl.tr", impl_v2).unwrap();
+        let p2 = db.query_proof("parent_worker", worker_src, &["work.svc".into()], || {
+            panic!("caller proof must remain valid when only callee child StackPool size changes");
+        });
+        assert_eq!(p1, p2);
+        let b64_v2 = db.query_task_group_budget("parent_worker", 16).unwrap();
+        assert!(b64_v2.child_pool_bytes_per_slot > b64.child_pool_bytes_per_slot);
+        assert!(b64_v2.total_frames_pool_bytes > b64.total_frames_pool_bytes);
+        assert_eq!(db.query_task_group_budget("parent_worker", 0), None);
     }
 }

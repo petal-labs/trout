@@ -81,6 +81,7 @@ fn resource_kind(t: &TypeExpr) -> Lin {
         TypeKind::Tuple(es) => es
             .iter()
             .fold(Lin::None, |acc, e| acc.merge(resource_kind(e))),
+        TypeKind::Array { elem, .. } => resource_kind(elem),
         _ => Lin::None,
     }
 }
@@ -303,10 +304,19 @@ impl Check<'_> {
                     && matches!(&target.kind, ExprKind::Ident(s) if Some(s) == self.scope.as_ref())
                     && matches!(
                         name.as_str(),
-                        "spawn" | "try_join" | "race" | "group" | "group_with"
+                        "spawn"
+                            | "try_join"
+                            | "race"
+                            | "group"
+                            | "group_with"
+                            | "group_budgeted"
+                            | "group_with_budget"
                     )
                 {
-                    let is_group = matches!(name.as_str(), "group" | "group_with");
+                    let is_group = matches!(
+                        name.as_str(),
+                        "group" | "group_with" | "group_budgeted" | "group_with_budget"
+                    );
                     let mut linear = if is_group { Lin::Group } else { Lin::None };
                     for a in args {
                         let ak = self.expr(&a.expr, env, true);
@@ -406,6 +416,7 @@ impl Check<'_> {
                             | "Ok"
                             | "Err"
                             | "SpawnFull"
+                            | "SpawnBudgetExceeded"
                             | "SpawnDrainRequired"
                             | "SpawnClosed"
                             | "SpawnFailed"

@@ -22,6 +22,7 @@ pub enum GroupError {
     Closed,
     Failed,
     Cancelled,
+    BudgetExceeded,
 }
 
 /// Errors returned by `try_spawn` and `spawn`, returning the unadmitted input value to the caller
@@ -32,6 +33,7 @@ pub enum SpawnError[T] {
     SpawnClosed(T),
     SpawnFailed(T),
     SpawnCancelled(T),
+    SpawnBudgetExceeded(T),
 }
 
 /// Errors returned by nonblocking `try_next`.
@@ -67,14 +69,47 @@ pub fn checked_frame_bytes(capacity: i64, bytes_per_slot: i64) -> Option[i64] {
     Some(capacity * bytes_per_slot)
 }
 
+/// Overflow-checked total task-group memory budget (frames + per-slot runtime bookkeeping + shared overhead).
+/// Aligns `frame_bytes` up to an 8-byte word boundary before multiplying by `capacity`.
+pub fn checked_group_budget(capacity: i64, frame_bytes: i64, runtime_slot_bytes: i64, shared_bytes: i64) -> Option[i64] {
+    if capacity <= 0 || capacity > MAX_GROUP_CAPACITY {
+        return None
+    }
+    if frame_bytes <= 0 || frame_bytes > MAX_SLOT_BYTES {
+        return None
+    }
+    if runtime_slot_bytes < 0 || shared_bytes < 0 {
+        return None
+    }
+    let rem = frame_bytes % 8
+    let aligned_frame = if rem == 0 {
+        frame_bytes
+    } else {
+        frame_bytes + (8 - rem)
+    }
+    if runtime_slot_bytes > 9223372036854775807 - aligned_frame {
+        return None
+    }
+    let per_slot = aligned_frame + runtime_slot_bytes
+    if per_slot > 9223372036854775807 / capacity {
+        return None
+    }
+    let slots_total = capacity * per_slot
+    if slots_total > 9223372036854775807 - shared_bytes {
+        return None
+    }
+    Some(shared_bytes + slots_total)
+}
+
 impl[In, Out, E] TaskGroup[In, Out, E] {
-    /// Nonblocking slot reservation. Returns `Err(Full)`, `Err(Closed)`, `Err(Failed)`, or `Err(Cancelled)`.
+    /// Nonblocking slot reservation. Returns `Err(Full)`, `Err(BudgetExceeded)`, `Err(Closed)`, `Err(Failed)`, or `Err(Cancelled)`.
     pub fn try_reserve(mut self) -> Result[Permit, GroupError] {
         Err(Closed)
     }
 
     /// Waits for capacity by driving active children. Returns `Err(DrainRequired)` if all slots
-    /// hold undrained completions so a single-owner producer/consumer never deadlocks.
+    /// hold undrained completions so a single-owner producer/consumer never deadlocks, or
+    /// `Err(BudgetExceeded)` if the group's explicit byte budget cannot admit another live slot.
     pub fn reserve(mut self) -> Result[Permit, GroupError] ! Async {
         Err(Closed)
     }
@@ -94,8 +129,8 @@ impl[In, Out, E] TaskGroup[In, Out, E] {
         Err(SpawnClosed(input))
     }
 
-    /// Waits for space (driving active children) and admits `input`. On refusal or `DrainRequired`,
-    /// returns `input` untouched inside `SpawnError[In]`.
+    /// Waits for space (driving active children) and admits `input`. On refusal, `BudgetExceeded`,
+    /// or `DrainRequired`, returns `input` untouched inside `SpawnError[In]`.
     pub fn spawn(mut self, input: In) -> Result[bool, SpawnError[In]] ! Async {
         Err(SpawnClosed(input))
     }
@@ -163,6 +198,31 @@ impl[In, Out, E] TaskGroup[In, Out, E] {
     pub fn is_failed(self) -> bool {
         false
     }
+
+    /// Exact compiler-generated coroutine frame size (bytes) reserved per slot in the backing `frames` pool.
+    pub fn frame_bytes(self) -> i64 {
+        0
+    }
+
+    /// Total per-slot memory budget in bytes (`frame_bytes` + runtime slot & queue bookkeeping).
+    pub fn slot_bytes(self) -> i64 {
+        0
+    }
+
+    /// Fixed shared per-group runtime bookkeeping overhead in bytes (independent of capacity).
+    pub fn shared_bytes(self) -> i64 {
+        0
+    }
+
+    /// Currently reserved live task-owned bytes (`shared_bytes` + occupied slots * `slot_bytes`).
+    pub fn reserved_bytes(self) -> i64 {
+        0
+    }
+
+    /// Configured maximum byte budget for this group.
+    pub fn budget_bytes(self) -> i64 {
+        0
+    }
 }
 
 @test
@@ -190,5 +250,17 @@ fn checked_frame_bytes_bounds() {
     assert(match checked_frame_bytes(64, 512) {
         Some(n) => n == 32768,
         None => false,
+    })
+    assert(match checked_group_budget(10, 100, 248, 448) {
+        Some(n) => n == 3968,
+        None => false,
+    })
+    assert(match checked_group_budget(64, 128, -1, 0) {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match checked_group_budget(1000, 64, 9223372036854775800, 0) {
+        None => true,
+        Some(_) => false,
     })
 }
