@@ -24,12 +24,16 @@ interface ProofStatusResponse {
   entries: ProofStatusEntry[];
 }
 
+const DEFAULT_SERVER_COMMAND = 'trout';
+const APPROVE_SERVER_COMMAND = 'Run Language Server';
+
 let client: LanguageClient | undefined;
 let statusBarItem: vscode.StatusBarItem | undefined;
 let provenDecoration: vscode.TextEditorDecorationType | undefined;
 let refutedDecoration: vscode.TextEditorDecorationType | undefined;
 let unknownDecoration: vscode.TextEditorDecorationType | undefined;
 let refreshTimer: NodeJS.Timeout | undefined;
+let approvedServerCommand: string | undefined;
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   provenDecoration = vscode.window.createTextEditorDecorationType({
@@ -71,8 +75,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   context.subscriptions.push(
     vscode.commands.registerCommand('trout.restartServer', async () => {
-      await restartLanguageServer(context);
-      vscode.window.showInformationMessage('Trout language server restarted.');
+      if (await restartLanguageServer(context)) {
+        vscode.window.showInformationMessage('Trout language server restarted.');
+      }
     }),
     vscode.commands.registerCommand('trout.refreshProofStatus', async () => {
       const editor = vscode.window.activeTextEditor;
@@ -80,8 +85,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         await updateProofDecorations(editor);
       }
     }),
-    vscode.commands.registerCommand('trout.verifyWorkspace', () => {
-      runVerifyInTerminal();
+    vscode.commands.registerCommand('trout.verifyWorkspace', async () => {
+      await runVerifyInTerminal();
     }),
     vscode.window.onDidChangeActiveTextEditor((editor) => {
       if (editor && editor.document.languageId === 'trout') {
@@ -119,23 +124,85 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         }
       }
     }),
+    vscode.workspace.onDidGrantWorkspaceTrust(async () => {
+      await startLanguageServer(context);
+    }),
   );
 
   await startLanguageServer(context);
 }
 
+function hasWorkspaceServerPathOverride(): boolean {
+  const scopes = [
+    undefined,
+    ...(vscode.workspace.workspaceFolders?.map((folder) => folder.uri) ?? []),
+  ];
+
+  return scopes.some((scope) => {
+    const inspected = vscode.workspace
+      .getConfiguration('trout', scope)
+      .inspect<string>('server.path');
+    return (
+      inspected?.workspaceValue !== undefined ||
+      inspected?.workspaceFolderValue !== undefined ||
+      inspected?.workspaceLanguageValue !== undefined ||
+      inspected?.workspaceFolderLanguageValue !== undefined
+    );
+  });
+}
+
+async function resolveServerCommand(): Promise<string | undefined> {
+  if (!vscode.workspace.isTrusted) {
+    return undefined;
+  }
+
+  if (hasWorkspaceServerPathOverride()) {
+    await vscode.window.showErrorMessage(
+      'Trout refused trout.server.path because executable paths must be configured in User Settings, not workspace settings.',
+    );
+    return undefined;
+  }
+
+  const command = vscode.workspace
+    .getConfiguration('trout')
+    .get<string>('server.path', DEFAULT_SERVER_COMMAND);
+  if (command === DEFAULT_SERVER_COMMAND || command === approvedServerCommand) {
+    return command;
+  }
+
+  const choice = await vscode.window.showWarningMessage(
+    `Trout is configured to execute the non-default language server "${command}". Continue only if you trust this executable.`,
+    { modal: true },
+    APPROVE_SERVER_COMMAND,
+  );
+  if (choice !== APPROVE_SERVER_COMMAND) {
+    return undefined;
+  }
+
+  approvedServerCommand = command;
+  return command;
+}
+
 async function startLanguageServer(
   context: vscode.ExtensionContext,
-): Promise<void> {
+): Promise<boolean> {
+  if (client) {
+    return true;
+  }
+
+  const command = await resolveServerCommand();
+  if (!command) {
+    return false;
+  }
+
   const cfg = vscode.workspace.getConfiguration('trout');
-  const command = cfg.get<string>('server.path', 'trout');
   const extraArgs = cfg.get<string[]>('server.extraArgs', []);
 
   const serverOptions: ServerOptions = {
     command,
     args: ['lsp', ...extraArgs],
     options: {
-      cwd: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
+      cwd: context.extensionPath,
     },
   };
 
@@ -167,11 +234,12 @@ async function startLanguageServer(
   if (active && active.document.languageId === 'trout') {
     await updateProofDecorations(active);
   }
+  return true;
 }
 
 async function restartLanguageServer(
   context: vscode.ExtensionContext,
-): Promise<void> {
+): Promise<boolean> {
   if (client) {
     try {
       await client.stop();
@@ -180,7 +248,7 @@ async function restartLanguageServer(
     }
     client = undefined;
   }
-  await startLanguageServer(context);
+  return startLanguageServer(context);
 }
 
 function scheduleRefresh(editor: vscode.TextEditor): void {
@@ -304,9 +372,11 @@ function findNearestManifest(startFile: string): string | undefined {
   }
 }
 
-function runVerifyInTerminal(): void {
-  const cfg = vscode.workspace.getConfiguration('trout');
-  const troutBin = cfg.get<string>('server.path', 'trout');
+async function runVerifyInTerminal(): Promise<void> {
+  const troutBin = await resolveServerCommand();
+  if (!troutBin) {
+    return;
+  }
   const active = vscode.window.activeTextEditor;
   let targetArg = '';
   if (active && active.document.uri.scheme === 'file') {

@@ -31,6 +31,15 @@
     "workspaceContains:**/trout.toml"
   ],
   "main": "./out/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Language server processes and verification commands are disabled until the workspace is trusted.",
+      "restrictedConfigurations": [
+        "trout.server.path"
+      ]
+    }
+  },
   "contributes": {
     "languages": [
       {
@@ -85,6 +94,7 @@
         "trout.server.path": {
           "type": "string",
           "default": "trout",
+          "scope": "machine",
           "description": "Path to the `trout` CLI executable used to launch `trout lsp`."
         },
         "trout.server.extraArgs": {

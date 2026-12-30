@@ -13,7 +13,7 @@ Official VS Code and Cursor extension for the **Trout** agentic-first systems la
 
 ## Requirements
 
-Install the `trout` toolchain binary on your `PATH`, or configure `trout.server.path` in VS Code settings.
+Install the `trout` toolchain binary on your `PATH`, or configure `trout.server.path` in VS Code User Settings. Workspace settings cannot select an executable. Non-default executables require confirmation, and process-backed features remain disabled until the workspace is trusted.
 
 ## Building & Packaging
 
