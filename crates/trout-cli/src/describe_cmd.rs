@@ -204,7 +204,10 @@ struct CommandOutput {
 ///
 /// Only implemented topics are listed here; subsequent epic issues (#272–#276) register
 /// their handlers directly in this table.
-const REGISTERED_TOPICS: &[TopicHandler] = &[crate::describe_features::TOPIC_HANDLER];
+const REGISTERED_TOPICS: &[TopicHandler] = &[
+    crate::describe_features::TOPIC_HANDLER,
+    crate::describe_syntax::TOPIC_HANDLER,
+];
 
 /// Sorted canonical IDs of every currently registered `trout describe` topic.
 pub(crate) fn registered_topic_ids() -> Vec<&'static str> {
@@ -405,15 +408,31 @@ fn execute_describe(
 ) -> CommandOutput {
     let mut json = false;
     let mut help = false;
+    let mut end_of_flags = false;
     let mut unknown_flag: Option<&str> = None;
     let mut positionals: Vec<&str> = Vec::new();
 
     for arg in args {
+        if end_of_flags {
+            positionals.push(arg.as_str());
+            continue;
+        }
         match arg.as_str() {
+            "--" => end_of_flags = true,
             "--json" => json = true,
             "-h" | "--help" => help = true,
             other if other.starts_with('-') => {
-                if unknown_flag.is_none() {
+                // Once a topic is present, operator spellings such as `-`, `-%`, `-|`, `-?`, `-=`
+                // are positional selectors rather than CLI flags.
+                let is_operator_selector = !positionals.is_empty()
+                    && (other == "-"
+                        || other
+                            .as_bytes()
+                            .get(1)
+                            .is_some_and(|b| *b != b'-' && !b.is_ascii_alphabetic()));
+                if is_operator_selector {
+                    positionals.push(other);
+                } else if unknown_flag.is_none() {
                     unknown_flag = Some(other);
                 }
             }

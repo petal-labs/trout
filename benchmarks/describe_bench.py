@@ -311,6 +311,63 @@ def _validate_describe_features_lookup_json(run_res: dict[str, Any]) -> tuple[bo
     return ok, sha256_text(json.dumps(norm, sort_keys=True)), "ok" if ok else "features lookup JSON mismatch"
 
 
+def _validate_describe_syntax_text(run_res: dict[str, Any]) -> tuple[bool, str, str]:
+    ok = (
+        run_res["returncode"] == 0
+        and run_res["stderr"] == ""
+        and "RESERVED KEYWORDS (40):" in run_res["stdout"]
+        and "OPERATORS" in run_res["stdout"]
+    )
+    return ok, sha256_text(run_res["stdout"]), "ok" if ok else "syntax text mismatch"
+
+
+def _validate_describe_syntax_json(run_res: dict[str, Any]) -> tuple[bool, str, str]:
+    if run_res["returncode"] != 0 or run_res["stderr"] != "":
+        return False, "", f"rc={run_res['returncode']} stderr={run_res['stderr']!r}"
+    try:
+        doc = json.loads(run_res["stdout"])
+    except json.JSONDecodeError as exc:
+        return False, "", f"invalid JSON: {exc}"
+    res = doc.get("results") if isinstance(doc, dict) else None
+    ok = (
+        isinstance(doc, dict)
+        and doc.get("schema_version") == 1
+        and doc.get("kind") == "topic"
+        and doc.get("topic") == "syntax"
+        and isinstance(res, dict)
+        and isinstance(res.get("keywords"), list)
+        and len(res["keywords"]) == 40
+        and isinstance(res.get("operators"), list)
+        and len(res["operators"]) >= 30
+    )
+    norm = {k: v for k, v in doc.items() if k != "toolchain"} if isinstance(doc, dict) else doc
+    return ok, sha256_text(json.dumps(norm, sort_keys=True)), "ok" if ok else "syntax JSON mismatch"
+
+
+def _validate_describe_syntax_item(expected_id: str, expected_kind: str) -> Callable[[dict[str, Any]], tuple[bool, str, str]]:
+    def _val(run_res: dict[str, Any]) -> tuple[bool, str, str]:
+        if run_res["returncode"] != 0 or run_res["stderr"] != "":
+            return False, "", f"rc={run_res['returncode']} stderr={run_res['stderr']!r}"
+        try:
+            doc = json.loads(run_res["stdout"])
+        except json.JSONDecodeError as exc:
+            return False, "", f"invalid JSON: {exc}"
+        res = doc.get("results") if isinstance(doc, dict) else None
+        ok = (
+            isinstance(doc, dict)
+            and doc.get("schema_version") == 1
+            and doc.get("kind") == "item"
+            and doc.get("topic") == "syntax"
+            and doc.get("selector") == expected_id
+            and isinstance(res, dict)
+            and res.get("entry_kind") == expected_kind
+        )
+        norm = {k: v for k, v in doc.items() if k != "toolchain"} if isinstance(doc, dict) else doc
+        return ok, sha256_text(json.dumps(norm, sort_keys=True)), "ok" if ok else f"syntax item {expected_id} mismatch"
+
+    return _val
+
+
 DESCRIBE_CASES: list[DescribeCase] = [
     DescribeCase(
         case_id="describe_index_text",
@@ -384,6 +441,51 @@ DESCRIBE_CASES: list[DescribeCase] = [
         budget_p95_ms=10.0,
         validator=_validate_describe_features_lookup_json,
     ),
+    DescribeCase(
+        case_id="describe_syntax_text",
+        args=("describe", "syntax"),
+        fmt="text",
+        kind="list",
+        expected_exit=0,
+        budget_p95_ms=25.0,
+        validator=_validate_describe_syntax_text,
+    ),
+    DescribeCase(
+        case_id="describe_syntax_json",
+        args=("describe", "syntax", "--json"),
+        fmt="json",
+        kind="list",
+        expected_exit=0,
+        budget_p95_ms=25.0,
+        validator=_validate_describe_syntax_json,
+    ),
+    DescribeCase(
+        case_id="describe_syntax_match_json",
+        args=("describe", "syntax", "match", "--json"),
+        fmt="json",
+        kind="lookup",
+        expected_exit=0,
+        budget_p95_ms=10.0,
+        validator=_validate_describe_syntax_item("match", "construct"),
+    ),
+    DescribeCase(
+        case_id="describe_syntax_contracts_json",
+        args=("describe", "syntax", "contracts", "--json"),
+        fmt="json",
+        kind="lookup",
+        expected_exit=0,
+        budget_p95_ms=10.0,
+        validator=_validate_describe_syntax_item("contracts", "construct"),
+    ),
+    DescribeCase(
+        case_id="describe_syntax_op_json",
+        args=("describe", "syntax", "+%", "--json"),
+        fmt="json",
+        kind="lookup",
+        expected_exit=0,
+        budget_p95_ms=10.0,
+        validator=_validate_describe_syntax_item("op.add_wrap", "operator"),
+    ),
 ]
 
 
@@ -418,6 +520,11 @@ def _validate_check_prefix(run_res: dict[str, Any]) -> tuple[bool, str, str]:
         return False, "", f"invalid JSON: {exc}"
     ok = isinstance(doc, list) and len(doc) == 0
     return ok, sha256_text(json.dumps(doc, sort_keys=True)), "ok" if ok else f"unexpected check diagnostics: {doc}"
+
+
+def _validate_fmt_check(run_res: dict[str, Any]) -> tuple[bool, str, str]:
+    ok = run_res["returncode"] == 0 and run_res["stderr"] == ""
+    return ok, sha256_text(run_res["stdout"]), "ok" if ok else f"fmt --check failed (rc={run_res['returncode']})"
 
 
 def _normalize_verify_doc(doc: dict[str, Any]) -> dict[str, Any]:
@@ -1198,6 +1305,7 @@ def run_ab_capture(
                     b_bin, b_env, c_bin, c_env, args, val, runs=control_runs, warmup=warmup, cwd=empty_path
                 )
         for key, args, val in [
+            ("fmt_check_prefix_sums", ["fmt", "--check", str(PREFIX_SPEC), str(PREFIX_IMPL)], _validate_fmt_check),
             ("check_prefix_sums", ["check", "--json", str(PREFIX_SPEC), str(PREFIX_IMPL)], _validate_check_prefix),
             ("verify_prefix_sums", ["verify", "--json", str(PREFIX_SPEC), str(PREFIX_IMPL)], _validate_verify_prefix_ok),
             ("verify_prefix_sums_mutant", ["verify", "--json", str(PREFIX_SPEC), str(PREFIX_MUTANT)], _validate_verify_prefix_mutant),

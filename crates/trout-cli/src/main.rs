@@ -2,6 +2,7 @@
 
 mod describe_cmd;
 mod describe_features;
+mod describe_syntax;
 mod doc_cmd;
 mod grants;
 mod guide_cmd;

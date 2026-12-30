@@ -1095,7 +1095,7 @@ impl Parser {
 
             // `as Type` cast
             if self.at_kw(Keyword::As) {
-                let l_bp = 19;
+                let l_bp = CAST_LEFT_BP;
                 if l_bp < min_bp {
                     break;
                 }
@@ -1155,37 +1155,38 @@ impl Parser {
     }
 
     fn peek_bin_op(&self) -> Option<(BinOp, u8, u8)> {
-        let (op, l, r) = match self.peek().kind {
-            TokenKind::OrOr => (BinOp::Or, 1, 2),
-            TokenKind::AndAnd => (BinOp::And, 3, 4),
-            TokenKind::EqEq => (BinOp::Eq, 5, 6),
-            TokenKind::BangEq => (BinOp::Ne, 5, 6),
-            TokenKind::Lt => (BinOp::Lt, 5, 6),
-            TokenKind::Le => (BinOp::Le, 5, 6),
-            TokenKind::Gt => (BinOp::Gt, 5, 6),
-            TokenKind::Ge => (BinOp::Ge, 5, 6),
-            TokenKind::DotDot => (BinOp::Range, 7, 8),
-            TokenKind::Pipe => (BinOp::BitOr, 9, 10),
-            TokenKind::Caret => (BinOp::BitXor, 11, 12),
-            TokenKind::Amp => (BinOp::BitAnd, 13, 14),
-            TokenKind::Plus => (BinOp::Add, 15, 16),
-            TokenKind::Minus => (BinOp::Sub, 15, 16),
-            TokenKind::PlusWrap => (BinOp::AddWrap, 15, 16),
-            TokenKind::MinusWrap => (BinOp::SubWrap, 15, 16),
-            TokenKind::PlusSat => (BinOp::AddSat, 15, 16),
-            TokenKind::MinusSat => (BinOp::SubSat, 15, 16),
-            TokenKind::PlusChk => (BinOp::AddChk, 15, 16),
-            TokenKind::MinusChk => (BinOp::SubChk, 15, 16),
-            TokenKind::Star => (BinOp::Mul, 17, 18),
-            TokenKind::Slash => (BinOp::Div, 17, 18),
-            TokenKind::Percent => (BinOp::Rem, 17, 18),
-            TokenKind::StarWrap => (BinOp::MulWrap, 17, 18),
-            TokenKind::StarSat => (BinOp::MulSat, 17, 18),
-            TokenKind::StarChk => (BinOp::MulChk, 17, 18),
-            TokenKind::Shl => (BinOp::Shl, 17, 18),
-            TokenKind::Shr => (BinOp::Shr, 17, 18),
+        let op = match self.peek().kind {
+            TokenKind::OrOr => BinOp::Or,
+            TokenKind::AndAnd => BinOp::And,
+            TokenKind::EqEq => BinOp::Eq,
+            TokenKind::BangEq => BinOp::Ne,
+            TokenKind::Lt => BinOp::Lt,
+            TokenKind::Le => BinOp::Le,
+            TokenKind::Gt => BinOp::Gt,
+            TokenKind::Ge => BinOp::Ge,
+            TokenKind::DotDot => BinOp::Range,
+            TokenKind::Pipe => BinOp::BitOr,
+            TokenKind::Caret => BinOp::BitXor,
+            TokenKind::Amp => BinOp::BitAnd,
+            TokenKind::Plus => BinOp::Add,
+            TokenKind::Minus => BinOp::Sub,
+            TokenKind::PlusWrap => BinOp::AddWrap,
+            TokenKind::MinusWrap => BinOp::SubWrap,
+            TokenKind::PlusSat => BinOp::AddSat,
+            TokenKind::MinusSat => BinOp::SubSat,
+            TokenKind::PlusChk => BinOp::AddChk,
+            TokenKind::MinusChk => BinOp::SubChk,
+            TokenKind::Star => BinOp::Mul,
+            TokenKind::Slash => BinOp::Div,
+            TokenKind::Percent => BinOp::Rem,
+            TokenKind::StarWrap => BinOp::MulWrap,
+            TokenKind::StarSat => BinOp::MulSat,
+            TokenKind::StarChk => BinOp::MulChk,
+            TokenKind::Shl => BinOp::Shl,
+            TokenKind::Shr => BinOp::Shr,
             _ => return None,
         };
+        let (l, r) = bin_op_binding_power(op);
         Some((op, l, r))
     }
 
@@ -1193,7 +1194,7 @@ impl Parser {
         let start = self.peek().span;
         if self.at(&TokenKind::Minus) {
             self.bump();
-            let expr = self.parse_bp(21, allow_struct_lit)?;
+            let expr = self.parse_bp(PREFIX_RIGHT_BP, allow_struct_lit)?;
             let span = start.merge(expr.span);
             return Ok(Expr {
                 kind: ExprKind::Unary {
@@ -1205,7 +1206,7 @@ impl Parser {
         }
         if self.at(&TokenKind::Bang) {
             self.bump();
-            let expr = self.parse_bp(21, allow_struct_lit)?;
+            let expr = self.parse_bp(PREFIX_RIGHT_BP, allow_struct_lit)?;
             let span = start.merge(expr.span);
             return Ok(Expr {
                 kind: ExprKind::Unary {
@@ -1217,7 +1218,7 @@ impl Parser {
         }
         if self.at(&TokenKind::Tilde) {
             self.bump();
-            let expr = self.parse_bp(21, allow_struct_lit)?;
+            let expr = self.parse_bp(PREFIX_RIGHT_BP, allow_struct_lit)?;
             let span = start.merge(expr.span);
             return Ok(Expr {
                 kind: ExprKind::Unary {
@@ -1796,6 +1797,41 @@ pub fn is_primitive_type(s: &str) -> bool {
             | "real"
             | "unit"
     )
+}
+
+/// Pratt left binding power of `as` type casts.
+pub const CAST_LEFT_BP: u8 = 19;
+
+/// Pratt right binding power of prefix unary operators (`-`, `!`, `~`).
+pub const PREFIX_RIGHT_BP: u8 = 21;
+
+/// Authoritative Pratt `(left_bp, right_bp)` binding powers for binary operators.
+pub const fn bin_op_binding_power(op: BinOp) -> (u8, u8) {
+    match op {
+        BinOp::Or => (1, 2),
+        BinOp::And => (3, 4),
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => (5, 6),
+        BinOp::Range => (7, 8),
+        BinOp::BitOr => (9, 10),
+        BinOp::BitXor => (11, 12),
+        BinOp::BitAnd => (13, 14),
+        BinOp::Add
+        | BinOp::Sub
+        | BinOp::AddWrap
+        | BinOp::SubWrap
+        | BinOp::AddSat
+        | BinOp::SubSat
+        | BinOp::AddChk
+        | BinOp::SubChk => (15, 16),
+        BinOp::Mul
+        | BinOp::Div
+        | BinOp::Rem
+        | BinOp::MulWrap
+        | BinOp::MulSat
+        | BinOp::MulChk
+        | BinOp::Shl
+        | BinOp::Shr => (17, 18),
+    }
 }
 
 #[cfg(test)]

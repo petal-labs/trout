@@ -170,6 +170,248 @@
     "toolchain": "string",
     "topic": "null"
   },
+  "describe_syntax": {
+    "kind": "string",
+    "results": {
+      "constructs": [
+        {
+          "aliases": [
+            "string"
+          ],
+          "examples": [
+            {
+              "code": "string",
+              "expected": "string",
+              "expected_code": "null",
+              "kind": "string",
+              "title": "string",
+              "wrapper": "null"
+            },
+            {
+              "code": "string",
+              "expected": "string",
+              "expected_code": "string",
+              "kind": "string",
+              "title": "string",
+              "wrapper": "null"
+            }
+          ],
+          "grammar": "string",
+          "id": "string",
+          "related_ids": [
+            "string"
+          ],
+          "summary": "string",
+          "title": "string"
+        },
+        {
+          "aliases": [
+            "string"
+          ],
+          "examples": [
+            {
+              "code": "string",
+              "expected": "string",
+              "expected_code": "null",
+              "kind": "string",
+              "title": "string",
+              "wrapper": "null"
+            },
+            {
+              "code": "string",
+              "expected": "string",
+              "expected_code": "string",
+              "kind": "string",
+              "title": "string",
+              "wrapper": "string"
+            }
+          ],
+          "grammar": "string",
+          "id": "string",
+          "related_ids": [
+            "string"
+          ],
+          "summary": "string",
+          "title": "string"
+        },
+        {
+          "aliases": [
+            "string"
+          ],
+          "examples": [
+            {
+              "code": "string",
+              "expected": "string",
+              "expected_code": "null",
+              "kind": "string",
+              "title": "string",
+              "wrapper": "null"
+            }
+          ],
+          "grammar": "string",
+          "id": "string",
+          "related_ids": [
+            "string"
+          ],
+          "summary": "string",
+          "title": "string"
+        },
+        {
+          "aliases": [
+            "string"
+          ],
+          "examples": [
+            {
+              "code": "string",
+              "expected": "string",
+              "expected_code": "null",
+              "kind": "string",
+              "title": "string",
+              "wrapper": "string"
+            }
+          ],
+          "grammar": "string",
+          "id": "string",
+          "related_ids": [
+            "string"
+          ],
+          "summary": "string",
+          "title": "string"
+        }
+      ],
+      "contextual_forms": [
+        {
+          "aliases": [
+            "string"
+          ],
+          "context": "string",
+          "id": "string",
+          "related_ids": [
+            "string"
+          ],
+          "reserved": "boolean",
+          "spelling": "string",
+          "summary": "string"
+        }
+      ],
+      "keywords": [
+        {
+          "category": "string",
+          "construct_id": "string",
+          "reserved": "boolean",
+          "summary": "string",
+          "word": "string"
+        }
+      ],
+      "operators": [
+        {
+          "aliases": [
+            "string"
+          ],
+          "associativity": "string",
+          "category": "string",
+          "id": "string",
+          "left_bp": "integer",
+          "newline_continues": "boolean",
+          "position": "string",
+          "related_ids": [
+            "string"
+          ],
+          "right_bp": "integer",
+          "spelling": "string",
+          "summary": "string"
+        }
+      ]
+    },
+    "schema_version": "integer",
+    "selector": "null",
+    "toolchain": "string",
+    "topic": "string"
+  },
+  "describe_syntax_construct": {
+    "kind": "string",
+    "results": {
+      "construct": {
+        "aliases": [
+          "string"
+        ],
+        "examples": [
+          {
+            "code": "string",
+            "expected": "string",
+            "expected_code": "null",
+            "kind": "string",
+            "title": "string",
+            "wrapper": "null"
+          },
+          {
+            "code": "string",
+            "expected": "string",
+            "expected_code": "string",
+            "kind": "string",
+            "title": "string",
+            "wrapper": "string"
+          }
+        ],
+        "grammar": "string",
+        "id": "string",
+        "related_ids": [
+          "string"
+        ],
+        "summary": "string",
+        "title": "string"
+      },
+      "entry_kind": "string"
+    },
+    "schema_version": "integer",
+    "selector": "string",
+    "toolchain": "string",
+    "topic": "string"
+  },
+  "describe_syntax_keyword": {
+    "kind": "string",
+    "results": {
+      "entry_kind": "string",
+      "keyword": {
+        "category": "string",
+        "construct_id": "string",
+        "reserved": "boolean",
+        "summary": "string",
+        "word": "string"
+      }
+    },
+    "schema_version": "integer",
+    "selector": "string",
+    "toolchain": "string",
+    "topic": "string"
+  },
+  "describe_syntax_operator": {
+    "kind": "string",
+    "results": {
+      "entry_kind": "string",
+      "operator": {
+        "aliases": [
+          "string"
+        ],
+        "associativity": "string",
+        "category": "string",
+        "id": "string",
+        "left_bp": "integer",
+        "newline_continues": "boolean",
+        "position": "string",
+        "related_ids": [
+          "string"
+        ],
+        "right_bp": "integer",
+        "spelling": "string",
+        "summary": "string"
+      }
+    },
+    "schema_version": "integer",
+    "selector": "string",
+    "toolchain": "string",
+    "topic": "string"
+  },
   "describe_unknown_topic": {
     "error": {
       "available_topics": [

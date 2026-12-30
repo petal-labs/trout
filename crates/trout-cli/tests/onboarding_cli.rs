@@ -708,3 +708,88 @@ fn trout_describe_features_reports_targets_statuses_and_ignores_env_and_manifest
     let _ = fs::remove_dir_all(&empty_dir);
     let _ = fs::remove_dir_all(&proj_dir);
 }
+
+#[test]
+fn trout_describe_syntax_exposes_keywords_precedence_and_ambiguous_minus() {
+    let dir = fresh_temp_dir("describe_syntax");
+
+    // Full syntax list in JSON and text repeats deterministically.
+    let list_1 = run_in(&dir, &["describe", "syntax", "--json"]);
+    let list_2 = run_in(&dir, &["describe", "--json", "syntax"]);
+    assert!(list_1.status.success());
+    assert!(list_1.stderr.is_empty());
+    assert_eq!(list_1.stdout, list_2.stdout);
+
+    let doc = parse_json(std::str::from_utf8(&list_1.stdout).unwrap()).unwrap();
+    let results = json_obj_get(&doc, "results").unwrap();
+    assert!(matches!(
+        json_obj_get(results, "keywords"),
+        Some(JsonVal::Array(kws)) if kws.len() == 40
+    ));
+    assert!(matches!(
+        json_obj_get(results, "constructs"),
+        Some(JsonVal::Array(cs)) if cs.len() >= 13
+    ));
+    assert!(matches!(
+        json_obj_get(results, "operators"),
+        Some(JsonVal::Array(ops)) if ops.len() >= 30
+    ));
+
+    // Lookups for construct, keyword, contextual form, and operator spellings (including `-%`, `-?`).
+    for (selector, expected_kind, expected_id) in [
+        ("match", "construct", "match"),
+        ("contracts", "construct", "contracts"),
+        ("while", "keyword", "while"),
+        ("@stack", "contextual_form", "ctx.stack_pool"),
+        ("+%", "operator", "op.add_wrap"),
+        ("-%", "operator", "op.sub_wrap"),
+        ("-?", "operator", "op.sub_chk"),
+        ("*|", "operator", "op.mul_sat"),
+        ("<<", "operator", "op.shl"),
+        ("..", "operator", "op.range"),
+        ("as", "operator", "op.cast"),
+        ("op.neg", "operator", "op.neg"),
+        ("op.sub", "operator", "op.sub"),
+    ] {
+        let out = run_in(&dir, &["describe", "syntax", selector, "--json"]);
+        assert!(
+            out.status.success(),
+            "syntax lookup `{selector}` failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stderr.is_empty());
+        let d = parse_json(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+        assert_eq!(
+            json_obj_get(&d, "selector").and_then(json_str),
+            Some(expected_id)
+        );
+        let r = json_obj_get(&d, "results").unwrap();
+        assert_eq!(
+            json_obj_get(r, "entry_kind").and_then(json_str),
+            Some(expected_kind)
+        );
+    }
+
+    // Ambiguous `-` fails deterministically with `ambiguous_alias` both with and without `--`.
+    let amb_1 = run_in(&dir, &["describe", "syntax", "-", "--json"]);
+    let amb_2 = run_in(&dir, &["describe", "--json", "syntax", "--", "-"]);
+    assert!(!amb_1.status.success());
+    assert!(amb_1.stderr.is_empty());
+    assert_eq!(amb_1.stdout, amb_2.stdout);
+    let amb_doc = parse_json(std::str::from_utf8(&amb_1.stdout).unwrap()).unwrap();
+    let amb_err = json_obj_get(&amb_doc, "error").unwrap();
+    assert_eq!(
+        json_obj_get(amb_err, "code").and_then(json_str),
+        Some("ambiguous_alias")
+    );
+    assert_eq!(
+        json_obj_get(amb_err, "candidates"),
+        Some(&JsonVal::Array(vec![
+            JsonVal::Str("op.neg".into()),
+            JsonVal::Str("op.sub".into()),
+        ]))
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

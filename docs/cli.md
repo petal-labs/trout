@@ -183,6 +183,7 @@ See the [manifest example](book/src/packages-and-workspaces.md) and [registry pr
 - `trout describe [--json]` lists every registered reference topic.
 - `trout describe features [--json]` reports compiler identity (`compiler.toolchain`, `compiler.version`, `compiler.kernel_version`) separately from supported `language_specs`, `advertised_topics`, audited `features` (`status`: `supported`, `restricted`, or `unsupported`; `maturity`: `stable`, `beta`, or `planned`; `restrictions`, `backends`, `targets`, `related_topics`, and `evidence`), and recognized `targets` (`pointer_bytes`, `c_long_bytes`, `stack_align`, `backends`, `object_emission`, `binary_linking`, `direct_execution`, `sim_test`, and `restrictions`).
 - `trout describe features <id|triple> [--json]` looks up a single feature, explicit alias (such as `wasm` or `sim`), or target triple (such as `x86_64-pc-windows-msvc`).
+- `trout describe syntax [item] [--json]` lists the 40 reserved keywords, contextual forms, Pratt operator precedence table, grammar constructs, and compiler-checked examples (for example `trout describe syntax match`, `trout describe syntax contracts`, `trout describe syntax +%`, or `trout describe syntax -- -`).
 
 In `--json` mode, `trout describe` always writes one versioned JSON object (`schema_version: 1`) to stdout and nothing to stderr, returning exit status `0` on success and `1` on error (`error.code` is one of `unknown_flag`, `unexpected_argument`, `unknown_topic`, `unknown_item`, or `ambiguous_alias`).
 
@@ -191,7 +192,7 @@ Agent discovery example:
 ```sh
 trout describe features --json
 trout describe features webassembly --json
-trout describe features x86_64-pc-windows-msvc --json
+trout describe syntax match --json
 ```
 
 ## Editor and agent protocols
