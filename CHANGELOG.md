@@ -2,6 +2,17 @@
 
 ## Unreleased (v0.3.0-dev)
 
+### What to try first
+
+- **Ask your compiler.** Run `trout describe syntax contracts` to look up a rule, `trout describe diagnostics V0104` to understand a verdict, or `trout describe features wasm` to see target restrictions. The reference works offline. [CLI reference](docs/cli.md#inspect-the-compiler-offline-trout-describe)
+- **Call Trout from a browser.** Compile a function to WebAssembly and call it from JavaScript. The same [numbers example](examples/wasm/) also builds as a WASI Preview 1 command.
+- **Replay a dropped connection.** Run the [sim_client example](examples/apps/sim_client/) with `trout test --seed 42 --trace` and watch two tasks cancel and recover on a virtual clock.
+- **Use deterministic floating-point math.** The standard library now includes hyperbolic functions, remainder operations and a combined sine/cosine calculation. The [accuracy report](docs/math-f64-report.md) gives the measured error for each operation.
+
+### Changes
+
+- Added a one-command installer for the Linux x86-64 and Apple Silicon macOS release bundles. It checks the archive against the release checksums and installs the CLI and matching libraries in the user’s home directory.
+
 - Hardened the native object cache so disk entries are authenticated with a private per-user key outside the selected cache before compiler output is reused. Unavailable, overlapping, malformed, or insecure key storage now fails closed to recompilation while valid entries retain warm cross-process cache hits.
 
 - Changed `trout verify --strict` to report an unprovable index bound in a contract-free function (no `req`/`ens`, no loop `inv`/`dec`) as runtime-checked (`V0104 index_bounds_runtime_checked`, trap 105 at run time) instead of `unknown`, for `Slice`/`MutSlice`/`Str`/`Bytes` indexing only (fixed arrays and indexes that are out of range on every path stay `unknown`); skipped the termination measure for such a function's unannotated `while` loops; and reset only in-scope variables at loop entry, so loop-local `let`s in nested `while` loops now verify, including in some functions with contracts. (#212)
