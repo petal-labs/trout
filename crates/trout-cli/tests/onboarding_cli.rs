@@ -879,3 +879,106 @@ fn trout_describe_types_reports_layouts_128bit_bounds_and_spec_only_types() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn trout_describe_diagnostics_catalogs_codes_variants_and_round_trips_real_emissions() {
+    let dir = fresh_temp_dir("describe_diagnostics");
+
+    let list_1 = run_in(&dir, &["describe", "diagnostics", "--json"]);
+    let list_2 = run_in(&dir, &["describe", "--json", "diagnostics"]);
+    assert!(list_1.status.success());
+    assert!(list_1.stderr.is_empty());
+    assert_eq!(list_1.stdout, list_2.stdout);
+
+    let doc = parse_json(std::str::from_utf8(&list_1.stdout).unwrap()).unwrap();
+    let results = json_obj_get(&doc, "results").unwrap();
+    assert!(matches!(
+        json_obj_get(results, "diagnostics"),
+        Some(JsonVal::Array(ds)) if ds.len() == 88
+    ));
+    assert!(matches!(
+        json_obj_get(results, "retired_exclusions"),
+        Some(JsonVal::Array(rs)) if rs.len() == 3
+    ));
+
+    // Exact code lookups across checker, verifier, lock, runtime, and registry families.
+    for code in [
+        "E0001", "E0109", "E0305", "E0316", "E0412", "E0514", "L0101", "V0104",
+    ] {
+        let out = run_in(&dir, &["describe", "diagnostics", code, "--json"]);
+        assert!(out.status.success(), "describe diagnostics {code} failed");
+        assert!(out.stderr.is_empty());
+        let d = parse_json(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+        assert_eq!(json_obj_get(&d, "selector").and_then(json_str), Some(code));
+    }
+
+    // Feed a real failing `trout check --json` diagnostic code directly into `trout describe diagnostics`.
+    let bad_pool = dir.join("shared_pool.tr");
+    fs::write(
+        &bad_pool,
+        "fn work(mut p: @stack) -> Result[i64, PoolFull] ! Async, Alloc(p) { Ok(1) }\n\
+         pub fn bad(mut tasks: TaskPool, mut p: @stack) -> Result[(i64, i64), PoolFull] ! Async, Alloc(p) {\n\
+             async scope(mut tasks) |s| {\n\
+                 let a = s.spawn(work(mut p))\n\
+                 let b = s.spawn(work(mut p))\n\
+                 s.try_join(a, b).await\n\
+             }\n\
+         }\n",
+    )
+    .unwrap();
+    let chk = run_in(&dir, &["check", "--json", "shared_pool.tr"]);
+    assert!(!chk.status.success());
+    let chk_doc = parse_json(std::str::from_utf8(&chk.stdout).unwrap()).unwrap();
+    let JsonVal::Array(diags) = chk_doc else {
+        panic!("expected check diagnostic array");
+    };
+    let emitted_code = diags
+        .iter()
+        .filter_map(|d| json_obj_get(d, "code").and_then(json_str))
+        .find(|c| *c == "E0305")
+        .expect("expected real E0305 from check --json");
+    let desc_305 = run_in(&dir, &["describe", "diagnostics", emitted_code, "--json"]);
+    assert!(desc_305.status.success());
+
+    // Feed a real proven `V0104` obligation from `trout verify --json` into `trout describe diagnostics`.
+    let ok_contract = dir.join("ok_contract.tr");
+    fs::write(
+        &ok_contract,
+        "pub fn dec_one(x: i64) -> i64\n  req x >= 1\n  ens ret >= 0\n{\n    x - 1\n}\n",
+    )
+    .unwrap();
+    let ver = run_in(&dir, &["verify", "--json", "ok_contract.tr"]);
+    assert!(ver.status.success());
+    let ver_doc = parse_json(std::str::from_utf8(&ver.stdout).unwrap()).unwrap();
+    let JsonVal::Array(reports) = json_obj_get(&ver_doc, "reports").unwrap() else {
+        panic!("expected verify reports");
+    };
+    let JsonVal::Array(obs) = json_obj_get(&reports[0], "obligations").unwrap() else {
+        panic!("expected obligations");
+    };
+    let ob_code = json_obj_get(&obs[0], "code").and_then(json_str).unwrap();
+    assert_eq!(ob_code, "V0104");
+    let desc_v104 = run_in(&dir, &["describe", "diagnostics", ob_code, "--json"]);
+    assert!(desc_v104.status.success());
+    let v104_doc = parse_json(std::str::from_utf8(&desc_v104.stdout).unwrap()).unwrap();
+    let diag_obj = json_obj_get(json_obj_get(&v104_doc, "results").unwrap(), "diagnostic").unwrap();
+    assert_eq!(
+        json_obj_get(diag_obj, "default_severity").and_then(json_str),
+        Some("conditional")
+    );
+
+    // Retired and unknown codes fail cleanly with `unknown_item`.
+    for missing in ["E0178", "V0105", "V0106", "E9999", "bogus"] {
+        let out = run_in(&dir, &["describe", "diagnostics", missing, "--json"]);
+        assert!(!out.status.success(), "expected {missing} to fail lookup");
+        assert!(out.stderr.is_empty());
+        let d = parse_json(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+        let err = json_obj_get(&d, "error").unwrap();
+        assert_eq!(
+            json_obj_get(err, "code").and_then(json_str),
+            Some("unknown_item")
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -1,6 +1,7 @@
 //! Trout CLI (`trout`): formatter, static checker, formal verifier, spec lock, and semantic introspection.
 
 mod describe_cmd;
+mod describe_diagnostics;
 mod describe_features;
 mod describe_syntax;
 mod describe_types;

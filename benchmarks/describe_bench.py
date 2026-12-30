@@ -434,6 +434,74 @@ def _validate_query_layout(run_res: dict[str, Any]) -> tuple[bool, str, str]:
     return ok, sha256_text(json.dumps(doc, sort_keys=True)), "ok" if ok else "query layout mismatch"
 
 
+def _validate_describe_diagnostics_text(run_res: dict[str, Any]) -> tuple[bool, str, str]:
+    ok = (
+        run_res["returncode"] == 0
+        and run_res["stderr"] == ""
+        and "ACTIVE DIAGNOSTIC CODES" in run_res["stdout"]
+        and "V0104" in run_res["stdout"]
+    )
+    return ok, sha256_text(run_res["stdout"]), "ok" if ok else "diagnostics text mismatch"
+
+
+def _validate_describe_diagnostics_json(run_res: dict[str, Any]) -> tuple[bool, str, str]:
+    if run_res["returncode"] != 0 or run_res["stderr"] != "":
+        return False, "", f"rc={run_res['returncode']} stderr={run_res['stderr']!r}"
+    try:
+        doc = json.loads(run_res["stdout"])
+    except json.JSONDecodeError as exc:
+        return False, "", f"invalid JSON: {exc}"
+    res = doc.get("results") if isinstance(doc, dict) else None
+    ok = (
+        isinstance(doc, dict)
+        and doc.get("schema_version") == 1
+        and doc.get("kind") == "topic"
+        and doc.get("topic") == "diagnostics"
+        and isinstance(res, dict)
+        and isinstance(res.get("diagnostics"), list)
+        and len(res["diagnostics"]) >= 88
+    )
+    norm = {k: v for k, v in doc.items() if k != "toolchain"} if isinstance(doc, dict) else doc
+    return ok, sha256_text(json.dumps(norm, sort_keys=True)), "ok" if ok else "diagnostics JSON mismatch"
+
+
+def _validate_describe_diag_item(expected_code: str) -> Callable[[dict[str, Any]], tuple[bool, str, str]]:
+    def _val(run_res: dict[str, Any]) -> tuple[bool, str, str]:
+        if run_res["returncode"] != 0 or run_res["stderr"] != "":
+            return False, "", f"rc={run_res['returncode']} stderr={run_res['stderr']!r}"
+        try:
+            doc = json.loads(run_res["stdout"])
+        except json.JSONDecodeError as exc:
+            return False, "", f"invalid JSON: {exc}"
+        res = doc.get("results") if isinstance(doc, dict) else None
+        ok = (
+            isinstance(doc, dict)
+            and doc.get("schema_version") == 1
+            and doc.get("kind") == "item"
+            and doc.get("topic") == "diagnostics"
+            and doc.get("selector") == expected_code
+            and isinstance(res, dict)
+            and res.get("entry_kind") == "diagnostic"
+        )
+        norm = {k: v for k, v in doc.items() if k != "toolchain"} if isinstance(doc, dict) else doc
+        return ok, sha256_text(json.dumps(norm, sort_keys=True)), "ok" if ok else f"diag {expected_code} mismatch"
+
+    return _val
+
+
+def _validate_describe_diag_unknown(run_res: dict[str, Any]) -> tuple[bool, str, str]:
+    if run_res["returncode"] != 1 or run_res["stderr"] != "":
+        return False, "", f"rc={run_res['returncode']} stderr={run_res['stderr']!r}"
+    try:
+        doc = json.loads(run_res["stdout"])
+    except json.JSONDecodeError as exc:
+        return False, "", f"invalid JSON: {exc}"
+    err = doc.get("error") if isinstance(doc, dict) else None
+    ok = isinstance(err, dict) and err.get("code") == "unknown_item"
+    norm = {k: v for k, v in doc.items() if k != "toolchain"} if isinstance(doc, dict) else doc
+    return ok, sha256_text(json.dumps(norm, sort_keys=True)), "ok" if ok else "unknown diag JSON mismatch"
+
+
 DESCRIBE_CASES: list[DescribeCase] = [
     DescribeCase(
         case_id="describe_index_text",
@@ -596,6 +664,60 @@ DESCRIBE_CASES: list[DescribeCase] = [
         expected_exit=0,
         budget_p95_ms=10.0,
         validator=_validate_describe_type_item("int"),
+    ),
+    DescribeCase(
+        case_id="describe_diagnostics_text",
+        args=("describe", "diagnostics"),
+        fmt="text",
+        kind="list",
+        expected_exit=0,
+        budget_p95_ms=25.0,
+        validator=_validate_describe_diagnostics_text,
+    ),
+    DescribeCase(
+        case_id="describe_diagnostics_json",
+        args=("describe", "diagnostics", "--json"),
+        fmt="json",
+        kind="list",
+        expected_exit=0,
+        budget_p95_ms=25.0,
+        validator=_validate_describe_diagnostics_json,
+    ),
+    DescribeCase(
+        case_id="describe_diagnostics_e0305_json",
+        args=("describe", "diagnostics", "E0305", "--json"),
+        fmt="json",
+        kind="lookup",
+        expected_exit=0,
+        budget_p95_ms=10.0,
+        validator=_validate_describe_diag_item("E0305"),
+    ),
+    DescribeCase(
+        case_id="describe_diagnostics_v0104_json",
+        args=("describe", "diagnostics", "V0104", "--json"),
+        fmt="json",
+        kind="lookup",
+        expected_exit=0,
+        budget_p95_ms=10.0,
+        validator=_validate_describe_diag_item("V0104"),
+    ),
+    DescribeCase(
+        case_id="describe_diagnostics_l0101_json",
+        args=("describe", "diagnostics", "L0101", "--json"),
+        fmt="json",
+        kind="lookup",
+        expected_exit=0,
+        budget_p95_ms=10.0,
+        validator=_validate_describe_diag_item("L0101"),
+    ),
+    DescribeCase(
+        case_id="describe_diagnostics_unknown_json",
+        args=("describe", "diagnostics", "E9999", "--json"),
+        fmt="json",
+        kind="error",
+        expected_exit=1,
+        budget_p95_ms=10.0,
+        validator=_validate_describe_diag_unknown,
     ),
 ]
 

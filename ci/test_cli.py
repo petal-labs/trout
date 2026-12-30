@@ -58,6 +58,8 @@ class CliContracts(unittest.TestCase):
         cases = {
             "check": invoke("check", self.taint, status=1),
             "describe_index": invoke("describe", cwd=self.tmp),
+            "describe_diagnostics": invoke("describe", "diagnostics", cwd=self.tmp),
+            "describe_diagnostics_item": invoke("describe", "diagnostics", "V0104", cwd=self.tmp),
             "describe_features": invoke("describe", "features", cwd=self.tmp),
             "describe_features_item": invoke("describe", "features", "contracts", cwd=self.tmp),
             "describe_syntax": invoke("describe", "syntax", cwd=self.tmp),

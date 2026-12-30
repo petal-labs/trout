@@ -185,6 +185,7 @@ See the [manifest example](book/src/packages-and-workspaces.md) and [registry pr
 - `trout describe features <id|triple> [--json]` looks up a single feature, explicit alias (such as `wasm` or `sim`), or target triple (such as `x86_64-pc-windows-msvc`).
 - `trout describe syntax [item] [--json]` lists the 40 reserved keywords, contextual forms, Pratt operator precedence table, grammar constructs, and compiler-checked examples (for example `trout describe syntax match`, `trout describe syntax contracts`, `trout describe syntax +%`, or `trout describe syntax -- -`).
 - `trout describe types [id] [--json]` reports built-in scalars, verification-only `int`/`real`, region-tagged views (`Str`, `Bytes`, `Slice`, `MutSlice`), `Option`/`Result`, pools, concurrency types, exact decimal bounds (including 128-bit extremes), and compiler-derived layouts across all target profiles.
+- `trout describe diagnostics [code] [--json]` lists all active `E*`, `V*`, and `L*` diagnostic codes, retired exclusions, multi-variant meanings (such as `E0316`), conditional proof obligation verdicts (such as `V0104` proven vs refuted vs runtime trap), corrective guidance, and failing/fixed examples.
 
 In `--json` mode, `trout describe` always writes one versioned JSON object (`schema_version: 1`) to stdout and nothing to stderr, returning exit status `0` on success and `1` on error (`error.code` is one of `unknown_flag`, `unexpected_argument`, `unknown_topic`, `unknown_item`, or `ambiguous_alias`).
 
@@ -194,6 +195,7 @@ Agent discovery example:
 trout describe features --json
 trout describe syntax match --json
 trout describe types i64 --json
+trout describe diagnostics E0305 --json
 ```
 
 ## Editor and agent protocols

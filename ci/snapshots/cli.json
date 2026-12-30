@@ -29,6 +29,152 @@
       "symbol": "string"
     }
   ],
+  "describe_diagnostics": {
+    "kind": "string",
+    "results": {
+      "diagnostics": [
+        {
+          "code": "string",
+          "default_severity": "string",
+          "example": "null",
+          "explanation": "string",
+          "guidance": "string",
+          "phase": "string",
+          "related_codes": [
+            "string"
+          ],
+          "subsystem": "string",
+          "summary": "string",
+          "variants": [
+            {
+              "kind": "string",
+              "severity": "string",
+              "status": "null",
+              "summary": "string"
+            }
+          ]
+        },
+        {
+          "code": "string",
+          "default_severity": "string",
+          "example": "null",
+          "explanation": "string",
+          "guidance": "string",
+          "phase": "string",
+          "related_codes": [
+            "string"
+          ],
+          "subsystem": "string",
+          "summary": "string",
+          "variants": [
+            {
+              "kind": "string",
+              "severity": "string",
+              "status": "string",
+              "summary": "string"
+            }
+          ]
+        },
+        {
+          "code": "string",
+          "default_severity": "string",
+          "example": {
+            "corrected": "string",
+            "failing": "string",
+            "title": "string"
+          },
+          "explanation": "string",
+          "guidance": "string",
+          "phase": "string",
+          "related_codes": [
+            "string"
+          ],
+          "subsystem": "string",
+          "summary": "string",
+          "variants": [
+            {
+              "kind": "string",
+              "severity": "string",
+              "status": "null",
+              "summary": "string"
+            }
+          ]
+        },
+        {
+          "code": "string",
+          "default_severity": "string",
+          "example": {
+            "corrected": "string",
+            "failing": "string",
+            "title": "string"
+          },
+          "explanation": "string",
+          "guidance": "string",
+          "phase": "string",
+          "related_codes": [
+            "string"
+          ],
+          "subsystem": "string",
+          "summary": "string",
+          "variants": [
+            {
+              "kind": "string",
+              "severity": "string",
+              "status": "string",
+              "summary": "string"
+            }
+          ]
+        }
+      ],
+      "retired_exclusions": [
+        {
+          "code": "string",
+          "reason": "string",
+          "replacement": "string",
+          "status": "string"
+        }
+      ]
+    },
+    "schema_version": "integer",
+    "selector": "null",
+    "toolchain": "string",
+    "topic": "string"
+  },
+  "describe_diagnostics_item": {
+    "kind": "string",
+    "results": {
+      "diagnostic": {
+        "code": "string",
+        "default_severity": "string",
+        "example": {
+          "corrected": "string",
+          "failing": "string",
+          "title": "string"
+        },
+        "explanation": "string",
+        "guidance": "string",
+        "phase": "string",
+        "related_codes": [
+          "string"
+        ],
+        "subsystem": "string",
+        "summary": "string",
+        "variants": [
+          {
+            "kind": "string",
+            "severity": "string",
+            "status": "string",
+            "summary": "string"
+          }
+        ]
+      },
+      "entry_kind": "string"
+    },
+    "schema_version": "integer",
+    "selector": "string",
+    "toolchain": "string",
+    "topic": "string"
+  },
   "describe_features": {
     "kind": "string",
     "results": {

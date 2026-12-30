@@ -52,6 +52,32 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
+    /// Every registry error kind in stable `E0500`–`E0521` code order.
+    pub const ALL: [Self; 22] = [
+        Self::Json,
+        Self::Schema,
+        Self::Unsupported,
+        Self::Name,
+        Self::Substitution,
+        Self::Signature,
+        Self::Root,
+        Self::Expired,
+        Self::Rollback,
+        Self::Tampered,
+        Self::Digest,
+        Self::Certificate,
+        Self::Unauthorized,
+        Self::Transparency,
+        Self::Revoked,
+        Self::Yanked,
+        Self::NotFound,
+        Self::Transport,
+        Self::State,
+        Self::Archive,
+        Self::Publish,
+        Self::Key,
+    ];
+
     /// The stable diagnostic code for this kind.
     pub fn code(self) -> &'static str {
         match self {
