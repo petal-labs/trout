@@ -176,6 +176,24 @@ See the [manifest example](book/src/packages-and-workspaces.md) and [registry pr
 - `trout query surface --json` lists public signatures and contracts. Other queries include `proof`, `effects`, `layout` and `trust-audit`.
 - `trout lsp` and `trout mcp` start the [editor and coding agent servers](book/src/editor-and-agents.md) over standard input and output.
 
+## Inspect the compiler offline (`trout describe`)
+
+`trout describe [topic [item]] [--json]` reports compiler-owned language and target reference data offline from any directory, without reading `trout.toml`, `std/`, `PATH`, installed sysroots, or external tools. Use `trout doctor` to inspect local host installations (`clang`, `lld`, sysroots, Wasm runners) and `trout guide` for tutorials.
+
+- `trout describe [--json]` lists every registered reference topic.
+- `trout describe features [--json]` reports compiler identity (`compiler.toolchain`, `compiler.version`, `compiler.kernel_version`) separately from supported `language_specs`, `advertised_topics`, audited `features` (`status`: `supported`, `restricted`, or `unsupported`; `maturity`: `stable`, `beta`, or `planned`; `restrictions`, `backends`, `targets`, `related_topics`, and `evidence`), and recognized `targets` (`pointer_bytes`, `c_long_bytes`, `stack_align`, `backends`, `object_emission`, `binary_linking`, `direct_execution`, `sim_test`, and `restrictions`).
+- `trout describe features <id|triple> [--json]` looks up a single feature, explicit alias (such as `wasm` or `sim`), or target triple (such as `x86_64-pc-windows-msvc`).
+
+In `--json` mode, `trout describe` always writes one versioned JSON object (`schema_version: 1`) to stdout and nothing to stderr, returning exit status `0` on success and `1` on error (`error.code` is one of `unknown_flag`, `unexpected_argument`, `unknown_topic`, `unknown_item`, or `ambiguous_alias`).
+
+Agent discovery example:
+
+```sh
+trout describe features --json
+trout describe features webassembly --json
+trout describe features x86_64-pc-windows-msvc --json
+```
+
 ## Editor and agent protocols
 
 Run `trout lsp` or `trout mcp` directly with binary pipes. Protocol messages use

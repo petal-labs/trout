@@ -571,3 +571,140 @@ fn trout_describe_works_as_isolated_binary_without_manifest_std_or_tools() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn trout_describe_features_reports_targets_statuses_and_ignores_env_and_manifests() {
+    let empty_dir = fresh_temp_dir("describe_features_empty");
+    let proj_dir = fresh_temp_dir("describe_features_proj");
+    fs::write(
+        proj_dir.join("trout.toml"),
+        "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nentry = \"src/main.tr\"\n\n\
+         [capabilities]\nallow_effects = [\"Process\", \"Net\", \"FS\"]\n\n\
+         [trust]\nffi = [\"probe\"]\n",
+    )
+    .unwrap();
+
+    // Index topic list and features advertised_topics must agree.
+    let idx_out = run_in(&empty_dir, &["describe", "--json"]);
+    assert!(idx_out.status.success());
+    let idx_json = parse_json(std::str::from_utf8(&idx_out.stdout).unwrap()).unwrap();
+    let idx_results = json_obj_get(&idx_json, "results").unwrap();
+    let JsonVal::Array(idx_topics) = json_obj_get(idx_results, "topics").unwrap() else {
+        panic!("expected topics array");
+    };
+    let idx_ids: Vec<&str> = idx_topics
+        .iter()
+        .filter_map(|t| json_obj_get(t, "id").and_then(json_str))
+        .collect();
+    assert!(idx_ids.contains(&"features"));
+
+    // Environment & manifest invariance: missing tools/PATH vs populated project + env overrides.
+    let clean_feat = Command::new(trout_bin())
+        .current_dir(&empty_dir)
+        .env("PATH", "")
+        .env("TROUT_HOME", &empty_dir)
+        .env_remove("TROUT_SYSROOT")
+        .env_remove("TROUT_RT_ARCHIVE")
+        .args(["describe", "features", "--json"])
+        .output()
+        .unwrap();
+    assert!(clean_feat.status.success());
+    assert!(clean_feat.stderr.is_empty());
+
+    let dirty_feat = Command::new(trout_bin())
+        .current_dir(&proj_dir)
+        .env("TROUT_SYSROOT", "/nonexistent/sysroot")
+        .env("TROUT_RT_ARCHIVE", "/nonexistent/libtrout_rt.a")
+        .env("TROUT_WASM_RUNNER", "/nonexistent/runner")
+        .args(["describe", "--json", "features"])
+        .output()
+        .unwrap();
+    assert!(dirty_feat.status.success());
+    assert!(dirty_feat.stderr.is_empty());
+    assert_eq!(
+        clean_feat.stdout, dirty_feat.stdout,
+        "describe features --json must not depend on PATH, sysroots, env vars, or trout.toml"
+    );
+
+    let feat_doc = parse_json(std::str::from_utf8(&clean_feat.stdout).unwrap()).unwrap();
+    let results = json_obj_get(&feat_doc, "results").unwrap();
+    let JsonVal::Array(advertised) = json_obj_get(results, "advertised_topics").unwrap() else {
+        panic!("expected advertised_topics array");
+    };
+    let adv_ids: Vec<&str> = advertised.iter().filter_map(json_str).collect();
+    assert_eq!(idx_ids, adv_ids);
+
+    // Compiler identity is separate from language specs.
+    let compiler = json_obj_get(results, "compiler").unwrap();
+    assert!(
+        json_obj_get(compiler, "kernel_version")
+            .and_then(json_str)
+            .is_some()
+    );
+    assert!(matches!(
+        json_obj_get(results, "language_specs"),
+        Some(JsonVal::Array(specs)) if specs.len() >= 3
+    ));
+    assert!(matches!(
+        json_obj_get(results, "targets"),
+        Some(JsonVal::Array(targets)) if targets.len() == 6
+    ));
+
+    // Check supported, restricted, unsupported, alias, target, and unknown lookups.
+    for (selector, expected_id, expected_status) in [
+        ("contracts", "contracts", "supported"),
+        ("scoped-threads", "scoped-threads", "restricted"),
+        ("wasm", "webassembly", "restricted"),
+        ("tailrec", "tailrec", "unsupported"),
+    ] {
+        let out = run_in(&empty_dir, &["describe", "features", selector, "--json"]);
+        assert!(out.status.success(), "lookup {selector} failed");
+        assert!(out.stderr.is_empty());
+        let doc = parse_json(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+        assert_eq!(
+            json_obj_get(&doc, "selector").and_then(json_str),
+            Some(expected_id)
+        );
+        let f_obj = json_obj_get(json_obj_get(&doc, "results").unwrap(), "feature").unwrap();
+        assert_eq!(
+            json_obj_get(f_obj, "status").and_then(json_str),
+            Some(expected_status)
+        );
+    }
+
+    // Target lookup via recognized triple.
+    let win = run_in(
+        &empty_dir,
+        &["describe", "features", "x86_64-pc-windows-msvc", "--json"],
+    );
+    assert!(win.status.success());
+    let win_doc = parse_json(std::str::from_utf8(&win.stdout).unwrap()).unwrap();
+    let t_obj = json_obj_get(json_obj_get(&win_doc, "results").unwrap(), "target").unwrap();
+    assert_eq!(
+        json_obj_get(t_obj, "binary_linking").and_then(json_str),
+        Some("native_host_only")
+    );
+    assert_eq!(json_obj_get(t_obj, "c_long_bytes"), Some(&JsonVal::Int(4)));
+
+    // Unknown feature fails with `unknown_item`.
+    let unknown = run_in(
+        &empty_dir,
+        &["describe", "features", "no_such_feat", "--json"],
+    );
+    assert!(!unknown.status.success());
+    assert!(unknown.stderr.is_empty());
+    let unk_doc = parse_json(std::str::from_utf8(&unknown.stdout).unwrap()).unwrap();
+    let err = json_obj_get(&unk_doc, "error").unwrap();
+    assert_eq!(
+        json_obj_get(err, "code").and_then(json_str),
+        Some("unknown_item")
+    );
+
+    // Existing `trout doctor --json` remains intact.
+    let doctor = run_in(&empty_dir, &["doctor", "--json"]);
+    assert!(doctor.status.success());
+    assert!(parse_json(std::str::from_utf8(&doctor.stdout).unwrap()).is_ok());
+
+    let _ = fs::remove_dir_all(&empty_dir);
+    let _ = fs::remove_dir_all(&proj_dir);
+}

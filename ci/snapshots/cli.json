@@ -29,10 +29,141 @@
       "symbol": "string"
     }
   ],
+  "describe_features": {
+    "kind": "string",
+    "results": {
+      "advertised_topics": [
+        "string"
+      ],
+      "compiler": {
+        "kernel_version": "string",
+        "toolchain": "string",
+        "version": "string"
+      },
+      "features": [
+        {
+          "aliases": [
+            "string"
+          ],
+          "backends": [
+            "string"
+          ],
+          "evidence": "string",
+          "id": "string",
+          "maturity": "string",
+          "related_topics": [
+            "string"
+          ],
+          "restrictions": [
+            "string"
+          ],
+          "spec_version": "string",
+          "status": "string",
+          "summary": "string",
+          "targets": [
+            "string"
+          ]
+        },
+        {
+          "aliases": [
+            "string"
+          ],
+          "backends": [],
+          "evidence": "string",
+          "id": "string",
+          "maturity": "string",
+          "related_topics": [
+            "string"
+          ],
+          "restrictions": [
+            "string"
+          ],
+          "spec_version": "string",
+          "status": "string",
+          "summary": "string",
+          "targets": []
+        }
+      ],
+      "language_specs": [
+        {
+          "id": "string",
+          "status": "string",
+          "summary": "string"
+        }
+      ],
+      "targets": [
+        {
+          "arithmetic": "string",
+          "backends": [
+            "string"
+          ],
+          "binary_linking": "string",
+          "c_long_bytes": "integer",
+          "direct_execution": "string",
+          "executable_extension": "string",
+          "object_emission": "string",
+          "object_extension": "string",
+          "pointer_bytes": "integer",
+          "restrictions": [
+            "string"
+          ],
+          "sim_test": "string",
+          "stack_align": "integer",
+          "triple": "string"
+        }
+      ]
+    },
+    "schema_version": "integer",
+    "selector": "null",
+    "toolchain": "string",
+    "topic": "string"
+  },
+  "describe_features_item": {
+    "kind": "string",
+    "results": {
+      "entry_kind": "string",
+      "feature": {
+        "aliases": [
+          "string"
+        ],
+        "backends": [
+          "string"
+        ],
+        "evidence": "string",
+        "id": "string",
+        "maturity": "string",
+        "related_topics": [
+          "string"
+        ],
+        "restrictions": [
+          "string"
+        ],
+        "spec_version": "string",
+        "status": "string",
+        "summary": "string",
+        "targets": [
+          "string"
+        ]
+      }
+    },
+    "schema_version": "integer",
+    "selector": "string",
+    "toolchain": "string",
+    "topic": "string"
+  },
   "describe_index": {
     "kind": "string",
     "results": {
-      "topics": []
+      "topics": [
+        {
+          "aliases": [
+            "string"
+          ],
+          "id": "string",
+          "summary": "string",
+          "title": "string"
+        }
+      ]
     },
     "schema_version": "integer",
     "selector": "null",
@@ -41,7 +172,9 @@
   },
   "describe_unknown_topic": {
     "error": {
-      "available_topics": [],
+      "available_topics": [
+        "string"
+      ],
       "candidates": [],
       "code": "string",
       "message": "string",

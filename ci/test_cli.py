@@ -58,6 +58,8 @@ class CliContracts(unittest.TestCase):
         cases = {
             "check": invoke("check", self.taint, status=1),
             "describe_index": invoke("describe", cwd=self.tmp),
+            "describe_features": invoke("describe", "features", cwd=self.tmp),
+            "describe_features_item": invoke("describe", "features", "contracts", cwd=self.tmp),
             "describe_unknown_topic": invoke("describe", "__nonexistent__", cwd=self.tmp, status=1),
             "verify": invoke("verify", SPEC, IMPL),
             "verify_refuted": invoke("verify", SPEC, MUTANTS / "prefix_sums_wrong_len.tr", status=1),

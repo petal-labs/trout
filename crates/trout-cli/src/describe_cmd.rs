@@ -73,10 +73,6 @@ pub(crate) struct TopicContent {
 }
 
 /// Result of resolving an item selector within a registered topic.
-///
-/// Constructed by topic lookup handlers as topics register (D02–D07) and exercised
-/// directly by `describe_cmd::tests` in D01.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ItemLookup {
     Found {
@@ -206,9 +202,14 @@ struct CommandOutput {
 
 /// Registered topics exposed by `trout describe`.
 ///
-/// Only implemented topics are listed here; subsequent epic issues (#271–#276) register
+/// Only implemented topics are listed here; subsequent epic issues (#272–#276) register
 /// their handlers directly in this table.
-const REGISTERED_TOPICS: &[TopicHandler] = &[];
+const REGISTERED_TOPICS: &[TopicHandler] = &[crate::describe_features::TOPIC_HANDLER];
+
+/// Sorted canonical IDs of every currently registered `trout describe` topic.
+pub(crate) fn registered_topic_ids() -> Vec<&'static str> {
+    sorted_topic_ids(REGISTERED_TOPICS)
+}
 
 fn sorted_topic_summaries(topics: &[TopicHandler]) -> Vec<TopicSummary> {
     let mut list: Vec<TopicSummary> = topics.iter().map(|h| h.meta).collect();

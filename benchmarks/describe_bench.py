@@ -240,6 +240,77 @@ def _validate_describe_unknown_json(run_res: dict[str, Any]) -> tuple[bool, str,
     return ok, digest, "ok" if ok else "v1 error JSON envelope mismatch"
 
 
+def _validate_describe_features_text(run_res: dict[str, Any]) -> tuple[bool, str, str]:
+    ok = (
+        run_res["returncode"] == 0
+        and run_res["stderr"] == ""
+        and "FEATURES:" in run_res["stdout"]
+        and "TARGETS:" in run_res["stdout"]
+    )
+    # Normalize compiler toolchain commit out of digest.
+    lines = [ln for ln in run_res["stdout"].splitlines() if not ln.startswith("Compiler:")]
+    return ok, sha256_text("\n".join(lines)), "ok" if ok else "features text mismatch"
+
+
+def _validate_describe_features_json(run_res: dict[str, Any]) -> tuple[bool, str, str]:
+    if run_res["returncode"] != 0 or run_res["stderr"] != "":
+        return False, "", f"rc={run_res['returncode']} stderr={run_res['stderr']!r}"
+    try:
+        doc = json.loads(run_res["stdout"])
+    except json.JSONDecodeError as exc:
+        return False, "", f"invalid JSON: {exc}"
+    res = doc.get("results") if isinstance(doc, dict) else None
+    ok = (
+        isinstance(doc, dict)
+        and doc.get("schema_version") == 1
+        and doc.get("kind") == "topic"
+        and doc.get("topic") == "features"
+        and isinstance(res, dict)
+        and isinstance(res.get("features"), list)
+        and len(res["features"]) > 0
+        and isinstance(res.get("targets"), list)
+        and len(res["targets"]) == 6
+    )
+    norm = None
+    if isinstance(doc, dict) and isinstance(res, dict):
+        norm_res = dict(res)
+        if isinstance(norm_res.get("compiler"), dict):
+            norm_res["compiler"] = {k: v for k, v in norm_res["compiler"].items() if k != "toolchain"}
+        norm = {**{k: v for k, v in doc.items() if k != "toolchain"}, "results": norm_res}
+    return ok, sha256_text(json.dumps(norm, sort_keys=True)), "ok" if ok else "features JSON mismatch"
+
+
+def _validate_describe_features_lookup_text(run_res: dict[str, Any]) -> tuple[bool, str, str]:
+    ok = (
+        run_res["returncode"] == 0
+        and run_res["stderr"] == ""
+        and "Feature: contracts" in run_res["stdout"]
+        and "Status: supported" in run_res["stdout"]
+    )
+    return ok, sha256_text(run_res["stdout"]), "ok" if ok else "features lookup text mismatch"
+
+
+def _validate_describe_features_lookup_json(run_res: dict[str, Any]) -> tuple[bool, str, str]:
+    if run_res["returncode"] != 0 or run_res["stderr"] != "":
+        return False, "", f"rc={run_res['returncode']} stderr={run_res['stderr']!r}"
+    try:
+        doc = json.loads(run_res["stdout"])
+    except json.JSONDecodeError as exc:
+        return False, "", f"invalid JSON: {exc}"
+    res = doc.get("results") if isinstance(doc, dict) else None
+    ok = (
+        isinstance(doc, dict)
+        and doc.get("schema_version") == 1
+        and doc.get("kind") == "item"
+        and doc.get("topic") == "features"
+        and doc.get("selector") == "wasm32-wasip1"
+        and isinstance(res, dict)
+        and res.get("entry_kind") == "target"
+    )
+    norm = {k: v for k, v in doc.items() if k != "toolchain"} if isinstance(doc, dict) else doc
+    return ok, sha256_text(json.dumps(norm, sort_keys=True)), "ok" if ok else "features lookup JSON mismatch"
+
+
 DESCRIBE_CASES: list[DescribeCase] = [
     DescribeCase(
         case_id="describe_index_text",
@@ -276,6 +347,42 @@ DESCRIBE_CASES: list[DescribeCase] = [
         expected_exit=1,
         budget_p95_ms=10.0,
         validator=_validate_describe_unknown_json,
+    ),
+    DescribeCase(
+        case_id="describe_features_text",
+        args=("describe", "features"),
+        fmt="text",
+        kind="list",
+        expected_exit=0,
+        budget_p95_ms=10.0,
+        validator=_validate_describe_features_text,
+    ),
+    DescribeCase(
+        case_id="describe_features_json",
+        args=("describe", "features", "--json"),
+        fmt="json",
+        kind="list",
+        expected_exit=0,
+        budget_p95_ms=10.0,
+        validator=_validate_describe_features_json,
+    ),
+    DescribeCase(
+        case_id="describe_features_lookup_text",
+        args=("describe", "features", "contracts"),
+        fmt="text",
+        kind="lookup",
+        expected_exit=0,
+        budget_p95_ms=10.0,
+        validator=_validate_describe_features_lookup_text,
+    ),
+    DescribeCase(
+        case_id="describe_features_lookup_json",
+        args=("describe", "features", "wasm32-wasip1", "--json"),
+        fmt="json",
+        kind="lookup",
+        expected_exit=0,
+        budget_p95_ms=10.0,
+        validator=_validate_describe_features_lookup_json,
     ),
 ]
 
