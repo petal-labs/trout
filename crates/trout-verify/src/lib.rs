@@ -67,6 +67,20 @@ impl VerificationReport {
     pub fn has_obligations(&self) -> bool {
         !self.obligations.is_empty()
     }
+
+    /// Number of index obligations that are not proven but checked at runtime (trap 105).
+    pub fn runtime_checked_obligations(&self) -> usize {
+        self.obligations
+            .iter()
+            .filter(|o| o.is_runtime_checked())
+            .count()
+    }
+
+    /// Proven with no obligation left to a runtime check. Anything that turns a proof into
+    /// a code-generation assumption must use this, never `overall.is_proven()`.
+    pub fn fully_proven(&self) -> bool {
+        self.overall.is_proven() && self.runtime_checked_obligations() == 0
+    }
 }
 
 /// Aggregated obligation counts across a set of [`VerificationReport`]s.
@@ -204,6 +218,18 @@ pub struct ObligationResult {
     pub span: Span,
     pub contract_span: Option<Span>,
     pub status: ProofStatus,
+}
+
+/// Kind of an index obligation the verifier could not prove in a contract-free function.
+/// The access is still bounds-checked at runtime (trap 105), so the obligation counts as
+/// proven without a certificate. It never licenses removing that check.
+pub const RUNTIME_CHECKED_KIND: &str = "index_bounds_runtime_checked";
+
+impl ObligationResult {
+    /// `true` for an index obligation discharged by the runtime bounds check.
+    pub fn is_runtime_checked(&self) -> bool {
+        self.status.is_proven() && self.kind == RUNTIME_CHECKED_KIND
+    }
 }
 
 /// A named implementation supplies the body, but its spec supplies the contract.

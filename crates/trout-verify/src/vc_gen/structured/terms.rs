@@ -8,6 +8,69 @@ impl State {
 }
 
 impl Engine<'_> {
+    /// Rewrites the `index_bounds` obligation just pushed for `name[i]` when it stayed
+    /// unknown in a contract-free function. Codegen guards every plain `Slice`, `MutSlice`,
+    /// `Str` and `Bytes` access with `check_index` (trap 105), so execution continues past
+    /// the access only in range. A fixed array, an index inside a contract and an index in
+    /// an inlined callee body keep the strict verdict. An access that is out of range on
+    /// every reaching path stays unknown: a runtime check would be a guaranteed trap.
+    fn runtime_checked_index(
+        &mut self,
+        s: &mut State,
+        name: &str,
+        i: &LinExpr,
+        len: &LinExpr,
+    ) -> Option<()> {
+        if !self.runtime_bounds
+            || self.spec != 0
+            || self.depth != 0
+            || !s
+                .types
+                .get(name)
+                .is_some_and(|t| matches!(t.as_str(), "Slice" | "MutSlice" | "Str" | "Bytes"))
+        {
+            return Some(());
+        }
+        let Some(ob) = self.obligations.last() else {
+            return Some(());
+        };
+        if ob.kind != "index_bounds" || !matches!(ob.status, ProofStatus::Unknown { .. }) {
+            return Some(());
+        }
+        let in_range = range(&LinExpr::from_const(0), i, len)?;
+        // A rationally feasible row may still hold no integer point; it errs toward the
+        // runtime check, which still traps. Without a verdict for every row, keep unknown.
+        let Some(rows) = dnf_and(&s.guards, &in_range) else {
+            return Some(());
+        };
+        let mut undecided = false;
+        let mut reachable = rows.is_empty();
+        for row in &rows {
+            match solve_fourier_motzkin(row) {
+                FmResult::Sat(_) => {
+                    reachable = true;
+                    break;
+                }
+                FmResult::Inconclusive => undecided = true,
+                FmResult::Unsat(_) => {}
+            }
+        }
+        let qname = self.qname;
+        let ob = self.obligations.last_mut()?;
+        if reachable {
+            ob.code = "V0104";
+            ob.kind = crate::RUNTIME_CHECKED_KIND;
+            ob.message = format!("{qname}: index bounds checked at runtime (trap 105)");
+            ob.status = ProofStatus::proven_without_certificate();
+            self.model = None;
+            assume(s, &in_range)?;
+        } else if !undecided {
+            ob.message =
+                format!("{qname}: index is outside the sequence on every path that reaches it");
+        }
+        Some(())
+    }
+
     pub(super) fn has_method(&self, s: &State, recv: &Expr, name: &str) -> bool {
         expr_place_key(recv)
             .and_then(|r| s.types.get(&r))
@@ -320,6 +383,7 @@ impl Engine<'_> {
                             },
                         };
                     }
+                    self.runtime_checked_index(s, &name, &i, &len)?;
                     self.instantiate(s, &i)?;
                 }
                 if let Some((_, _, v)) = self.selects.iter().find(|(a, k, _)| *a == id && k == &i) {

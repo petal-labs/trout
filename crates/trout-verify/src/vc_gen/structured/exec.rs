@@ -71,6 +71,35 @@ fn visit(e: &Expr, f: &mut impl FnMut(&Expr)) {
     }
 }
 
+/// A function without `req`/`ens` on its spec or implementation signature and without
+/// `inv`/`dec` on any loop promises nothing beyond running its code, whose plain index
+/// accesses carry a runtime bounds check.
+pub(super) fn contract_free(sig: &FnSig, decl: &FnDecl, impl_sig: Option<&FnSig>) -> bool {
+    // `visit` does not enter match arms, so loops there are found here.
+    fn loop_contract(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::For { contracts, .. } | ExprKind::While { contracts, .. } => {
+                !contracts.is_empty()
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let mut found = false;
+                visit(scrutinee, &mut |x| found |= loop_contract(x));
+                for arm in arms {
+                    visit(&arm.body, &mut |x| found |= loop_contract(x));
+                }
+                found
+            }
+            _ => false,
+        }
+    }
+    if !sig.contracts.is_empty() || impl_sig.is_some_and(|s| !s.contracts.is_empty()) {
+        return false;
+    }
+    let mut found = false;
+    visit_block(&decl.body, &mut |e| found |= loop_contract(e));
+    !found
+}
+
 fn matches_callee(
     callee: &Expr,
     callees: &Callees<'_>,
