@@ -17,13 +17,14 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Flip to `true` when #283 (powi) / #284 (powf) land and the family is within 1 ULP.
-const ENFORCE_POWI: bool = false;
+/// A family is enforced once its correction lands: powi in #283, powf in #284.
+const ENFORCE_POWI: bool = true;
 const ENFORCE_POWF: bool = false;
 const MAX_ULP: u64 = 1;
 const STEP_LIMIT: usize = 4_000_000_000;
 
 const FIXTURE: &str = include_str!("fixtures/math_pow/vectors.txt");
+const EDGE_FIXTURE: &str = include_str!("fixtures/math_pow/powi_edges.txt");
 
 /// The ten pairs from the issue, a subset of the grid or exact-small cases.
 const SMOKE: [(u64, i64, u64); 10] = [
@@ -47,8 +48,11 @@ struct Vector {
 }
 
 fn parse_fixture() -> Vec<Vector> {
-    FIXTURE
-        .lines()
+    parse_vectors(FIXTURE)
+}
+
+fn parse_vectors(text: &str) -> Vec<Vector> {
+    text.lines()
         .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
         .map(|l| {
             let mut it = l.split_whitespace();
@@ -157,13 +161,13 @@ impl Drop for Project {
 }
 
 /// One `println(core::bits(...))` per vector and operation: powi first, then powf.
-fn program(vectors: &[Vector]) -> String {
+fn program(vectors: &[Vector], with_powf: bool) -> String {
     let mut s = String::from("use std::math\n\nfn main() -> i64 ! IO {\n");
     for v in vectors {
         let base = format!("core::from_bits({})", v.base as i64);
         s += &format!("    println(core::bits(math::powi({base}, {})))\n", v.exp);
     }
-    for v in vectors {
+    for v in vectors.iter().filter(|_| with_powf) {
         let base = format!("core::from_bits({})", v.base as i64);
         s += &format!("    println(core::bits(math::powf({base}, {}.0)))\n", v.exp);
     }
@@ -210,10 +214,10 @@ fn run_mir(p: &Project, rows: usize) -> Vec<Option<u64>> {
 
 /// Results per backend, in `program` order. Wasm backends are not executed here (no pinned
 /// engine in this harness); they are reported as untested rather than silently passing.
-fn run_backends(vectors: &[Vector]) -> Vec<(&'static str, Vec<Option<u64>>)> {
-    let rows = vectors.len() * 2;
+fn run_backends(vectors: &[Vector], with_powf: bool) -> Vec<(&'static str, Vec<Option<u64>>)> {
+    let rows = vectors.len() * if with_powf { 2 } else { 1 };
     let p = Project::new();
-    fs::write(p.0.join("src/main.tr"), program(vectors)).unwrap();
+    fs::write(p.0.join("src/main.tr"), program(vectors, with_powf)).unwrap();
     let cl = run_native(
         &p,
         "cranelift",
@@ -242,6 +246,7 @@ fn run_backends(vectors: &[Vector]) -> Vec<(&'static str, Vec<Option<u64>>)> {
 
 struct Report {
     max_ulp: [u64; 2],
+    inexact: [Vec<Vector>; 2],
     failures: [Vec<(Vector, Option<u64>, Verdict)>; 2],
     missing: usize,
 }
@@ -249,6 +254,7 @@ struct Report {
 fn evaluate(vectors: &[Vector], results: &[Option<u64>]) -> Report {
     let mut r = Report {
         max_ulp: [0; 2],
+        inexact: [Vec::new(), Vec::new()],
         failures: [Vec::new(), Vec::new()],
         missing: 0,
     };
@@ -261,7 +267,12 @@ fn evaluate(vectors: &[Vector], results: &[Option<u64>]) -> Report {
             continue;
         };
         match judge(actual, v.expected, MAX_ULP) {
-            Verdict::Ok { ulp } => r.max_ulp[fam] = r.max_ulp[fam].max(ulp),
+            Verdict::Ok { ulp } => {
+                r.max_ulp[fam] = r.max_ulp[fam].max(ulp);
+                if ulp > 0 {
+                    r.inexact[fam].push(v);
+                }
+            }
             verdict => {
                 if let Verdict::TooFar { ulp } = verdict {
                     r.max_ulp[fam] = r.max_ulp[fam].max(ulp);
@@ -273,18 +284,30 @@ fn evaluate(vectors: &[Vector], results: &[Option<u64>]) -> Report {
     r
 }
 
-fn check_backends(vectors: &[Vector], print: bool) {
-    let backends = run_backends(vectors);
+fn check_backends(vectors: &[Vector], print: bool, with_powf: bool) {
+    let backends = run_backends(vectors, with_powf);
     let first = &backends[0].1;
     for (name, res) in &backends {
         let report = evaluate(vectors, res);
         assert_eq!(report.missing, 0, "{name}: missing result rows");
         assert_eq!(res, first, "backend disagreement: {name} vs mir");
         if print {
-            for (fam, label) in ["powi", "powf"].iter().enumerate() {
+            for (fam, label) in
+                ["powi", "powf"]
+                    .iter()
+                    .enumerate()
+                    .take(if with_powf { 2 } else { 1 })
+            {
                 let worst = report.failures[fam]
                     .iter()
                     .min_by_key(|(v, ..)| v.exp.abs());
+                eprintln!(
+                    "{name:10} {label}: {} not correctly rounded (first: {:?})",
+                    report.inexact[fam].len(),
+                    report.inexact[fam]
+                        .first()
+                        .map(|v| (format!("{:016x}", v.base), v.exp))
+                );
                 eprintln!(
                     "{name:10} {label}: max {:>4} ulp, {:>4}/{} outside {MAX_ULP} ulp, smallest failing: {:?}",
                     report.max_ulp[fam],
@@ -302,7 +325,7 @@ fn check_backends(vectors: &[Vector], print: bool) {
         if ENFORCE_POWI {
             assert!(report.failures[0].is_empty(), "{name}: powi failures");
         }
-        if ENFORCE_POWF {
+        if ENFORCE_POWF && with_powf {
             assert!(report.failures[1].is_empty(), "{name}: powf failures");
         }
     }
@@ -375,7 +398,7 @@ fn powi_powf_smoke_reference_vectors() {
             expected,
         })
         .collect();
-    check_backends(&vectors, true);
+    check_backends(&vectors, true, true);
 }
 
 #[test]
@@ -385,5 +408,12 @@ fn powi_powf_full_reference_grid() {
         eprintln!("skipped: TROUT_MATH_POW_FULL not set");
         return;
     }
-    check_backends(&parse_fixture(), true);
+    check_backends(&parse_fixture(), true, true);
+}
+
+#[test]
+fn powi_edge_vectors_are_exact_on_all_backends() {
+    let edges = parse_vectors(EDGE_FIXTURE);
+    assert!(edges.len() > 4000);
+    check_backends(&edges, true, false);
 }

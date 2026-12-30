@@ -533,6 +533,8 @@ const TWO53: f64 = 9007199254740992.0
 
 const TWO52: f64 = 4503599627370496.0
 
+const TWO_M1074: f64 = core::from_bits(1)
+
 const TWO_1023: f64 = core::from_bits(9214364837600034816)
 
 const TWO_M1022: f64 = core::from_bits(4503599627370496)
@@ -1906,6 +1908,137 @@ pub fn powf(x: f64, y: f64) -> f64 {
     }
 }
 
+struct Dd {
+    hi: f64,
+    lo: f64,
+}
+
+fn dd_two_sum(a: f64, b: f64) -> Dd {
+    let s = a + b
+    let bb = s - a
+    Dd { hi: s, lo: (a - (s - bb)) + (b - bb) }
+}
+
+fn dd_quick_sum(a: f64, b: f64) -> Dd {
+    let s = a + b
+    Dd { hi: s, lo: b - (s - a) }
+}
+
+// Dekker product: `hi + lo == a * b` exactly, using explicit 27-bit splits (no fused multiply-add).
+fn dd_two_prod(a: f64, b: f64) -> Dd {
+    let p = a * b
+    let ah = trunc_lo27(a)
+    let al = a - ah
+    let bh = trunc_lo27(b)
+    let bl = b - bh
+    Dd { hi: p, lo: (((ah * bh - p) + ah * bl) + al * bh) + al * bl }
+}
+
+fn dd_mul(ah: f64, al: f64, bh: f64, bl: f64) -> Dd {
+    let p = dd_two_prod(ah, bh)
+    dd_quick_sum(p.hi, p.lo + (ah * bl + al * bh))
+}
+
+fn powi_signed(v: f64, neg: bool) -> f64 {
+    if neg {
+        -v
+    } else {
+        v
+    }
+}
+
+fn powi_saturate(grows: bool, neg: bool) -> f64 {
+    if grows {
+        powi_signed(INFINITY, neg)
+    } else {
+        powi_signed(0.0, neg)
+    }
+}
+
+// Rounds `(h + l) * 2^e` to f64 exactly once. `h` is the leading limb of a mantissa in [1, 2].
+fn powi_finish(h: f64, l: f64, e: i64, neg: bool) -> f64 {
+    if e > 1023 {
+        return powi_signed(INFINITY, neg)
+    }
+    if e >= -1022 {
+        return powi_signed(ldexp_pow2(h, e), neg)
+    }
+    // Subnormal result: scale so one unit equals the smallest subnormal, then round half-even.
+    let s = e +% 1074
+    if s < -1 {
+        return powi_signed(0.0, neg)
+    }
+    let scale = core::from_bits((((s +% 1023) as u64) << 52) as i64)
+    let m = h * scale
+    let t = l * scale
+    let mi = (m + TWO52) - TWO52
+    let d = m - mi
+    let mut q = mi
+    if d == 0.5 && t > 0.0 {
+        q = mi + 1.0
+    } else if d == -0.5 && t < 0.0 {
+        q = mi - 1.0
+    }
+    powi_signed(q * TWO_M1074, neg)
+}
+
+// exp(z_hi + z_lo) for |z| < 1075 with the argument carried as an unevaluated sum.
+fn powi_exp_dd(z_hi: f64, z_lo: f64) -> f64 {
+    let z = z_hi + z_lo
+    let k = floor(z * INV_LN2 + 0.5) as i64
+    let kf = k as f64
+    let a = z_hi - kf * LN2_HI
+    let pl = dd_two_prod(kf, LN2_LO)
+    let s1 = dd_two_sum(a, -pl.hi)
+    let rr = dd_quick_sum(s1.hi, s1.lo + (z_lo - pl.lo))
+    let h = rr.hi
+    let hp = dd_two_prod(h, h)
+    let s = dd_two_sum(h, 0.5 * hp.hi)
+    let t = h * h * h * (0.16666666666666666 + h * (0.041666666666666664 + h * (0.008333333333333333 + h * (0.001388888888888889 + h * (0.0001984126984126984 + h * (2.48015873015873e-05 + h * (2.7557319223985893e-06 + h * (2.755731922398589e-07 + h * (2.505210838544172e-08 + h * (2.08767569878681e-09 + h * (1.6059043836821613e-10 + h * (1.1470745597729725e-11 + h * (7.647163731819816e-13)))))))))))))
+    let u = dd_two_sum(1.0, s.hi)
+    let tail = u.lo + s.lo + 0.5 * hp.lo + t + rr.lo * (1.0 + h * (1.0 + 0.5 * h))
+    ldexp_pow2(u.hi + tail, k)
+}
+
+// |x| within 2^-26 of 1 and |n| >= 2^40: x^n = exp(n * ln(1 + d)) with ln(1 + d) as a double-double series.
+fn powi_near_one(ax: f64, n: i64, mag: u64, neg: bool) -> f64 {
+    let d = ax - 1.0
+    if abs(d) > 1.4901161193847656e-08 {
+        return powi_saturate((d > 0.0) == (n > 0), neg)
+    }
+    let sq = dd_two_prod(d, d)
+    let c = sq.hi * d * (0.3333333333333333 + d * (-0.25 + d * 0.2))
+    let t = dd_two_sum(d, -(0.5 * sq.hi))
+    let l = dd_quick_sum(t.hi, (t.lo - 0.5 * sq.lo) + c)
+    let nh = mag as f64
+    let nl = ((mag -% (nh as u64)) as i64) as f64
+    let pr = dd_two_prod(nh, l.hi)
+    let zz = dd_quick_sum(pr.hi, pr.lo + (nh * l.lo + nl * l.hi))
+    let zh = if n < 0 {
+        -zz.hi
+    } else {
+        zz.hi
+    }
+    let zl = if n < 0 {
+        -zz.lo
+    } else {
+        zz.lo
+    }
+    let z = zh + zl
+    if z >= 1024.0 {
+        return powi_signed(INFINITY, neg)
+    }
+    if z <= -1075.0 {
+        return powi_signed(0.0, neg)
+    }
+    powi_signed(powi_exp_dd(zh, zl), neg)
+}
+
+// Integer power with one final rounding in the common range: the mantissa power is formed in
+// double-double (relative error about |n| * 2^-104), the binary exponent is carried separately so
+// intermediate overflow/underflow cannot occur, and negative powers use a corrected reciprocal.
+// Work is bounded by the bit length of |n|; |n| >= 2^40 can only stay finite near 1 and uses a
+// logarithm/exponential series instead.
 pub fn powi(x: f64, n: i64) -> f64 {
     if n == 0 {
         return 1.0
@@ -1913,23 +2046,100 @@ pub fn powi(x: f64, n: i64) -> f64 {
     if is_nan(x) {
         return core::from_bits(NAN_BITS)
     }
-    let mut e = abs_u64(n)
-    let mut base = if n < 0 {
-        1.0 / x
-    } else {
-        x
+    if n == 1 {
+        return x
     }
-    let mut acc = 1.0
+    if n == 2 {
+        return x * x
+    }
+    if n == -1 {
+        return 1.0 / x
+    }
+    let mag = abs_u64(n)
+    let neg = core::bits(x) < 0 && (mag & 1) == 1
+    let ax = abs(x)
+    if ax == 0.0 {
+        return powi_signed(if n < 0 {
+            INFINITY
+        } else {
+            0.0
+        }, neg)
+    }
+    if ax == INFINITY {
+        return powi_signed(if n < 0 {
+            0.0
+        } else {
+            INFINITY
+        }, neg)
+    }
+    if ax == 1.0 {
+        return powi_signed(1.0, neg)
+    }
+    let mut ex: i64 = 0
+    let mut v = ax
+    if ax < TWO_M1022 {
+        v = ax * TWO53
+        ex = -53
+    }
+    let bits = core::bits(v) as u64
+    ex = ex +% (((bits >> 52) as i64) -% 1023)
+    let m = core::from_bits(((bits & 4503599627370495) | 4607182418800017408) as i64)
+    if m == 1.0 {
+        if mag > 4096 {
+            return powi_saturate((ex > 0) == (n > 0), neg)
+        }
+        return powi_finish(1.0, 0.0, ex *% n, neg)
+    }
+    if mag >= 1099511627776 {
+        return powi_near_one(ax, n, mag, neg)
+    }
+    let mut e = mag
+    let mut bh = m
+    let mut bl = 0.0
+    let mut bx = ex
+    let mut ah = 1.0
+    let mut al = 0.0
+    let mut axp: i64 = 0
     while e > 0 {
         if (e & 1) == 1 {
-            acc = acc * base
+            let p = dd_mul(ah, al, bh, bl)
+            ah = p.hi
+            al = p.lo
+            axp = axp +% bx
+            if ah >= 2.0 {
+                ah = ah * 0.5
+                al = al * 0.5
+                axp = axp +% 1
+            }
         }
         e = e >> 1
         if e > 0 {
-            base = base * base
+            let p = dd_mul(bh, bl, bh, bl)
+            bh = p.hi
+            bl = p.lo
+            bx = bx +% bx
+            if bh >= 2.0 {
+                bh = bh * 0.5
+                bl = bl * 0.5
+                bx = bx +% 1
+            }
         }
     }
-    canonical(acc)
+    if n < 0 {
+        let r0 = 1.0 / ah
+        let pp = dd_two_prod(r0, ah)
+        let res = ((1.0 - pp.hi) - pp.lo) - r0 * al
+        let q = dd_quick_sum(r0, res * r0)
+        ah = q.hi
+        al = q.lo
+        axp = 0 -% axp
+        if ah < 1.0 {
+            ah = ah * 2.0
+            al = al * 2.0
+            axp = axp -% 1
+        }
+    }
+    powi_finish(ah, al, axp, neg)
 }
 
 @test
@@ -2071,4 +2281,33 @@ fn transcendentals_reference() {
     assert_eq(core::bits(sin(INFINITY)), NAN_BITS)
     assert_eq(core::bits(ln(-1.0)), NAN_BITS)
     assert_eq(core::bits(asin(2.0)), NAN_BITS)
+}
+
+@test
+fn powi_integer_exponent_range() {
+    assert_eq(powi(NAN, 0), 1.0)
+    assert_eq(core::bits(powi(NAN, 3)), NAN_BITS)
+    assert_eq(core::bits(powi(-0.0, 3)), core::bits(-0.0))
+    assert_eq(core::bits(powi(-0.0, 4)), core::bits(0.0))
+    assert_eq(powi(-0.0, -3), NEG_INFINITY)
+    assert_eq(powi(0.0, -4), INFINITY)
+    assert_eq(powi(-1.0, 9007199254740993), -1.0)
+    assert_eq(powi(-1.0, i64::MIN), 1.0)
+    assert_eq(powi(2.0, i64::MAX), INFINITY)
+    assert_eq(powi(0.5, i64::MAX), 0.0)
+    assert_eq(powi(2.0, 1023), 8.98846567431158e307)
+    assert_eq(powi(2.0, 1024), INFINITY)
+    assert_eq(core::bits(powi(2.0, -1074)), 1)
+    assert_eq(powi(2.0, -1075), 0.0)
+    assert_eq(powi(2.0, -1022), core::from_bits(0x0010000000000000))
+    assert_eq(powi(1.5, 0), 1.0)
+    assert_eq(powi(1.0 + EPSILON, i64::MAX), INFINITY)
+    assert_eq(powi(1.0 - EPSILON, i64::MAX), 0.0)
+    assert_eq(powi(1.0 + EPSILON, i64::MIN), 0.0)
+    assert_eq(powi(1e300, -2), 0.0)
+    assert_eq(powi(1e-300, -2), INFINITY)
+    assert_eq(powi(2.0, 3), 8.0)
+    assert_eq(powi(-2.0, 3), -8.0)
+    assert_eq(powi(-2.0, -3), -0.125)
+    assert_eq(powi(10.0, 22), 1e22)
 }
