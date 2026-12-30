@@ -324,12 +324,18 @@ use std::task
 use std::thread
 
 struct FailCtx {
+    ready_count: thread::AtomicI64,
+    gate: thread::Semaphore,
     done_flag: thread::AtomicI64,
 }
 
-fn uneven_or_fail(ctx: FailCtx, x: i64) -> Result[i64, i64] ! Thread {
+fn gated_or_fail(ctx: FailCtx, x: i64) -> Result[i64, i64] ! Thread {
     if x < 0 {
         return Err(0 - x)
+    }
+    if x <= 2 {
+        let _ = ctx.ready_count.fetch_add(1)
+        let _ = ctx.gate.acquire()
     }
     let mut acc: i64 = x
     let mut i: i64 = 0
@@ -348,6 +354,20 @@ fn main() -> i64 ! Async, Thread, IO {
         Ok(e) => e,
         Err(_) => return 1,
     }
+    let ready_count = match thread::atomic_i64(mut ep, 0) {
+        Ok(a) => a,
+        Err(_) => {
+            let _ = exec.shutdown()
+            return 2
+        }
+    }
+    let gate = match thread::semaphore(mut ep, 0) {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = exec.shutdown()
+            return 2
+        }
+    }
     let done_flag = match thread::atomic_i64(mut ep, 0) {
         Ok(a) => a,
         Err(_) => {
@@ -355,33 +375,56 @@ fn main() -> i64 ! Async, Thread, IO {
             return 2
         }
     }
-    let ctx = FailCtx { done_flag: done_flag }
+    let ctx = FailCtx { ready_count: ready_count, gate: gate, done_flag: done_flag }
     let mut tasks = TaskPool::fixed(16)
     pool frames = StackPool::fixed(32768)
 
-    // 1. Fail-fast while sibling compute jobs are busy on workers: must wait for in-flight
-    //    worker completion before reclaiming frames and return the first causal error.
+    // 1. Deterministically saturate both workers and queue_capacity = 2 so the 5th try_spawn
+    //    must return Err(SpawnFull(5)), then release the gate and trigger fail-fast with -77.
     let err_seen = async scope(mut tasks) |s| {
-        let mut g = match s.group_with_on(mut frames, 8, exec, ctx, uneven_or_fail) {
+        let mut g = match s.group_with_on(mut frames, 8, exec, ctx, gated_or_fail) {
             Ok(gr) => gr,
             Err(_) => return -1,
         }
-        let mut rejected_returned_val: i64 = 0
-        let mut i: i64 = 1
-        while i <= 8 {
-            match g.try_spawn(i) {
-                Ok(_) => {},
-                Err(task::SpawnFull(v)) => {
-                    if v == i {
-                        rejected_returned_val = rejected_returned_val + 1
-                    }
-                },
-                Err(_) => {},
-            }
-            i = i + 1
+        if match g.try_spawn(1) { Ok(_) => false, Err(_) => true } {
+            return -2
         }
-        // Now submit a failing job using blocking spawn (waits for queue space if full).
-        let _ = g.spawn(-77).await
+        if match g.try_spawn(2) { Ok(_) => false, Err(_) => true } {
+            return -3
+        }
+        // Wait until both workers have dequeued jobs 1 & 2 and are blocked on `gate`.
+        while true {
+            match ready_count.load() {
+                Ok(n) => if n >= 2 { break },
+                Err(_) => break,
+            }
+            let _ = thread::yield_now()
+        }
+        // Fill the bounded queue (queue_capacity = 2).
+        if match g.try_spawn(3) { Ok(_) => false, Err(_) => true } {
+            let _ = gate.release()
+            let _ = gate.release()
+            return -4
+        }
+        if match g.try_spawn(4) { Ok(_) => false, Err(_) => true } {
+            let _ = gate.release()
+            let _ = gate.release()
+            return -5
+        }
+        // 5th submission MUST be rejected with SpawnFull(5) without spawning threads.
+        let rejected_returned_val: i64 = match g.try_spawn(5) {
+            Err(task::SpawnFull(v)) => if v == 5 { 1 } else { 0 },
+            _ => 0,
+        }
+        // Release the 2 running workers so the queue drains and fail-fast can complete cleanly.
+        let _ = gate.release()
+        let _ = gate.release()
+        // Group capacity is 8 with only 4 slots occupied, so blocking spawn(-77).await waits
+        // for queue space if needed and must succeed.
+        match g.spawn(-77).await {
+            Ok(_) => {},
+            Err(_) => return -6,
+        }
         let _ = g.close()
         let mut got_err: i64 = 0
         while true {
@@ -397,8 +440,8 @@ fn main() -> i64 ! Async, Thread, IO {
         got_err * 100 + rejected_returned_val
     }
     let _ = exec.shutdown()
-    // First causal error MUST be 77 (returned as 7700 + rejected_count).
-    if err_seen < 7700 || err_seen >= 7800 {
+    // First causal error MUST be 77 and SpawnFull(5) MUST have been observed (7701).
+    if err_seen != 7701 {
         return 3
     }
     println(77)
@@ -411,6 +454,10 @@ fn main() -> i64 ! Async, Thread, IO {
         assert_eq!(stdout.trim(), "77", "{backend}");
         assert_eq!(as_int(&tel, "threads_spawned"), 2, "{backend}: {tel:?}");
         assert_eq!(as_int(&tel, "threads_live"), 0, "{backend}: {tel:?}");
+        assert!(
+            as_int(&tel, "executor_queue_full") >= 1,
+            "{backend}: {tel:?}"
+        );
         assert_eq!(
             as_int(&tel, "premature_reclaim_rejections"),
             0,

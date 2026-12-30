@@ -969,6 +969,7 @@ mod tests {
                 &[(7, false)],
                 Some(Instant::now() + Duration::from_secs(5)),
                 Some(&mut ready),
+                &[],
             )
             .unwrap();
             assert!(ready.contains(&7));
