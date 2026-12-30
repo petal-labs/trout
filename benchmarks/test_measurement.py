@@ -147,6 +147,15 @@ class HostTests(unittest.TestCase):
         candidate["toolchain"]["windows"]["power_scheme"] = "other"
         self.assertIn("Windows power_scheme mismatch", conc.validate_report_pair(report, candidate))
 
+    def test_missing_provenance_names_fields(self):
+        full = {"sdk": "10", "vc_tools": "14", "power_scheme": "p", "cpu": "c",
+                "windows_build": "b", "tools": {"clang": {}}, "metrics": {"m": "d"}}
+        partial = dict(full, sdk=None, vc_tools=None)
+        errors = run.windows_host.compatibility({"windows": partial}, {"windows": partial})
+        self.assertEqual(len(errors), 1)
+        self.assertIn("sdk, vc_tools", errors[0])
+        self.assertIn("Developer PowerShell", errors[0])
+
 
 if __name__ == "__main__":
     unittest.main()
