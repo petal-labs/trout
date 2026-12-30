@@ -125,6 +125,16 @@ pub struct TelemetrySnapshot {
     pub executor_jobs_completed: u64,
     pub executor_queue_full: u64,
     pub executor_wakeups: u64,
+    pub blocking_submitted: u64,
+    pub blocking_completed: u64,
+    pub blocking_queue_full: u64,
+    pub blocking_budget_rejected: u64,
+    pub blocking_cancelled_queued: u64,
+    pub blocking_cancelled_running: u64,
+    pub blocking_late_discards: u64,
+    pub blocking_workers_peak: u64,
+    pub blocking_outstanding_bytes_live: u64,
+    pub blocking_outstanding_bytes_peak: u64,
     pub handles_acquired: u64,
     pub handles_released: u64,
     pub handles_live: u64,
@@ -147,7 +157,7 @@ impl TelemetrySnapshot {
 
     /// Formats the snapshot as compact, self-contained JSON without external dependencies.
     pub fn to_json_string(&self) -> String {
-        let mut s = String::with_capacity(1408);
+        let mut s = String::with_capacity(1664);
         let domain = if self.is_sim { "sim" } else { "native" };
         let _ = write!(
             s,
@@ -172,6 +182,10 @@ impl TelemetrySnapshot {
                 "\"thread_yields\":{},\"thread_parks\":{},",
                 "\"executor_jobs_submitted\":{},\"executor_jobs_completed\":{},",
                 "\"executor_queue_full\":{},\"executor_wakeups\":{},",
+                "\"blocking_submitted\":{},\"blocking_completed\":{},\"blocking_queue_full\":{},",
+                "\"blocking_budget_rejected\":{},\"blocking_cancelled_queued\":{},\"blocking_cancelled_running\":{},",
+                "\"blocking_late_discards\":{},\"blocking_workers_peak\":{},",
+                "\"blocking_outstanding_bytes_live\":{},\"blocking_outstanding_bytes_peak\":{},",
                 "\"handles_acquired\":{},\"handles_released\":{},\"handles_live\":{},\"handles_peak\":{},",
                 "\"sim_time\":"
             ),
@@ -229,6 +243,16 @@ impl TelemetrySnapshot {
             self.executor_jobs_completed,
             self.executor_queue_full,
             self.executor_wakeups,
+            self.blocking_submitted,
+            self.blocking_completed,
+            self.blocking_queue_full,
+            self.blocking_budget_rejected,
+            self.blocking_cancelled_queued,
+            self.blocking_cancelled_running,
+            self.blocking_late_discards,
+            self.blocking_workers_peak,
+            self.blocking_outstanding_bytes_live,
+            self.blocking_outstanding_bytes_peak,
             self.handles_acquired,
             self.handles_released,
             self.handles_live,
@@ -340,6 +364,16 @@ impl SchedulerTelemetry {
                 executor_jobs_completed: 0,
                 executor_queue_full: 0,
                 executor_wakeups: 0,
+                blocking_submitted: 0,
+                blocking_completed: 0,
+                blocking_queue_full: 0,
+                blocking_budget_rejected: 0,
+                blocking_cancelled_queued: 0,
+                blocking_cancelled_running: 0,
+                blocking_late_discards: 0,
+                blocking_workers_peak: 0,
+                blocking_outstanding_bytes_live: 0,
+                blocking_outstanding_bytes_peak: 0,
                 handles_acquired: 0,
                 handles_released: 0,
                 handles_live: 0,
@@ -888,5 +922,106 @@ impl SchedulerTelemetry {
             return;
         }
         self.ready_enqueued_epoch.remove(&key);
+    }
+
+    #[inline]
+    pub(crate) fn on_blocking_submitted(
+        &mut self,
+        workers_peak: u64,
+        bytes_live: u64,
+        bytes_peak: u64,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        self.snapshot.blocking_submitted = self.snapshot.blocking_submitted.saturating_add(1);
+        self.on_blocking_gauge(workers_peak, bytes_live, bytes_peak);
+    }
+
+    #[inline]
+    pub(crate) fn on_blocking_completed(
+        &mut self,
+        workers_peak: u64,
+        bytes_live: u64,
+        bytes_peak: u64,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        self.snapshot.blocking_completed = self.snapshot.blocking_completed.saturating_add(1);
+        self.on_blocking_gauge(workers_peak, bytes_live, bytes_peak);
+    }
+
+    #[inline]
+    pub(crate) fn on_blocking_queue_full(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        self.snapshot.blocking_queue_full = self.snapshot.blocking_queue_full.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn on_blocking_budget_rejected(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        self.snapshot.blocking_budget_rejected =
+            self.snapshot.blocking_budget_rejected.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn on_blocking_cancelled_queued(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        self.snapshot.blocking_cancelled_queued =
+            self.snapshot.blocking_cancelled_queued.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn on_blocking_cancelled_running(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        self.snapshot.blocking_cancelled_running =
+            self.snapshot.blocking_cancelled_running.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn on_blocking_late_discards(&mut self, delta: u64) {
+        if !self.enabled {
+            return;
+        }
+        self.snapshot.blocking_late_discards =
+            self.snapshot.blocking_late_discards.saturating_add(delta);
+    }
+
+    #[inline]
+    pub(crate) fn on_blocking_gauge(
+        &mut self,
+        workers_peak: u64,
+        bytes_live: u64,
+        bytes_peak: u64,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        if workers_peak > self.snapshot.blocking_workers_peak {
+            self.snapshot.blocking_workers_peak = workers_peak;
+        }
+        self.snapshot.blocking_outstanding_bytes_live = bytes_live;
+        if bytes_peak > self.snapshot.blocking_outstanding_bytes_peak {
+            self.snapshot.blocking_outstanding_bytes_peak = bytes_peak;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn on_thread_spawned(&mut self) {
+        self.on_executor_started(1);
+    }
+
+    #[inline]
+    pub(crate) fn on_thread_exited(&mut self) {
+        self.on_executor_shutdown(1);
     }
 }

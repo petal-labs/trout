@@ -1872,6 +1872,30 @@ fn main() -> i64 ! Thread {
 }
 "#,
             ),
+            (
+                "direct core::blocking_run outside std::task rejected",
+                "E0320",
+                r#"
+fn main() -> i64 ! Async {
+    core::blocking_run(0, 1, 100)
+}
+"#,
+            ),
+            (
+                "fs::read_bytes_async requires Async effect",
+                "Async",
+                r#"
+use std::fs
+
+fn main() -> i64 ! FS {
+    pool p = StackPool::fixed(512)
+    match fs::read_bytes_async(mut p, "a.txt", 32, 100).await {
+        Ok(_) => 0,
+        Err(_) => 1,
+    }
+}
+"#,
+            ),
         ];
         for (label, expected_code, src) in invalid_cases {
             let err = check_src(src).expect_err(&format!("expected error for `{label}`"));

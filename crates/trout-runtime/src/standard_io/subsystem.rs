@@ -173,11 +173,17 @@ impl Op {
             | Self::CoopTurnBudget
             | Self::CoopBudgetSync
             | Self::CoopSetConfig
-            | Self::CoopGetConfig => Core,
+            | Self::CoopGetConfig
+            | Self::BlockingSetConfig
+            | Self::BlockingGetConfig
+            | Self::BlockingShutdown
+            | Self::BlockingQuery
+            | Self::BlockingRun => Core,
 
             Self::FileOpen
             | Self::FileCreate
             | Self::FileRead
+            | Self::FileReadAsync
             | Self::FileWrite
             | Self::FileSize
             | Self::FileClose

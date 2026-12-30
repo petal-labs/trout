@@ -466,6 +466,7 @@ impl FnLowerer<'_> {
                 | Op::NetMulticastIfV6
                 | Op::SecretEq
                 | Op::CompressionBudget
+                | Op::BlockingQuery
         ) {
             let [handle, val] = args else {
                 return Err(err("runtime integer option op expects (handle, value)"));
@@ -508,6 +509,62 @@ impl FnLowerer<'_> {
                 ty: ResolvedTy::Int(IntKind::I64),
             });
         }
+        if op == Op::BlockingSetConfig {
+            let [cfg_arg] = args else {
+                return Err(err("core::blocking_set_config expects (cfg)"));
+            };
+            let LoweredVal::AggregatePtr { ptr_local, ty } =
+                self.lower_expr(&cfg_arg.expr, None)?
+            else {
+                return Err(err(
+                    "core::blocking_set_config expects BlockingConfig struct",
+                ));
+            };
+            if self.index.word_count(&ty)? != 4 {
+                return Err(err(
+                    "core::blocking_set_config expects 4-word BlockingConfig struct",
+                ));
+            }
+            return Ok(LoweredVal::Scalar {
+                op: self.call_buffer(Op::BlockingSetConfig, ptr_local, C(32), C(0), C(0)),
+                ty: ResolvedTy::Int(IntKind::I64),
+            });
+        }
+        if op == Op::BlockingRun {
+            let [mode_arg, param_arg, timeout_arg] = args else {
+                return Err(err("core::blocking_run expects (mode, param, timeout_ms)"));
+            };
+            let mode = self.int_expr(&mode_arg.expr)?;
+            let param = self.int_expr(&param_arg.expr)?;
+            let timeout_ms = self.int_expr(&timeout_arg.expr)?;
+            let slot = self.fresh_local("blocking_run_args", MirType::PtrI64);
+            self.emit(MirStmt::StackAllocWords {
+                dst: slot.clone(),
+                words: 3,
+            });
+            self.emit(MirStmt::StoreI64 {
+                base: slot.clone(),
+                idx: C(0),
+                val: mode,
+                bounds_proven: true,
+            });
+            self.emit(MirStmt::StoreI64 {
+                base: slot.clone(),
+                idx: C(1),
+                val: param,
+                bounds_proven: true,
+            });
+            self.emit(MirStmt::StoreI64 {
+                base: slot.clone(),
+                idx: C(2),
+                val: timeout_ms,
+                bounds_proven: true,
+            });
+            return Ok(LoweredVal::Scalar {
+                op: self.call_buffer(Op::BlockingRun, slot, C(24), C(0), C(0)),
+                ty: ResolvedTy::Int(IntKind::I64),
+            });
+        }
         if matches!(op, Op::FileReadAt | Op::FileWriteAt) {
             let [handle, offset, buf] = args else {
                 return Err(err(
@@ -532,6 +589,14 @@ impl FnLowerer<'_> {
         }
         let mut staged = None;
         let (buf, arg, owner) = match (op, args) {
+            (Op::FileReadAsync, [path, timeout_ms, buf]) => {
+                let (ty, ptr, len, _) = self.view_parts(&path.expr)?;
+                if ty != ResolvedTy::Str {
+                    return Err(err("core::fs_read_async path requires Str"));
+                }
+                staged = Some((Op::FileTarget, ptr, len));
+                (buf, self.int_expr(&timeout_ms.expr)?, C(0))
+            }
             (
                 Op::EnvSet
                 | Op::FileRename

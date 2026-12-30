@@ -71,6 +71,7 @@ ACTIVE_WORKLOAD_ORDER = [
     "scoped_cpu_matmul",
     "multithreaded_executor_matmul",
     "coop_fairness",
+    "blocking_isolation",
     "multifile_build",
 ]
 
@@ -141,6 +142,15 @@ TIER_PRESETS: dict[str, dict[str, dict[str, int]]] = {
             "cancel_rounds": 2,
             "uncontended_iters": 100_000,
         },
+        "blocking_isolation": {
+            "workers": 2,
+            "queue": 2,
+            "delay_ms": 25,
+            "timer_ticks": 4,
+            "tcp_rounds": 4,
+            "sweep_rounds": 2,
+            "fs_reads": 16,
+        },
         "multifile_build": {"files": 3},
     },
     "standard": {
@@ -209,6 +219,15 @@ TIER_PRESETS: dict[str, dict[str, dict[str, int]]] = {
             "cancel_rounds": 4,
             "uncontended_iters": 500_000,
         },
+        "blocking_isolation": {
+            "workers": 4,
+            "queue": 4,
+            "delay_ms": 30,
+            "timer_ticks": 6,
+            "tcp_rounds": 8,
+            "sweep_rounds": 4,
+            "fs_reads": 64,
+        },
         "multifile_build": {"files": 3},
     },
     "full": {
@@ -276,6 +295,15 @@ TIER_PRESETS: dict[str, dict[str, dict[str, int]]] = {
             "nested_rounds": 128,
             "cancel_rounds": 8,
             "uncontended_iters": 1_000_000,
+        },
+        "blocking_isolation": {
+            "workers": 4,
+            "queue": 8,
+            "delay_ms": 40,
+            "timer_ticks": 8,
+            "tcp_rounds": 16,
+            "sweep_rounds": 6,
+            "fs_reads": 128,
         },
         "multifile_build": {"files": 3},
     },
@@ -2722,6 +2750,119 @@ def run_suite(
                 "cpu_sys_ms": glarge_res["cpu_sys_ms"],
             },
             "telemetry": glarge_res["telemetry"],
+        }
+
+    # 6d. Bounded native blocking worker pool isolation, saturation & fs::read_bytes_async (#236)
+    if _selected("blocking_isolation"):
+        cfg = preset["blocking_isolation"]
+        w = cfg["workers"]
+        q = cfg["queue"]
+        delay_ms = cfg["delay_ms"]
+        ticks = cfg["timer_ticks"]
+        tcp_rounds = cfg["tcp_rounds"]
+        sweep_rounds = cfg["sweep_rounds"]
+        fs_reads = cfg["fs_reads"]
+        capacities["blocking_isolation"] = {
+            "max_workers": w,
+            "max_queue": q,
+        }
+        loads["blocking_isolation"] = {
+            "workers": w,
+            "queue": q,
+            "delay_ms": delay_ms,
+            "timer_ticks": ticks,
+            "tcp_rounds": tcp_rounds,
+            "sweep_rounds": sweep_rounds,
+            "fs_reads": fs_reads,
+        }
+        src = CONC_DIR / "blocking_isolation.tr"
+        exe = bin_dir / bench_run.executable("blocking_isolation")
+        build = build_trout_binary(toolchain, src, exe, profile, cache_root / "blocking_isolation", scratch)
+        sim = run_sim_test_check(toolchain, src, profile, seed, cache_root / "blocking_isolation_sim", telemetry_enabled)
+
+        def _val_blocking(mode: str, exp_p1: int, exp_p2: int):
+            def _v(out: str) -> dict[str, str]:
+                kv = parse_kv_line(out)
+                if kv.get("mode") != mode or int(kv.get("p1", "-1")) != exp_p1 or int(kv.get("p2", "-1")) != exp_p2:
+                    raise RuntimeError(f"blocking_isolation ({mode}) unexpected output: {out!r}")
+                return kv
+            return _v
+
+        sub_runs = max(1, min(runs, 3))
+        sub_warm = min(warmup, 1)
+
+        iso_on = run_binary_trials(
+            [str(exe), "isolation", str(w), str(delay_ms), str(ticks)],
+            warmup=sub_warm,
+            runs=sub_runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_blocking("isolation", w, delay_ms),
+        )
+        iso_off = run_binary_trials(
+            [str(exe), "isolation", str(w), str(delay_ms), str(ticks)],
+            warmup=sub_warm,
+            runs=sub_runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_blocking("isolation", w, delay_ms),
+            extra_env={"TROUT_BLOCKING_POOL": "off"},
+        )
+        barrier_res = run_binary_trials(
+            [str(exe), "barrier_mixed", str(w), str(tcp_rounds)],
+            warmup=sub_warm,
+            runs=sub_runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_blocking("barrier_mixed", w, tcp_rounds),
+        )
+        sweep_res = run_binary_trials(
+            [str(exe), "saturation_sweep", str(w), str(q), str(sweep_rounds)],
+            warmup=sub_warm,
+            runs=sub_runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_blocking("saturation_sweep", w, q),
+        )
+        fs_res = run_binary_trials(
+            [str(exe), "fs_async", str(w), str(fs_reads)],
+            warmup=sub_warm,
+            runs=sub_runs,
+            telemetry_enabled=telemetry_enabled,
+            validator=_val_blocking("fs_async", w, fs_reads),
+        )
+        if iso_on["parsed"][0]["checksum"] != iso_off["parsed"][0]["checksum"]:
+            raise RuntimeError("blocking_isolation enabled/disabled checksum parity mismatch")
+
+        on_sib_ms = statistics.median(int(p["sibling_ms"]) for p in iso_on["parsed"])
+        off_sib_ms = statistics.median(int(p["sibling_ms"]) for p in iso_off["parsed"])
+        barrier_sib_ms = statistics.median(int(p["sibling_ms"]) for p in barrier_res["parsed"])
+
+        workloads["blocking_isolation"] = {
+            "status": "ok",
+            "kind": "async_blocking_isolation",
+            "config": cfg,
+            "build": build,
+            "correctness": {
+                "checksum": iso_on["parsed"][0]["checksum"],
+                "expected_checksum": iso_off["parsed"][0]["checksum"],
+                "enabled_disabled_parity": True,
+                "saturation_and_late_discard_ok": True,
+                "fs_async_ok": True,
+                "verified": True,
+                "sim_test": sim,
+            },
+            "metrics": {
+                "wall_ms": iso_on["wall_ms"],
+                "isolation_enabled_wall_ms": iso_on["wall_ms"],
+                "isolation_disabled_wall_ms": iso_off["wall_ms"],
+                "unrelated_sibling_enabled_ms": on_sib_ms,
+                "unrelated_sibling_disabled_ms": off_sib_ms,
+                "barrier_mixed_wall_ms": barrier_res["wall_ms"],
+                "barrier_unrelated_sibling_ms": barrier_sib_ms,
+                "saturation_sweep_wall_ms": sweep_res["wall_ms"],
+                "fs_async_wall_ms": fs_res["wall_ms"],
+                "maxrss_kib": iso_on["maxrss_kib"],
+                "cpu_user_ms": iso_on["cpu_user_ms"],
+                "cpu_sys_ms": iso_on["cpu_sys_ms"],
+            },
+            "telemetry": sweep_res["telemetry"],
         }
 
     # 7. Multi-file build control (examples/project_demo/trout.toml)
