@@ -33,6 +33,9 @@ defaults to the release CLI and runtime profile. Set `TROUT_CC` and
 `TROUT_LINKER` to full paths to select a different Clang or `lld-link`.
 The target-specific linker override takes precedence. Use a developer shell
 so SDK and VC tool versions are available for comparison.
+On a Build Tools-only install, locate the shell setup with
+`vswhere -latest -products * -property installationPath`; without `-products *`
+the developer environment is empty and controlled captures are refused.
 
 The **Windows code generation** workflow uploads `win64-benchmarks` with a
 single same-revision pair on a hosted runner. It checks counters, exit codes,

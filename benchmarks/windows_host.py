@@ -94,10 +94,13 @@ def provenance(digest) -> dict:
 
 def compatibility(base: dict, candidate: dict) -> list[str]:
     a, b = base.get("windows"), candidate.get("windows")
-    if not a or not b or any(not a.get(k) for k in (
-        "sdk", "vc_tools", "power_scheme", "cpu", "windows_build", "tools", "metrics",
-    )):
+    required = ("sdk", "vc_tools", "power_scheme", "cpu", "windows_build", "tools", "metrics")
+    if not a or not b:
         return ["missing Windows host, SDK, power scheme or measurement provenance"]
+    missing = sorted({k for report in (a, b) for k in required if not report.get(k)})
+    if missing:
+        hint = " (run from an x64 Developer PowerShell so WindowsSDKVersion and VCToolsVersion are set)" if {"sdk", "vc_tools"} & set(missing) else ""
+        return [f"missing Windows provenance: {', '.join(missing)}{hint}"]
     errors = [f"Windows {k} mismatch" for k in sorted(a.keys() | b.keys()) if a.get(k) != b.get(k)]
     for report in (base, candidate):
         if not (report.get("trout_bin_sha256") or report.get("trout_sha256")):
