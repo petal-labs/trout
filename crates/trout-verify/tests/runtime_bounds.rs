@@ -101,6 +101,40 @@ fn index_in_contract_keeps_unknown() {
     assert!(!r.overall.is_proven(), "{r:?}");
 }
 
+// The callee's `req` indexes `xs`. Contracts are erased at run time, so no
+// check runs there: the contract-free caller must not call it runtime-checked.
+#[test]
+fn callee_req_index_is_not_runtime_checked() {
+    let src = "fn h(xs: Slice[i64], i: i64) -> i64 req xs[i] >= 0 { 0 }
+fn hc(xs: Slice[i64], i: i64) -> i64 { h(xs, i) }";
+    let r = verify(src, "hc");
+    assert!(!r.overall.is_proven(), "{r:?}");
+    assert_eq!(r.runtime_checked_obligations(), 0, "{r:?}");
+}
+
+// No `req`/`ens`: the loop's `inv`/`dec` alone keep the strict verdict.
+#[test]
+fn loop_inv_dec_alone_disables_the_rule() {
+    let src = "fn g(xs: Slice[i64], ys: Slice[i64], k: i64) -> i64 {
+    let mut i: i64 = 0
+    while i < xs.len
+        inv i >= 0
+        dec xs.len - i
+    {
+        if ys[k] == 0 {
+            return 1
+        }
+        i += 1
+    }
+    return 0
+}";
+    let r = verify(src, "g");
+    assert!(!r.overall.is_proven(), "{r:?}");
+    assert!(matches!(r.overall, ProofStatus::Unknown { .. }), "{r:?}");
+    assert!(has_unknown_index(&r), "{r:?}");
+    assert_eq!(r.runtime_checked_obligations(), 0, "{r:?}");
+}
+
 #[test]
 fn always_out_of_range_stays_unknown() {
     let src = "fn bad(xs: Slice[i64]) -> i64 {
@@ -202,8 +236,9 @@ fn find_is_proven() {
     assert!(!r.obligations.iter().any(|o| o.code == "V0402"), "{r:?}");
 }
 
-// `j` is declared before the outer loop: a `let` inside a loop body whose
-// name an inner loop modifies still hits the shadowing bail.
+// `j` is declared before the outer loop on purpose: this covers the
+// outer-scope case. A body-local `let` that an inner loop modifies is covered
+// by `nested_while_inner_let_is_proven` below.
 #[test]
 fn nested_while_is_proven() {
     let src = "fn nested(xs: Slice[i64], want: i64) -> i64 {
@@ -227,6 +262,8 @@ fn nested_while_is_proven() {
 fn ens_without_dec_stays_unknown() {
     let r = verify(&find("    ens ret >= -1"), "find");
     assert!(!r.overall.is_proven(), "{r:?}");
+    assert!(matches!(r.overall, ProofStatus::Unknown { .. }), "{r:?}");
+    assert!(r.obligations.iter().any(|o| o.code == "V0402"), "{r:?}");
 }
 
 #[test]

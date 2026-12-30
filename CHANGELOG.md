@@ -2,7 +2,7 @@
 
 ## Unreleased (v0.3.0-dev)
 
-- Changed `trout verify --strict` to report an unprovable index bound in a contract-free function (no `req`/`ens`, no loop `inv`/`dec`) as runtime-checked (`V0104 index_bounds_runtime_checked`, trap 105 at run time) instead of `unknown`, and to skip the termination measure for such a function's unannotated `while` loops; indexes that are out of range on every path stay `unknown`. (#212)
+- Changed `trout verify --strict` to report an unprovable index bound in a contract-free function (no `req`/`ens`, no loop `inv`/`dec`) as runtime-checked (`V0104 index_bounds_runtime_checked`, trap 105 at run time) instead of `unknown`, for `Slice`/`MutSlice`/`Str`/`Bytes` indexing only (fixed arrays and indexes that are out of range on every path stay `unknown`); skipped the termination measure for such a function's unannotated `while` loops; and reset only in-scope variables at loop entry, so loop-local `let`s in nested `while` loops now verify, including in some functions with contracts. (#212)
 
 - Added `docs/math-f64-report.md`, the accuracy, coverage and performance report for the deterministic f64 math work (Epic #280), including unresolved items.
 

@@ -215,6 +215,9 @@ fn shipped_stdlib_meets_its_strict_proof_floor() {
     let reports = verify_workspace(&files, &[], &VerifierPolicy::default());
     for report in &reports {
         assert!(report.overall.is_proven(), "{report:#?}");
+        // A runtime-checked obligation counts as proven, so assert it separately:
+        // shipped std must stay fully proven.
+        assert!(report.fully_proven(), "{report:#?}");
         assert_eq!(
             report.proven_obligations(),
             report.total_obligations(),
