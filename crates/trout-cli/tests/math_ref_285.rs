@@ -118,31 +118,18 @@ fn judge(actual: u64, expected: u64, max_ulp: u64) -> Verdict {
     }
 }
 
-/// Predicates and exact functions must match bit-for-bit; approximate ones within `MAX_ULP`.
+/// Only these approximate functions may differ from the correctly rounded reference, by at most
+/// `MAX_ULP`; everything else (predicates, rounding, sign, scaling, stepping, `sqrt`, `mul_add`)
+/// must match bit-for-bit.
 fn tolerance(name: &str) -> u64 {
-    const EXACT: [&str; 17] = [
-        "is_nan",
-        "is_finite",
-        "is_infinite",
-        "is_normal",
-        "is_subnormal",
-        "abs",
-        "canonical",
-        "trunc",
-        "floor",
-        "ceil",
-        "round",
-        "signum",
-        "copysign",
-        "min",
-        "max",
-        "clamp",
-        "mul_add",
+    const APPROXIMATE: [&str; 17] = [
+        "cbrt", "hypot", "exp", "exp2", "expm1", "ln", "log2", "log10", "ln_1p", "sin", "cos",
+        "tan", "asin", "acos", "atan", "atan2", "sinh",
     ];
-    if EXACT.contains(&name) || name == "sqrt" {
-        0
-    } else {
+    if APPROXIMATE.contains(&name) || matches!(name, "cosh" | "tanh") {
         MAX_ULP
+    } else {
+        0
     }
 }
 

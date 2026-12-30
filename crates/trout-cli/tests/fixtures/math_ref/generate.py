@@ -36,7 +36,7 @@ MPFR_UNARY = {
     "asin": gmpy2.asin, "acos": gmpy2.acos, "atan": gmpy2.atan, "sinh": gmpy2.sinh,
     "cosh": gmpy2.cosh, "tanh": gmpy2.tanh,
 }
-EXACT_UNARY = ["abs", "canonical", "trunc", "floor", "ceil", "round", "signum"]
+EXACT_UNARY = ["abs", "canonical", "trunc", "floor", "ceil", "round", "signum", "round_ties_even", "next_up", "next_down"]
 BINARY = ["copysign", "min", "max", "hypot", "atan2"]
 CONSTANTS = {
     "PI": math.pi, "TAU": math.tau, "FRAC_PI_2": math.pi / 2, "FRAC_PI_4": math.pi / 4,
@@ -76,8 +76,15 @@ def exact_unary(name, x):
         return x
     if name == "signum":
         return NAN_F if x != x else math.copysign(1.0, x)
+    if name == "next_up":
+        return math.nextafter(x, math.inf)
+    if name == "next_down":
+        return math.nextafter(x, -math.inf)
     if x != x or math.isinf(x) or x == 0:
         return x
+    if name == "round_ties_even":
+        r = float(round(Fraction(x)))  # Python rounds exact rationals half to even
+        return math.copysign(0.0, x) if r == 0 else r
     if name == "round":
         r = math.copysign(float(math.floor(Fraction(abs(x)) + Fraction(1, 2))), x)
     else:
@@ -304,8 +311,14 @@ def rows():
     for name in PREDICATES + EXACT_UNARY:
         for x in specials() + [rng.uniform(-100, 100) for _ in range(40)]:
             out.append((name, (bits(x),)))
-    for x in [v + 0.5 for v in range(-6, 7)] + [0.49999999999999994, 4503599627370496.5, 2.0**52 - 0.5]:
-        for name in ("round", "trunc", "floor", "ceil"):
+    ties = [v + 0.5 for v in range(-6, 7)] + [0.49999999999999994, 4503599627370496.5, 2.0**52 - 0.5,
+                                              2.0**52 + 1, 2.0**53 - 1, 2.0**53 + 2, 2.0**51 + 0.5, 2.0**50 + 0.25]
+    for x in nb(ties) + nb([-t for t in ties]):
+        for name in ("round", "trunc", "floor", "ceil", "round_ties_even"):
+            out.append((name, (bits(x),)))
+    chain = [0.0, -0.0, MIN_SUB, -MIN_SUB, MAX_SUB, MIN_NORM, MAX, -MAX, 1.0, -1.0, math.inf, -math.inf]
+    for x in nb(chain):
+        for name in ("next_up", "next_down"):
             out.append((name, (bits(x),)))
     for name in MPFR_UNARY:
         for x in specials() + domain_points(name) + sample(rng, name):

@@ -214,6 +214,94 @@ pub fn ceil(x: f64) -> f64 {
 }
 
 // Rounds to the nearest integer, with halfway cases rounded away from zero.
+/// Rounds to the nearest integer, resolving exact halfway cases to the even neighbor
+/// (`round_ties_even(2.5) == 2.0`, whereas `round(2.5) == 3.0`). Preserves the sign of zero
+/// results, leaves integral values and infinities unchanged, and canonicalizes NaN.
+pub fn round_ties_even(x: f64) -> f64 {
+    let bits = core::bits(x)
+    let mag = magnitude(bits)
+    if mag > INFINITY_BITS {
+        return core::from_bits(NAN_BITS)
+    }
+    if mag == 0 || mag == INFINITY_BITS {
+        return x
+    }
+    let mag_u = mag as u64
+    let e = ((mag_u >> 52) as i64) - 1023
+    if e >= 52 {
+        return x
+    }
+    let neg = bits < 0
+    if e < 0 {
+        // 0.5 is an exact tie that goes to zero; anything in (0.5, 1) rounds to one.
+        if e == -1 && mag_u != 4602678819172646912 {
+            return if neg {
+                -1.0
+            } else {
+                1.0
+            }
+        }
+        return if neg {
+            core::from_bits(i64::MIN)
+        } else {
+            0.0
+        }
+    }
+    let shift = (52 - e) as u64
+    let trunc_mag = (mag_u >> shift) << shift
+    let frac = mag_u -% trunc_mag
+    let half = (1 as u64) << (shift -% 1)
+    let odd = ((trunc_mag >> shift) & 1) == 1
+    let res_mag = if frac > half || (frac == half && odd) {
+        trunc_mag +% ((1 as u64) << shift)
+    } else {
+        trunc_mag
+    }
+    with_sign(res_mag, neg)
+}
+
+/// The least binary64 value greater than `x`. Both zeros step to the smallest positive
+/// subnormal, `next_up(-MIN_SUBNORMAL)` is `-0.0`, `next_up(-INFINITY)` is the most negative
+/// finite value, and `next_up(INFINITY)` is `INFINITY`. NaN returns canonical NaN.
+pub fn next_up(x: f64) -> f64 {
+    let bits = core::bits(x)
+    let mag = magnitude(bits)
+    if mag > INFINITY_BITS {
+        return core::from_bits(NAN_BITS)
+    }
+    if bits == INFINITY_BITS {
+        return x
+    }
+    if mag == 0 {
+        return core::from_bits(1)
+    }
+    if bits < 0 {
+        core::from_bits(bits -% 1)
+    } else {
+        core::from_bits(bits +% 1)
+    }
+}
+
+/// The greatest binary64 value less than `x`; the mirror of `next_up`.
+pub fn next_down(x: f64) -> f64 {
+    let bits = core::bits(x)
+    let mag = magnitude(bits)
+    if mag > INFINITY_BITS {
+        return core::from_bits(NAN_BITS)
+    }
+    if bits == (INFINITY_BITS | i64::MIN) {
+        return x
+    }
+    if mag == 0 {
+        return core::from_bits(-9223372036854775807)
+    }
+    if bits < 0 {
+        core::from_bits(bits +% 1)
+    } else {
+        core::from_bits(bits -% 1)
+    }
+}
+
 pub fn round(x: f64) -> f64 {
     let bits = core::bits(x)
     let mag = magnitude(bits)
@@ -2446,4 +2534,46 @@ fn frexp_ldexp_boundaries_and_recomposition() {
     assert_eq(core::bits(ldexp(core::from_bits(1), 9223372036854775807)), core::bits(INFINITY))
     assert_eq(core::bits(ldexp(NAN, 3)), NAN_BITS)
     assert_eq(core::bits(ldexp(-0.0, 5)), core::bits(-0.0))
+}
+
+@test
+fn round_ties_even_and_neighbors() {
+    assert_eq(round_ties_even(0.5), 0.0)
+    assert_eq(round_ties_even(1.5), 2.0)
+    assert_eq(round_ties_even(2.5), 2.0)
+    assert_eq(round_ties_even(-0.5), -0.0)
+    assert_eq(core::bits(round_ties_even(-0.5)), core::bits(-0.0))
+    assert_eq(round_ties_even(-1.5), -2.0)
+    assert_eq(round_ties_even(-2.5), -2.0)
+    assert_eq(round_ties_even(0.5000000000000001), 1.0)
+    assert_eq(round_ties_even(0.49999999999999994), 0.0)
+    assert_eq(round_ties_even(2.5000000000000004), 3.0)
+    assert_eq(round_ties_even(4503599627370497.0), 4503599627370497.0)
+    assert_eq(round_ties_even(4503599627370495.5), 4503599627370496.0)
+    assert_eq(round_ties_even(9007199254740993.0), 9007199254740992.0)
+    assert_eq(core::bits(round_ties_even(-0.0)), core::bits(-0.0))
+    assert_eq(round_ties_even(INFINITY), INFINITY)
+    assert_eq(round_ties_even(NEG_INFINITY), NEG_INFINITY)
+    assert_eq(round_ties_even(1.7976931348623157e308), 1.7976931348623157e308)
+    assert_eq(core::bits(round_ties_even(core::from_bits(1))), 0)
+    assert_eq(core::bits(round_ties_even(core::from_bits(9218868437227405313))), NAN_BITS)
+    assert_eq(round(2.5), 3.0)
+    assert_eq(core::bits(next_up(0.0)), 1)
+    assert_eq(core::bits(next_up(-0.0)), 1)
+    assert_eq(core::bits(next_down(0.0)), -9223372036854775807)
+    assert_eq(core::bits(next_down(-0.0)), -9223372036854775807)
+    assert_eq(next_up(1.0), 1.0000000000000002)
+    assert_eq(next_down(1.0), 0.9999999999999999)
+    assert_eq(next_down(next_up(1.0)), 1.0)
+    assert_eq(next_up(next_down(-1.0)), -1.0)
+    assert_eq(core::bits(next_up(-5e-324)), core::bits(-0.0))
+    assert_eq(next_up(1.7976931348623157e308), INFINITY)
+    assert_eq(next_down(-1.7976931348623157e308), NEG_INFINITY)
+    assert_eq(next_up(INFINITY), INFINITY)
+    assert_eq(next_down(NEG_INFINITY), NEG_INFINITY)
+    assert_eq(next_up(NEG_INFINITY), -1.7976931348623157e308)
+    assert_eq(next_down(INFINITY), 1.7976931348623157e308)
+    assert_eq(core::bits(next_up(core::from_bits(4503599627370495))), 4503599627370496)
+    assert_eq(core::bits(next_up(core::from_bits(9218868437227405313))), NAN_BITS)
+    assert_eq(core::bits(next_down(core::from_bits(9218868437227405313))), NAN_BITS)
 }
