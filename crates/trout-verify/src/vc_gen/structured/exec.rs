@@ -841,20 +841,25 @@ impl Engine<'_> {
         assume(&mut s, &test)?;
         // A call inside an unannotated while loop must hold on an arbitrary
         // iteration. Modified places were forgotten above. No termination
-        // claim is needed to check just the preconditions.
-        let before =
-            if self.calls_only && self.depth == 0 && interval.is_none() && contracts.is_empty() {
-                None
-            } else {
-                let metric = self.metric(&mut s, dec, interval.as_ref())?;
-                self.prove(
-                    &s,
-                    &le(&LinExpr::from_const(0), &metric)?,
-                    "loop_nonnegative",
-                    span,
-                )?;
-                Some(metric)
-            };
+        // claim is needed to check just the preconditions. A contract-free
+        // function promises no termination either, so its own unannotated
+        // while loops (no `dec`, hence no metric) skip the measure too (#212).
+        let before = if (self.calls_only || self.runtime_bounds)
+            && self.depth == 0
+            && interval.is_none()
+            && contracts.is_empty()
+        {
+            None
+        } else {
+            let metric = self.metric(&mut s, dec, interval.as_ref())?;
+            self.prove(
+                &s,
+                &le(&LinExpr::from_const(0), &metric)?,
+                "loop_nonnegative",
+                span,
+            )?;
+            Some(metric)
+        };
         let mut exits = vec![exit];
         for mut path in self.block(body, vec![s], false)? {
             match path.control {

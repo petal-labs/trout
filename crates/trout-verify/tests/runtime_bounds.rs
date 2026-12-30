@@ -177,3 +177,92 @@ fn bytes_only_function_unchanged() {
     );
     assert_eq!(r.total_obligations(), 0, "{r:?}");
 }
+
+// A contract-free function promises no termination, so an unannotated `while`
+// needs no measure (#212). Loops with a measure keep today's obligations.
+const FIND_BODY: &str = "{
+    let mut i: i64 = 0
+    while i < xs.len {
+        if xs[i] == want {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}";
+
+fn find(contract: &str) -> String {
+    format!("fn find(xs: Slice[i64], want: i64) -> i64\n{contract}\n{FIND_BODY}")
+}
+
+#[test]
+fn find_is_proven() {
+    let r = verify(&find(""), "find");
+    assert!(r.overall.is_proven(), "{r:?}");
+    assert!(!r.obligations.iter().any(|o| o.code == "V0402"), "{r:?}");
+}
+
+// `j` is declared before the outer loop: a `let` inside a loop body whose
+// name an inner loop modifies still hits the shadowing bail.
+#[test]
+fn nested_while_is_proven() {
+    let src = "fn nested(xs: Slice[i64], want: i64) -> i64 {
+    let mut i: i64 = 0
+    let mut j: i64 = 0
+    while i < xs.len {
+        j = 0
+        while j < xs.len {
+            if xs[i] +% xs[j] == want { return i }
+            j += 1
+        }
+        i += 1
+    }
+    -1
+}";
+    let r = verify(src, "nested");
+    assert!(r.overall.is_proven(), "{r:?}");
+}
+
+#[test]
+fn ens_without_dec_stays_unknown() {
+    let r = verify(&find("    ens ret >= -1"), "find");
+    assert!(!r.overall.is_proven(), "{r:?}");
+}
+
+#[test]
+fn annotated_find_unchanged() {
+    let src = "fn find(xs: Slice[i64], want: i64) -> i64
+    ens ret >= -1
+    ens ret < xs.len
+{
+    let mut i: i64 = 0
+    while i < xs.len
+        inv i >= 0
+        dec xs.len - i
+    {
+        if xs[i] == want {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}";
+    let r = verify(src, "find");
+    assert!(r.fully_proven(), "{r:?}");
+    assert_eq!(r.total_obligations(), 11, "{r:?}");
+}
+
+#[test]
+fn for_loop_counts_unchanged() {
+    let src = "fn find(xs: Slice[i64], want: i64) -> i64 {
+    for i in 0..xs.len {
+        if xs[i] == want {
+            return i
+        }
+    }
+    return -1
+}";
+    let r = verify(src, "find");
+    assert!(r.fully_proven(), "{r:?}");
+    assert_eq!(r.total_obligations(), 3, "{r:?}");
+}
