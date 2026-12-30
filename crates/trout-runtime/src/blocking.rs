@@ -321,14 +321,15 @@ impl WakeSink for BlockingWake {
                     if now >= end {
                         break;
                     }
-                    let (next, res) = self
+                    // Do not break on `res.timed_out()` alone: on Windows, `Condvar::wait_timeout`
+                    // uses tick-based millisecond deadlines and can report a timeout slightly
+                    // before `Instant::now() >= end`. Re-checking `now >= end` at the top of the
+                    // loop guarantees the requested monotonic deadline has actually elapsed.
+                    let (next, _) = self
                         .cv
                         .wait_timeout(st, end.saturating_duration_since(now))
                         .unwrap();
                     st = next;
-                    if res.timed_out() {
-                        break;
-                    }
                 }
             }
         }
@@ -1106,15 +1107,15 @@ impl BlockingPool {
                             if now >= end {
                                 break;
                             }
-                            let (next, res) = self
+                            // Do not break on `res.timed_out()` alone: on Windows,
+                            // `Condvar::wait_timeout` can report a timeout slightly before
+                            // `Instant::now() >= end`.
+                            let (next, _) = self
                                 .shared
                                 .shutdown_cv
                                 .wait_timeout(inner, end.saturating_duration_since(now))
                                 .unwrap();
                             inner = next;
-                            if res.timed_out() {
-                                break;
-                            }
                         }
                     }
                 }

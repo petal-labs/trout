@@ -2317,14 +2317,13 @@ fn wait_on_wake_sinks(wake_sinks: &[Arc<dyn WakeSink>], end: Option<std::time::I
                     if now >= deadline {
                         break;
                     }
-                    let (next, res) = state
+                    // Do not break on `res.timed_out()` alone: on Windows, `Condvar::wait_timeout`
+                    // can report a timeout slightly before `Instant::now() >= deadline`.
+                    let (next, _) = state
                         .1
                         .wait_timeout(g, deadline.saturating_duration_since(now))
                         .unwrap();
                     g = next;
-                    if res.timed_out() {
-                        break;
-                    }
                 }
             }
         }
