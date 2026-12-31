@@ -11,6 +11,8 @@
 
 ### Changes
 
+- Fixed `std::io::stdin` returning only the first piece of piped input. It now reads to the end of the input or the limit, and returns an error if a read fails part-way. A program that used it to get one line from a terminal should use `io::reader` and `read_line`, because `stdin` now waits for the end of the input. (#403)
+
 - Added a one-command installer for the Linux x86-64 and Apple Silicon macOS release bundles. It checks the archive against the release checksums and installs the CLI and matching libraries in the user’s home directory.
 
 - Restricted the VS Code extension's language server executable setting to machine-level configuration, with workspace-trust gating, explicit approval for non-default binaries, and a non-workspace launch directory.
