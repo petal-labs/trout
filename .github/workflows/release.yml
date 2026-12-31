@@ -29,6 +29,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME would ship a compiler reporting $version. Match the workspace version before tagging."
+            exit 1
+          fi
           sha=$(git rev-parse HEAD)
           api="repos/$GITHUB_REPOSITORY/actions"
           run=$(gh api "$api/workflows/ci.yml/runs?event=push&branch=main&head_sha=$sha&per_page=1" |
@@ -102,6 +107,7 @@ jobs:
         run: |
           ARCHIVE="$(ls dist/trout-*.tar.gz)"
           bash ci/smoke-release-archive.sh "$ARCHIVE"
+          bash ci/smoke-installer.sh "$ARCHIVE"
 
   publish:
     name: Publish Release & Homebrew Formula
