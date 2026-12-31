@@ -85,17 +85,20 @@ fn cli_reports_no_certificate_for_function_without_contracts() {
 #[test]
 fn cli_refutes_prefix_sums_wrong_len_mutant_with_validated_counterexample() {
     let root = repo_root();
+    let tmp = trout_llvm::NativeScratch::create().unwrap();
+    std::fs::copy(
+        root.join("examples/prefix_sums/prefix.spec.tr"),
+        tmp.join("prefix.spec.tr"),
+    )
+    .unwrap();
+    std::fs::copy(
+        root.join("examples/mutants/prefix_sums_wrong_len.tr"),
+        tmp.join("prefix.tr"),
+    )
+    .unwrap();
     let out = Command::new(trout_bin())
-        .args([
-            "verify",
-            "--json",
-            root.join("examples/prefix_sums/prefix.spec.tr")
-                .to_str()
-                .unwrap(),
-            root.join("examples/mutants/prefix_sums_wrong_len.tr")
-                .to_str()
-                .unwrap(),
-        ])
+        .current_dir(&*tmp)
+        .args(["verify", "--json", "prefix.spec.tr", "prefix.tr"])
         .output()
         .expect("failed to execute trout");
     assert!(!out.status.success(), "mutant must fail verification");
@@ -137,45 +140,47 @@ fn cli_returns_unknown_on_rlimit_exhaustion_without_counterexample() {
 #[test]
 fn cli_catches_ghost_helper_tampering_against_baseline_spec_lock() {
     let root = repo_root();
-    let tmp_lock = std::env::temp_dir().join("trout_test_auth_baseline.lock.spec");
-
+    let tmp = trout_llvm::NativeScratch::create().unwrap();
+    for name in ["auth.spec.tr", "auth_helpers.tr", "auth.tr"] {
+        std::fs::copy(
+            root.join("examples/spec_lock_tamper").join(name),
+            tmp.join(name),
+        )
+        .unwrap();
+    }
     let lock_out = Command::new(trout_bin())
+        .current_dir(&*tmp)
         .args([
             "spec",
             "lock",
-            root.join("examples/spec_lock_tamper/auth.spec.tr")
-                .to_str()
-                .unwrap(),
-            root.join("examples/spec_lock_tamper/auth_helpers.tr")
-                .to_str()
-                .unwrap(),
+            "auth.spec.tr",
+            "auth_helpers.tr",
             "-o",
-            tmp_lock.to_str().unwrap(),
+            "baseline.lock",
         ])
         .output()
         .expect("failed to execute trout spec lock");
     assert!(lock_out.status.success());
 
     // Now swap ONLY the external ghost helper while keeping auth.spec.tr byte-identical!
+    std::fs::copy(
+        root.join("examples/mutants/auth_helpers_tampered.tr"),
+        tmp.join("auth_helpers.tr"),
+    )
+    .unwrap();
     let verify_out = Command::new(trout_bin())
+        .current_dir(&*tmp)
         .args([
             "verify",
             "--json",
             "--lock-baseline",
-            tmp_lock.to_str().unwrap(),
-            root.join("examples/spec_lock_tamper/auth.spec.tr")
-                .to_str()
-                .unwrap(),
-            root.join("examples/mutants/auth_helpers_tampered.tr")
-                .to_str()
-                .unwrap(),
-            root.join("examples/spec_lock_tamper/auth.tr")
-                .to_str()
-                .unwrap(),
+            "baseline.lock",
+            "auth.spec.tr",
+            "auth_helpers.tr",
+            "auth.tr",
         ])
         .output()
         .expect("failed to execute trout verify");
-    let _ = std::fs::remove_file(&tmp_lock);
     assert!(
         !verify_out.status.success(),
         "tampered ghost helper must fail lock baseline"

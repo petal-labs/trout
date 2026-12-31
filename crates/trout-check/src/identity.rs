@@ -191,7 +191,7 @@ fn local(name: String, version: String, locator: String) -> PackageId {
     }
 }
 
-fn disk_path(path: &Path) -> PathBuf {
+pub(crate) fn disk_path(path: &Path) -> PathBuf {
     let path = path
         .to_str()
         .and_then(crate::paths::path_from_uri)
@@ -201,7 +201,7 @@ fn disk_path(path: &Path) -> PathBuf {
         .unwrap_or(path)
 }
 
-fn implementation_path(path: &Path) -> PathBuf {
+pub(crate) fn implementation_path(path: &Path) -> PathBuf {
     match path
         .file_name()
         .and_then(|s| s.to_str())
@@ -323,17 +323,45 @@ impl IndexContext {
         Ok(Self { roots, default })
     }
 
+    /// Expand a resolved package slot into its canonical module identity in this snapshot.
+    pub fn import_module(&self, resolved: &str) -> Option<ModuleId> {
+        let mut parts = resolved.split("::");
+        let package = match parts.next()? {
+            "std" => toolchain_package(),
+            "<loose>" => &self.roots.get("")?.package,
+            slot => &self.roots.get(slot)?.package,
+        };
+        Some(ModuleId {
+            package: package.clone(),
+            segments: parts.map(str::to_owned).collect(),
+        })
+    }
+
     /// Build from the original source text. The linked AST supplies only its owning package
     /// or std module; linked identifiers and injected imports never enter a persistent key.
     pub fn index<'a>(
         &self,
         units: impl IntoIterator<Item = (&'a Path, &'a str, &'a SourceFile)>,
     ) -> Result<DeclarationIndex, String> {
+        self.index_with_resolutions(units, None)
+    }
+
+    pub fn index_with_resolutions<'a>(
+        &self,
+        units: impl IntoIterator<Item = (&'a Path, &'a str, &'a SourceFile)>,
+        bindings: Option<&crate::imports::ResolutionMap>,
+    ) -> Result<DeclarationIndex, String> {
         let mut index = DeclarationIndex::default();
         for (path, src, linked) in units {
             let original = trout_syntax::parse_source(src)
                 .map_err(|e| format!("{}: {}", path.display(), e.message))?;
-            self.add_file(&mut index, path, linked, &original)?;
+            self.add_file(
+                &mut index,
+                path,
+                linked,
+                &original,
+                bindings.and_then(|b| b.imports().get(path)),
+            )?;
         }
         Ok(index)
     }
@@ -345,7 +373,7 @@ impl IndexContext {
     ) -> Result<DeclarationIndex, String> {
         let mut index = DeclarationIndex::default();
         for (path, ast) in units {
-            self.add_file(&mut index, path, ast, ast)?;
+            self.add_file(&mut index, path, ast, ast, None)?;
         }
         Ok(index)
     }
@@ -356,6 +384,7 @@ impl IndexContext {
         path: &Path,
         linked: &SourceFile,
         original: &SourceFile,
+        bindings: Option<&crate::imports::FileImports>,
     ) -> Result<(), String> {
         let std = toolchain_package();
         let root = self
@@ -378,7 +407,15 @@ impl IndexContext {
                 segments,
             }
         };
-        collect::file(index, Arc::new(module), path, original, root, self, std);
+        collect::file(
+            index,
+            Arc::new(module),
+            path,
+            original,
+            root,
+            self,
+            bindings,
+        );
         Ok(())
     }
 }

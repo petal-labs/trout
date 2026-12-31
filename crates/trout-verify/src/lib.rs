@@ -255,6 +255,7 @@ struct Callees<'a> {
     direct: BTreeMap<String, Callee<'a>>,
     methods: BTreeMap<String, Callee<'a>>,
     records: BTreeMap<String, &'a StructDecl>,
+    unit_variants: BTreeSet<String>,
     /// Verified top-level functions by name.
     free: BTreeMap<String, Callee<'a>>,
     /// The resolver lowering and the checker share, over every file (test code included).
@@ -328,6 +329,14 @@ impl<'a> Contracts<'a> {
                 .any(|a| matches!(a.name.as_str(), "unverified" | "test" | "sim_test"))
         }) {
             match &item.kind {
+                TopItemKind::Enum(decl) => {
+                    callees.unit_variants.extend(
+                        decl.variants
+                            .iter()
+                            .filter(|v| v.fields.is_empty())
+                            .map(|v| format!("{}::{}", decl.name, v.name)),
+                    );
+                }
                 TopItemKind::Struct(record)
                     if record.generics.is_empty()
                         && record.invariants.is_empty()

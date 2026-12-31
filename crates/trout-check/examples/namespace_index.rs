@@ -26,9 +26,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             path: PathBuf::from(name),
             source,
             ast,
-            module_key: None,
-            dep_aliases: BTreeMap::new(),
-            local_submodules: BTreeMap::new(),
+            module_key: if name == "main.tr" {
+                "<loose>".into()
+            } else {
+                format!(
+                    "<loose>::{}",
+                    name.trim_end_matches(".tr").replace('/', "::")
+                )
+            },
+            is_dependency: false,
+            dep_aliases: BTreeMap::new().into(),
         });
     }
     let start = Instant::now();

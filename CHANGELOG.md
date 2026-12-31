@@ -11,6 +11,8 @@
 
 ### Changes
 
+- Local, dependency, and `std` imports now resolve module and item aliases in the defining file. Two modules can export functions, types, and constants with the same name. Checking rejects a misspelled qualifier even when a free function has the requested name. [Import resolution](docs/spec-module-namespaces.md#import-resolution-api-p0)
+
 - Fixed imports from dependency directory modules. A module in `widgets/mod.tr` and its paired `mod.spec.tr` are available under `widgets`, including through a dependency alias.
 
 - Reduced peak memory when loading loose files by streaming parser tokens. Plain `check` now consumes the loaded AST. The database computes source digests when a workspace fingerprint is first requested. Checking and strict verification share one parsed workspace snapshot. [#394 measurements](benchmarks/namespace-394-check.md)

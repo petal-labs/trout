@@ -3,11 +3,11 @@
 
 use crate::lock::{VerifierPolicy, compute_spec_lock};
 use crate::manifest::{
-    DependencySource, DependencySpec, FfiLibDescriptor, ManifestError, ResolvedProject,
-    TroutManifest, manifest_dir, visit_local_module,
+    DependencySource, DependencySpec, FfiLibDescriptor, ManifestError, ModuleRequests,
+    ResolvedProject, TroutManifest, discover_sources, manifest_dir,
 };
 use crate::pkg::atomic::write_atomic;
-use crate::pkg::bind::{BoundUnit, link_packages};
+use crate::pkg::bind::BoundUnit;
 use crate::pkg::lockfile::{LockedPackage, Lockfile};
 use crate::pkg::mvs::{
     CandidateRelease, MvsEdge, MvsMode, MvsResolution, PackageProvider, PinKind, RegistryPin,
@@ -221,6 +221,14 @@ pub struct ResolvedWorkspace {
 impl ResolvedWorkspace {
     /// Builds a `ResolvedProject` compilation unit for one workspace member (or the single root package).
     pub fn project_for_member(&self, member_name: &str) -> Result<ResolvedProject, ManifestError> {
+        self.project_with_sources(member_name, &BTreeMap::new())
+    }
+
+    fn project_with_sources(
+        &self,
+        member_name: &str,
+        sources: &BTreeMap<PathBuf, &str>,
+    ) -> Result<ResolvedProject, ManifestError> {
         let member = self
             .packages
             .get(member_name)
@@ -242,22 +250,42 @@ impl ResolvedWorkspace {
             }
         }
 
-        let mut bound_units: Vec<BoundUnit> = Vec::new();
-        for name in &self.topo_order {
-            if name == member_name || !reachable.contains(name) {
-                continue;
-            }
+        // Walk consumers first to seed dependency submodules that only the consumer imports.
+        let mut requested = BTreeMap::<String, ModuleRequests>::new();
+        let mut packages = Vec::new();
+        for name in std::iter::once(&member.name).chain(
+            self.topo_order
+                .iter()
+                .rev()
+                .filter(|n| **n != member.name && reachable.contains(*n)),
+        ) {
             let pkg = &self.packages[name];
-            load_package_bound_units(pkg, None, &mut bound_units)?;
+            let mut units = Vec::new();
+            load_package_bound_units(
+                pkg,
+                (name == member_name).then_some(self),
+                &requested.remove(name).unwrap_or_default(),
+                sources,
+                &mut units,
+            )?;
+            for unit in &units {
+                for imp in &unit.ast.imports {
+                    if let Some(dep) = pkg.dep_aliases.get(&imp.path.segments[0].name)
+                        && let Some((_, tail)) = crate::stdlib::import_path(imp).split_once("::")
+                    {
+                        requested
+                            .entry(dep.clone())
+                            .or_default()
+                            .entry(tail.to_owned())
+                            .or_insert_with(|| (unit.path.clone(), imp.span));
+                    }
+                }
+            }
+            packages.push(units);
         }
-        load_package_bound_units(member, Some(self), &mut bound_units)?;
+        let bound_units = packages.into_iter().rev().flatten().collect();
 
-        let linked_pkg = link_packages(bound_units)?;
-        let raw_units: Vec<(PathBuf, String, SourceFile)> = linked_pkg
-            .into_iter()
-            .map(|u| (u.path, u.source, u.ast))
-            .collect();
-        let linked_all = crate::stdlib::link(raw_units)?;
+        let (linked_all, imports) = crate::stdlib::link_bound(bound_units)?;
 
         // Effective manifest merges member's package/entry with root's verify & trust settings
         let mut eff_manifest = member.manifest.clone();
@@ -275,6 +303,7 @@ impl ResolvedWorkspace {
             root_dir: member.root_dir.clone(),
             workspace_root: self.root_dir.clone(),
             files: linked_all,
+            resolutions: imports,
             package_policy: self.package_policy.clone(),
             packages: self.packages.clone(),
             lockfile: Some(self.lockfile.clone()),
@@ -1015,6 +1044,7 @@ fn materialize_registry_packages(
 pub(crate) fn resolve_project_via_workspace(
     manifest_path: &Path,
     opts: &ResolveOptions,
+    sources: &BTreeMap<PathBuf, &str>,
 ) -> Result<ResolvedProject, ManifestError> {
     let ws = resolve_workspace(manifest_path, opts)?;
     let chosen_member = if let Some(target) = &opts.target_package {
@@ -1032,7 +1062,7 @@ pub(crate) fn resolve_project_via_workspace(
             ws.default_member_name()?
         }
     };
-    ws.project_for_member(&chosen_member)
+    ws.project_with_sources(&chosen_member, sources)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1524,31 +1554,19 @@ fn strip_item_bodies(item: &mut TopItem) {
 fn load_package_bound_units(
     pkg: &ResolvedPackage,
     workspace: Option<&ResolvedWorkspace>,
+    requests: &ModuleRequests,
+    sources: &BTreeMap<PathBuf, &str>,
     out: &mut Vec<BoundUnit>,
 ) -> Result<(), ManifestError> {
     let entry_path = pkg.manifest.resolved_entry_path(&pkg.root_dir);
-    let src_root = entry_path
-        .parent()
-        .unwrap_or(pkg.root_dir.as_path())
-        .to_path_buf();
-    let src_root = src_root
-        .canonicalize()
-        .map_err(|_| crate::paths::invalid(&src_root))?;
-    let dep_alias_set: BTreeSet<String> = pkg.dep_aliases.keys().cloned().collect();
-
-    let mut visited = BTreeSet::new();
-    let mut visiting = Vec::new();
-    let mut ordered = Vec::new();
-    visit_local_module(
+    let ordered = discover_sources(
         &entry_path,
-        &src_root,
         &pkg.root_dir,
-        &dep_alias_set,
-        &mut visited,
-        &mut visiting,
-        &mut ordered,
-    )?;
-
+        &pkg.dep_aliases,
+        requests,
+        sources,
+    )?
+    .units;
     if let Some(ws) = workspace {
         crate::manifest::validate_module_trust(
             &ws.root_dir,
@@ -1557,43 +1575,18 @@ fn load_package_bound_units(
             &ordered,
         )?;
     }
-    let mangle_pkg = workspace.is_none();
-    let canon_entry = entry_path.canonicalize().unwrap_or(entry_path);
-    // Compute local submodule keys for files other than the package entry
-    let mut local_submodules = BTreeMap::new();
-    let mut unit_keys = Vec::with_capacity(ordered.len());
-    for (fpath, _, _) in &ordered {
-        let mod_key = if !mangle_pkg {
-            None
-        } else {
-            let segments =
-                crate::identity::module_segments(fpath, &canon_entry).map_err(|message| {
-                    ManifestError {
-                        code: "E0164",
-                        message,
-                    }
-                })?;
-            if segments.is_empty() {
-                Some(pkg.name.clone())
-            } else {
-                let module = segments.join("::");
-                let full = format!("{}::{module}", pkg.name);
-                local_submodules.insert(module, full.clone());
-                Some(full)
-            }
-        };
-        unit_keys.push(mod_key);
-    }
-
-    for ((path, source, mut ast), module_key) in ordered.into_iter().zip(unit_keys) {
+    let entry = entry_path.canonicalize().unwrap_or(entry_path);
+    let aliases = std::sync::Arc::new(pkg.dep_aliases.clone());
+    for (path, source, mut ast) in ordered {
+        let module_key = crate::stdlib::module_key(&pkg.name, &path, &entry)?;
         ast.package_id = Some(pkg.name.clone());
         out.push(BoundUnit {
             path,
             source,
             ast,
             module_key,
-            dep_aliases: pkg.dep_aliases.clone(),
-            local_submodules: local_submodules.clone(),
+            is_dependency: workspace.is_none(),
+            dep_aliases: aliases.clone(),
         });
     }
     Ok(())

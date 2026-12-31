@@ -38,14 +38,14 @@ fn build_and_run(files: &[&str]) -> String {
 
 #[test]
 fn generic_receiver_binds_variant_enum() {
-    assert_eq!(build_and_run(&["view.tr", "todo.tr", "main.tr"]), "4\n");
+    assert_eq!(build_and_run(&["main.tr", "view.tr", "todo.tr"]), "4\n");
     assert_eq!(build_and_run(&["main.tr", "todo.tr", "view.tr"]), "4\n");
 }
 
 #[test]
 fn module_qualified_variant_across_files() {
     assert_eq!(
-        build_and_run(&["qualified/todo.tr", "qualified/main.tr"]),
+        build_and_run(&["qualified/main.tr", "qualified/todo.tr"]),
         "7\n3\n"
     );
 }

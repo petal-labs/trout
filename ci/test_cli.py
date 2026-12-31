@@ -45,6 +45,10 @@ class CliContracts(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.tmp = Path(temp.name)
+        self.mutant_spec = self.tmp / "prefix.spec.tr"
+        shutil.copyfile(SPEC, self.mutant_spec)
+        for fixture in ("prefix_sums_wrong_len.tr", "prefix_sums_pool_too_small.tr"):
+            shutil.copyfile(MUTANTS / fixture, self.tmp / fixture)
         self.taint = self.tmp / "boundary.tr"
         self.taint.write_text(
             "pub ghost fn positive(x: i64) -> bool { x > 0 }\n"
@@ -73,7 +77,7 @@ class CliContracts(unittest.TestCase):
             "describe_types_item": invoke("describe", "types", "i64", cwd=self.tmp),
             "describe_unknown_topic": invoke("describe", "__nonexistent__", cwd=self.tmp, status=1),
             "verify": invoke("verify", SPEC, IMPL),
-            "verify_refuted": invoke("verify", SPEC, MUTANTS / "prefix_sums_wrong_len.tr", status=1),
+            "verify_refuted": invoke("verify", self.mutant_spec, self.tmp / "prefix_sums_wrong_len.tr", status=1),
             "verify_unknown": invoke("verify", "--rlimit", "0", SPEC, IMPL, status=1),
             "test": invoke("test", EXAMPLES / "runnable/stdlib_dyn_and_tests.tr"),
             "run": invoke("run", "--manifest", demo),
@@ -145,8 +149,8 @@ class CliContracts(unittest.TestCase):
         vacuous = self.tmp / "vacuous.tr"
         vacuous.write_text("fn impossible(x: i64) -> i64 req x > 5 && x < 3 ens ret == 0 { 0 }")
         for code, args in [
-            ("V0101", [SPEC, MUTANTS / "prefix_sums_pool_too_small.tr"]),
-            ("V0104", [SPEC, MUTANTS / "prefix_sums_wrong_len.tr"]),
+            ("V0101", [self.mutant_spec, self.tmp / "prefix_sums_pool_too_small.tr"]),
+            ("V0104", [self.mutant_spec, self.tmp / "prefix_sums_wrong_len.tr"]),
             ("V0108", [MUTANTS / "prefix_sums_overflow.tr"]),
             ("V0201", [vacuous]),
             ("V0401", ["--rlimit", "0", SPEC, IMPL]),
@@ -493,7 +497,11 @@ class DescribeOfflineContract(unittest.TestCase):
 
             # Proven obligations (`prefix_sums`) and refuted obligations (`prefix_sums_wrong_len`).
             proven_rep = invoke("verify", SPEC, IMPL, status=0)
-            refuted_rep = invoke("verify", SPEC, MUTANTS / "prefix_sums_wrong_len.tr", status=1)
+            spec = tmp / SPEC.name
+            mutant = tmp / "prefix_sums_wrong_len.tr"
+            shutil.copyfile(SPEC, spec)
+            shutil.copyfile(MUTANTS / mutant.name, mutant)
+            refuted_rep = invoke("verify", spec, mutant, status=1)
             observed = set()
             for rep in (proven_rep, refuted_rep):
                 for r in rep["reports"]:

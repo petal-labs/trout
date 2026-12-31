@@ -941,8 +941,7 @@ impl CallableSigs {
     /// The key of a function referred to by `reference` (a bare name or a path), as the
     /// resolver resolves it; `None` when it is ambiguous (E0319).
     pub(crate) fn key(&self, reference: &str) -> Option<String> {
-        self.names
-            .key(reference, |k| self.callables.contains_key(k))
+        self.names.key(reference)
     }
 
     /// The signature of the function `reference` names.
@@ -2153,7 +2152,7 @@ impl CallChecker<'_> {
                 match resolution {
                     crate::callable_keys::Resolution::Free(key)
                     | crate::callable_keys::Resolution::Path(key) => key.to_owned(),
-                    crate::callable_keys::Resolution::NotCallable => p.last_ident().to_owned(),
+                    crate::callable_keys::Resolution::NotCallable => path,
                     crate::callable_keys::Resolution::Ambiguous => return Ok(None),
                 }
             }
@@ -3987,8 +3986,8 @@ mod tests {
             panic!("m is a function");
         };
         sigs.callables.insert("m".into(), m.sig.clone());
-        // A written `S::m` resolves to the top-level `m`; the rewritten identifier does not.
-        assert!(sigs.named("S::m").is_some());
+        // A free function cannot satisfy either spelling of an absent method.
+        assert!(sigs.named("S::m").is_none());
         assert!(sigs.callee(&callee).is_none());
 
         let mut diagnostics = Vec::new();

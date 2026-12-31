@@ -81,6 +81,7 @@ struct ParsedSource {
 #[derive(Debug, Default)]
 pub struct TroutDb {
     index_source: Option<IndexSource>,
+    resolutions: trout_check::imports::ResolutionMap,
     declaration_index: OnceLock<Box<dyn IndexResult<DeclarationIndex>>>,
     source_roots: BTreeSet<String>,
     parsed: BTreeMap<String, ParsedSource>,
@@ -161,17 +162,24 @@ impl TroutDb {
                 Ok((PathBuf::from(path), src, ast))
             })
             .collect::<Result<_, String>>()?;
-        let units = trout_check::stdlib::link(inputs).map_err(|e| e.to_string())?;
+        let entry = match &self.index_source {
+            Some(IndexSource::Loose(path)) => path.as_path(),
+            _ => first_path.as_deref().unwrap_or(Path::new("")),
+        };
+        let (units, imports) =
+            trout_check::stdlib::link_local(inputs, entry, "<loose>").map_err(|e| e.to_string())?;
         self.parsed.clear();
         self.source_roots.clear();
         if self.index_source.is_none() {
             self.index_source = first_path.map(IndexSource::Loose);
         }
         self.set_resolved_files(units);
+        self.resolutions = imports;
         Ok(())
     }
 
     pub fn set_resolved_files(&mut self, units: Vec<trout_check::stdlib::SourceUnit>) {
+        self.resolutions = Default::default();
         self.declaration_index.take();
         if self.index_source.is_none() {
             self.index_source = units
@@ -213,6 +221,7 @@ impl TroutDb {
         self.parsed.clear();
         self.source_roots.clear();
         self.set_resolved_files(proj.files);
+        self.resolutions = proj.resolutions;
     }
 
     /// Original declaration identities for this snapshot. Existing checking, lowering and
@@ -225,15 +234,25 @@ impl TroutDb {
                     .into_iter()
                     .map(|(p, src, ast)| (Path::new(p), src, ast));
                 Box::new(match &self.index_source {
-                    Some(IndexSource::Loose(entry)) => IndexContext::loose(entry).index(units),
+                    Some(IndexSource::Loose(entry)) => IndexContext::loose(entry)
+                        .index_with_resolutions(units, Some(&self.resolutions)),
                     Some(IndexSource::Project(context)) => context
                         .result()
                         .map_err(str::to_owned)
-                        .and_then(|ctx| ctx.index(units)),
+                        .and_then(|ctx| ctx.index_with_resolutions(units, Some(&self.resolutions))),
                     None => Ok(DeclarationIndex::default()),
                 })
             })
             .result()
+    }
+
+    /// Original import owners selected when this snapshot was linked.
+    pub fn resolutions(&self) -> &trout_check::imports::ResolutionMap {
+        &self.resolutions
+    }
+
+    pub fn resolved_imports(&self) -> &trout_check::stdlib::ImportMap {
+        self.resolutions.imports()
     }
 
     pub fn files(&self) -> Vec<SourceFile> {
@@ -429,7 +448,7 @@ impl TroutDb {
     /// suitable for workspace-level verification or build artifact caching.
     pub fn workspace_fingerprint(&self) -> String {
         let mut h = Sha256::new();
-        h.update(b"trout-workspace-v2\0");
+        h.update(b"trout-workspace-v3\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
         h.update(self.policy.canonical_str().as_bytes());
@@ -438,6 +457,14 @@ impl TroutDb {
             h.update(tm.as_bytes());
             h.update(b"\0");
         }
+        // Source bytes plus file owners and the direct package slots determine all
+        // bindings, even for a qualified reference written without a use declaration.
+        for (package, alias, target) in self.resolutions.dependency_aliases() {
+            for field in [package, alias, target] {
+                h.update(field.as_bytes());
+                h.update(b"\0");
+            }
+        }
         for (path, file) in &self.parsed {
             let src_hash = file
                 .content_hash
@@ -445,6 +472,10 @@ impl TroutDb {
             h.update(path.as_bytes());
             h.update(b"=");
             h.update(src_hash.as_bytes());
+            if let Some(owner) = self.resolutions.module(Path::new(path)) {
+                h.update(b"\0");
+                h.update(owner.as_bytes());
+            }
             h.update(b"\0");
         }
         format!("sha256:{}", h.finalize_hex())

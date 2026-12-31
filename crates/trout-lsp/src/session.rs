@@ -137,23 +137,41 @@ impl LspState {
         if let Some(target) = self.target {
             self.db.set_target(target);
         }
-        if let Some(path) = &self.manifest
-            && let Ok(proj) = trout_check::manifest::resolve_project(path)
-        {
-            self.db.trust_modules = proj.manifest.effective_trust_entries();
-            self.db.policy.rlimit = proj.manifest.rlimit;
-            self.db.package_policy = proj.package_policy;
-            for (path, src, ast) in proj.files {
-                if ast.std_module.is_none() {
-                    self.raw_docs.entry(file_uri(&path)).or_insert(src);
-                }
-            }
-        }
         self.relink(None);
     }
 
     fn relink(&mut self, changed: Option<&str>) {
-        self.error = if let Some(uri) = changed
+        self.error = if let Some(manifest) = &self.manifest {
+            let sources = self
+                .open
+                .keys()
+                .filter_map(|uri| {
+                    let path = path_from_uri(uri)?;
+                    Some((
+                        path.canonicalize().unwrap_or(path),
+                        self.raw_docs.get(uri)?.as_str(),
+                    ))
+                })
+                .collect();
+            let loaded = trout_check::manifest::resolve_project_with_sources(
+                manifest,
+                &Default::default(),
+                &sources,
+            );
+            loaded
+                .map(|project| {
+                    self.raw_docs.retain(|uri, _| self.open.contains_key(uri));
+                    for (path, src, ast) in &project.files {
+                        if ast.std_module.is_none() {
+                            self.raw_docs
+                                .entry(file_uri(path))
+                                .or_insert_with(|| src.clone());
+                        }
+                    }
+                    self.db.set_resolved_project(project);
+                })
+                .map_err(|e| e.to_string())
+        } else if let Some(uri) = changed
             && self.error.is_none()
         {
             self.db.set_file(uri, &self.raw_docs[uri])

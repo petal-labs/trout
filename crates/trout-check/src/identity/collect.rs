@@ -10,7 +10,7 @@ struct Collector<'a> {
     imports: BTreeMap<&'a str, &'a ast::Path>,
     root: &'a PackageRoot,
     context: &'a IndexContext,
-    std: &'a Arc<PackageId>,
+    bindings: Option<&'a crate::imports::FileImports>,
 }
 
 pub(super) fn file(
@@ -20,7 +20,7 @@ pub(super) fn file(
     ast: &SourceFile,
     root: &PackageRoot,
     context: &IndexContext,
-    std: &Arc<PackageId>,
+    bindings: Option<&crate::imports::FileImports>,
 ) {
     let path: Arc<std::path::Path> = path.into();
     let handle = *index
@@ -61,7 +61,7 @@ pub(super) fn file(
         imports,
         root,
         context,
-        std,
+        bindings,
     };
     for item in &ast.items {
         collect.item(item);
@@ -146,6 +146,27 @@ impl Collector<'_> {
     // Expand the qualifier of an associated declaration before constructing its key.
     // The package slot is independent of the manifest alias used to reach it.
     fn qualified(&self, path: &[&str], local: bool) -> Vec<String> {
+        if !local
+            && let Some(binding) =
+                self.bindings
+                    .and_then(|b| b.get(path[0]))
+                    .and_then(|candidates| {
+                        candidates.iter().find(|b| {
+                            b.declaration
+                                .as_ref()
+                                .is_none_or(|d| d.kind.space() == Space::Type)
+                        })
+                    })
+            && let Some(module) = self.context.import_module(&binding.module)
+        {
+            let components = module
+                .segments
+                .iter()
+                .map(String::as_str)
+                .chain(binding.declaration.iter().map(|d| d.name.as_str()))
+                .chain(path[1..].iter().copied());
+            return owner_path(&module.package, components);
+        }
         let mut names = path.to_vec();
         let import = self.imports.get(names[0]).filter(|_| !local);
         if let Some(path) = import {
@@ -154,7 +175,7 @@ impl Collector<'_> {
         let mut package = &self.module.package;
         let mut prefix = &[][..];
         if !local && names[0] == "std" {
-            package = self.std;
+            package = toolchain_package();
             names.remove(0);
         } else if !local
             && self.module.package.source != "toolchain"
@@ -169,17 +190,7 @@ impl Collector<'_> {
         } else if local || (import.is_none() && names.len() == 1) {
             prefix = &self.module.segments;
         }
-        let mut parts = vec![
-            "@path".into(),
-            package.source.clone(),
-            package.locator.clone(),
-            package.name.clone(),
-            package.version.clone(),
-        ];
-        parts.extend_from_slice(prefix);
-        parts.extend(names.into_iter().map(str::to_owned));
-        parts.push("@end".into());
-        parts
+        owner_path(package, prefix.iter().map(String::as_str).chain(names))
     }
 
     fn assoc(&self, path: &ast::Path, declaration: bool) -> Vec<String> {
@@ -321,4 +332,17 @@ impl Collector<'_> {
             }
         }
     }
+}
+
+fn owner_path<'a>(package: &PackageId, parts: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut names = vec![
+        "@path".into(),
+        package.source.clone(),
+        package.locator.clone(),
+        package.name.clone(),
+        package.version.clone(),
+    ];
+    names.extend(parts.into_iter().map(str::to_owned));
+    names.push("@end".into());
+    names
 }

@@ -44,7 +44,7 @@ fn static_call_spellings_preserve_the_contract() {
         impl Budget { pub fn spend(left: i64) -> i64 { left - 1 } }
         fn debit(n: i64) -> i64 req n > 0 { n - 1 }
         fn bare() -> i64 { spend(0) }
-        fn qualified() -> i64 { api::debit(0) }
+        fn qualified() -> i64 { debit(0) }
         fn guarded(n: i64) -> i64 req n > 0 { spend(n) }",
     );
     refuted(&reports, "bare");

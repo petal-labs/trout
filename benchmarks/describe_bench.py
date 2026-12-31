@@ -1197,6 +1197,13 @@ def collect_toolchain_with_sizes(
     return bin_path, rt_path, tc
 
 
+def _stage_prefix_mutant(directory: Path) -> list[str]:
+    spec, impl = directory / "prefix.spec.tr", directory / "prefix.tr"
+    shutil.copyfile(PREFIX_SPEC, spec)
+    shutil.copyfile(PREFIX_MUTANT, impl)
+    return ["verify", "--json", str(spec), str(impl)]
+
+
 def capture_report(
     *,
     trout_bin_arg: Path | None,
@@ -1271,15 +1278,18 @@ def capture_report(
             cwd=REPO,
             env=env,
         )
-        controls["verify_prefix_sums_mutant"] = _measure_simple_case(
-            bin_path,
-            ["verify", "--json", str(PREFIX_SPEC), str(PREFIX_MUTANT)],
-            _validate_verify_prefix_mutant,
-            runs=control_runs,
-            warmup=warmup,
-            cwd=REPO,
-            env=env,
-        )
+        with tempfile.TemporaryDirectory() as mutant_dir:
+            mutant_args = _stage_prefix_mutant(Path(mutant_dir))
+            controls["verify_prefix_sums_mutant"] = _measure_simple_case(
+                bin_path,
+                mutant_args,
+                _validate_verify_prefix_mutant,
+                runs=control_runs,
+                warmup=warmup,
+                cwd=REPO,
+                env=env,
+            )
+
 
         for name, flags in [
             ("cranelift", ["--backend", "cranelift"]),
@@ -1700,7 +1710,7 @@ def run_ab_capture(
             ("check_prefix_sums", ["check", "--json", str(PREFIX_SPEC), str(PREFIX_IMPL)], _validate_check_prefix),
             ("query_layout_demo", ["query", "layout", "--json", "--manifest", str(PROJECT_DEMO)], _validate_query_layout),
             ("verify_prefix_sums", ["verify", "--json", str(PREFIX_SPEC), str(PREFIX_IMPL)], _validate_verify_prefix_ok),
-            ("verify_prefix_sums_mutant", ["verify", "--json", str(PREFIX_SPEC), str(PREFIX_MUTANT)], _validate_verify_prefix_mutant),
+            ("verify_prefix_sums_mutant", _stage_prefix_mutant(stage_path), _validate_verify_prefix_mutant),
         ]:
             b_ctrl[key], c_ctrl[key] = _measure_paired_simple(
                 b_bin, b_env, c_bin, c_env, args, val, runs=control_runs, warmup=warmup, cwd=REPO

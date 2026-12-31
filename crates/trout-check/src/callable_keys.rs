@@ -109,10 +109,8 @@ pub enum Resolution<'a> {
 ///
 /// A bare name means the top-level function that owns it, if any. Otherwise it means its
 /// one candidate: a spec's declaration of it (with that spec's impl, whose call path is
-/// the declaration's), or one impl's static. A partial path (`x::f`, `Type::f`) means the
-/// one candidate one of whose spellings ends with it, segment by segment, else the
-/// top-level function of its last segment (`api::debit` for a top-level `debit`). Anything
-/// else is ambiguous: E0319 in the checker, a lowering error, and no contract in the verifier.
+/// the declaration's), or one impl's static. A qualified path must match an exact
+/// spelling of a declaration. Module imports have already been bound in their file.
 /// The checker and the verifier index every file, test code included, so a reference that
 /// test code makes ambiguous is refused (E0319) and gets no contract. Lowering indexes the
 /// build's files, after test code is stripped: it can only see fewer candidates, so it
@@ -121,8 +119,11 @@ pub enum Resolution<'a> {
 #[derive(Debug, Default, Clone)]
 pub struct CallableNames {
     free: BTreeSet<String>,
-    /// name -> canonical call path -> the spellings that name it.
-    paths: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+    exact: BTreeMap<String, Option<String>>,
+    members: BTreeSet<String>,
+    methods: BTreeSet<String>,
+    /// Bare name to its distinct receiverless definitions.
+    paths: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl CallableNames {
@@ -133,9 +134,17 @@ impl CallableNames {
                 TopItemKind::Fn(f) => {
                     names.free.insert(f.sig.name.clone());
                 }
+                TopItemKind::Enum(e) => {
+                    names
+                        .members
+                        .extend(e.variants.iter().map(|v| format!("{}::{}", e.name, v.name)));
+                }
                 TopItemKind::Spec(sp) => {
                     let spec = sp.path.display_str().replace('.', "::");
                     for m in &sp.members {
+                        if let SpecMemberKind::Const(c) = &m.kind {
+                            names.members.insert(format!("{spec}::{}", c.name));
+                        }
                         if let SpecMemberKind::FnSig(sig) = &m.kind
                             && !has_receiver(sig)
                         {
@@ -146,6 +155,18 @@ impl CallableNames {
                 }
                 TopItemKind::Impl(imp) => {
                     for m in &imp.members {
+                        match &m.kind {
+                            ImplMemberKind::Const(c) => {
+                                names.members.insert(static_call_path(imp, &c.name));
+                            }
+                            ImplMemberKind::Fn(f) if has_receiver(&f.sig) => {
+                                names.methods.insert(static_call_path(imp, &f.sig.name));
+                                if let Some(path) = type_call_path(imp, &f.sig.name) {
+                                    names.methods.insert(path);
+                                }
+                            }
+                            _ => {}
+                        }
                         if let ImplMemberKind::Fn(f) = &m.kind
                             && !has_receiver(&f.sig)
                         {
@@ -164,12 +185,50 @@ impl CallableNames {
     }
 
     fn add(&mut self, name: &str, path: &str, spelling: String) {
+        let candidate = self
+            .exact
+            .entry(spelling)
+            .or_insert_with(|| Some(path.to_owned()));
+        if candidate.as_deref() != Some(path) {
+            *candidate = None;
+        }
         self.paths
             .entry(name.to_owned())
             .or_default()
-            .entry(path.to_owned())
-            .or_default()
-            .insert(spelling);
+            .insert(path.to_owned());
+    }
+
+    /// Intrinsic namespaces and non-callable declarations have their own type checkers.
+    /// A free function or static with the same leaf must not capture such a reference.
+    fn non_function_path(&self, reference: &str) -> bool {
+        let Some((owner, _)) = reference.rsplit_once("::") else {
+            return false;
+        };
+        self.members.contains(reference)
+            || is_builtin_receiver_type(owner)
+            || matches!(
+                owner,
+                "core"
+                    | "StackPool"
+                    | "TaskPool"
+                    | "SlotPool"
+                    | "SlicePool"
+                    | "ArenaPool"
+                    | "SharedPool"
+                    | "TaskGraph"
+                    | "ReserveErr"
+                    | "Box"
+                    | "Result"
+                    | "Option"
+                    | "fmt"
+            )
+    }
+
+    pub(crate) fn unknown_qualifier(&self, reference: &str) -> bool {
+        reference.contains("::")
+            && !self.exact.contains_key(reference)
+            && !self.methods.contains(reference)
+            && !self.non_function_path(reference)
     }
 
     /// Every name a receiverless callable has.
@@ -193,52 +252,30 @@ impl CallableNames {
                 return Resolution::Free(name);
             }
             return match self.paths.get(&reference) {
-                Some(c) if c.len() == 1 => Resolution::Path(c.keys().next().unwrap()),
+                Some(c) if c.len() == 1 => Resolution::Path(c.iter().next().unwrap()),
                 Some(_) => Resolution::Ambiguous,
                 None => Resolution::NotCallable,
             };
         };
-        let free = self.free.get(leaf);
-        let Some(candidates) = self.paths.get(leaf) else {
-            return free.map_or(Resolution::NotCallable, |n| Resolution::Free(n));
-        };
-        // A spelling equal to the reference wins over one that only ends with it
-        // (`Budget::spend` beside `savings::Budget::spend`).
-        let suffix = format!("::{reference}");
-        let exact = |s: &String| *s == reference;
-        let ends = |s: &String| *s == reference || s.ends_with(&suffix);
-        let matching = if candidates.values().any(|sp| sp.iter().any(exact)) {
-            &exact as &dyn Fn(&String) -> bool
-        } else {
-            &ends
-        };
-        let mut hits = candidates
-            .iter()
-            .filter(|(_, spellings)| spellings.iter().any(matching));
-        match (hits.next(), hits.next(), free) {
-            (Some((path, _)), None, _) => Resolution::Path(path),
-            // A qualifier naming none of the candidates names the top-level function, as
-            // a module-qualified call does.
-            (None, _, Some(name)) => Resolution::Free(name),
-            _ => Resolution::Ambiguous,
+        match self.exact.get(&reference) {
+            Some(Some(path)) => Resolution::Path(path),
+            Some(None) => Resolution::Ambiguous,
+            None if self.non_function_path(&reference) => Resolution::NotCallable,
+            None if self.free.contains(leaf) || self.paths.contains_key(leaf) => {
+                Resolution::Ambiguous
+            }
+            None => Resolution::NotCallable,
         }
     }
 
     /// The key a map indexed by callable keys (bare names and canonical call paths) holds
     /// `reference` under: its resolution, or for a name no receiverless callable has, the
-    /// reference itself when `known` holds it, else its last segment (methods, externs and
-    /// generic `Type::method` rewrites). `None` when ambiguous.
-    pub fn key(&self, reference: &str, known: impl Fn(&str) -> bool) -> Option<String> {
+    /// original reference for other constructs such as methods and externs.
+    pub fn key(&self, reference: &str) -> Option<String> {
         match self.resolve(reference) {
             Resolution::Free(k) | Resolution::Path(k) => Some(k.to_owned()),
             Resolution::Ambiguous => None,
-            Resolution::NotCallable if known(reference) => Some(reference.to_owned()),
-            Resolution::NotCallable => Some(
-                reference
-                    .rsplit_once("::")
-                    .map_or(reference, |(_, leaf)| leaf)
-                    .to_owned(),
-            ),
+            Resolution::NotCallable => Some(reference.to_owned()),
         }
     }
 }
@@ -290,7 +327,7 @@ mod tests {
         );
         assert_eq!(n.resolve("f"), Resolution::Free("f"));
         assert_eq!(n.resolve("T::f"), Resolution::Path("T::f"));
-        assert_eq!(n.resolve("api::f"), Resolution::Free("f"));
+        assert_eq!(n.resolve("api::f"), Resolution::Ambiguous);
         assert!(n.is_free("f"));
     }
 
@@ -319,12 +356,9 @@ mod tests {
     }
 
     #[test]
-    fn a_partial_path_matches_by_segment_suffix() {
+    fn qualified_calls_require_exact_owner_paths() {
         let n = names("spec finance.Budget {\n    fn spend() -> i64\n}\n");
-        assert_eq!(
-            n.resolve("Budget::spend"),
-            Resolution::Path("finance::Budget::spend")
-        );
+        assert_eq!(n.resolve("Budget::spend"), Resolution::Ambiguous);
         assert_eq!(
             n.resolve("finance.Budget::spend"),
             Resolution::Path("finance::Budget::spend")

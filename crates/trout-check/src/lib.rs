@@ -5,6 +5,7 @@ pub mod callable_keys;
 pub mod checker;
 mod declaration_exprs;
 pub mod identity;
+pub mod imports;
 pub mod layout;
 pub mod lock;
 pub mod manifest;
