@@ -48,9 +48,9 @@ pub fn logical_path(name: &str) -> PathBuf {
 /// Name a file as a std module. With an installed std root the path decides;
 /// otherwise a file is std only if it sits under a `std/` directory and its text
 /// equals the embedded copy, so identity never depends on where this binary was built.
-fn physical_name(path: &Path, source: &str, root: Option<&Path>) -> Option<String> {
+fn physical_name(path: &Path, source: &str, canonical_root: Option<&Path>) -> Option<String> {
     let path = path.canonicalize().ok()?;
-    let rel = match root {
+    let rel = match canonical_root {
         Some(root) => path.strip_prefix(root).ok()?.to_owned(),
         None => path.ancestors().skip(1).find_map(|dir| {
             if dir.file_name()? != "std" {
@@ -448,7 +448,7 @@ mod tests {
     fn explicit_root_unchanged() {
         let s = Scratch::new("root");
         let p = s.write("alt/foo/bar.tr", "anything");
-        let root = s.0.join("alt");
+        let root = s.0.join("alt").canonicalize().unwrap();
         assert_eq!(
             physical_name(&p, "anything", Some(&root)).as_deref(),
             Some("std::foo::bar")
