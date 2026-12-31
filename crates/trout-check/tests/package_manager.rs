@@ -358,9 +358,9 @@ fn transitive_ffi_and_unverified_quarantine_requires_root_trust_and_locks_in_spe
     write_pkg(
         &mid,
         "[package]\nname = \"mid\"\nversion = \"0.1.0\"\nentry = \"src/lib.tr\"\n\n\
-         [dependencies]\nleaf_ffi = { path = \"../leaf_ffi\" }\nleaf_unv = { path = \"../leaf_unv\" }\n",
+         [dependencies]\nnative = { package = \"leaf_ffi\", path = \"../leaf_ffi\" }\nfast = { package = \"leaf_unv\", path = \"../leaf_unv\" }\n",
         "lib.tr",
-        "use leaf_ffi\nuse leaf_unv\npub fn run_both(x: i64) -> i64 ! FFI { leaf_ffi::call_probe(leaf_unv::raw_fast(x)) }\n",
+        "use native::call_probe as probe\nuse fast::raw_fast as raw\npub fn run_both(x: i64) -> i64 ! FFI { probe(raw(x)) }\n",
     );
     write_pkg(
         &app,
