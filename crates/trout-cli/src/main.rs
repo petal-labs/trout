@@ -39,7 +39,7 @@ use trout_llvm::{
     LtoMode, NativeEntry, compile_mir_to_o3_object,
     compile_mir_to_object_for_target as compile_llvm_for_target, emit_llvm_ir_for_target,
 };
-use trout_mir::{MirType, lower_to_mir, lower_to_mir_with_tests};
+use trout_mir::{MirType, lower_to_mir, lower_to_mir_with_selected_tests};
 use trout_runtime::run_canonical_planner_sim;
 use trout_syntax::{
     ast::{ImplMemberKind, TopItemKind},
@@ -2190,13 +2190,20 @@ fn cmd_test(args: &[String]) -> ExitCode {
     let mut results_json: Vec<JsonVal> = Vec::new();
 
     if total_tests > 0 {
-        let mir = match lower_to_mir_with_tests("trout_test_mod", &files, &proven) {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("MIR lowering error: {}", e.message);
-                return ExitCode::FAILURE;
-            }
-        };
+        // Imported modules have tests of their own, which this run doesn't execute.
+        let selected: BTreeSet<String> = unit_test_names
+            .iter()
+            .chain(&sim_test_names)
+            .cloned()
+            .collect();
+        let mir =
+            match lower_to_mir_with_selected_tests("trout_test_mod", &files, &proven, &selected) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("MIR lowering error: {}", e.message);
+                    return ExitCode::FAILURE;
+                }
+            };
 
         let mut test_entries: Vec<(String, String, MirType)> = Vec::new();
         for name in unit_test_names.iter().chain(&sim_test_names) {

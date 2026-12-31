@@ -865,7 +865,8 @@ mod tests {
 
     #[test]
     fn every_op_routes_to_its_own_symbol() {
-        let mut index = WorkspaceIndex::new(&[], &BTreeMap::new(), &BTreeSet::new(), false);
+        let mut index =
+            WorkspaceIndex::new(&[], &BTreeMap::new(), &BTreeSet::new(), crate::Tests::None);
         let mut lowerer = FnLowerer {
             index: &mut index,
             subst: BTreeMap::new(),

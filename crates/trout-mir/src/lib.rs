@@ -19,7 +19,7 @@ pub use async_lower::{
 };
 pub use interp::{run_mir_frame_init, run_mir_frame_poll};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use trout_check::{POOL_SLICE_OVERHEAD, layout_of_slice};
 use trout_syntax::ast::*;
 
@@ -524,7 +524,7 @@ pub fn lower_to_mir(
     files: &[SourceFile],
     proven_symbols: &BTreeMap<String, bool>,
 ) -> Result<MirModule, LowerError> {
-    lower_to_mir_internal(module_name, files, proven_symbols, false)
+    lower_to_mir_internal(module_name, files, proven_symbols, Tests::None)
 }
 
 /// Lowers Trout source files into a `MirModule`, also including `@test` functions as
@@ -534,14 +534,47 @@ pub fn lower_to_mir_with_tests(
     files: &[SourceFile],
     proven_symbols: &BTreeMap<String, bool>,
 ) -> Result<MirModule, LowerError> {
-    lower_to_mir_internal(module_name, files, proven_symbols, true)
+    lower_to_mir_internal(module_name, files, proven_symbols, Tests::All)
+}
+
+/// Like [`lower_to_mir_with_tests`], but compiles only the test functions named in `selected`
+/// and whatever they call. Tests that belong to imported modules are left out.
+pub fn lower_to_mir_with_selected_tests(
+    module_name: impl Into<String>,
+    files: &[SourceFile],
+    proven_symbols: &BTreeMap<String, bool>,
+    selected: &BTreeSet<String>,
+) -> Result<MirModule, LowerError> {
+    lower_to_mir_internal(module_name, files, proven_symbols, Tests::Only(selected))
+}
+
+/// Which `@test` and `@sim_test` functions a build compiles as entry points.
+#[derive(Clone, Copy)]
+pub(crate) enum Tests<'a> {
+    None,
+    All,
+    Only(&'a BTreeSet<String>),
+}
+
+impl Tests<'_> {
+    fn any(self) -> bool {
+        !matches!(self, Tests::None)
+    }
+
+    fn selects(self, name: &str) -> bool {
+        match self {
+            Tests::None => false,
+            Tests::All => true,
+            Tests::Only(names) => names.contains(name),
+        }
+    }
 }
 
 fn lower_to_mir_internal(
     module_name: impl Into<String>,
     files: &[SourceFile],
     proven_symbols: &BTreeMap<String, bool>,
-    include_tests: bool,
+    tests: Tests<'_>,
 ) -> Result<MirModule, LowerError> {
     let mut functions = Vec::new();
     let linked;
@@ -566,7 +599,7 @@ fn lower_to_mir_internal(
     // Non-test builds do not contain test code: a reference to it from non-test code
     // (which the checker refuses with E0318) then fails to resolve here.
     let stripped;
-    let files = if include_tests {
+    let files = if tests.any() {
         files
     } else {
         stripped = trout_check::strip_test_items(files);
@@ -613,7 +646,7 @@ fn lower_to_mir_internal(
     }
 
     let (general_fns, extern_fns) =
-        lower::lower_general_functions(files, proven_symbols, &specialized_exports, include_tests)?;
+        lower::lower_general_functions(files, proven_symbols, &specialized_exports, tests)?;
     functions.extend(general_fns);
 
     Ok(MirModule {

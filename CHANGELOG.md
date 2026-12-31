@@ -11,6 +11,8 @@
 
 ### Changes
 
+- `trout test` no longer compiles the tests of imported modules, which it never ran. A one-assertion test that imports `std::http` now takes about half a second on the LLVM backend instead of 19 s.
+
 - Added a one-command installer for the Linux x86-64 and Apple Silicon macOS release bundles. It checks the archive against the release checksums and installs the CLI and matching libraries in the user’s home directory.
 
 - Restricted the VS Code extension's language server executable setting to machine-level configuration, with workspace-trust gating, explicit approval for non-default binaries, and a non-workspace launch directory.
