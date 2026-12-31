@@ -86,7 +86,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       }
     }),
     vscode.commands.registerCommand('trout.verifyWorkspace', async () => {
-      await runVerifyInTerminal();
+      await runVerifyTask();
     }),
     vscode.window.onDidChangeActiveTextEditor((editor) => {
       if (editor && editor.document.languageId === 'trout') {
@@ -372,30 +372,39 @@ function findNearestManifest(startFile: string): string | undefined {
   }
 }
 
-async function runVerifyInTerminal(): Promise<void> {
+async function runVerifyTask(): Promise<void> {
   const troutBin = await resolveServerCommand();
   if (!troutBin) {
     return;
   }
   const active = vscode.window.activeTextEditor;
-  let targetArg = '';
+  let targetArgs: string[] = [];
   if (active && active.document.uri.scheme === 'file') {
     const manifest = findNearestManifest(active.document.uri.fsPath);
-    targetArg = manifest
-      ? `--manifest "${manifest}"`
-      : `"${active.document.uri.fsPath}"`;
+    targetArgs = manifest
+      ? ['--manifest', manifest]
+      : [active.document.uri.fsPath];
   } else if (vscode.workspace.workspaceFolders?.[0]) {
     const rootManifest = path.join(
       vscode.workspace.workspaceFolders[0].uri.fsPath,
       'trout.toml',
     );
     if (fs.existsSync(rootManifest)) {
-      targetArg = `--manifest "${rootManifest}"`;
+      targetArgs = ['--manifest', rootManifest];
     }
   }
-  const term = vscode.window.createTerminal('Trout Verify');
-  term.show();
-  term.sendText(`${troutBin} verify ${targetArg}`.trim());
+  const task = new vscode.Task(
+    { type: 'trout', command: 'verify' },
+    vscode.TaskScope.Workspace,
+    'Verify Active File or Workspace',
+    'Trout',
+    new vscode.ProcessExecution(troutBin, ['verify', ...targetArgs]),
+  );
+  task.presentationOptions = {
+    reveal: vscode.TaskRevealKind.Always,
+    panel: vscode.TaskPanelKind.Dedicated,
+  };
+  await vscode.tasks.executeTask(task);
 }
 
 export async function deactivate(): Promise<void> {
