@@ -4,6 +4,7 @@ mod bytes_freeze;
 pub mod callable_keys;
 pub mod checker;
 mod declaration_exprs;
+pub mod identity;
 pub mod layout;
 pub mod lock;
 pub mod manifest;

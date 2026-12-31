@@ -2390,7 +2390,7 @@ fn resolve_dep_target_name(
     spec.alias.clone()
 }
 
-fn relative_display(base: &Path, target: &Path) -> Result<String, ManifestError> {
+pub(crate) fn relative_display(base: &Path, target: &Path) -> Result<String, ManifestError> {
     // Canonical paths share their native prefix and root or have no relative
     // representation (e.g. another drive or UNC share).
     let common = base

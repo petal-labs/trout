@@ -14,6 +14,8 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use trout_check::identity::{DeclarationIndex, IndexContext};
 use trout_check::{
     AsyncFrameLayout, CheckOptions, CheckOutput, PackagePolicy, ResolvedProject, TargetProfile,
     TaskMemoryBudget, VerifierPolicy, check_workspace_with_policy, compute_spec_lock,
@@ -52,6 +54,8 @@ impl Drop for ObjectCacheAuthKey {
 
 #[derive(Debug, Default)]
 pub struct TroutDb {
+    index_context: Option<Result<IndexContext, String>>,
+    declaration_index: OnceLock<Result<DeclarationIndex, String>>,
     sources: BTreeMap<String, String>,
     source_roots: BTreeSet<String>,
     parsed: BTreeMap<String, (String, SourceFile)>, // path -> (src_hash, ast)
@@ -114,7 +118,9 @@ impl TroutDb {
         &mut self,
         changes: impl IntoIterator<Item = (String, String)>,
     ) -> Result<(), String> {
-        let mut roots: BTreeMap<_, _> = changes.into_iter().collect();
+        let mut changes = changes.into_iter().peekable();
+        let first_path = changes.peek().map(|(path, _)| PathBuf::from(path));
+        let mut roots: BTreeMap<_, _> = changes.collect();
         for path in &self.source_roots {
             roots
                 .entry(path.clone())
@@ -132,11 +138,22 @@ impl TroutDb {
         self.parsed.clear();
         self.sources.clear();
         self.source_roots.clear();
+        if self.index_context.is_none() {
+            self.index_context = first_path
+                .as_deref()
+                .map(|path| Ok(IndexContext::loose(path)));
+        }
         self.set_resolved_files(units);
         Ok(())
     }
 
     pub fn set_resolved_files(&mut self, units: Vec<trout_check::stdlib::SourceUnit>) {
+        self.declaration_index.take();
+        if self.index_context.is_none() {
+            self.index_context = units
+                .first()
+                .map(|(path, _, _)| Ok(IndexContext::loose(path)));
+        }
         for (path, src, ast) in units {
             let key = path.display().to_string();
             let is_external_dep = ast.package_id.as_deref().is_some_and(|p| {
@@ -160,6 +177,7 @@ impl TroutDb {
     }
 
     pub fn set_resolved_project(&mut self, proj: ResolvedProject) {
+        self.index_context = Some(IndexContext::project(&proj));
         self.policy.rlimit = proj.manifest.rlimit;
         self.trust_modules = proj.manifest.effective_trust_entries();
         self.package_policy = proj.package_policy;
@@ -167,6 +185,24 @@ impl TroutDb {
         self.sources.clear();
         self.source_roots.clear();
         self.set_resolved_files(proj.files);
+    }
+
+    /// Original declaration identities for this snapshot. Existing checking, lowering and
+    /// cache keys continue to use their current representations until the resolver cutover.
+    pub fn declaration_index(&self) -> Result<&DeclarationIndex, &str> {
+        self.declaration_index
+            .get_or_init(|| {
+                let Some(context) = &self.index_context else {
+                    return Ok(DeclarationIndex::default());
+                };
+                context.as_ref().map_err(Clone::clone)?.index(
+                    self.parsed_entries()
+                        .into_iter()
+                        .map(|(p, src, ast)| (Path::new(p), src, ast)),
+                )
+            })
+            .as_ref()
+            .map_err(String::as_str)
     }
 
     pub fn files(&self) -> Vec<SourceFile> {

@@ -329,3 +329,16 @@ Each edit changes a leaf body, an import and its target, a contract, or an unref
 The matrix runs 1/10/100/1,000 modules at depths 1/4/16 with ten functions per module. Its default control loads separate files with unique names and explicit input paths. With `--base-layout flat --repeated` the baseline uses a flat project with unique names and the candidate uses scoped names and module discovery. Both must execute and return the same independently generated checksum. Run the repeated layout only on a compiler supporting it. A failed check or incorrect program output invalidates a capture.
 
 For a quick smoke use `--pairs 1 --warmups 0`, optionally with `--matrix --modules 1 --depths 4`. Controlled runs compare per-workload medians and p95 with paired bootstrap intervals. A positive lower bound is a regression. Precision limits are 2% median latency and 5% p95 or RSS. Same-binary differences are noise. Exit 1 flags regression or invalid capture, 2 flags noise or insufficient precision. Keep each OS/architecture and backend in its own report. The [initial Linux x86-64 paired smoke capture](baselines/issue-393-linux-x86_64-paired-smoke.json) exercises the driver on a shared development host with a debug compiler. Release qualification requires controlled Linux x86-64 and macOS ARM64 runs.
+
+### Declaration index construction and lookup
+
+Build the index workload from the same checkout as the compiler.
+
+```sh
+cargo build --locked --release -p trout-check --example namespace_index
+python3 benchmarks/namespace_index.py --binary target/release/examples/namespace_index --out target/index.json
+```
+
+The default run generates ten declarations in each of 1,000 modules at depth 16 and one entry function. Each process reads the shuffled file list from a fresh directory. Parsing finishes before the construction timer starts. The unique-name workload also times the existing package binder for root units in alternating order. The repeated-name workload exercises the new index independently. The verifier for this benchmark decodes every persistent ID and compares a digest of the sorted encodings across relocations and input orders. It measures 20 full lookup passes per process using the module handle, owner, declaration space and name and reports process peak RSS separately from construction time. On glibc Linux, add `--glibc-memusage /usr/lib/x86_64-linux-gnu/libmemusage.so` for an untimed allocation run. The report includes total malloc/calloc/realloc calls for setup, binder and index-only processes and their differences from the common parse/setup control.
+
+The pre-series release capture at `9d8b5a1` includes a [30-pair workflow A/A run](baselines/issue-393-linux-x86_64-aa.json.gz) and [one correctness pair at every matrix size and depth](baselines/issue-393-linux-x86_64-matrix-smoke.json.gz). Pass either file to `namespace_bench.py compare`. The A/A run on the shared Linux host yielded 16 metrics within the precision bounds and 19 inconclusive metrics. Median edit-to-first-test ranged from 622 to 647 ms on the base lane. The unchanged rebuild reused proofs but its authenticated object cache reported a miss. These captures establish reproducible workloads and observations for the series. Controlled cross-host release evidence is still outstanding.

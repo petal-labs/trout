@@ -74,3 +74,9 @@ The fixture outputs below are decimal lines in call order. Flat controls use uni
 | Sibling imports private `response::html::escape` (P1) | Private access error at use, pointing to the definition | Call through a public function |
 
 For migration, replace an implicit sibling name with a selective import or qualify it with a module binding. Replace a path that worked only by its final segment with the exact defining path. Move a declaration into the file that owns its intended module, and move its paired spec with it. Rename a local alias on collision. For intended sibling-only APIs, use `pub(package)` when P1 lands. Preserve existing external link names when renaming source declarations.
+
+## Declaration index API (P0)
+
+Compiler clients can call `TroutDb::declaration_index()` once a project or loose input set has loaded. It returns a read-only snapshot. Each record carries its defining module, declaration space and kind, owner, name, test attributes and source locations. A spec member and its implementing body can occupy the same record. `conflicts()` reports both locations for a duplicate. A conflicting declaration has no unique lookup result.
+
+`ModuleHandle` and `Handle` address a module and a declaration within this snapshot. A consumer that already knows the module can use `find_member` without traversing the file path again. Use `DeclarationId::encode` and `decode` for interchange. Version 1 uses a tagged header, length-prefixed UTF-8 components and fixed-width little-endian lengths. Source locations, import spelling, iteration order, compiler handles and linkage names are excluded. Local package locators are relative to the workspace in which they were resolved. A loose input set has one anonymous package. Persistent proof and object records continue to use their existing formats during this stage of the epic.
