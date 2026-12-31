@@ -1,7 +1,11 @@
 //! Which lowered functions are visible outside the module (#146): the entry point,
 //! tests, and `pub fn`s of root files. Everything else is internal.
 
-use trout_mir::{MirModule, lower_to_mir, lower_to_mir_with_tests};
+use std::collections::BTreeSet;
+
+use trout_mir::{
+    MirModule, lower_to_mir, lower_to_mir_with_selected_tests, lower_to_mir_with_tests,
+};
 use trout_syntax::parse_source;
 
 const SRC: &str = "pub fn a() -> i64 { 1 }\n\
@@ -60,4 +64,47 @@ fn std_tests_are_exported_in_test_lowering_but_std_helpers_are_not() {
         "{names:?}"
     );
     assert!(!names.iter().any(|n| n.contains("xxhash32")), "{names:?}");
+}
+
+fn select(src: &str, tests: &[&str]) -> MirModule {
+    let file = parse_source(src).unwrap();
+    let tests: BTreeSet<String> = tests.iter().map(|t| t.to_string()).collect();
+    lower_to_mir_with_selected_tests("m", &[file], &Default::default(), &tests).unwrap()
+}
+
+#[test]
+fn tests_of_imported_modules_are_not_compiled() {
+    let src = "use std::hash\n\n@test\nfn t() {\n    pool p = StackPool::fixed(64)\n    match Bytes::from_str(mut p, \"ab\") {\n        Ok(v) => assert(hash::xxhash32(v, 0) != 0),\n        Err(_) => assert(false),\n    }\n}\n";
+    let file = parse_source(src).unwrap();
+    let all = lower_to_mir_with_tests("m", &[file], &Default::default()).unwrap();
+    let selected = select(src, &["t"]);
+    // Every `std::hash` export is a test, because its helpers stay internal.
+    let std_tests: Vec<&str> = exported(&all)
+        .into_iter()
+        .filter(|n| n.starts_with("trout_std__"))
+        .collect();
+    assert!(!std_tests.is_empty());
+    for name in std_tests {
+        assert!(
+            selected.functions.iter().all(|f| f.export_name != name),
+            "{name} was compiled"
+        );
+    }
+    assert_eq!(exported(&selected), ["trout_t"]);
+    assert!(
+        selected
+            .functions
+            .iter()
+            .any(|f| f.export_name.contains("xxhash32"))
+    );
+}
+
+#[test]
+fn a_selected_test_keeps_the_tests_it_calls() {
+    let src = "@test\nfn helper() { assert(true) }\n@test\nfn t() { helper() }\n@test\nfn unused() { assert(true) }\n";
+    let mir = select(src, &["t"]);
+    assert_eq!(exported(&mir), ["trout_t"]);
+    let compiled = |name: &str| mir.functions.iter().any(|f| f.export_name == name);
+    assert!(compiled("trout_helper"));
+    assert!(!compiled("trout_unused"));
 }

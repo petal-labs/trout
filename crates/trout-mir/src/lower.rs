@@ -27,6 +27,7 @@ mod standard_io;
 pub use pools::PoolKind;
 use regions::Regions;
 
+use crate::Tests;
 use crate::{
     LowerError, MirBinOp, MirBitUnOp, MirBlock, MirCmp, MirExternFn, MirFn, MirOperand, MirParam,
     MirStmt, MirTerminator, MirType, NoAliasJustification,
@@ -415,7 +416,7 @@ impl WorkspaceIndex {
         files: &[SourceFile],
         proven_symbols: &BTreeMap<String, bool>,
         specialized_exports: &BTreeSet<String>,
-        include_tests: bool,
+        tests: Tests<'_>,
     ) -> Self {
         let mut idx = Self {
             structs: BTreeMap::new(),
@@ -514,7 +515,7 @@ impl WorkspaceIndex {
         let mut statics = Vec::new();
         for f in files {
             for item in &f.items {
-                if trout_check::is_test_attrs(&item.attrs) && !include_tests {
+                if trout_check::is_test_attrs(&item.attrs) && !tests.any() {
                     continue;
                 }
                 match &item.kind {
@@ -532,7 +533,8 @@ impl WorkspaceIndex {
                                     channel_library: f.bundled_std
                                         && f.std_module.as_deref() == Some("std::channel"),
                                     std_code: f.std_module.is_some(),
-                                    exported: trout_check::is_test_attrs(&item.attrs)
+                                    exported: (trout_check::is_test_attrs(&item.attrs)
+                                        && tests.selects(&decl.sig.name))
                                         || (f.std_module.is_none() && item.is_pub),
                                 },
                             );
@@ -556,7 +558,7 @@ impl WorkspaceIndex {
                                 .insert(sname.clone());
                         }
                         for m in &imp.members {
-                            if trout_check::is_test_attrs(&m.attrs) && !include_tests {
+                            if trout_check::is_test_attrs(&m.attrs) && !tests.any() {
                                 continue;
                             }
                             if let ImplMemberKind::Fn(decl) = &m.kind {
@@ -667,7 +669,8 @@ impl WorkspaceIndex {
 
         // Seed monomorphization queue with all non-generic, non-higher-order general functions.
         let library_only = files.iter().all(|f| f.std_module.is_some());
-        let tests: BTreeSet<_> = files
+        // A test that isn't selected is still compiled if a selected one calls it.
+        let test_names: BTreeSet<_> = files
             .iter()
             .flat_map(|f| &f.items)
             .filter(|i| {
@@ -687,7 +690,12 @@ impl WorkspaceIndex {
             .fns
             .iter()
             .filter(|(name, t)| {
-                (library_only || !name.starts_with("std__") || tests.contains(name))
+                let wanted = if test_names.contains(name) {
+                    tests.selects(name)
+                } else {
+                    library_only || !name.starts_with("std__")
+                };
+                wanted
                     && t.decl.sig.generics.iter().all(|g| g.is_effect)
                     && !fn_takes_closure_param(&t.decl)
                     && t.receiver_type.is_none()
@@ -1151,13 +1159,13 @@ fn type_uses_unlowerable_runtime_type(te: &TypeExpr) -> bool {
     }
 }
 
-pub fn lower_general_functions(
+pub(crate) fn lower_general_functions(
     files: &[SourceFile],
     proven_symbols: &BTreeMap<String, bool>,
     specialized_exports: &BTreeSet<String>,
-    include_tests: bool,
+    tests: Tests<'_>,
 ) -> Result<(Vec<MirFn>, Vec<MirExternFn>), LowerError> {
-    let mut index = WorkspaceIndex::new(files, proven_symbols, specialized_exports, include_tests);
+    let mut index = WorkspaceIndex::new(files, proven_symbols, specialized_exports, tests);
     let mut out = Vec::new();
     let mut ambient = BTreeSet::new();
 
