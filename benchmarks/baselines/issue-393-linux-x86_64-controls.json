@@ -1,0 +1,256 @@
+{
+  "cases": {
+    "box-control": {
+      "expected": {
+        "stdout": "42\n"
+      },
+      "inputs": [
+        "main.tr"
+      ],
+      "lane": "control",
+      "results": [
+        {
+          "args": [
+            "check",
+            "main.tr"
+          ],
+          "exit_code": 0,
+          "stderr": "",
+          "stdout": "check passed: 0 diagnostics\n"
+        },
+        {
+          "args": [
+            "verify",
+            "--strict",
+            "--json",
+            "main.tr"
+          ],
+          "exit_code": 0,
+          "stderr": "",
+          "stdout": "{\n  \"check_diagnostics\": [],\n  \"disk_proof_hits\": 0,\n  \"disk_proof_writes\": 0,\n  \"lock_violations\": [],\n  \"package_counts\": [],\n  \"reports\": [\n    {\n      \"has_obligations\": false,\n      \"obligation_count\": 0,\n      \"obligations\": [],\n      \"spec_closure_hash\": \"sha256:d721ac8b5ed4af3dd95f656336f8775332442ef480756ddf8a66add81adc7b5e\",\n      \"status\": \"proven\",\n      \"symbol\": \"keep\",\n      \"tier\": \"none\"\n    },\n    {\n      \"has_obligations\": false,\n      \"obligation_count\": 0,\n      \"obligations\": [],\n      \"spec_closure_hash\": \"sha256:d721ac8b5ed4af3dd95f656336f8775332442ef480756ddf8a66add81adc7b5e\",\n      \"status\": \"proven\",\n      \"symbol\": \"bump\",\n      \"tier\": \"none\"\n    },\n    {\n      \"has_obligations\": false,\n      \"obligation_count\": 0,\n      \"obligations\": [],\n      \"spec_closure_hash\": \"sha256:d721ac8b5ed4af3dd95f656336f8775332442ef480756ddf8a66add81adc7b5e\",\n      \"status\": \"proven\",\n      \"symbol\": \"main\",\n      \"tier\": \"none\"\n    }\n  ],\n  \"symbols_with_obligations\": 0,\n  \"symbols_without_obligations\": 3,\n  \"total_obligations\": 0,\n  \"verified\": true\n}\n"
+        },
+        {
+          "args": [
+            "run",
+            "--backend",
+            "cranelift",
+            "main.tr"
+          ],
+          "exit_code": 0,
+          "stderr": "",
+          "stdout": "42\n"
+        }
+      ],
+      "sha256": {
+        "main.tr": "85d878211749790e72713782cbd250c1d3c8994bab4e622c12f0078a1ab141df"
+      }
+    },
+    "flat-html-json": {
+      "expected": {
+        "proven": [
+          "json_encode",
+          "html_encode",
+          "JsonClient::read",
+          "HtmlClient::read"
+        ],
+        "stdout": "42\n43\n7\n11\n"
+      },
+      "inputs": [
+        "main.tr"
+      ],
+      "lane": "control",
+      "results": [
+        {
+          "args": [
+            "check",
+            "main.tr"
+          ],
+          "exit_code": 0,
+          "stderr": "",
+          "stdout": "check passed: 0 diagnostics\n"
+        },
+        {
+          "args": [
+            "verify",
+            "--strict",
+            "--json",
+            "main.tr"
+          ],
+          "exit_code": 0,
+          "stderr": "",
+          "stdout": "{\n  \"check_diagnostics\": [],\n  \"disk_proof_hits\": 0,\n  \"disk_proof_writes\": 0,\n  \"lock_violations\": [],\n  \"package_counts\": [\n    {\n      \"obligations\": 8,\n      \"package\": \"\",\n      \"proven\": 8,\n      \"refuted\": 0,\n      \"trust_exempt\": 0,\n      \"unknown\": 0\n    }\n  ],\n  \"reports\": [\n    {\n      \"cache_key\": \"sha256:7f557125e0d912b9af50372cad9aab1e4425403c885e9f19d3a9dd0d77b0813f\",\n      \"cert_hash\": \"sha256:2285da74807f07ef2594ca961423518cd53e85496890958707b8f65b72abeac5\",\n      \"has_obligations\": true,\n      \"obligation_count\": 1,\n      \"obligations\": [\n        {\n          \"code\": \"V0104\",\n          \"kind\": \"postcondition_proven\",\n          \"message\": \"All 1 postcondition clause(s) (2 path VC(s)) for `html_encode` proved via exact Farkas certificates checked by trout-kernel.\",\n          \"status\": \"proven\"\n        }\n      ],\n      \"spec_closure_hash\": \"sha256:d721ac8b5ed4af3dd95f656336f8775332442ef480756ddf8a66add81adc7b5e\",\n      \"status\": \"proven\",\n      \"symbol\": \"html_encode\",\n      \"tier\": \"tier0_builtin\"\n    },\n    {\n      \"has_obligations\": false,\n      \"obligation_count\": 0,\n      \"obligations\": [],\n      \"spec_closure_hash\": \"sha256:d721ac8b5ed4af3dd95f656336f8775332442ef480756ddf8a66add81adc7b5e\",\n      \"status\": \"proven\",\n      \"symbol\": \"HtmlClient::new\",\n      \"tier\": \"none\"\n    },\n    {\n      \"cache_key\": \"sha256:ab29d2a88f540e7c1d449ec5cd618e2ed4c5143c1f758ca72cca358ef2ddb322\",\n      \"cert_hash\": \"sha256:c7986e530f52d00034dd2a1190af5172d09462195ed71cb9112ab6dad98b0cd7\",\n      \"has_obligations\": true,\n      \"obligation_count\": 1,\n      \"obligations\": [\n        {\n          \"code\": \"V0104\",\n          \"kind\": \"postcondition_proven\",\n          \"message\": \"All 1 postcondition clause(s) (2 path VC(s)) for `HtmlClient::read` proved via exact Farkas certificates checked by trout-kernel.\",\n          \"status\": \"proven\"\n        }\n      ],\n      \"spec_closure_hash\": \"sha256:d721ac8b5ed4af3dd95f656336f8775332442ef480756ddf8a66add81adc7b5e\",\n      \"status\": \"proven\",\n      \"symbol\": \"HtmlClient::read\",\n      \"tier\": \"tier0_builtin\"\n    },\n    {\n      \"cache_key\": \"sha256:f340da52cbaf8e401a446ea57c95a9b8e5cd77a960b29c2becd950d8cda0aa37\",\n      \"cert_hash\": \"sha256:2285da74807f07ef2594ca961423518cd53e85496890958707b8f65b72abeac5\",\n      \"has_obligations\": true,\n      \"obligation_count\": 1,\n      \"obligations\": [\n        {\n          \"code\": \"V0104\",\n          \"kind\": \"postcondition_proven\",\n          \"message\": \"All 1 postcondition clause(s) (2 path VC(s)) for `json_encode` proved via exact Farkas certificates checked by trout-kernel.\",\n          \"status\": \"proven\"\n        }\n      ],\n      \"spec_closure_hash\": \"sha256:d721ac8b5ed4af3dd95f656336f8775332442ef480756ddf8a66add81adc7b5e\",\n      \"status\": \"proven\",\n      \"symbol\": \"json_encode\",\n      \"tier\": \"tier0_builtin\"\n    },\n    {\n      \"has_obligations\": false,\n      \"obligation_count\": 0,\n      \"obligations\": [],\n      \"spec_closure_hash\": \"sha256:d721ac8b5ed4af3dd95f656336f8775332442ef480756ddf8a66add81adc7b5e\",\n      \"status\": \"proven\",\n      \"symbol\": \"JsonClient::new\",\n      \"tier\": \"none\"\n    },\n    {\n      \"cache_key\": \"sha256:50d683131bb94162c9f4b4178d34be3393db140968cf722f091e59af4daa70f2\",\n      \"cert_hash\": \"sha256:c7986e530f52d00034dd2a1190af5172d09462195ed71cb9112ab6dad98b0cd7\",\n      \"has_obligations\": true,\n      \"obligation_count\": 1,\n      \"obligations\": [\n        {\n          \"code\": \"V0104\",\n          \"kind\": \"postcondition_proven\",\n          \"message\": \"All 1 postcondition clause(s) (2 path VC(s)) for `JsonClient::read` proved via exact Farkas certificates checked by trout-kernel.\",\n          \"status\": \"proven\"\n        }\n      ],\n      \"spec_closure_hash\": \"sha256:d721ac8b5ed4af3dd95f656336f8775332442ef480756ddf8a66add81adc7b5e\",\n      \"status\": \"proven\",\n      \"symbol\": \"JsonClient::read\",\n      \"tier\": \"tier0_builtin\"\n    },\n    {\n      \"cache_key\": \"sha256:11cbff34abeba0a40ac90daba7314803f03fd0fa4aa1024760979bbbd8e718e3\",\n      \"cert_hash\": \"sha256:c7986e530f52d00034dd2a1190af5172d09462195ed71cb9112ab6dad98b0cd7\",\n      \"has_obligations\": true,\n      \"obligation_count\": 4,\n      \"obligations\": [\n        {\n          \"code\": \"V0101\",\n          \"kind\": \"call_precondition\",\n          \"message\": \"Precondition of `json_encode` at call site: proven.\",\n          \"status\": \"proven\"\n        },\n        {\n          \"code\": \"V0104\",\n          \"kind\": \"arithmetic_range\",\n          \"message\": \"main: arithmetic range\",\n          \"status\": \"proven\"\n        },\n        {\n          \"code\": \"V0101\",\n          \"kind\": \"call_precondition\",\n          \"message\": \"Precondition of `html_encode` at call site: proven.\",\n          \"status\": \"proven\"\n        },\n        {\n          \"code\": \"V0104\",\n          \"kind\": \"arithmetic_range\",\n          \"message\": \"main: arithmetic range\",\n          \"status\": \"proven\"\n        }\n      ],\n      \"spec_closure_hash\": \"sha256:d721ac8b5ed4af3dd95f656336f8775332442ef480756ddf8a66add81adc7b5e\",\n      \"status\": \"proven\",\n      \"symbol\": \"main\",\n      \"tier\": \"tier0_builtin\"\n    }\n  ],\n  \"symbols_with_obligations\": 5,\n  \"symbols_without_obligations\": 2,\n  \"total_obligations\": 8,\n  \"verified\": true\n}\n"
+        },
+        {
+          "args": [
+            "run",
+            "--backend",
+            "cranelift",
+            "main.tr"
+          ],
+          "exit_code": 0,
+          "stderr": "",
+          "stdout": "42\n43\n7\n11\n"
+        }
+      ],
+      "sha256": {
+        "main.tr": "d60ba2f560a92fd932f2874903a0502d2f61723e827a8b2ae9ee65188b4933ea"
+      }
+    },
+    "flat-json-html": {
+      "expected": {
+        "proven": [
+          "json_encode",
+          "html_encode",
+          "JsonClient::read",
+          "HtmlClient::read"
+        ],
+        "stdout": "42\n43\n7\n11\n"
+      },
+      "inputs": [
+        "main.tr"
+      ],
+      "lane": "control",
+      "results": [
+        {
+          "args": [
+            "check",
+            "main.tr"
+          ],
+          "exit_code": 0,
+          "stderr": "",
+          "stdout": "check passed: 0 diagnostics\n"
+        },
+        {
+          "args": [
+            "verify",
+            "--strict",
+            "--json",
+            "main.tr"
+          ],
+          "exit_code": 0,
+          "stderr": "",
+          "stdout": "{\n  \"check_diagnostics\": [],\n  \"disk_proof_hits\": 0,\n  \"disk_proof_writes\": 0,\n  \"lock_violations\": [],\n  \"package_counts\": [\n    {\n      \"obligations\": 8,\n      \"package\": \"\",\n      \"proven\": 8,\n      \"refuted\": 0,\n      \"trust_exempt\": 0,\n      \"unknown\": 0\n    }\n  ],\n  \"reports\": [\n    {\n      \"cache_key\": \"sha256:f340da52cbaf8e401a446ea57c95a9b8e5cd77a960b29c2becd950d8cda0aa37\",\n      \"cert_hash\": \"sha256:2285da74807f07ef2594ca961423518cd53e85496890958707b8f65b72abeac5\",\n      \"has_obligations\": true,\n      \"obligation_count\": 1,\n      \"obligations\": [\n        {\n          \"code\": \"V0104\",\n          \"kind\": \"postcondition_proven\",\n          \"message\": \"All 1 postcondition clause(s) (2 path VC(s)) for `json_encode` proved via exact Farkas certificates checked by trout-kernel.\",\n          \"status\": \"proven\"\n        }\n      ],\n      \"spec_closure_hash\": \"sha256:d721ac8b5ed4af3dd95f656336f8775332442ef480756ddf8a66add81adc7b5e\",\n      \"status\": \"proven\",\n      \"symbol\": \"json_encode\",\n      \"tier\": \"tier0_builtin\"\n    },\n    {\n      \"has_obligations\": false,\n      \"obligation_count\": 0,\n      \"obligations\": [],\n      \"spec_closure_hash\": \"sha256:d721ac8b5ed4af3dd95f656336f8775332442ef480756ddf8a66add81adc7b5e\",\n      \"status\": \"proven\",\n      \"symbol\": \"JsonClient::new\",\n      \"tier\": \"none\"\n    },\n    {\n      \"cache_key\": \"sha256:50d683131bb94162c9f4b4178d34be3393db140968cf722f091e59af4daa70f2\",\n      \"cert_hash\": \"sha256:c7986e530f52d00034dd2a1190af5172d09462195ed71cb9112ab6dad98b0cd7\",\n      \"has_obligations\": true,\n      \"obligation_count\": 1,\n      \"obligations\": [\n        {\n          \"code\": \"V0104\",\n          \"kind\": \"postcondition_proven\",\n          \"message\": \"All 1 postcondition clause(s) (2 path VC(s)) for `JsonClient::read` proved via exact Farkas certificates checked by trout-kernel.\",\n          \"status\": \"proven\"\n        }\n      ],\n      \"spec_closure_hash\": \"sha256:d721ac8b5ed4af3dd95f656336f8775332442ef480756ddf8a66add81adc7b5e\",\n      \"status\": \"proven\",\n      \"symbol\": \"JsonClient::read\",\n      \"tier\": \"tier0_builtin\"\n    },\n    {\n      \"cache_key\": \"sha256:7f557125e0d912b9af50372cad9aab1e4425403c885e9f19d3a9dd0d77b0813f\",\n      \"cert_hash\": \"sha256:2285da74807f07ef2594ca961423518cd53e85496890958707b8f65b72abeac5\",\n      \"has_obligations\": true,\n      \"obligation_count\": 1,\n      \"obligations\": [\n        {\n          \"code\": \"V0104\",\n          \"kind\": \"postcondition_proven\",\n          \"message\": \"All 1 postcondition clause(s) (2 path VC(s)) for `html_encode` proved via exact Farkas certificates checked by trout-kernel.\",\n          \"status\": \"proven\"\n        }\n      ],\n      \"spec_closure_hash\": \"sha256:d721ac8b5ed4af3dd95f656336f8775332442ef480756ddf8a66add81adc7b5e\",\n      \"status\": \"proven\",\n      \"symbol\": \"html_encode\",\n      \"tier\": \"tier0_builtin\"\n    },\n    {\n      \"has_obligations\": false,\n      \"obligation_count\": 0,\n      \"obligations\": [],\n      \"spec_closure_hash\": \"sha256:d721ac8b5ed4af3dd95f656336f8775332442ef480756ddf8a66add81adc7b5e\",\n      \"status\": \"proven\",\n      \"symbol\": \"HtmlClient::new\",\n      \"tier\": \"none\"\n    },\n    {\n      \"cache_key\": \"sha256:ab29d2a88f540e7c1d449ec5cd618e2ed4c5143c1f758ca72cca358ef2ddb322\",\n      \"cert_hash\": \"sha256:c7986e530f52d00034dd2a1190af5172d09462195ed71cb9112ab6dad98b0cd7\",\n      \"has_obligations\": true,\n      \"obligation_count\": 1,\n      \"obligations\": [\n        {\n          \"code\": \"V0104\",\n          \"kind\": \"postcondition_proven\",\n          \"message\": \"All 1 postcondition clause(s) (2 path VC(s)) for `HtmlClient::read` proved via exact Farkas certificates checked by trout-kernel.\",\n          \"status\": \"proven\"\n        }\n      ],\n      \"spec_closure_hash\": \"sha256:d721ac8b5ed4af3dd95f656336f8775332442ef480756ddf8a66add81adc7b5e\",\n      \"status\": \"proven\",\n      \"symbol\": \"HtmlClient::read\",\n      \"tier\": \"tier0_builtin\"\n    },\n    {\n      \"cache_key\": \"sha256:11cbff34abeba0a40ac90daba7314803f03fd0fa4aa1024760979bbbd8e718e3\",\n      \"cert_hash\": \"sha256:c7986e530f52d00034dd2a1190af5172d09462195ed71cb9112ab6dad98b0cd7\",\n      \"has_obligations\": true,\n      \"obligation_count\": 4,\n      \"obligations\": [\n        {\n          \"code\": \"V0101\",\n          \"kind\": \"call_precondition\",\n          \"message\": \"Precondition of `json_encode` at call site: proven.\",\n          \"status\": \"proven\"\n        },\n        {\n          \"code\": \"V0104\",\n          \"kind\": \"arithmetic_range\",\n          \"message\": \"main: arithmetic range\",\n          \"status\": \"proven\"\n        },\n        {\n          \"code\": \"V0101\",\n          \"kind\": \"call_precondition\",\n          \"message\": \"Precondition of `html_encode` at call site: proven.\",\n          \"status\": \"proven\"\n        },\n        {\n          \"code\": \"V0104\",\n          \"kind\": \"arithmetic_range\",\n          \"message\": \"main: arithmetic range\",\n          \"status\": \"proven\"\n        }\n      ],\n      \"spec_closure_hash\": \"sha256:d721ac8b5ed4af3dd95f656336f8775332442ef480756ddf8a66add81adc7b5e\",\n      \"status\": \"proven\",\n      \"symbol\": \"main\",\n      \"tier\": \"tier0_builtin\"\n    }\n  ],\n  \"symbols_with_obligations\": 5,\n  \"symbols_without_obligations\": 2,\n  \"total_obligations\": 8,\n  \"verified\": true\n}\n"
+        },
+        {
+          "args": [
+            "run",
+            "--backend",
+            "cranelift",
+            "main.tr"
+          ],
+          "exit_code": 0,
+          "stderr": "",
+          "stdout": "42\n43\n7\n11\n"
+        }
+      ],
+      "sha256": {
+        "main.tr": "3c029750692b65c3eeb18de8bf39261cbee833d6f689328634bd669e88ff0952"
+      }
+    },
+    "qualifier-control": {
+      "expected": {
+        "stdout": "41\n"
+      },
+      "inputs": [
+        "main.tr"
+      ],
+      "lane": "control",
+      "results": [
+        {
+          "args": [
+            "check",
+            "main.tr"
+          ],
+          "exit_code": 0,
+          "stderr": "",
+          "stdout": "check passed: 0 diagnostics\n"
+        },
+        {
+          "args": [
+            "verify",
+            "--strict",
+            "--json",
+            "main.tr"
+          ],
+          "exit_code": 0,
+          "stderr": "",
+          "stdout": "{\n  \"check_diagnostics\": [],\n  \"disk_proof_hits\": 0,\n  \"disk_proof_writes\": 0,\n  \"lock_violations\": [],\n  \"package_counts\": [],\n  \"reports\": [\n    {\n      \"has_obligations\": false,\n      \"obligation_count\": 0,\n      \"obligations\": [],\n      \"spec_closure_hash\": \"sha256:d721ac8b5ed4af3dd95f656336f8775332442ef480756ddf8a66add81adc7b5e\",\n      \"status\": \"proven\",\n      \"symbol\": \"encode\",\n      \"tier\": \"none\"\n    },\n    {\n      \"has_obligations\": false,\n      \"obligation_count\": 0,\n      \"obligations\": [],\n      \"spec_closure_hash\": \"sha256:d721ac8b5ed4af3dd95f656336f8775332442ef480756ddf8a66add81adc7b5e\",\n      \"status\": \"proven\",\n      \"symbol\": \"main\",\n      \"tier\": \"none\"\n    }\n  ],\n  \"symbols_with_obligations\": 0,\n  \"symbols_without_obligations\": 2,\n  \"total_obligations\": 0,\n  \"verified\": true\n}\n"
+        },
+        {
+          "args": [
+            "run",
+            "--backend",
+            "cranelift",
+            "main.tr"
+          ],
+          "exit_code": 0,
+          "stderr": "",
+          "stdout": "41\n"
+        }
+      ],
+      "sha256": {
+        "main.tr": "3e563d3eeaa2fbe566befad3599100f2f54bfa4b9fcd873ef47208e9cb2575fd"
+      }
+    },
+    "sibling-control": {
+      "expected": {
+        "stdout": "5\n"
+      },
+      "inputs": [
+        "main.tr",
+        "view.tr"
+      ],
+      "lane": "control",
+      "results": [
+        {
+          "args": [
+            "check",
+            "main.tr",
+            "view.tr"
+          ],
+          "exit_code": 0,
+          "stderr": "",
+          "stdout": "check passed: 0 diagnostics\n"
+        },
+        {
+          "args": [
+            "verify",
+            "--strict",
+            "--json",
+            "main.tr",
+            "view.tr"
+          ],
+          "exit_code": 0,
+          "stderr": "",
+          "stdout": "{\n  \"check_diagnostics\": [],\n  \"disk_proof_hits\": 0,\n  \"disk_proof_writes\": 0,\n  \"lock_violations\": [],\n  \"package_counts\": [],\n  \"reports\": [\n    {\n      \"has_obligations\": false,\n      \"obligation_count\": 0,\n      \"obligations\": [],\n      \"spec_closure_hash\": \"sha256:d721ac8b5ed4af3dd95f656336f8775332442ef480756ddf8a66add81adc7b5e\",\n      \"status\": \"proven\",\n      \"symbol\": \"main\",\n      \"tier\": \"none\"\n    },\n    {\n      \"has_obligations\": false,\n      \"obligation_count\": 0,\n      \"obligations\": [],\n      \"spec_closure_hash\": \"sha256:d721ac8b5ed4af3dd95f656336f8775332442ef480756ddf8a66add81adc7b5e\",\n      \"status\": \"proven\",\n      \"symbol\": \"view_count\",\n      \"tier\": \"none\"\n    }\n  ],\n  \"symbols_with_obligations\": 0,\n  \"symbols_without_obligations\": 2,\n  \"total_obligations\": 0,\n  \"verified\": true\n}\n"
+        },
+        {
+          "args": [
+            "run",
+            "--backend",
+            "cranelift",
+            "main.tr",
+            "view.tr"
+          ],
+          "exit_code": 0,
+          "stderr": "",
+          "stdout": "5\n"
+        }
+      ],
+      "sha256": {
+        "main.tr": "010a8f921dd2f7b4eeeeca88e00212710554ed9015071323ea748bea3d7bf5cb",
+        "view.tr": "f7e4f2801a4bb3af1907631d082b7ac6f53cda79e751ce001963ce6e1301b70f"
+      }
+    }
+  },
+  "meta": {
+    "lane": "control",
+    "machine": "x86_64",
+    "rt_sha256": "e33f28ea4bd3cb4397cbdc1b2106d6a4e90fee79c4e7e79a21417d4018b9c2fa",
+    "schema_version": 1,
+    "std_sha256": "89c861481eb878fa5523deab9569b98f3d9c26d0288c889ef51c746a091b5a5c",
+    "system": "Linux",
+    "trout_sha256": "c8abc4d1f3530cf539ee68ff1ea275984be505334e3c975930dca8141b0d452e",
+    "version": "trout 0.2.0+9d8b5a1bb41280a8e48c3bcc547cedaf6eb12eeb"
+  }
+}

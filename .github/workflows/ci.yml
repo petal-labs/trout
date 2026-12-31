@@ -165,6 +165,20 @@ jobs:
           target/debug/trout fmt --check benchmarks/concurrency/*.tr
           TROUT_BIN="$PWD/target/debug/trout" python3 -m unittest -v benchmarks/test_concurrency.py benchmarks/test_measurement.py
 
+      - name: Namespace fixture determinism and pre-cutover controls
+        run: |
+          python3 -m unittest -v benchmarks/test_namespaces.py benchmarks/test_namespace_bench.py
+          python3 benchmarks/namespace_bench.py ab --aa --base-root . --candidate-root . --profile debug --pairs 1 --warmups 0 --out "$RUNNER_TEMP/namespace-paired.json"
+          python3 benchmarks/namespaces.py smoke --trout-bin target/debug/trout --rt target/debug/libtrout_rt.a --std std > "$RUNNER_TEMP/namespace-controls.json"
+
+      - name: Upload namespace control results
+        uses: actions/upload-artifact@v4
+        with:
+          name: namespace-controls-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/namespace-controls.json
+            ${{ runner.temp }}/namespace-paired.json
+
       - name: Describe benchmark harness tests and correctness smoke run
         run: |
           python3 -m unittest -v benchmarks/test_describe_bench.py

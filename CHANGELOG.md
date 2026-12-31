@@ -11,6 +11,8 @@
 
 ### Changes
 
+- Specified file-based module paths, explicit imports and canonical declaration identity for the namespace epic. The [alpha addendum](docs/spec-module-namespaces.md) describes the planned compiler cutover.
+
 - `trout test` no longer compiles the tests of imported modules, which it never ran. A one-assertion test that imports `std::http` now takes about half a second on the LLVM backend instead of 19 s.
 
 - Fixed `std::io::stdin` returning only the first piece of piped input. It now reads to the end of the input or the limit, and returns an error if a read fails part-way. A program that used it to get one line from a terminal should use `io::reader` and `read_line`, because `stdin` now waits for the end of the input. (#403)

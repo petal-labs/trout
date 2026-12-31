@@ -283,3 +283,49 @@ python3 benchmarks/math_f64.py compare base.json cand.json
 Exit codes: `0` pass, `1` regression, `2` invalid, `3` inconclusive. Reports (`base.json`, `cand.json`, `comparison.json`) record host, SHAs, std digests, commands, build times, stripped size, peak RSS, ns/op and raw samples; `check`/`verify --strict` of `std/math.tr` are timed as `tool/*` cases. Hosted CI runs only unit tests and the smoke run (no timing assertions). Wasm timing and allocation counts are not measured. Paired A/B runs on the same host are the gate; a separate quiet-system baseline or A/A capture is optional and never required. Run A/B on Linux x86-64 (Docker), Apple Silicon and Windows x64 (`trout-win-bench` VM); missing hosts must stay visible as open.
 
 
+
+## Module namespace fixtures
+
+The [file-based module addendum](../docs/spec-module-namespaces.md) gives the expected bindings. The corpus starts the correctness baseline for [#391](https://github.com/petal-labs/trout/issues/391), [#393](https://github.com/petal-labs/trout/issues/393) and the [edit-to-test benchmark](https://github.com/petal-labs/trout/issues/224).
+
+Generate into an empty directory. Each project's entry arguments, lane, expected stdout or checker diagnostic, and SHA-256 of every input are in `index.json`. Inputs use UTF-8 and LF on all hosts.
+
+```sh
+python3 benchmarks/namespaces.py generate target/namespace-corpus
+python3 benchmarks/namespaces.py generate target/namespace-1000-d16 --modules 1000 --depth 16 --seed 391
+python3 -m unittest -v benchmarks/test_namespaces.py
+cargo build --locked -p trout-cli -p trout-rt-abi
+python3 benchmarks/namespaces.py smoke --trout-bin target/debug/trout --rt target/debug/libtrout_rt.a --std std
+```
+
+| Cases | Source transformation | Oracle |
+| --- | --- | --- |
+| `flat-*` → `app-*`, `loose-*`, `workspace-*` | Move the two encoders and client types from one file into JSON and HTML modules. Remove their disambiguating name prefixes and import the modules. Repeat with reversed declarations, import lines and loose-file input order. The workspace consumer imports a nested path dependency. | Both encoders, both static constructors and both receiver methods execute. Output lines are 42, 43, 7, 11. |
+| `qualifier-*` | Add a misspelled qualifier to an otherwise valid free call. | The control prints 41. The new checker must diagnose `jsno`. |
+| `box-*` | Rename the record from `Crate` to `Box` everywhere, including a return type. | Both print 42. |
+| `sibling-*`, `missing` | Omit the sibling CLI argument, then omit the file. | The sibling prints 5. The missing import must diagnose `view`. |
+| `diamond`, `cycle` | Two imports share a leaf. Add one back edge. | Diamond prints 6. Cycle fails during checking. |
+| `fanout-*` | Give each leaf ten functions. Flatten a copy using unique names. Generate 1/10/100/1000 leaf modules at depths 1/4/16. | Sum one invocation of every declaration. Both layouts have the same expected output. |
+
+The default smoke lane runs check, strict verify and Cranelift execution on the small controls. Use `--lane conformance` to exercise the target semantics during compiler development. Add `--case qualifier-conformance`, for example, to exercise just the wrong-prefix diagnostic. A failed command or incorrect output fails the run. Hosted CI gates on the controls. The JSON is a correctness report. For paired timing and edit workloads use the driver below.
+
+The [Linux x86-64 control report](baselines/issue-393-linux-x86_64-controls.json) was captured at `9d8b5a1bb41280a8e48c3bcc547cedaf6eb12eeb` with the debug build command above, rustc 1.101.0 and Clang 19.1.7. All five controls passed. Both flat orders proved the two encoder and two reader contracts and produced identical output. At that revision, `check` rejects both repeated-name manifest orders with E0319 and accepts the misspelled qualifier and missing loose import. Those observations explain why the control lane is used for pre-cutover comparisons.
+
+### Paired namespace measurements
+
+Build both checkouts with `cargo build --locked --release -p trout-cli` and `cargo build --locked --profile runtime -p trout-rt-abi`. Use two worktrees for a merge-base or cumulative comparison. The driver checks the CLI's embedded commit against each checkout and pins its CLI, archive, std tree and lockfile by digest.
+
+```sh
+python3 benchmarks/namespace_bench.py ab --aa --base-root "$BASE" --candidate-root "$BASE" --out target/ns-aa.json
+python3 benchmarks/namespace_bench.py ab --base-root "$BASE" --candidate-root . --out target/ns-ab.json
+python3 benchmarks/namespace_bench.py ab --matrix --base-root "$BASE" --candidate-root . --out target/ns-scale.json
+python3 benchmarks/namespace_bench.py compare target/ns-ab.json
+```
+
+The native workflow starts each lane in a fresh directory and alternates AB/BA across two warmups and 30 measured pairs. A cold check includes discovery, parsing and checking. The next fresh process checks the same files against a warm filesystem. The OS page cache is never flushed. Strict verification measures cold and warm proof caches. Clean build and unchanged rebuild share a separate object cache. The report records actual cache outcomes, proof reads and writes, RSS per process, executable entry symbols where `nm` is available, stripped size and ELF sections where supported. Runtime throughput in executions per second is `1000 / runtime.wall_ms`. Loader-only times, module load counts, lookup counts and exact invalidation counts await compiler instrumentation.
+
+Each edit changes a leaf body, an import and its target, a contract, or an unreferenced file. Each test prints its UTC timestamp on entry and the selected value. Elapsed time starts after the changed source is written. The driver checks the timestamp against the parent clock, verifies the test actually ran, restores the source, and measures edited proofs from a copy of the same primed cache. `first_test_ms` is edit-to-first-test on this fixture. The 100 ms objective is reported independently from the relative regression gate.
+
+The matrix runs 1/10/100/1,000 modules at depths 1/4/16 with ten functions per module. Its default control loads separate files with unique names and explicit input paths. With `--base-layout flat --repeated` the baseline uses a flat project with unique names and the candidate uses scoped names and module discovery. Both must execute and return the same independently generated checksum. Run the repeated layout only on a compiler supporting it. A failed check or incorrect program output invalidates a capture.
+
+For a quick smoke use `--pairs 1 --warmups 0`, optionally with `--matrix --modules 1 --depths 4`. Controlled runs compare per-workload medians and p95 with paired bootstrap intervals. A positive lower bound is a regression. Precision limits are 2% median latency and 5% p95 or RSS. Same-binary differences are noise. Exit 1 flags regression or invalid capture, 2 flags noise or insufficient precision. Keep each OS/architecture and backend in its own report. The [initial Linux x86-64 paired smoke capture](baselines/issue-393-linux-x86_64-paired-smoke.json) exercises the driver on a shared development host with a debug compiler. Release qualification requires controlled Linux x86-64 and macOS ARM64 runs.

@@ -4,6 +4,8 @@ The v0.1 specification remains the base language. This draft defines the represe
 
 ## Modules and packages
 
+For the breaking alpha revision to file ownership and import resolution, see [File-based modules and declaration identity](spec-module-namespaces.md).
+
 A path beginning with `std::` names a module under the toolchain's `std/` directory. Each path segment is a Trout identifier. For example, `std::collections::vec` resolves to `std/collections/vec.tr`. The compiler resolves this reserved namespace from the selected toolchain. A dependency or a file in the working directory cannot shadow it. Package-local paths resolve from the package's manifest directory. The toolchain version and resolved module contents participate in cache and spec-lock identity.
 
 The package-manager phase implements the following manifest and lock contract.
