@@ -453,6 +453,91 @@ fn main()->i64 ! FS,IO,Env {
     }
 }
 
+// A pipe can hand over its input in pieces (#403). The program takes a four-byte
+// header, which must not wait for more input, and then reads the rest.
+#[test]
+fn stdin_reads_past_short_reads_to_the_end_or_limit() {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    let p = Project::new();
+    p.write(
+        "src/main.tr",
+        r#"use std::io
+fn main()->i64 ! IO {
+    pool p=StackPool::fixed(400000)
+    let head=match io::stdin(mut p,4){Ok(v)=>v,Err(_)=>return 1}
+    if io::stdout(head)!=4{return 2}
+    let rest=match io::stdin(mut p,300000){Ok(v)=>v,Err(_)=>return 3}
+    if io::stdout(rest)!=rest.len{return 4}
+    0
+}"#,
+    );
+    for backend in ["cranelift", "llvm"] {
+        success(p.cmd(
+            &[
+                "build",
+                "--bin",
+                "--backend",
+                backend,
+                "-o",
+                APP,
+                "src/main.tr",
+            ],
+            None,
+        ));
+        // Larger than a pipe's buffer, so one read can't return it all.
+        let large: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let mut child = Command::new(p.0.join(APP))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = child.stdout.take().unwrap();
+        input.write_all(b"head").unwrap();
+        let mut head = [0; 4];
+        output.read_exact(&mut head).unwrap();
+        assert_eq!(&head, b"head", "{backend}");
+        input.write_all(b"first").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        input.write_all(&large).unwrap();
+        drop(input);
+        let mut rest = Vec::new();
+        output.read_to_end(&mut rest).unwrap();
+        assert!(child.wait().unwrap().success(), "{backend}");
+        assert_eq!(rest.len(), 5 + large.len(), "{backend}");
+        assert!(rest == [b"first".as_slice(), &large].concat(), "{backend}");
+
+        #[cfg(unix)]
+        {
+            use std::net::{TcpListener, TcpStream};
+            use std::os::fd::OwnedFd;
+            // Closing a socket that has unread data resets it, so the child's
+            // read fails after it has already received some bytes.
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut stdin = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            stdin.write_all(b"unread").unwrap();
+            let mut child = Command::new(p.0.join(APP))
+                .stdin(OwnedFd::from(stdin))
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            peer.write_all(b"head").unwrap();
+            let mut output = child.stdout.take().unwrap();
+            output.read_exact(&mut head).unwrap();
+            peer.write_all(b"part").unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            drop(peer);
+            let mut rest = Vec::new();
+            output.read_to_end(&mut rest).unwrap();
+            assert_eq!(child.wait().unwrap().code(), Some(3), "{backend}");
+            assert!(rest.is_empty(), "{backend}: {rest:?}");
+        }
+    }
+}
+
 #[test]
 fn simulation_executes_test_body_and_keeps_files_virtual() {
     let p = Project::new();

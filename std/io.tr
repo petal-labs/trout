@@ -838,13 +838,31 @@ pub fn eprintln(s: Str) -> i64 ! IO {
     n + 1
 }
 
+/// Read standard input to its end or to `limit` bytes. An error part-way through
+/// returns `Err`, not the bytes read so far. For interactive input, use `Reader`
+/// or `stdin_stream()`, which don't wait for the end.
 pub fn stdin(mut p: @stack, limit: i64) -> Result[Bytes, IoError] @p ! IO, Alloc(p) {
-    let mut b = match Bytes::try_alloc(mut p, limit, 0) {
+    let mut data = match Bytes::try_alloc(mut p, limit, 0) {
         Ok(x) => x,
         Err(_) => return Err(IoPoolFull),
     }
-    let n = core::io_stdin(mut b, 0)
-    match core::view(b, 0, n) {
+    let mut n = 0
+    while n < limit {
+        let mut tail = match core::view(data, n, limit) {
+            Some(b) => b,
+            None => return Err(IoFailed),
+        }
+        // The OS may return fewer bytes than asked for before the end.
+        let count = core::io_stdin(mut tail, 0)
+        if count < 0 || count > limit - n {
+            return Err(IoFailed)
+        }
+        if count == 0 {
+            break
+        }
+        n += count
+    }
+    match core::view(data, 0, n) {
         Some(v) => Ok(v),
         None => Err(IoFailed),
     }
@@ -867,7 +885,7 @@ fn decode_text(mut p: @stack, data: Bytes, start: i64, end: i64) -> Result[Str, 
     }
 }
 
-// Read through EOF or the byte limit, including across short OS reads.
+/// Like `stdin`, but returns text. Fails if the bytes aren't valid UTF-8.
 pub fn stdin_text(mut p: @stack, limit: i64) -> Result[Str, IoError] @p ! IO, Alloc(p) {
     if limit < 0 {
         return Err(IoFailed)
@@ -875,26 +893,8 @@ pub fn stdin_text(mut p: @stack, limit: i64) -> Result[Str, IoError] @p ! IO, Al
     if limit == 0 {
         return Ok("")
     }
-    let mut data = match Bytes::try_alloc(mut p, limit, 0) {
-        Ok(b) => b,
-        Err(_) => return Err(IoPoolFull),
-    }
-    let mut n = 0
-    while n < limit {
-        let mut tail = match core::view(data, n, limit) {
-            Some(b) => b,
-            None => return Err(IoFailed),
-        }
-        let count = core::io_stdin(mut tail, 0)
-        if count < 0 || count > limit - n {
-            return Err(IoFailed)
-        }
-        if count == 0 {
-            break
-        }
-        n += count
-    }
-    decode_text(mut p, data, 0, n)
+    let data = stdin(mut p, limit)?
+    decode_text(mut p, data, 0, data.len)
 }
 
 pub fn reader(mut p: @stack, capacity: i64) -> Result[Reader, IoError] @p ! Alloc(p) {
