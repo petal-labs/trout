@@ -173,6 +173,8 @@ jobs:
 
       - name: Check declaration identities across shuffled inputs and relocations
         run: |
+          cargo build --locked -p trout-db --example namespace_load
+          python3 benchmarks/namespace_bench.py ab --aa --load-only --base-root . --candidate-root . --profile debug --modules 10 --depths 4 --pairs 1 --warmups 0 --out "$RUNNER_TEMP/namespace-load.json"
           cargo build --locked -p trout-check --example namespace_index
           python3 benchmarks/namespace_index.py --binary target/debug/examples/namespace_index --pairs 1 --modules 10 --depth 4 --compare-identities benchmarks/baselines/issue-394-ci-identities.json --out "$RUNNER_TEMP/namespace-index.json"
 
@@ -184,6 +186,7 @@ jobs:
             ${{ runner.temp }}/namespace-controls.json
             ${{ runner.temp }}/namespace-paired.json
             ${{ runner.temp }}/namespace-index.json
+            ${{ runner.temp }}/namespace-load.json
 
       - name: Describe benchmark harness tests and correctness smoke run
         run: |

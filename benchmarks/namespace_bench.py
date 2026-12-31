@@ -214,6 +214,20 @@ def matrix(side, directory, backend, modules, depth, layout):
     return dict(phases=phases, commands=commands, output=output, input_sha256=digest(files))
 
 
+def load_only(side, directory, modules, depth):
+    cli, env, _ = side
+    _, _, files, inputs, _ = next(namespaces.fanout(modules, depth, SEED, ["unique"]))
+    write_sources(directory, files)
+    (directory / "inputs").write_bytes(("\n".join(inputs) + "\n").encode())
+    probe = cli.parent / "examples" / ("namespace_load" + cli.suffix)
+    output, metrics = sample([probe, "inputs"], directory, env)
+    count, ns = map(int, output.split())
+    expect(count == len(files) and ns > 0, "incomplete module load")
+    metrics["load_ms"] = ns / 1e6
+    return dict(phases={"cold-load": metrics}, commands={"cold-load": ["namespace_load", "inputs"]},
+                loaded_units=count, output=f"{count}\n", input_sha256=digest(files))
+
+
 def compare(report):
     meta = report["meta"]
     for lane in ("base", "candidate"):
@@ -221,10 +235,18 @@ def compare(report):
         expect(side["configuration"] == meta, f"{lane}: incompatible host, flags or capture parameters")
         expect(side["version"].endswith("+" + side["commit"]) and len(side["commit"]) == 40,
                f"{lane}: invalid compiler revision")
-        for key in ("cli", "rt", "std", "lock"):
+        digests = ["cli", "rt", "std", "lock"]
+        if meta.get("load_only"):
+            digests.extend(["loader", "loader_source"])
+        for key in digests:
             expect(len(side[key]) == 64 and all(c in "0123456789abcdef" for c in side[key]),
                    f"{lane}: invalid {key} digest")
     expect(report["schema"] == 1 and meta["pairs"] > 0, "invalid report header")
+    if meta.get("load_only"):
+        expect(report["base"]["loader_source"] == report["candidate"]["loader_source"],
+               "incompatible loader probes")
+        expect("workflow" not in report["cases"] and meta["base_layout"] == "unique" and not meta["repeated"],
+               "invalid loader workload")
     expect(meta["aa"] is False or report["base"] == report["candidate"], "mismatched A/A artifacts")
     decisions = {}
     for case, trials in report["cases"].items():
@@ -240,6 +262,9 @@ def compare(report):
             oracle = workloads[0][4]["stdout"]
             hashes = [digest(w[2]) for w in workloads]
         required = {"cold-check", "warm-check"}
+        if meta.get("load_only"):
+            required = {"cold-load"}
+            oracle = f"{modules + 1}\n"
         if case == "workflow":
             required.update(("cold-verify", "warm-verify", "clean-build", "unchanged-rebuild", "runtime"))
             required.update(f"{op}-{edit}" for op in ("edit", "verify")
@@ -253,6 +278,8 @@ def compare(report):
                        f"{case}: missing phases")
                 expect(sample_["output"] == oracle and sample_["input_sha256"] == expected_hash,
                        f"{case}: incorrect output or input provenance")
+                if meta.get("load_only"):
+                    expect(sample_["loaded_units"] == modules + 1, "incomplete module load")
                 if case == "workflow":
                     exports = sample_["artifact"]["exports"]
                     expect(exports is None or exports == WORKFLOW_EXPORTS, "incorrect program exports")
@@ -262,7 +289,8 @@ def compare(report):
                                f"{case}: incorrect {edit} trial")
             if case != "workflow":
                 for row, workload in zip((a, b), workloads):
-                    expect(all(args == ["check", "--json", *workload[3]] for args in row["commands"].values()),
+                    args = ["namespace_load", "inputs"] if meta.get("load_only") else ["check", "--json", *workload[3]]
+                    expect(all(cmd == args for cmd in row["commands"].values()),
                            f"{case}: incompatible matrix inputs")
             expect((a["commands"] == b["commands"] or (case != "workflow" and meta["repeated"]))
                    and a["phases"].keys() == b["phases"].keys(),
@@ -274,6 +302,8 @@ def compare(report):
                 expect(a["artifact"]["exports"] == b["artifact"]["exports"], "different entry symbols")
             for phase, metrics in a["phases"].items():
                 fields = {"wall_ms", "maxrss_kib"}
+                if phase == "cold-load":
+                    fields.add("load_ms")
                 if phase.startswith("edit-"):
                     fields.add("first_test_ms")
                 expect(set(metrics) == fields, f"{phase}: incomplete sample")
@@ -322,21 +352,29 @@ def compare(report):
 def capture(args):
     sides = {name: toolchain(root, args.profile) for name, root in (
         ("base", args.base_root), ("candidate", args.candidate_root))}
+    if args.load_only:
+        expect(args.base_layout == "unique" and not args.repeated, "loader probe requires explicit unique-name inputs")
+        for name, root in (("base", args.base_root), ("candidate", args.candidate_root)):
+            cli, _, side = sides[name]
+            side["loader"] = run.sha256_file(cli.parent / "examples" / ("namespace_load" + cli.suffix))
+            side["loader_source"] = run.sha256_file(root / "crates/trout-db/examples/namespace_load.rs")
     meta = dict(host=concurrency.host_info(), rss_source=run.rss_source(), profile=args.profile,
                 backend=args.backend, pairs=args.pairs, warmups=args.warmups, aa=args.aa,
-                repeated=args.repeated, base_layout=args.base_layout, seed=SEED, rustc=command_version(["rustc", "-Vv"]),
+                repeated=args.repeated, base_layout=args.base_layout, load_only=args.load_only, seed=SEED, rustc=command_version(["rustc", "-Vv"]),
                 cc=command_version([os.environ.get("TROUT_CC", "clang"), "--version"]),
                 linker=linker_version(), target=f"{platform.machine()}-{sys.platform}-native",
                 build_commands=["cargo build --locked " + ("--release " if args.profile == "release" else "") + "-p trout-cli",
                                 "cargo build --locked " + ("--profile runtime " if args.profile == "release" else "") + "-p trout-rt-abi"],
                 cache="fresh work directory per lane and trial; OS page cache retained")
+    if args.load_only:
+        meta["build_commands"].append("cargo build --locked " + ("--release " if args.profile == "release" else "")
+                                      + "-p trout-db --example namespace_load")
     report = dict(schema=1, meta=meta, cases={}, unsupported=[
-        "internal module-load, symbol lookup and proof invalidation counters",
-        "isolated loader timing (cold-check includes parsing and checking)"],
+        "internal symbol lookup and proof invalidation counters"],
         **{name: {**side[2], "configuration": meta} for name, side in sides.items()})
     expect(not args.aa or (not args.repeated and report["base"] == report["candidate"]),
            "A/A requires identical artifacts and layout")
-    cases = ["workflow"] if not args.matrix else [f"{m}/{d}" for m, d in
+    cases = ["workflow"] if not (args.matrix or args.load_only) else [f"{m}/{d}" for m, d in
              itertools.product(args.modules, args.depths)]
     for case in cases:
         trials = report["cases"][case] = []
@@ -351,7 +389,8 @@ def capture(args):
                     else:
                         m, d = map(int, case.split("/"))
                         layout = "nested" if lane == "candidate" and args.repeated else args.base_layout
-                        result = matrix(sides[lane], directory, args.backend, m, d, layout)
+                        result = (load_only(sides[lane], directory, m, d) if args.load_only
+                                  else matrix(sides[lane], directory, args.backend, m, d, layout))
                     pair[lane] = result
             if i >= 0:
                 trials.append(pair)
@@ -369,6 +408,7 @@ def main():
     ab.add_argument("--backend", choices=["cranelift", "llvm"], default="cranelift")
     ab.add_argument("--profile", choices=["release", "debug"], default="release")
     ab.add_argument("--matrix", action="store_true")
+    ab.add_argument("--load-only", action="store_true", help="measure fresh-process database loading on the scale matrix")
     ab.add_argument("--base-layout", choices=["flat", "unique"], default="unique")
     ab.add_argument("--repeated", action="store_true", help="candidate uses file-module fanout")
     ab.add_argument("--modules", type=int, nargs="+", choices=[1, 10, 100, 1000], default=[1, 10, 100, 1000])

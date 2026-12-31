@@ -48,3 +48,23 @@ class GateTests(unittest.TestCase):
             pair[lane]["artifact"]["exports"] = ["trout_main"]
         with self.assertRaisesRegex(ValueError, "incorrect program exports"):
             bench.compare(self.report)
+
+    def test_loader_requires_all_modules_and_matching_probe_sources(self):
+        r = self.report
+        for lane in ("base", "candidate"):
+            r[lane].update(loader="a" * 64, loader_source="b" * 64)
+        for settings in (r["meta"], r["base"]["configuration"], r["candidate"]["configuration"]):
+            settings.update(load_only=True, aa=False, base_layout="unique", repeated=False)
+        _, _, files, _, _ = next(bench.namespaces.fanout(1, 1, bench.SEED, ["unique"]))
+        row = dict(phases={"cold-load": dict(wall_ms=5, load_ms=2, maxrss_kib=1024)},
+                   commands={"cold-load": ["namespace_load", "inputs"]}, loaded_units=2,
+                   output="2\n", input_sha256=bench.digest(files))
+        pair = dict(order=["base", "candidate"], base=row, candidate=copy.deepcopy(row))
+        r["cases"] = {"1/1": [pair]}
+        self.assertEqual(bench.compare(r)["1/1/cold-load/load_ms"]["status"], "smoke")
+        pair["candidate"]["loaded_units"] = 1
+        with self.assertRaisesRegex(ValueError, "incomplete module load"):
+            bench.compare(r)
+        r["candidate"]["loader_source"] = "c" * 64
+        with self.assertRaisesRegex(ValueError, "incompatible loader probes"):
+            bench.compare(r)
