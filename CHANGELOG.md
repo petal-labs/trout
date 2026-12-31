@@ -11,6 +11,8 @@
 
 ### Changes
 
+- Reduced peak memory when loading large sets of loose files. Checking and strict verification now share one parsed workspace snapshot. [#394 benchmark results](benchmarks/namespace-394-followup.md)
+
 - Added a read-only declaration index for compiler clients. `TroutDb::declaration_index()` exposes stable package and module identities, declaration owners, and the source spans of paired signatures and bodies.
 
 - Specified file-based module paths, explicit imports and canonical declaration identity for the namespace epic. The [alpha addendum](docs/spec-module-namespaces.md) describes the planned compiler cutover.
