@@ -13,6 +13,8 @@
 
 - Added a one-command installer for the Linux x86-64 and Apple Silicon macOS release bundles. It checks the archive against the release checksums and installs the CLI and matching libraries in the user’s home directory.
 
+- Restricted the VS Code extension's language server executable setting to machine-level configuration, with workspace-trust gating, explicit approval for non-default binaries, and a non-workspace launch directory.
+
 - Hardened the native object cache so disk entries are authenticated with a private per-user key outside the selected cache before compiler output is reused. Unavailable, overlapping, malformed, or insecure key storage now fails closed to recompilation while valid entries retain warm cross-process cache hits.
 
 - Changed `trout verify --strict` to report an unprovable index bound in a contract-free function (no `req`/`ens`, no loop `inv`/`dec`) as runtime-checked (`V0104 index_bounds_runtime_checked`, trap 105 at run time) instead of `unknown`, for `Slice`/`MutSlice`/`Str`/`Bytes` indexing only (fixed arrays and indexes that are out of range on every path stay `unknown`); skipped the termination measure for such a function's unannotated `while` loops; and reset only in-scope variables at loop entry, so loop-local `let`s in nested `while` loops now verify, including in some functions with contracts. (#212)
