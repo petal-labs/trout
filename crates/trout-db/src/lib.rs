@@ -52,9 +52,15 @@ impl Drop for ObjectCacheAuthKey {
     }
 }
 
+#[derive(Debug)]
+enum IndexSource {
+    Loose(PathBuf),
+    Project(Result<IndexContext, String>),
+}
+
 #[derive(Debug, Default)]
 pub struct TroutDb {
-    index_context: Option<Result<IndexContext, String>>,
+    index_source: Option<IndexSource>,
     declaration_index: OnceLock<Result<DeclarationIndex, String>>,
     sources: BTreeMap<String, String>,
     source_roots: BTreeSet<String>,
@@ -138,10 +144,8 @@ impl TroutDb {
         self.parsed.clear();
         self.sources.clear();
         self.source_roots.clear();
-        if self.index_context.is_none() {
-            self.index_context = first_path
-                .as_deref()
-                .map(|path| Ok(IndexContext::loose(path)));
+        if self.index_source.is_none() {
+            self.index_source = first_path.map(IndexSource::Loose);
         }
         self.set_resolved_files(units);
         Ok(())
@@ -149,10 +153,10 @@ impl TroutDb {
 
     pub fn set_resolved_files(&mut self, units: Vec<trout_check::stdlib::SourceUnit>) {
         self.declaration_index.take();
-        if self.index_context.is_none() {
-            self.index_context = units
+        if self.index_source.is_none() {
+            self.index_source = units
                 .first()
-                .map(|(path, _, _)| Ok(IndexContext::loose(path)));
+                .map(|(path, _, _)| IndexSource::Loose(path.clone()));
         }
         for (path, src, ast) in units {
             let key = path.display().to_string();
@@ -177,7 +181,7 @@ impl TroutDb {
     }
 
     pub fn set_resolved_project(&mut self, proj: ResolvedProject) {
-        self.index_context = Some(IndexContext::project(&proj));
+        self.index_source = Some(IndexSource::Project(IndexContext::project(&proj)));
         self.policy.rlimit = proj.manifest.rlimit;
         self.trust_modules = proj.manifest.effective_trust_entries();
         self.package_policy = proj.package_policy;
@@ -192,14 +196,17 @@ impl TroutDb {
     pub fn declaration_index(&self) -> Result<&DeclarationIndex, &str> {
         self.declaration_index
             .get_or_init(|| {
-                let Some(context) = &self.index_context else {
-                    return Ok(DeclarationIndex::default());
-                };
-                context.as_ref().map_err(Clone::clone)?.index(
-                    self.parsed_entries()
-                        .into_iter()
-                        .map(|(p, src, ast)| (Path::new(p), src, ast)),
-                )
+                let units = self
+                    .parsed_entries()
+                    .into_iter()
+                    .map(|(p, src, ast)| (Path::new(p), src, ast));
+                match &self.index_source {
+                    Some(IndexSource::Loose(entry)) => IndexContext::loose(entry).index(units),
+                    Some(IndexSource::Project(context)) => {
+                        context.as_ref().map_err(Clone::clone)?.index(units)
+                    }
+                    None => Ok(DeclarationIndex::default()),
+                }
             })
             .as_ref()
             .map_err(String::as_str)
