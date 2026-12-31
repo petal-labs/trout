@@ -334,6 +334,10 @@ struct WorkspaceIndex {
     specs: BTreeMap<String, Vec<FnSig>>,
     spec_impls: BTreeMap<String, BTreeSet<String>>,
     extern_fns: BTreeMap<String, FnSig>,
+    /// Externs a lowered call references; only these get a C import and wrapper.
+    used_externs: BTreeSet<String>,
+    /// C symbol (`@link_name`, else the Trout name) of each extern, by Trout name.
+    extern_symbols: BTreeMap<String, String>,
     fns: BTreeMap<String, FnTemplate>,
     qualified_fns: BTreeMap<String, String>,
     /// Bare-name and partial-path resolution, shared with the checker and the verifier.
@@ -424,6 +428,8 @@ impl WorkspaceIndex {
             specs: BTreeMap::new(),
             spec_impls: BTreeMap::new(),
             extern_fns: BTreeMap::new(),
+            used_externs: BTreeSet::new(),
+            extern_symbols: BTreeMap::new(),
             fns: BTreeMap::new(),
             qualified_fns: BTreeMap::new(),
             names: CallableNames::index(files),
@@ -468,7 +474,9 @@ impl WorkspaceIndex {
                         }
                     }
                     TopItemKind::ExternBlock(ex) => {
-                        for sig in &ex.fns {
+                        for (sig, symbol) in ex.bindings() {
+                            idx.extern_symbols
+                                .insert(sig.name.clone(), symbol.to_owned());
                             idx.extern_fns.insert(sig.name.clone(), sig.clone());
                         }
                     }
@@ -1209,10 +1217,23 @@ pub fn lower_general_functions(
 
     // Emit C ABI imports and compiler-synthesized executable `req`/`ens` FFI wrappers.
     let mut extern_fns = Vec::new();
-    let extern_sigs: Vec<FnSig> = index.extern_fns.values().cloned().collect();
+    let extern_sigs: Vec<FnSig> = index
+        .used_externs
+        .iter()
+        .filter_map(|name| index.extern_fns.get(name).cloned())
+        .collect();
+    let mut imported = BTreeSet::new();
     for sig in &extern_sigs {
-        let (ext_decl, wrapper_fn) = synthesize_ffi_wrapper(sig, &mut index)?;
-        extern_fns.push(ext_decl);
+        let symbol = index
+            .extern_symbols
+            .get(&sig.name)
+            .cloned()
+            .unwrap_or_else(|| sig.name.clone());
+        let (ext_decl, wrapper_fn) = synthesize_ffi_wrapper(sig, &symbol, &mut index)?;
+        // Several Trout names may bind one C symbol; it is imported once.
+        if imported.insert(symbol) {
+            extern_fns.push(ext_decl);
+        }
         out.push(wrapper_fn);
     }
 
@@ -6281,6 +6302,15 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_ffi_call(&mut self, sig: &FnSig, args: &[CallArg]) -> Result<LoweredVal, LowerError> {
+        if sig.params.len() != args.len() {
+            return Err(err(format!(
+                "FFI call to `{}` passes {} arguments but the C signature takes {}",
+                sig.name,
+                args.len(),
+                sig.params.len()
+            )));
+        }
+        self.index.used_externs.insert(sig.name.clone());
         let empty_subst = BTreeMap::new();
         let mut mir_args = Vec::with_capacity(args.len());
         for (p, a) in sig.params.iter().zip(args.iter()) {
@@ -6292,6 +6322,9 @@ impl<'a> FnLowerer<'a> {
                 return Err(err("FFI parameters must be typed C ABI values"));
             };
             let pty = self.index.resolve_type(te, &empty_subst)?;
+            if !is_c_abi_ty(&pty, false) {
+                return Err(err("FFI call currently supports scalar C ABI arguments"));
+            }
             let av = self.lower_expr(&a.expr, Some(&pty))?;
             if let LoweredVal::Scalar { op, .. } = av {
                 mir_args.push((op, pty.scalar_mir_type()));
@@ -6303,7 +6336,12 @@ impl<'a> FnLowerer<'a> {
             Some(rt) => self.index.resolve_type(rt, &empty_subst)?,
             None => ResolvedTy::Unit,
         };
-        let wrapper_name = format!("trout_ffi_{}", sig.name);
+        if !is_c_abi_ty(&ret_ty, true) {
+            return Err(err(
+                "FFI call currently supports scalar C ABI returns or unit",
+            ));
+        }
+        let wrapper_name = ffi_wrapper_symbol(&sig.name);
         if ret_ty == ResolvedTy::Unit {
             self.emit(MirStmt::Call {
                 dst: None,
@@ -6326,11 +6364,27 @@ impl<'a> FnLowerer<'a> {
     }
 }
 
+/// The symbol of the guarded wrapper for C function `name`. A Trout function exports as
+/// `trout_<name>` and identifiers have no `.`, so no user function can collide with it.
+fn ffi_wrapper_symbol(name: &str) -> String {
+    format!("trout.ffi.{name}")
+}
+
+/// Whether `ty` is a scalar that crosses the C ABI by value (or unit, for returns).
+fn is_c_abi_ty(ty: &ResolvedTy, allow_unit: bool) -> bool {
+    match ty {
+        ResolvedTy::Int(_) | ResolvedTy::F32 | ResolvedTy::F64 => true,
+        ResolvedTy::Unit => allow_unit,
+        _ => false,
+    }
+}
+
 /// Synthesizes a `MirExternFn` C import and a contract-guarded `trout_ffi_{name}` wrapper
 /// that enforces executable `req` clauses (trap `101`) before calling C and `ens` clauses
 /// (trap `102`) on the returned value after C completes.
 fn synthesize_ffi_wrapper(
     sig: &FnSig,
+    c_symbol: &str,
     index: &mut WorkspaceIndex,
 ) -> Result<(MirExternFn, MirFn), LowerError> {
     let empty_subst = BTreeMap::new();
@@ -6340,7 +6394,7 @@ fn synthesize_ffi_wrapper(
     };
     // The C import has no implicit Trout out pointer. Never silently
     // reinterpret a by-value aggregate as a scalar machine pointer.
-    if ret_ty.is_aggregate() {
+    if !is_c_abi_ty(&ret_ty, true) {
         return Err(err(
             "FFI call currently supports scalar C ABI returns or unit",
         ));
@@ -6364,7 +6418,7 @@ fn synthesize_ffi_wrapper(
             return Err(err("FFI signature requires named typed parameters"));
         };
         let pty = index.resolve_type(te, &empty_subst)?;
-        if pty.is_aggregate() {
+        if !is_c_abi_ty(&pty, false) {
             return Err(err("FFI call currently supports scalar C ABI arguments"));
         }
         let mty = pty.scalar_mir_type();
@@ -6432,7 +6486,7 @@ fn synthesize_ffi_wrapper(
     let ret_val_local = if ret_ty == ResolvedTy::Unit {
         lowerer.emit(MirStmt::Call {
             dst: None,
-            callee: sig.name.clone(),
+            callee: c_symbol.to_owned(),
             args: fwd_args,
         });
         None
@@ -6440,7 +6494,7 @@ fn synthesize_ffi_wrapper(
         let rloc = lowerer.fresh_local("ffi_ret", mir_ret_ty);
         lowerer.emit(MirStmt::Call {
             dst: Some(rloc.clone()),
-            callee: sig.name.clone(),
+            callee: c_symbol.to_owned(),
             args: fwd_args,
         });
         lowerer.vars.insert(
@@ -6475,13 +6529,13 @@ fn synthesize_ffi_wrapper(
     let blocks = lowerer.finish();
 
     let ext_decl = MirExternFn {
-        name: sig.name.clone(),
+        name: c_symbol.to_owned(),
         params: ext_param_tys,
         ret_ty: mir_ret_ty,
     };
     let wrapper = MirFn {
         name: format!("ffi::{}", sig.name),
-        export_name: format!("trout_ffi_{}", sig.name),
+        export_name: ffi_wrapper_symbol(&sig.name),
         params,
         ret_ty: mir_ret_ty,
         locals: locals_out,

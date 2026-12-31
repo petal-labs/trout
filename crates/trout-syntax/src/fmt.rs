@@ -229,7 +229,11 @@ impl Formatter {
         self.out.push_str(&ex.abi);
         self.out.push_str("\" {\n");
         self.indent += 1;
-        for sig in &ex.fns {
+        for (i, sig) in ex.fns.iter().enumerate() {
+            if let Some(Some(symbol)) = ex.link_names.get(i) {
+                self.write_indent();
+                self.out.push_str(&format!("@link_name(\"{symbol}\")\n"));
+            }
             self.write_indent();
             self.fmt_fn_sig(sig, false);
             self.out.push('\n');

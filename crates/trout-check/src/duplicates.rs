@@ -70,8 +70,8 @@ fn struct_names(files: &[SourceFile]) -> BTreeSet<&str> {
 struct Keys {
     /// Lowering's function keys: top-level functions and receiver methods.
     lowered: BTreeSet<String>,
-    /// `trusted extern` function names.
-    externs: BTreeSet<String>,
+    /// `trusted extern` function names per package; packages may bind one C symbol.
+    externs: BTreeSet<(Option<String>, String)>,
     /// Call paths of receiverless impl functions (lowering's and the verifier's).
     statics: BTreeSet<String>,
     /// The verifier's method keys, `Type::name`.
@@ -105,7 +105,10 @@ pub(crate) fn check(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>
                 }
                 TopItemKind::ExternBlock(ex) => {
                     for sig in &ex.fns {
-                        if !keys.externs.insert(sig.name.clone()) {
+                        if !keys
+                            .externs
+                            .insert((pkg.map(str::to_owned), sig.name.clone()))
+                        {
                             diagnostics.push(duplicate(&sig.name, pkg, sig.span));
                         }
                     }

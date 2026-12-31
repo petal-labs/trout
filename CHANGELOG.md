@@ -11,6 +11,8 @@
 
 ### Changes
 
+- Hardened `trusted extern "C"`: `trout check` now rejects unknown ABI strings, generic, receiver, `mut`/`move`, pool, closure, aggregate and other non-scalar C signatures, `pub` inside extern blocks, reserved `trout_` symbol names, and wrong call arity, argument types or passing modes (`E0322`, `E0216`) before any object is emitted. WebAssembly targets refuse `trusted extern`. Only externs a program calls are imported, guarded wrappers use a collision-free `trout.ffi.<name>` symbol, and packages may bind the same C symbol when they agree on its signature. `@link_name("c_symbol")` binds a C symbol under a different Trout name.
+
 - Added a one-command installer for the Linux x86-64 and Apple Silicon macOS release bundles. It checks the archive against the release checksums and installs the CLI and matching libraries in the user’s home directory.
 
 - Restricted the VS Code extension's language server executable setting to machine-level configuration, with workspace-trust gating, explicit approval for non-default binaries, and a non-workspace launch directory.

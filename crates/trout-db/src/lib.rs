@@ -203,7 +203,13 @@ impl TroutDb {
 
     pub fn check(&self, opts: CheckOptions) -> CheckOutput {
         let files = self.files();
-        check_workspace_with_policy(&files, &self.trust_modules, &self.package_policy, opts)
+        let mut out =
+            check_workspace_with_policy(&files, &self.trust_modules, &self.package_policy, opts);
+        if let Some(target) = self.selected_target {
+            out.diagnostics
+                .extend(trout_check::check_extern_target(&files, target));
+        }
+        out
     }
 
     /// Computes the Proof Graph key for `fn_symbol`.
