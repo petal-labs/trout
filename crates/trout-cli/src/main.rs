@@ -470,7 +470,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let out = db.check(CheckOptions {
+    let out = db.into_check(CheckOptions {
         strict_verify: strict,
     });
 

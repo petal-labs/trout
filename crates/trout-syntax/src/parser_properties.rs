@@ -8,11 +8,11 @@ mod grammar;
 // Coordinates change with formatting. Clear token spans before parsing both
 // sides so derived AST equality compares every syntactic field and comment.
 fn structural_parse(source: &str) -> SourceFile {
-    let mut tokens = lex(source).unwrap();
+    let mut tokens = crate::lexer::lex(source).unwrap();
     for token in &mut tokens {
         token.span = Span::default();
     }
-    Parser::new(tokens).parse_file().unwrap()
+    Parser::new(tokens.into_iter()).parse_file().unwrap()
 }
 
 fn round_trip(source: &str, ast: &SourceFile) {
@@ -60,4 +60,20 @@ fn fuzz_parser_and_formatter() {
 #[test]
 fn fuzz_seed_52052965589_round_trips() {
     fuzz_case(&mut trout_runtime::SimRng::seeded(52052965589));
+}
+
+#[test]
+fn lexical_diagnostics_still_take_precedence_after_an_early_syntax_error() {
+    for source in [
+        "fn } fn later() { ` }",
+        "fn a() { f[T[U]](` }",
+        r#"fn } "unterminated"#,
+    ] {
+        let lexical = crate::lexer::lex(source).unwrap_err();
+        let parsed = parse_source(source).unwrap_err();
+        assert_eq!(
+            (parsed.code, parsed.span, parsed.message),
+            (lexical.code, lexical.span, lexical.message)
+        );
+    }
 }

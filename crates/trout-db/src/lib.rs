@@ -70,13 +70,20 @@ enum IndexSource {
     Project(Box<dyn IndexResult<IndexContext>>),
 }
 
+#[derive(Debug)]
+struct ParsedSource {
+    text: String,
+    ast: SourceFile,
+    // Compute the digest on the first cache query against these exact source bytes.
+    content_hash: OnceLock<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct TroutDb {
     index_source: Option<IndexSource>,
     declaration_index: OnceLock<Box<dyn IndexResult<DeclarationIndex>>>,
-    sources: BTreeMap<String, String>,
     source_roots: BTreeSet<String>,
-    parsed: BTreeMap<String, (String, SourceFile)>, // path -> (src_hash, ast)
+    parsed: BTreeMap<String, ParsedSource>,
     proof_cache: BTreeMap<String, (ProofStatus, String)>, // proof_key -> (status, obligations)
     // Keep one generation per target and function so switching back is a hit.
     layout_cache: BTreeMap<(&'static str, String), (String, AsyncFrameLayout)>,
@@ -144,7 +151,7 @@ impl TroutDb {
         for path in &self.source_roots {
             roots
                 .entry(path.clone())
-                .or_insert_with(|| self.sources[path].clone());
+                .or_insert_with(|| self.parsed[path].text.clone());
         }
         let inputs = roots
             .into_iter()
@@ -156,7 +163,6 @@ impl TroutDb {
             .collect::<Result<_, String>>()?;
         let units = trout_check::stdlib::link(inputs).map_err(|e| e.to_string())?;
         self.parsed.clear();
-        self.sources.clear();
         self.source_roots.clear();
         if self.index_source.is_none() {
             self.index_source = first_path.map(IndexSource::Loose);
@@ -188,9 +194,14 @@ impl TroutDb {
             {
                 self.source_roots.insert(key.clone());
             }
-            let hash = sha256_prefixed(src.as_bytes());
-            self.sources.insert(key.clone(), src);
-            self.parsed.insert(key, (hash, ast));
+            self.parsed.insert(
+                key,
+                ParsedSource {
+                    text: src,
+                    ast,
+                    content_hash: OnceLock::new(),
+                },
+            );
         }
     }
 
@@ -200,7 +211,6 @@ impl TroutDb {
         self.trust_modules = proj.manifest.effective_trust_entries();
         self.package_policy = proj.package_policy;
         self.parsed.clear();
-        self.sources.clear();
         self.source_roots.clear();
         self.set_resolved_files(proj.files);
     }
@@ -227,12 +237,12 @@ impl TroutDb {
     }
 
     pub fn files(&self) -> Vec<SourceFile> {
-        self.parsed.values().map(|(_, f)| f.clone()).collect()
+        self.parsed.values().map(|file| file.ast.clone()).collect()
     }
 
     /// Source files selected by the client, including its manifest modules.
     pub fn root_files(&self) -> impl Iterator<Item = &SourceFile> {
-        self.source_roots.iter().map(|path| &self.parsed[path].1)
+        self.source_roots.iter().map(|path| &self.parsed[path].ast)
     }
 
     /// Returns `(path_or_uri, raw_source, parsed_ast)` for root source files selected by the client.
@@ -240,9 +250,8 @@ impl TroutDb {
         self.source_roots
             .iter()
             .filter_map(|k| {
-                let (_, ast) = self.parsed.get(k)?;
-                let src = self.sources.get(k)?.as_str();
-                Some((k.as_str(), src, ast))
+                let file = self.parsed.get(k)?;
+                Some((k.as_str(), file.text.as_str(), &file.ast))
             })
             .collect()
     }
@@ -251,15 +260,18 @@ impl TroutDb {
     pub fn parsed_entries(&self) -> Vec<(&str, &str, &SourceFile)> {
         self.parsed
             .iter()
-            .filter_map(|(k, (_, ast))| {
-                let src = self.sources.get(k)?.as_str();
-                Some((k.as_str(), src, ast))
-            })
+            .map(|(path, file)| (path.as_str(), file.text.as_str(), &file.ast))
             .collect()
     }
 
     pub fn check(&self, opts: CheckOptions) -> CheckOutput {
         let files = self.files();
+        check_workspace_with_policy(&files, &self.trust_modules, &self.package_policy, opts)
+    }
+
+    /// Check a one-shot database, moving its files into checker order.
+    pub fn into_check(self, opts: CheckOptions) -> CheckOutput {
+        let files: Vec<_> = self.parsed.into_values().map(|file| file.ast).collect();
         check_workspace_with_policy(&files, &self.trust_modules, &self.package_policy, opts)
     }
 
@@ -426,7 +438,10 @@ impl TroutDb {
             h.update(tm.as_bytes());
             h.update(b"\0");
         }
-        for (path, (src_hash, _)) in &self.parsed {
+        for (path, file) in &self.parsed {
+            let src_hash = file
+                .content_hash
+                .get_or_init(|| sha256_prefixed(file.text.as_bytes()));
             h.update(path.as_bytes());
             h.update(b"=");
             h.update(src_hash.as_bytes());
@@ -711,9 +726,9 @@ impl TroutDb {
                 h.update(&sz.to_le_bytes());
             }
             // Include formatted files so body layout diffs are captured cleanly
-            for (path, (_, ast)) in &self.parsed {
+            for (path, file) in &self.parsed {
                 h.update(path.as_bytes());
-                h.update(format_file(ast).as_bytes());
+                h.update(format_file(&file.ast).as_bytes());
             }
             format!("sha256:{}", h.finalize_hex())
         };
@@ -998,6 +1013,29 @@ mod tests {
             db.symbol_disk_key("sym", "spec", "ws"),
             format!("sha256:{}", h.finalize_hex())
         );
+    }
+
+    #[test]
+    fn source_digests_follow_the_published_snapshot() {
+        let mut db = TroutDb::new();
+        let path = "a.tr";
+        let original = "fn a() {}";
+        db.set_file(path, original).unwrap();
+        db.check(CheckOptions::default());
+        assert!(db.parsed[path].content_hash.get().is_none());
+        let first = db.workspace_fingerprint();
+        assert_eq!(
+            db.parsed[path].content_hash.get(),
+            Some(&sha256_prefixed(original.as_bytes()))
+        );
+        assert!(db.set_file(path, "fn {").is_err());
+        assert_eq!(db.workspace_fingerprint(), first);
+
+        db.set_file(path, "fn a() {} // edited").unwrap();
+        assert!(db.parsed[path].content_hash.get().is_none());
+        assert_ne!(db.workspace_fingerprint(), first);
+        db.set_file(path, original).unwrap();
+        assert_eq!(db.workspace_fingerprint(), first);
     }
 
     #[test]

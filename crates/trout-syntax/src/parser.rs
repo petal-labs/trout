@@ -1,7 +1,7 @@
 //! Trout v0.1 Recursive-Descent + Pratt Parser covering Spec §2.3 EBNF.
 
 use crate::ast::*;
-use crate::lexer::{Keyword, Token, TokenKind, lex};
+use crate::lexer::{Keyword, Token, TokenKind, tokens};
 use crate::span::Span;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,41 +12,74 @@ pub struct ParseError {
 }
 
 pub fn parse_source(src: &str) -> Result<SourceFile, ParseError> {
-    let tokens = lex(src).map_err(|e| ParseError {
-        code: e.code,
-        message: e.message,
-        span: e.span,
-    })?;
-    Parser::new(tokens).parse_file()
+    let mut input = tokens(src);
+    let mut lexer_error = None;
+    let stream = input.by_ref().map(|result| {
+        result.unwrap_or_else(|error| {
+            let span = error.span;
+            lexer_error = Some(error);
+            Token {
+                kind: TokenKind::Eof,
+                span,
+                newline_before: false,
+                leading_comments: Vec::new(),
+            }
+        })
+    });
+    let result = Parser::new(stream).parse_file();
+    // Lexical errors take precedence, even when a syntax error stopped parsing early.
+    if result.is_err() && lexer_error.is_none() {
+        lexer_error = input.find_map(Result::err);
+    }
+    match lexer_error {
+        Some(error) => Err(ParseError {
+            code: error.code,
+            message: error.message,
+            span: error.span,
+        }),
+        None => result,
+    }
 }
 
-struct Parser {
-    tokens: std::vec::IntoIter<Token>,
+struct Parser<I> {
+    input: I,
+    lookahead: std::collections::VecDeque<Token>,
     previous_span: Span,
 }
 
-impl Parser {
-    fn new(tokens: Vec<Token>) -> Self {
+impl<I: Iterator<Item = Token>> Parser<I> {
+    fn new(mut input: I) -> Self {
+        let first = input.next().expect("lexer supplies EOF");
         Self {
-            tokens: tokens.into_iter(),
+            input,
+            lookahead: std::collections::VecDeque::from([first]),
             previous_span: Span::default(),
         }
     }
 
     fn peek(&self) -> &Token {
-        &self.tokens.as_slice()[0]
+        &self.lookahead[0]
     }
 
-    fn peek_nth(&self, n: usize) -> &Token {
-        &self.tokens.as_slice()[n.min(self.tokens.len() - 1)]
+    fn peek_nth(&mut self, n: usize) -> &Token {
+        while self.lookahead.len() <= n {
+            let Some(token) = self.input.next() else {
+                break;
+            };
+            self.lookahead.push_back(token);
+        }
+        &self.lookahead[n.min(self.lookahead.len() - 1)]
     }
 
     fn bump(&mut self) -> Token {
-        // Leave the EOF sentinel available for lookahead after a truncated input.
-        if self.tokens.len() == 1 {
+        if self.peek().kind == TokenKind::Eof {
             return self.peek().clone();
         }
-        let token = self.tokens.next().expect("lexer supplies EOF");
+        let token = self.lookahead.pop_front().expect("current token");
+        if self.lookahead.is_empty() {
+            self.lookahead
+                .push_back(self.input.next().expect("lexer supplies EOF"));
+        }
         self.previous_span = token.span;
         token
     }
@@ -126,7 +159,7 @@ impl Parser {
     }
 
     fn take_comments(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.tokens.as_mut_slice()[0].leading_comments)
+        std::mem::take(&mut self.lookahead[0].leading_comments)
     }
 
     fn parse_file(&mut self) -> Result<SourceFile, ParseError> {
@@ -1625,10 +1658,12 @@ impl Parser {
 
     // A composite type argument in f[Result[T, E]](...) has the same token
     // prefix as an indexed expression. Only a following call specializes it.
-    fn brackets_before_call(&self) -> bool {
+    fn brackets_before_call(&mut self) -> bool {
         let mut depth = 0;
-        for (i, token) in self.tokens.as_slice().iter().enumerate() {
-            match token.kind {
+        let mut i = 0;
+        loop {
+            match self.peek_nth(i).kind {
+                TokenKind::Eof => return false,
                 TokenKind::LBracket => depth += 1,
                 TokenKind::RBracket => {
                     depth -= 1;
@@ -1638,8 +1673,8 @@ impl Parser {
                 }
                 _ => {}
             }
+            i += 1;
         }
-        false
     }
 
     fn looks_like_strict_type_arg(&self) -> bool {
