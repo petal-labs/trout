@@ -24,6 +24,7 @@ import run
 
 ROOT = Path(__file__).resolve().parent.parent
 SEED = 391
+WORKFLOW_EXPORTS = ["trout_alpha_value", "trout_beta_value", "trout_main"]
 TEST = """use std::time
 
 @test
@@ -78,7 +79,7 @@ def linker_version():
     elif sys.platform == "darwin":
         command = [os.environ.get("TROUT_LINKER", "ld"), "-v"]
     else:
-        command = [os.environ.get("TROUT_LINKER", "ld"), "--version"]
+        command = [shutil.which("ld.lld") or "ld", "--version"]
     result = subprocess.run(command, capture_output=True, text=True)
     return (result.stdout + result.stderr).strip().splitlines()[0]
 
@@ -115,6 +116,11 @@ def expect(condition, message):
         raise ValueError(message)
 
 
+def check_proof(result):
+    expect(result["verified"] and any(r["symbol"] == "alpha_value" and r["has_obligations"]
+               and r["status"] == "proven" for r in result["reports"]), "missing alpha_value proof")
+
+
 def lifecycle(side, directory, backend):
     binary, env, _ = side
     original, expected = workflow()
@@ -133,8 +139,7 @@ def lifecycle(side, directory, backend):
         expect(invoke(name, ["check", "--json", *inputs]) == [], "unexpected check diagnostic")
     for name in ("cold-verify", "warm-verify"):
         verified = invoke(name, ["verify", "--strict", "--json", "--cache-dir", "proofs", *inputs])
-        expect(verified["verified"] and any(r["symbol"] == "alpha_value" and r["has_obligations"]
-                   and r["status"] == "proven" for r in verified["reports"]), "missing alpha_value proof")
+        check_proof(verified)
         counters[name] = {k: verified[k] for k in ("disk_proof_hits", "disk_proof_writes")}
 
     app = directory / ("app.exe" if os.name == "nt" else "app")
@@ -147,16 +152,19 @@ def lifecycle(side, directory, backend):
     output, phases["runtime"] = sample([app], directory, env)
     commands["runtime"] = [app.name]
     expect(output == expected, f"wrong runtime output {output!r}")
-    # Inspect the linker's symbols independently of the timed executions. Darwin prefixes '_'.
+    # The release linker can strip or dead-strip symbols. Inspect compiler exports before linking.
     nm = shutil.which("llvm-nm") or shutil.which("nm")
     exports = None
     if nm:
-        symbols = {s.split()[-1].removeprefix("_") for s in command_version([nm, "-g", app]).splitlines()
+        obj = directory / "namespace-abi.o"
+        subprocess.run([binary, "build", "--backend", backend, "-o", obj, *inputs],
+                       cwd=directory, env=env, capture_output=True, check=True)
+        symbols = {s.split()[-1].removeprefix("_") for s in command_version([nm, "-g", obj]).splitlines()
                    if len(s.split()) >= 3}
-        exports = sorted(symbols.intersection({"trout_main", "trout_alpha_value", "trout_beta_value"}))
-        expect(exports == ["trout_alpha_value", "trout_beta_value", "trout_main"], "missing executable symbols")
+        exports = sorted(symbols.intersection(WORKFLOW_EXPORTS))
+        expect(exports == WORKFLOW_EXPORTS, "missing object symbols")
     artifact = {"sections": run.elf_sections(app), "stripped_bytes": run.stripped_size(app, directory),
-                "exports": exports}
+                "exports": exports, "exports_from": "object" if nm else None}
 
     test_args = ["test", "--backend", backend, "--json", *inputs, "test.tr"]
     edits = {}
@@ -182,7 +190,7 @@ def lifecycle(side, directory, backend):
         phases[name]["first_test_ms"] = first_ns / 1e6
         verified = invoke("verify-" + edit, ["verify", "--strict", "--json", "--cache-dir",
                                              f"proofs-{edit}", *inputs])
-        expect(verified["verified"], f"{name}: edited verification failed")
+        check_proof(verified)
         counters["verify-" + edit] = {k: verified[k] for k in ("disk_proof_hits", "disk_proof_writes")}
         edits[edit] = {"input_sha256": digest(files), "output": actual + "\n"}
         write_sources(directory, {p: original[p] for p in changes})
@@ -246,6 +254,8 @@ def compare(report):
                 expect(sample_["output"] == oracle and sample_["input_sha256"] == expected_hash,
                        f"{case}: incorrect output or input provenance")
                 if case == "workflow":
+                    exports = sample_["artifact"]["exports"]
+                    expect(exports is None or exports == WORKFLOW_EXPORTS, "incorrect program exports")
                     for edit in ("body", "import", "contract", "unrelated"):
                         changed, answer = workflow(edit)
                         expect(sample_["edits"][edit] == {"input_sha256": digest(changed), "output": answer},
@@ -275,6 +285,8 @@ def compare(report):
                     left.append(base)
                     right.append(cand)
         if case == "workflow":
+            if any(t["base"]["artifact"]["exports"] is None for t in trials):
+                decisions["workflow/binary/exports"] = {"status": "unsupported", "reason": "nm unavailable"}
             left, right = ([trial[lane]["artifact"]["stripped_bytes"] for trial in trials]
                            for lane in ("base", "candidate"))
             series[("binary", "stripped_bytes")] = (left, right)
@@ -380,7 +392,10 @@ def main():
     decisions = compare(report)
     print(json.dumps(decisions, indent=2))
     statuses = {v["status"] for v in decisions.values()}
-    return 1 if statuses & {"regression", "size-change"} else 2 if statuses & {"inconclusive", "noise"} else 0
+    unresolved = statuses & {"inconclusive", "noise"}
+    if report["meta"]["pairs"] >= 30 and report["meta"]["warmups"] >= 2:
+        unresolved |= statuses & {"unsupported"}
+    return 1 if statuses & {"regression", "size-change"} else 2 if unresolved else 0
 
 
 if __name__ == "__main__":

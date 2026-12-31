@@ -41,3 +41,10 @@ class GateTests(unittest.TestCase):
             for settings in (r["meta"], r["base"]["configuration"], r["candidate"]["configuration"]):
                 settings.update(aa=aa, warmups=2, pairs=30)
             self.assertEqual(bench.compare(r)["workflow/cold-check/wall_ms"]["status"], expected)
+
+    def test_checks_program_exports_against_the_fixture(self):
+        pair, = self.report["cases"]["workflow"]
+        for lane in ("base", "candidate"):
+            pair[lane]["artifact"]["exports"] = ["trout_main"]
+        with self.assertRaisesRegex(ValueError, "incorrect program exports"):
+            bench.compare(self.report)

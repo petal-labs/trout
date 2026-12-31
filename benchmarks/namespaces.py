@@ -196,12 +196,13 @@ def generate(root, cases):
     return index
 
 
-def run_case(trout, directory, case, tool_env):
+def run_case(trout, directory, case, tool_env, target=None):
     env = {**os.environ, **tool_env, "TROUT_CACHE_DIR": str(directory / ".cache")}
     expected = case["expected"]
     commands = [["check", "--json"]] if "diagnostic" in expected else [["check"]]
     if "stdout" in expected:
-        commands += [["verify", "--strict", "--json"], ["run", "--backend", "cranelift"]]
+        run_args = ["--target", target, "--runtime-archive", tool_env["TROUT_RT_ARCHIVE"]] if target else ["--backend", "cranelift"]
+        commands += [["verify", "--strict", "--json"], ["run", *run_args]]
     results = []
     for command in commands:
         args = [*command, *case["inputs"]]
@@ -236,7 +237,8 @@ def main():
     gen.add_argument("--seed", type=int, default=391)
     smoke = subs.add_parser("smoke")
     smoke.add_argument("--trout-bin", required=True, type=Path)
-    smoke.add_argument("--rt", required=True, type=Path, help="matching native runtime archive")
+    smoke.add_argument("--rt", required=True, type=Path, help="matching target runtime archive")
+    smoke.add_argument("--target", choices=("wasm32-wasip1", "wasm32-unknown-unknown"))
     smoke.add_argument("--std", required=True, type=Path, help="matching toolchain std directory")
     smoke.add_argument("--lane", choices=("control", "conformance"), default="control")
     smoke.add_argument("--case", help="run one named case from the selected lane")
@@ -261,6 +263,7 @@ def main():
             "std_sha256": hashlib.sha256(json.dumps(std_hashes, sort_keys=True).encode()).hexdigest(),
             "version": subprocess.check_output([trout, "--version"], text=True).strip(),
             "lane": args.lane,
+            "target": args.target or "native",
         }
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -270,7 +273,7 @@ def main():
             report = {}
             for name, case in index.items():
                 if case["lane"] == args.lane and (not args.case or args.case == name):
-                    report[name] = dict(**case, results=run_case(trout, root / name, case, tool_env))
+                    report[name] = dict(**case, results=run_case(trout, root / name, case, tool_env, args.target))
             print(json.dumps({"meta": meta, "cases": report}, indent=2, sort_keys=True))
 
 

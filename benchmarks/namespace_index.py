@@ -58,6 +58,14 @@ def capture(binary, pairs, modules, depth, profiler):
                     case["process_allocation_calls"] = counts
                     case["extra_allocation_calls_after_parsing"] = {m: n - counts["setup"] for m, n in counts.items() if m != "setup"}
         case["index_build_ns"] = concurrency.summarize_samples([s["index"]["build_ns"] for s in case["samples"]])
+        if layout == "unique":
+            case["index_vs_binder"] = {
+                metric: {stat: concurrency.paired_delta_ci95(
+                    [s["binder"][metric] for s in case["samples"]],
+                    [s["index"][metric] for s in case["samples"]], stat=stat)
+                    for stat in ("median", "p95")}
+                for metric in ("build_ns", "process_rss_kib")
+            }
     return report
 
 
@@ -68,10 +76,17 @@ if __name__ == "__main__":
     parser.add_argument("--modules", type=int, default=1000)
     parser.add_argument("--depth", type=int, default=16)
     parser.add_argument("--glibc-memusage", type=Path)
+    parser.add_argument("--compare-identities", type=Path,
+                        help="require the same source and identity digests as a reference capture")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     expect(min(args.pairs, args.modules, args.depth) > 0, "positive counts required")
     report = capture(args.binary.resolve(strict=True), args.pairs, args.modules, args.depth,
                      args.glibc_memusage and args.glibc_memusage.resolve(strict=True))
+    if args.compare_identities:
+        reference = json.loads(args.compare_identities.read_text())
+        for layout, case in report["cases"].items():
+            for field in ("input_sha256", "identity_sha256"):
+                expect(case[field] == reference["cases"][layout][field], f"{layout}: {field} differs")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2) + "\n")
