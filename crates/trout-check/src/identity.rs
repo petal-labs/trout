@@ -196,9 +196,18 @@ pub(crate) fn disk_path(path: &Path) -> PathBuf {
         .to_str()
         .and_then(crate::paths::path_from_uri)
         .unwrap_or_else(|| path.to_owned());
-    path.canonicalize()
-        .or_else(|_| std::path::absolute(&path))
-        .unwrap_or(path)
+    if let Ok(existing) = path.canonicalize() {
+        return existing;
+    }
+    // Editor buffers and local git locators can name files that do not exist
+    // yet. Resolve their existing parent directories just as for a saved file.
+    let absolute = std::path::absolute(&path).unwrap_or(path);
+    for parent in absolute.ancestors().skip(1) {
+        if let Ok(existing) = parent.canonicalize() {
+            return existing.join(absolute.strip_prefix(parent).expect("ancestor of path"));
+        }
+    }
+    absolute
 }
 
 pub(crate) fn implementation_path(path: &Path) -> PathBuf {
