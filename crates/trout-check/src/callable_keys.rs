@@ -310,6 +310,25 @@ mod tests {
         assert_eq!(symbols, vec!["A::Scorer::m", "A::m"]);
     }
 
+    #[test]
+    fn receiver_and_static_keys_keep_the_complete_owner() {
+        let file = parse_source(
+            "impl a::S { fn new() -> i64 { 1 } }\nimpl Factory for b::S { fn new() -> i64 { 2 } }",
+        )
+        .unwrap();
+        let [first, second] = file.items.as_slice() else {
+            panic!("expected two impls")
+        };
+        let (TopItemKind::Impl(a), TopItemKind::Impl(b)) = (&first.kind, &second.kind) else {
+            panic!("expected two impls")
+        };
+        assert_eq!(impl_struct(a, |s| s == "a::S").as_deref(), Some("a::S"));
+        assert_eq!(impl_struct(b, |s| s == "b::S").as_deref(), Some("b::S"));
+        assert!(impl_struct(a, |s| s == "S").is_none());
+        assert_eq!(static_call_path(a, "new"), "a::S::new");
+        assert_eq!(type_call_path(b, "new").as_deref(), Some("b::S::new"));
+    }
+
     fn names(src: &str) -> CallableNames {
         CallableNames::index([&parse_source(src).unwrap()])
     }

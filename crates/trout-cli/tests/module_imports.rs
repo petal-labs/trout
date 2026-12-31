@@ -460,3 +460,38 @@ fn loose_imports_and_explicit_seeds_stay_inside_the_entry_directory() {
             .contains("outside.tr")
     );
 }
+
+#[test]
+fn qualified_specs_with_the_same_leaf_dispatch_in_both_orders() {
+    let root = NativeScratch::create().unwrap();
+    let left = "spec left.Reader { fn first(self) -> i64 }
+struct A { n: i64 }
+impl left.Reader for A { fn first(self) -> i64 { self.n } }
+fn call_first(a: dyn left.Reader) -> i64 { a.first() }";
+    let right = "spec right.Reader { fn second(self) -> i64 }
+struct B { n: i64 }
+impl right.Reader for B { fn second(self) -> i64 { self.n } }
+fn call_second(b: dyn right.Reader) -> i64 { b.second() }";
+    let main =
+        "fn main() ! IO { println(call_first(A { n: 7 }))\n println(call_second(B { n: 11 })) }";
+    for parts in [[left, right, main], [right, left, main]] {
+        write(&root, "main.tr", &parts.join("\n"));
+        let output = Command::new(env!("CARGO_BIN_EXE_trout"))
+            .current_dir(&*root)
+            .args(["run", "main.tr"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["7", "11"]
+        );
+    }
+}

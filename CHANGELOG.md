@@ -11,6 +11,8 @@
 
 ### Changes
 
+- Method and static lookup now uses the full type or spec path. Two qualified specs such as `left.Reader` and `right.Reader` retain separate method tables during dynamic dispatch.
+
 - Loose-file commands such as `trout check main.tr` now load imported sibling modules and their paired specifications automatically. Missing imports report the importing file and source span.
 
 - Local, dependency, and `std` imports now resolve module and item aliases in the defining file. Two modules can export functions, types, and constants with the same name. Checking rejects a misspelled qualifier even when a free function has the requested name. [Import resolution](docs/spec-module-namespaces.md#import-resolution-api-p0)
