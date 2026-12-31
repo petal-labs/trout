@@ -24,7 +24,14 @@ fn original_names_survive_linking_and_project_replacement() {
             format!("use {alias}\n\nspec Render {{\n    fn draw(self) -> i64\n}}\n\nimpl Render for {alias}::Client {{\n    fn draw(self) -> i64 {{\n        1\n    }}\n}}\n\nfn main() -> i64 {{\n    {alias}::encode()\n}}\n"),
         )
         .unwrap();
-        db.set_resolved_project(resolve_project(&root).unwrap());
+        let mut project = resolve_project(&root).unwrap();
+        let src = "impl wire::Client {\n    fn std_member(self) {}\n}\n";
+        let mut ast = trout_syntax::parse_source(src).unwrap();
+        ast.std_module = Some("std::probe".into());
+        project
+            .files
+            .push(("<std>/probe.tr".into(), src.into(), ast));
+        db.set_resolved_project(project);
         let index = db.declaration_index().unwrap();
         let decl = index
             .declarations()
@@ -39,7 +46,17 @@ fn original_names_survive_linking_and_project_replacement() {
             .iter()
             .find(|d| d.id.name.name == "draw" && d.definition.is_some())
             .unwrap();
-        (decl.id.encode(), implementation.id.encode())
+        let std_member = index
+            .declarations()
+            .iter()
+            .find(|d| d.id.name.name == "std_member")
+            .unwrap();
+        assert_eq!(std_member.id.name.module.package.source, "toolchain");
+        (
+            decl.id.encode(),
+            implementation.id.encode(),
+            std_member.id.encode(),
+        )
     };
     assert_eq!(load(&mut db, "wire"), load(&mut db, "transport"));
     let mut project = resolve_project(&root).unwrap();

@@ -2,6 +2,7 @@
 use super::*;
 
 const HEADER: &[u8] = b"trout-decl\x01";
+const MODULE_HEADER: &[u8] = b"trout-module\x01";
 const KINDS: [Kind; 9] = [
     Kind::Function,
     Kind::Ghost,
@@ -51,14 +52,45 @@ fn strings(bytes: &mut &[u8]) -> Option<Vec<String>> {
     (0..count).map(|_| string(bytes)).collect()
 }
 
+impl ModuleId {
+    fn put_components(&self, out: &mut Vec<u8>) {
+        let pkg = &self.package;
+        for s in [&pkg.name, &pkg.version, &pkg.source, &pkg.locator] {
+            put(out, s);
+        }
+        list(out, &self.segments);
+    }
+
+    fn read_components(bytes: &mut &[u8]) -> Option<Self> {
+        let package = Arc::new(PackageId {
+            name: string(bytes)?,
+            version: string(bytes)?,
+            source: string(bytes)?,
+            locator: string(bytes)?,
+        });
+        Some(Self {
+            package,
+            segments: strings(bytes)?,
+        })
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = MODULE_HEADER.to_vec();
+        self.put_components(&mut out);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut bytes = bytes.strip_prefix(MODULE_HEADER)?;
+        let module = Self::read_components(&mut bytes)?;
+        bytes.is_empty().then_some(module)
+    }
+}
+
 impl DeclarationId {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = HEADER.to_vec();
-        let pkg = &self.name.module.package;
-        for s in [&pkg.name, &pkg.version, &pkg.source, &pkg.locator] {
-            put(&mut out, s);
-        }
-        list(&mut out, &self.name.module.segments);
+        self.name.module.put_components(&mut out);
         list(&mut out, &self.name.owner);
         out.push(
             KINDS
@@ -72,16 +104,7 @@ impl DeclarationId {
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut bytes = bytes.strip_prefix(HEADER)?;
-        let package = Arc::new(PackageId {
-            name: string(&mut bytes)?,
-            version: string(&mut bytes)?,
-            source: string(&mut bytes)?,
-            locator: string(&mut bytes)?,
-        });
-        let module = Arc::new(ModuleId {
-            package,
-            segments: strings(&mut bytes)?,
-        });
+        let module = Arc::new(ModuleId::read_components(&mut bytes)?);
         let owner = strings(&mut bytes)?.into();
         let kind = *KINDS.get(usize::from(*bytes.split_off_first()?))?;
         let name = DeclarationName {

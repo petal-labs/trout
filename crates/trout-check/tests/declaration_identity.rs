@@ -1,5 +1,5 @@
 use std::path::Path;
-use trout_check::identity::{DeclarationId, DeclarationIndex, IndexContext, Kind, Space};
+use trout_check::identity::{DeclarationId, DeclarationIndex, IndexContext, Kind, ModuleId, Space};
 use trout_syntax::parse_source;
 
 fn index(root: &str, sources: &[(&str, &str)]) -> DeclarationIndex {
@@ -143,6 +143,12 @@ fn encoding_is_framed_versioned_and_strict() {
     let golden =
         b"trout-decl\x01\0\0\0\0\0\0\0\0\x05\0\0\0loose\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0f";
     assert_eq!(id.encode(), golden);
+    let module = &*id.name.module;
+    let module_bytes = module.encode();
+    assert_eq!(ModuleId::decode(&module_bytes).as_ref(), Some(module));
+    assert!(ModuleId::decode(golden).is_none());
+    assert!(DeclarationId::decode(&module_bytes).is_none());
+    assert!(ModuleId::decode(&module_bytes[..module_bytes.len() - 1]).is_none());
     for n in 0..golden.len() {
         assert!(DeclarationId::decode(&golden[..n]).is_none());
     }
@@ -187,4 +193,18 @@ fn generic_impl_arguments_and_nested_members_remain_distinct() {
                 .is_empty()
         );
     }
+}
+
+#[test]
+fn generic_spec_signature_pairs_with_alpha_renamed_implementation() {
+    let spec = "spec Mapper[T, !E] {\n    fn map(x: T) -> T ! E\n}\n";
+    let body = "impl[U, !F] Mapper[U, !F] {\n    fn map(x: U) -> U ! F {\n        x\n    }\n}\n";
+    let index = index("generic", &[("main.spec.tr", spec), ("main.tr", body)]);
+    let members: Vec<_> = index
+        .declarations()
+        .iter()
+        .filter(|d| d.id.name.name == "map")
+        .collect();
+    assert_eq!(members.len(), 1);
+    assert!(members[0].signature.is_some() && members[0].definition.is_some());
 }

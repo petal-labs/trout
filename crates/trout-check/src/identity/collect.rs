@@ -157,6 +157,7 @@ impl Collector<'_> {
             package = self.std;
             names.remove(0);
         } else if !local
+            && self.module.package.source != "toolchain"
             && let Some(root) = self
                 .root
                 .deps
@@ -262,7 +263,11 @@ impl Collector<'_> {
                     false,
                     &[],
                 );
-                let owner = self.assoc(&s.path, true);
+                let mut owner = self.assoc(&s.path, true);
+                for (i, generic) in s.generics.iter().enumerate() {
+                    owner.push(if generic.is_effect { "@effect" } else { "@arg" }.into());
+                    owner.push(format!("@param{i}"));
+                }
                 for member in &s.members {
                     let (name, kind, signature) = match &member.kind {
                         SpecMemberKind::Import(_) => continue,
@@ -288,7 +293,14 @@ impl Collector<'_> {
                             owner.extend(self.type_tokens(ty, &imp.generics));
                         }
                         TypeArg::Effect(e) => {
-                            owner.extend(["@effect".into(), e.name.clone()]);
+                            let param = imp
+                                .generics
+                                .iter()
+                                .position(|g| g.is_effect && g.name == e.name);
+                            owner.push("@effect".into());
+                            owner.push(
+                                param.map_or_else(|| e.name.clone(), |i| format!("@param{i}")),
+                            );
                             owner.extend(e.arg.iter().cloned());
                         }
                     }

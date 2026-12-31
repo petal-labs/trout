@@ -1,5 +1,5 @@
 //! Original source declarations, before package and std linkage rewrites.
-//! Handles are local to one snapshot. Only `DeclarationId::encode` is persistent.
+//! Handles are local to one snapshot. Use `ModuleId::encode` or `DeclarationId::encode` for persistence.
 mod collect;
 mod encoding;
 

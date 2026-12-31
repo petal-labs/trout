@@ -11,6 +11,8 @@
 
 ### Changes
 
+- Added a read-only declaration index for compiler clients. `TroutDb::declaration_index()` exposes stable package and module identities, declaration owners, and the source spans of paired signatures and bodies.
+
 - Specified file-based module paths, explicit imports and canonical declaration identity for the namespace epic. The [alpha addendum](docs/spec-module-namespaces.md) describes the planned compiler cutover.
 
 - `trout test` no longer compiles the tests of imported modules, which it never ran. A one-assertion test that imports `std::http` now takes about half a second on the LLVM backend instead of 19 s.
