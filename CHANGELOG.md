@@ -11,7 +11,7 @@
 
 ### Changes
 
-- Reduced peak memory when loading large sets of loose files. Checking and strict verification now share one parsed workspace snapshot. [#394 benchmark results](benchmarks/namespace-394-followup.md)
+- Reduced peak memory when loading loose files by streaming parser tokens. Plain `check` now consumes the loaded AST. The database computes source digests when a workspace fingerprint is first requested. Checking and strict verification share one parsed workspace snapshot. [#394 measurements](benchmarks/namespace-394-check.md)
 
 - Added a read-only declaration index for compiler clients. `TroutDb::declaration_index()` exposes stable package and module identities, declaration owners, and the source spans of paired signatures and bodies.
 

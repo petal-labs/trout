@@ -1,0 +1,139 @@
+{
+  "units": "bytes",
+  "profiler": "glibc libmemusage.so; a separate untimed launch of namespace_load inputs per entry",
+  "pre_series": "9d8b5a1bb41280a8e48c3bcc547cedaf6eb12eeb",
+  "previous": "7611777fd1862a9494f1f4e3c99c99bbdd743570",
+  "candidate": "8131a9e82e0724fe53f63d750c0ecd5977d2f63f",
+  "cases": {
+    "10-4": {
+      "base": {
+        "allocated": 397535,
+        "peak": 267452
+      },
+      "previous": {
+        "allocated": 391876,
+        "peak": 265688
+      },
+      "lazy": {
+        "allocated": 389656,
+        "peak": 265688
+      },
+      "stream": {
+        "allocated": 208402,
+        "peak": 187460
+      },
+      "combined": {
+        "allocated": 206220,
+        "peak": 186138
+      }
+    },
+    "100-1": {
+      "base": {
+        "allocated": 3606745,
+        "peak": 2342968
+      },
+      "previous": {
+        "allocated": 3550216,
+        "peak": 2325754
+      },
+      "lazy": {
+        "allocated": 3531216,
+        "peak": 2325754
+      },
+      "stream": {
+        "allocated": 1878902,
+        "peak": 1726006
+      },
+      "combined": {
+        "allocated": 1859940,
+        "peak": 1714529
+      }
+    },
+    "1000-16": {
+      "base": {
+        "allocated": 45382831,
+        "peak": 31047572
+      },
+      "previous": {
+        "allocated": 44546602,
+        "peak": 30744858
+      },
+      "lazy": {
+        "allocated": 44243246,
+        "peak": 30744858
+      },
+      "stream": {
+        "allocated": 23900888,
+        "peak": 21064708
+      },
+      "combined": {
+        "allocated": 23597570,
+        "peak": 20826433
+      }
+    }
+  },
+  "plain_cli": {
+    "base": {
+      "startup": {
+        "total_bytes": 3782,
+        "peak_bytes": 1736,
+        "alloc_calls": 16
+      },
+      "check": {
+        "total_bytes": 62438,
+        "peak_bytes": 33875,
+        "alloc_calls": 649
+      }
+    },
+    "previous": {
+      "startup": {
+        "total_bytes": 3803,
+        "peak_bytes": 1736,
+        "alloc_calls": 16
+      },
+      "check": {
+        "total_bytes": 62104,
+        "peak_bytes": 33882,
+        "alloc_calls": 609
+      }
+    },
+    "candidate": {
+      "startup": {
+        "total_bytes": 3777,
+        "peak_bytes": 1736,
+        "alloc_calls": 16
+      },
+      "check": {
+        "total_bytes": 47867,
+        "peak_bytes": 25989,
+        "alloc_calls": 534
+      }
+    }
+  },
+  "cross_revision_proof_cache": [
+    {
+      "lane": "base",
+      "edit": null,
+      "disk_hits": 0,
+      "disk_writes": 5
+    },
+    {
+      "lane": "candidate",
+      "edit": null,
+      "disk_hits": 5,
+      "disk_writes": 0
+    },
+    {
+      "lane": "candidate",
+      "edit": "body",
+      "disk_hits": 0,
+      "disk_writes": 5
+    },
+    {
+      "lane": "base",
+      "edit": "body",
+      "disk_hits": 5,
+      "disk_writes": 0
+    }
+  ]
+}

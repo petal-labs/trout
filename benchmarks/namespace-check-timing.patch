@@ -1,0 +1,21 @@
+--- a/crates/trout-cli/src/main.rs
++++ b/crates/trout-cli/src/main.rs
+@@ -463,6 +463,7 @@
+         }
+         i += 1;
+     }
++    let phase_start = std::time::Instant::now();
+     let db = match load_analysis_db(&paths, &resolve_opts, target) {
+         Ok(db) => db,
+         Err(e) => {
+@@ -470,3 +471,4 @@
+             return ExitCode::FAILURE;
+         }
+     };
++    let phase_loaded = std::time::Instant::now();
+@@ -474,2 +476,5 @@
+         strict_verify: strict,
+     });
++    let phase_checked = std::time::Instant::now();
++    eprintln!("check-phases {} {}",
++              (phase_loaded - phase_start).as_nanos(), (phase_checked - phase_loaded).as_nanos());
