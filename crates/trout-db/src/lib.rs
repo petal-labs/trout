@@ -52,16 +52,28 @@ impl Drop for ObjectCacheAuthKey {
     }
 }
 
+// A loose-file client can link and drop a database without using the identity
+// query. Keep destruction of its trees in clients that actually create them.
+trait IndexResult<T>: fmt::Debug + Send + Sync {
+    fn result(&self) -> Result<&T, &str>;
+}
+
+impl<T: fmt::Debug + Send + Sync> IndexResult<T> for Result<T, String> {
+    fn result(&self) -> Result<&T, &str> {
+        self.as_ref().map_err(String::as_str)
+    }
+}
+
 #[derive(Debug)]
 enum IndexSource {
     Loose(PathBuf),
-    Project(Result<IndexContext, String>),
+    Project(Box<dyn IndexResult<IndexContext>>),
 }
 
 #[derive(Debug, Default)]
 pub struct TroutDb {
     index_source: Option<IndexSource>,
-    declaration_index: OnceLock<Result<DeclarationIndex, String>>,
+    declaration_index: OnceLock<Box<dyn IndexResult<DeclarationIndex>>>,
     sources: BTreeMap<String, String>,
     source_roots: BTreeSet<String>,
     parsed: BTreeMap<String, (String, SourceFile)>, // path -> (src_hash, ast)
@@ -183,7 +195,7 @@ impl TroutDb {
     }
 
     pub fn set_resolved_project(&mut self, proj: ResolvedProject) {
-        self.index_source = Some(IndexSource::Project(IndexContext::project(&proj)));
+        self.index_source = Some(IndexSource::Project(Box::new(IndexContext::project(&proj))));
         self.policy.rlimit = proj.manifest.rlimit;
         self.trust_modules = proj.manifest.effective_trust_entries();
         self.package_policy = proj.package_policy;
@@ -202,16 +214,16 @@ impl TroutDb {
                     .parsed_entries()
                     .into_iter()
                     .map(|(p, src, ast)| (Path::new(p), src, ast));
-                match &self.index_source {
+                Box::new(match &self.index_source {
                     Some(IndexSource::Loose(entry)) => IndexContext::loose(entry).index(units),
-                    Some(IndexSource::Project(context)) => {
-                        context.as_ref().map_err(Clone::clone)?.index(units)
-                    }
+                    Some(IndexSource::Project(context)) => context
+                        .result()
+                        .map_err(str::to_owned)
+                        .and_then(|ctx| ctx.index(units)),
                     None => Ok(DeclarationIndex::default()),
-                }
+                })
             })
-            .as_ref()
-            .map_err(String::as_str)
+            .result()
     }
 
     pub fn files(&self) -> Vec<SourceFile> {
