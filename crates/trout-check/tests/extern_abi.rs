@@ -150,3 +150,62 @@ fn wasm_targets_refuse_trusted_extern() {
 fn pub_inside_an_extern_block_is_a_parse_error() {
     assert!(parse_source("trusted extern \"C\" {\n    pub fn f() ! FFI\n}\n").is_err());
 }
+
+#[test]
+fn link_name_binds_a_c_symbol_under_another_trout_name() {
+    let diags = codes(
+        "trusted extern \"C\" {\n    @link_name(\"zlibVersion\")\n    fn zlib_version() -> i64 ! FFI\n\n    \
+         @link_name(\"trout_clash\")\n    fn clash() ! FFI\n}\n\
+         pub fn go() -> i64 ! FFI { zlib_version() }\n",
+    );
+    // The reserved prefix is judged on the C symbol, not on the Trout name.
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert!(diags[0].1.contains("reserved `trout_`"), "{diags:?}");
+    let diags = codes(
+        "trusted extern \"C\" {\n    @link_name(\"trout_ok_name\")\n    fn renamed() ! FFI\n    fn trout_bad() ! FFI\n}\n",
+    );
+    assert_eq!(diags.len(), 2, "{diags:?}");
+}
+
+#[test]
+fn packages_may_bind_one_c_symbol_under_different_names_but_not_one_name_to_two_symbols() {
+    let a = in_package(
+        "trusted extern \"C\" {\n    @link_name(\"zversion\")\n    fn a_version() -> i64 ! FFI\n}\n",
+        "a",
+    );
+    let b = in_package(
+        "trusted extern \"C\" {\n    @link_name(\"zversion\")\n    fn b_version() -> i64 ! FFI\n}\n",
+        "b",
+    );
+    assert!(check(&[a.clone(), b]).is_empty());
+    let c = in_package(
+        "trusted extern \"C\" {\n    @link_name(\"other\")\n    fn a_version() -> i64 ! FFI\n}\n",
+        "c",
+    );
+    let diags = check(&[a, c]);
+    assert!(
+        diags
+            .iter()
+            .any(|(_, m)| m.contains("already bound to `zversion`")),
+        "{diags:?}"
+    );
+}
+
+#[test]
+fn malformed_link_names_are_parse_errors_and_round_trip_through_the_formatter() {
+    for attr in [
+        "@link_name",
+        "@link_name(1)",
+        "@link_name(\"a\", \"b\")",
+        "@link_name(\"not valid\")",
+        "@link_name(\"\")",
+        "@link_name(\"a\") @link_name(\"b\")",
+        "@unverified",
+    ] {
+        let src = format!("trusted extern \"C\" {{\n    {attr}\n    fn f() ! FFI\n}}\n");
+        assert!(parse_source(&src).is_err(), "{attr}");
+    }
+    let src = "trusted extern \"C\" {\n    @link_name(\"zlibVersion\")\n    fn zlib_version() -> i64 ! FFI\n}\n";
+    let formatted = trout_syntax::format_file(&parse_source(src).unwrap());
+    assert_eq!(formatted, src);
+}

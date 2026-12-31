@@ -336,6 +336,8 @@ struct WorkspaceIndex {
     extern_fns: BTreeMap<String, FnSig>,
     /// Externs a lowered call references; only these get a C import and wrapper.
     used_externs: BTreeSet<String>,
+    /// C symbol (`@link_name`, else the Trout name) of each extern, by Trout name.
+    extern_symbols: BTreeMap<String, String>,
     fns: BTreeMap<String, FnTemplate>,
     qualified_fns: BTreeMap<String, String>,
     /// Bare-name and partial-path resolution, shared with the checker and the verifier.
@@ -427,6 +429,7 @@ impl WorkspaceIndex {
             spec_impls: BTreeMap::new(),
             extern_fns: BTreeMap::new(),
             used_externs: BTreeSet::new(),
+            extern_symbols: BTreeMap::new(),
             fns: BTreeMap::new(),
             qualified_fns: BTreeMap::new(),
             names: CallableNames::index(files),
@@ -471,7 +474,9 @@ impl WorkspaceIndex {
                         }
                     }
                     TopItemKind::ExternBlock(ex) => {
-                        for sig in &ex.fns {
+                        for (sig, symbol) in ex.bindings() {
+                            idx.extern_symbols
+                                .insert(sig.name.clone(), symbol.to_owned());
                             idx.extern_fns.insert(sig.name.clone(), sig.clone());
                         }
                     }
@@ -1217,9 +1222,18 @@ pub fn lower_general_functions(
         .iter()
         .filter_map(|name| index.extern_fns.get(name).cloned())
         .collect();
+    let mut imported = BTreeSet::new();
     for sig in &extern_sigs {
-        let (ext_decl, wrapper_fn) = synthesize_ffi_wrapper(sig, &mut index)?;
-        extern_fns.push(ext_decl);
+        let symbol = index
+            .extern_symbols
+            .get(&sig.name)
+            .cloned()
+            .unwrap_or_else(|| sig.name.clone());
+        let (ext_decl, wrapper_fn) = synthesize_ffi_wrapper(sig, &symbol, &mut index)?;
+        // Several Trout names may bind one C symbol; it is imported once.
+        if imported.insert(symbol) {
+            extern_fns.push(ext_decl);
+        }
         out.push(wrapper_fn);
     }
 
@@ -6370,6 +6384,7 @@ fn is_c_abi_ty(ty: &ResolvedTy, allow_unit: bool) -> bool {
 /// (trap `102`) on the returned value after C completes.
 fn synthesize_ffi_wrapper(
     sig: &FnSig,
+    c_symbol: &str,
     index: &mut WorkspaceIndex,
 ) -> Result<(MirExternFn, MirFn), LowerError> {
     let empty_subst = BTreeMap::new();
@@ -6471,7 +6486,7 @@ fn synthesize_ffi_wrapper(
     let ret_val_local = if ret_ty == ResolvedTy::Unit {
         lowerer.emit(MirStmt::Call {
             dst: None,
-            callee: sig.name.clone(),
+            callee: c_symbol.to_owned(),
             args: fwd_args,
         });
         None
@@ -6479,7 +6494,7 @@ fn synthesize_ffi_wrapper(
         let rloc = lowerer.fresh_local("ffi_ret", mir_ret_ty);
         lowerer.emit(MirStmt::Call {
             dst: Some(rloc.clone()),
-            callee: sig.name.clone(),
+            callee: c_symbol.to_owned(),
             args: fwd_args,
         });
         lowerer.vars.insert(
@@ -6514,7 +6529,7 @@ fn synthesize_ffi_wrapper(
     let blocks = lowerer.finish();
 
     let ext_decl = MirExternFn {
-        name: sig.name.clone(),
+        name: c_symbol.to_owned(),
         params: ext_param_tys,
         ret_ty: mir_ret_ty,
     };

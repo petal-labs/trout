@@ -61,7 +61,7 @@ fn diag(sig: &FnSig, span: Span, message: String) -> CheckDiagnostic {
 
 /// Reports every way a `trusted extern` block is not a valid C ABI binding.
 pub(crate) fn check_block(ex: &ExternBlock, out: &mut Vec<CheckDiagnostic>) {
-    for sig in &ex.fns {
+    for (sig, symbol) in ex.bindings() {
         if ex.abi != SUPPORTED_ABI {
             out.push(diag(
                 sig,
@@ -72,12 +72,12 @@ pub(crate) fn check_block(ex: &ExternBlock, out: &mut Vec<CheckDiagnostic>) {
                 ),
             ));
         }
-        if let Some(prefix) = RESERVED_PREFIXES.iter().find(|p| sig.name.starts_with(**p)) {
+        if let Some(prefix) = RESERVED_PREFIXES.iter().find(|p| symbol.starts_with(**p)) {
             out.push(diag(
                 sig,
                 sig.span,
                 format!(
-                    "`trusted extern` function `{}` uses the reserved `{prefix}` symbol prefix",
+                    "`trusted extern` function `{}` binds C symbol `{symbol}`, which uses the reserved `{prefix}` prefix; bind it under another name with `@link_name`",
                     sig.name
                 ),
             ));
@@ -180,37 +180,52 @@ pub fn check_target(files: &[SourceFile], target: TargetProfile) -> Vec<CheckDia
     out
 }
 
-/// Reports a C symbol that two declarations bind with different signatures. Packages
-/// may bind the same symbol so long as they agree on its C signature.
+/// Reports declarations that disagree about a C symbol or about what a Trout name binds.
+/// Packages may bind one C symbol, under one name or several, so long as they agree on its
+/// C signature; one Trout name must bind one C symbol because lowering resolves it globally.
 pub(crate) fn check_shared_symbols(files: &[SourceFile], out: &mut Vec<CheckDiagnostic>) {
-    let mut seen: BTreeMap<&str, (Option<&str>, &FnSig)> = BTreeMap::new();
+    let mut by_symbol: BTreeMap<&str, (Option<&str>, &FnSig)> = BTreeMap::new();
+    let mut by_name: BTreeMap<&str, (Option<&str>, &str)> = BTreeMap::new();
     for file in files {
         let pkg = file.package_id.as_deref();
+        let place = |p: Option<&str>| p.map_or_else(String::new, |p| format!(" (package `{p}`)"));
         for item in &file.items {
             let TopItemKind::ExternBlock(ex) = &item.kind else {
                 continue;
             };
-            for sig in &ex.fns {
-                match seen.get(sig.name.as_str()) {
+            for (sig, symbol) in ex.bindings() {
+                match by_symbol.get(symbol) {
                     Some((first_pkg, first)) if !same_c_signature(first, sig) => {
                         out.push(diag(
                             sig,
                             sig.span,
                             format!(
-                                "C symbol `{}` is declared with conflicting signatures{}{}",
-                                sig.name,
-                                first_pkg.map_or_else(String::new, |p| format!(
-                                    " (first in package `{p}`)"
-                                )),
-                                pkg.map_or_else(String::new, |p| format!(
-                                    " (again in package `{p}`)"
-                                )),
+                                "C symbol `{symbol}` is declared with conflicting signatures{} and{}",
+                                place(*first_pkg),
+                                place(pkg),
                             ),
                         ));
                     }
                     Some(_) => {}
                     None => {
-                        seen.insert(&sig.name, (pkg, sig));
+                        by_symbol.insert(symbol, (pkg, sig));
+                    }
+                }
+                match by_name.get(sig.name.as_str()) {
+                    Some((first_pkg, first)) if *first != symbol => {
+                        out.push(diag(
+                            sig,
+                            sig.span,
+                            format!(
+                                "`trusted extern` function `{}` binds C symbol `{symbol}` but is already bound to `{first}`{}; rename one or use `@link_name`",
+                                sig.name,
+                                place(*first_pkg),
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
+                    None => {
+                        by_name.insert(&sig.name, (pkg, symbol));
                     }
                 }
             }

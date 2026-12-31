@@ -163,6 +163,18 @@ pub enum ImplMemberKind {
 pub struct ExternBlock {
     pub abi: String,
     pub fns: Vec<FnSig>,
+    /// `@link_name("c_symbol")` of each function in `fns`, by position.
+    pub link_names: Vec<Option<String>>,
+}
+
+impl ExternBlock {
+    /// Each function with the C symbol it binds: its `@link_name`, else its own name.
+    pub fn bindings(&self) -> impl Iterator<Item = (&FnSig, &str)> {
+        self.fns.iter().enumerate().map(|(i, sig)| {
+            let symbol = self.link_names.get(i).and_then(Option::as_deref);
+            (sig, symbol.unwrap_or(&sig.name))
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

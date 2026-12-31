@@ -324,16 +324,21 @@ pub fn check_workspace_with_policy(
                 }
                 TopItemKind::ExternBlock(ex) => {
                     crate::extern_abi::check_block(ex, &mut diagnostics);
-                    for sig in &ex.fns {
+                    for (sig, c_symbol) in ex.bindings() {
                         let audit_sym = if is_dep {
                             display_pkg_symbol(&sig.name, pkg_name)
                         } else {
                             sig.name.clone()
                         };
-                        let audit_detail = if let Some(pkg) = pkg_name.filter(|_| is_dep) {
-                            format!("package `{pkg}`: trusted extern \"{}\"", ex.abi)
+                        let bound = if c_symbol == sig.name {
+                            String::new()
                         } else {
-                            format!("trusted extern \"{}\"", ex.abi)
+                            format!(" binding C symbol `{c_symbol}`")
+                        };
+                        let audit_detail = if let Some(pkg) = pkg_name.filter(|_| is_dep) {
+                            format!("package `{pkg}`: trusted extern \"{}\"{bound}", ex.abi)
+                        } else {
+                            format!("trusted extern \"{}\"{bound}", ex.abi)
                         };
                         trust_audit.push(TrustAuditEntry {
                             package: pkg_name.filter(|_| is_dep).map(str::to_string),

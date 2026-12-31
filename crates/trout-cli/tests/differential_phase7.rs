@@ -411,3 +411,24 @@ fn only_called_externs_are_imported_and_wrappers_cannot_collide_with_trout_funct
     assert!(exports.contains(&"trout_ffi_foo"));
     assert!(!exports.iter().any(|n| n.contains("never_called")));
 }
+
+#[test]
+fn link_name_imports_the_c_symbol_once_and_keeps_trout_named_wrappers() {
+    let src = "trusted extern \"C\" {\n    @link_name(\"c_ver\")\n    fn ver_a() -> i64 ! FFI\n    @link_name(\"c_ver\")\n    fn ver_b() -> i64 ! FFI\n}\n\
+               pub fn go() -> i64 ! FFI { ver_a() + ver_b() }\n";
+    let ast = parse_source(src).unwrap();
+    let mir = lower_to_mir("link_name_mod", &[ast], &BTreeMap::new()).unwrap();
+    let imports: Vec<&str> = mir
+        .extern_fns
+        .iter()
+        .map(|f| f.name.as_str())
+        .filter(|n| !n.starts_with("trout_rt_"))
+        .collect();
+    assert_eq!(imports, ["c_ver"]);
+    let exports: Vec<&str> = mir
+        .functions
+        .iter()
+        .map(|f| f.export_name.as_str())
+        .collect();
+    assert!(exports.contains(&"trout.ffi.ver_a") && exports.contains(&"trout.ffi.ver_b"));
+}
