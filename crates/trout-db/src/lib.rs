@@ -131,6 +131,19 @@ impl TroutDb {
         self.disk_cache_dir.as_deref()
     }
 
+    /// Open a loose CLI project on disk, following imports from all explicit inputs.
+    pub fn from_loose_files(entry: &Path, additional: &[String]) -> Result<Self, String> {
+        let inputs = trout_check::manifest::discover_loose_files(entry, additional)
+            .map_err(|e| e.to_string())?;
+        let (units, resolutions) = trout_check::stdlib::link_local(inputs.units, entry, "<loose>")
+            .map_err(|e| e.to_string())?;
+        let mut db = Self::new();
+        db.index_source = Some(IndexSource::Loose(entry.to_owned()));
+        db.set_resolved_files(units);
+        db.resolutions = resolutions;
+        Ok(db)
+    }
+
     pub fn set_file(
         &mut self,
         path: impl Into<String>,

@@ -83,7 +83,7 @@ Compiler clients can call `TroutDb::declaration_index()` once a project or loose
 
 ## Import resolution API (P0)
 
-A manifest build discovers modules from each package's entry directory. A consumer can select a public item from a dependency submodule even when the dependency's entry does not import it. Loose builds bind the explicitly supplied files. Package and toolchain modules share the same binding rules. The toolchain supplies the reserved `std` root.
+A manifest build discovers modules from each package's entry directory. A consumer can select a public item from a dependency submodule even when the dependency's entry does not import it. Loose builds discover imports from the first input and any extra files named on the command line, using the first input’s directory as the source base. Package and toolchain modules share the same binding rules. The toolchain supplies the reserved `std` root.
 
 `ResolvedProject::resolutions` and `TroutDb::resolutions()` expose the bindings from that load. Look up an import by its original file and local alias in `imports()`. A module binding identifies its defining file and resolved package slot. An item binding also carries the declaration and its source span. A spelling can have separate type and value bindings. For a written reference, `reference(file, span)` returns the declaration selected by the import or qualified path. For associated paths, `remaining_segments` counts the suffix resolved on that owner. Use `DeclarationTarget::declaration_id(&context)` with the snapshot's `IndexContext` to look up the original record in the declaration index.
 

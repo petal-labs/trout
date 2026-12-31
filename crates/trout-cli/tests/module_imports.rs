@@ -334,3 +334,129 @@ fn a_bad_qualifier_cannot_select_a_same_named_type() {
         assert!(error.contains("jsno::Packet"), "{error}");
     }
 }
+
+#[test]
+fn loose_entry_discovers_transitive_siblings_and_explicit_seeds_once() {
+    let root = NativeScratch::create().unwrap();
+    write(
+        &root,
+        "main.tr",
+        "use left\nuse right\nfn main() ! IO { println(left::value() + right::value()) }",
+    );
+    write(
+        &root,
+        "left.tr",
+        "use shared::leaf as l\npub fn value() -> i64 { l::answer() }",
+    );
+    write(
+        &root,
+        "right/mod.tr",
+        "use shared::leaf::answer as get\npub fn value() -> i64 { get() }",
+    );
+    write(
+        &root,
+        "shared/leaf.tr",
+        "pub fn answer() -> i64 { 21 }\n@test\nfn sibling_test() { assert_eq(answer(), 21) }",
+    );
+    write(
+        &root,
+        "extra.tr",
+        "use other\nfn extra() -> i64 { other::number() }",
+    );
+    write(&root, "other.tr", "pub fn number() -> i64 { 1 }");
+    write(&root, "unrelated.tr", "invalid source");
+    let invoke = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_trout"))
+            .current_dir(&*root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(invoke(&["check", "--json", "main.tr"]).trim(), "[]");
+    assert_eq!(invoke(&["run", "main.tr"]).trim(), "42");
+    assert!(invoke(&["test", "--json", "main.tr"]).contains("\"passed\": 1"));
+    let additional =
+        ["shared/leaf.tr", "./left.tr", "extra.tr"].map(|p| root.join(p).display().to_string());
+    let graph =
+        trout_check::manifest::discover_loose_files(&root.join("main.tr"), &additional).unwrap();
+    assert_eq!((graph.units.len(), graph.source_reads), (6, 6));
+}
+
+#[test]
+fn loose_inputs_load_paired_specs_from_either_spelling() {
+    let root = NativeScratch::create().unwrap();
+    write(&root, "main.tr", "fn main() -> i64 { marker() }");
+    write(
+        &root,
+        "main.spec.tr",
+        "pub ghost fn valid(x: i64) -> bool { x > 0 }",
+    );
+    write(&root, "marker.tr", "fn marker() -> i64 { 42 }");
+    for entry in ["main.spec.tr", "main.tr", "marker.tr"] {
+        let additional = if entry == "marker.tr" {
+            "main.spec.tr"
+        } else {
+            "marker.tr"
+        };
+        let db = TroutDb::from_loose_files(
+            &root.join(entry),
+            &[root.join(additional).display().to_string()],
+        )
+        .unwrap();
+        assert_eq!(db.parsed_entries().len(), 3);
+        assert!(db.declaration_index().is_ok());
+    }
+}
+
+#[test]
+fn loose_check_reports_missing_imports_and_cycles_at_the_importing_file() {
+    let root = NativeScratch::create().unwrap();
+    write(&root, "main.tr", "use view\nfn f() {}");
+    for (source, expected) in [
+        (
+            "use nonexist\nfn f() {}",
+            "unresolved module or item import nonexist",
+        ),
+        ("use missing::nested\nfn f() {}", "missing::nested"),
+        ("use main\nfn f() {}", "cyclic module import"),
+    ] {
+        write(&root, "view.tr", source);
+        let out = Command::new(env!("CARGO_BIN_EXE_trout"))
+            .current_dir(&*root)
+            .args(["check", "main.tr"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains(expected) && err.contains("view.tr:"),
+            "{err}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn loose_imports_and_explicit_seeds_stay_inside_the_entry_directory() {
+    let root = NativeScratch::create().unwrap();
+    write(&root, "outside.tr", "pub fn value() -> i64 { 1 }");
+    write(&root, "src/main.tr", "use view");
+    std::os::unix::fs::symlink(root.join("outside.tr"), root.join("src/view.tr")).unwrap();
+    let load = |args: &[String]| {
+        trout_check::manifest::discover_loose_files(&root.join("src/main.tr"), args)
+            .err()
+            .expect("a source outside the entry directory must be refused")
+    };
+    assert!(load(&[]).message.contains("view.tr"));
+    write(&root, "src/main.tr", "fn main() {}");
+    assert!(
+        load(&[root.join("outside.tr").display().to_string()])
+            .message
+            .contains("outside.tr")
+    );
+}

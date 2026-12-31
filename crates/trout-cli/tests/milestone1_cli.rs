@@ -27,9 +27,6 @@ fn cli_verifies_milestone1_prefix_sums_and_returns_proven_json() {
             root.join("examples/prefix_sums/prefix.spec.tr")
                 .to_str()
                 .unwrap(),
-            root.join("examples/prefix_sums/prefix.tr")
-                .to_str()
-                .unwrap(),
         ])
         .output()
         .expect("failed to execute trout");
@@ -47,13 +44,15 @@ fn cli_verifies_milestone1_prefix_sums_and_returns_proven_json() {
 
 #[test]
 fn cli_reports_no_certificate_for_function_without_contracts() {
-    let root = repo_root();
+    let tmp = trout_llvm::NativeScratch::create().unwrap();
+    std::fs::copy(
+        repo_root().join("examples/moving_avg/stats.tr"),
+        tmp.join("stats.tr"),
+    )
+    .unwrap();
     let out = Command::new(trout_bin())
-        .args([
-            "verify",
-            root.join("examples/moving_avg/stats.tr").to_str().unwrap(),
-            "--json",
-        ])
+        .current_dir(&*tmp)
+        .args(["verify", "stats.tr", "--json"])
         .output()
         .expect("failed to execute trout");
     assert!(out.status.success(), "expected verify success");

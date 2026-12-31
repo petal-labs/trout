@@ -255,20 +255,8 @@ pub(crate) fn load_db_with_options(
         }
         return Ok(db);
     }
-    if paths.is_empty() {
-        return Err(missing_manifest_error());
-    }
-    let mut db = TroutDb::new();
-    let sources = trout_check::paths::unique_inputs(paths)
-        .into_iter()
-        .map(|p| {
-            fs::read_to_string(p)
-                .map(|src| (p.clone(), src))
-                .map_err(|e| format!("failed to read `{p}`: {e}"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    db.set_files(sources)?;
-    Ok(db)
+    let (entry, additional) = paths.split_first().ok_or_else(missing_manifest_error)?;
+    TroutDb::from_loose_files(Path::new(entry), additional)
 }
 
 fn collect_project_tr_files(root: &Path) -> Result<Vec<PathBuf>, String> {

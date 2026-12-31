@@ -1210,18 +1210,7 @@ pub(crate) fn discover_sources(
     ) {
         return Err(crate::paths::invalid(&entry));
     }
-    let mut loader = ModuleLoader {
-        base,
-        sources,
-        entry: &entry,
-        aliases,
-        visited: Default::default(),
-        visiting: Vec::new(),
-        ordered: Vec::new(),
-        pending: Default::default(),
-        source_reads: 0,
-        cache_hits: 0,
-    };
+    let mut loader = ModuleLoader::new(&entry, base, aliases, sources);
     loader.visit(&entry)?;
     for path in sources.keys().filter(|p| p.starts_with(base)) {
         loader.visit(path)?;
@@ -1241,11 +1230,48 @@ pub(crate) fn discover_sources(
                 ),
             })?;
     }
-    Ok(DiscoveredModules {
-        units: loader.ordered,
-        source_reads: loader.source_reads,
-        cache_hits: loader.cache_hits,
-    })
+    Ok(loader.finish())
+}
+
+/// Load the first loose input and every explicitly requested or imported module
+/// into one graph. In-memory editor buffers continue to use their caller's file set.
+pub fn discover_loose_files(
+    first: &Path,
+    additional: &[String],
+) -> Result<DiscoveredModules, ManifestError> {
+    fn canonical(path: &Path) -> Result<PathBuf, ManifestError> {
+        path.canonicalize()
+            .map_err(|e| crate::stdlib::error(format!("failed to read `{}`: {e}", path.display())))
+    }
+
+    let first = canonical(first)?;
+    let base = first
+        .parent()
+        .ok_or_else(|| crate::paths::invalid(&first))?;
+    // A paired spec selects its implementation as the entry. Explicit standalone
+    // specs also occur in verification inputs with separately named implementations.
+    let implementation = crate::identity::implementation_path(&first);
+    let entry = if implementation != first && implementation.is_file() {
+        canonical(&implementation)?
+    } else {
+        first.clone()
+    };
+    let aliases = BTreeMap::new();
+    let sources = BTreeMap::new();
+    let mut loader = ModuleLoader::new(&entry, base, &aliases, &sources);
+    loader.visit(&entry)?;
+    if entry != first {
+        loader.visit(&first)?;
+    }
+    for extra in additional {
+        let path = canonical(Path::new(extra))?;
+        loader.visit(&path)?;
+        let implementation = crate::identity::implementation_path(&path);
+        if implementation != path && implementation.is_file() {
+            loader.visit(&canonical(&implementation)?)?;
+        }
+    }
+    Ok(loader.finish())
 }
 
 struct ModuleLoader<'a> {
@@ -1260,7 +1286,35 @@ struct ModuleLoader<'a> {
     ordered: Vec<crate::stdlib::SourceUnit>,
     pending: BTreeMap<PathBuf, (String, SourceFile)>,
 }
-impl ModuleLoader<'_> {
+impl<'a> ModuleLoader<'a> {
+    fn new(
+        entry: &'a Path,
+        base: &'a Path,
+        aliases: &'a BTreeMap<String, String>,
+        sources: &'a BTreeMap<PathBuf, &'a str>,
+    ) -> Self {
+        Self {
+            base,
+            sources,
+            entry,
+            aliases,
+            visited: Default::default(),
+            visiting: Vec::new(),
+            ordered: Vec::new(),
+            pending: Default::default(),
+            source_reads: 0,
+            cache_hits: 0,
+        }
+    }
+
+    fn finish(self) -> DiscoveredModules {
+        DiscoveredModules {
+            units: self.ordered,
+            source_reads: self.source_reads,
+            cache_hits: self.cache_hits,
+        }
+    }
+
     fn read(&mut self, path: &Path) -> Result<&SourceFile, ManifestError> {
         if let Some(&i) = self.visited.get(path) {
             self.cache_hits += 1;
@@ -1329,39 +1383,39 @@ impl ModuleLoader<'_> {
             Some((parent, member)) => (self.locate(parent)?, member),
             None => (Some(self.entry.to_owned()), name),
         };
-        if let Some(module) = module {
-            if let Some(owner) = parent {
-                let spec = owner.with_extension("spec.tr");
-                for path in [owner, spec] {
-                    if path.is_file() {
-                        let path = path
-                            .canonicalize()
-                            .map_err(|_| crate::paths::invalid(&path))?;
-                        if !path.starts_with(self.base) {
-                            return Err(crate::paths::invalid(&path));
-                        }
-                        if let Some(span) =
-                            crate::imports::declaration_span(self.read(&path)?, member)
-                        {
-                            return Err(crate::stdlib::error(format!(
-                                "ambiguous import {name}: module {} and declaration {}:{}",
-                                module.display(),
-                                path.display(),
-                                span.start
-                            )));
-                        }
+        if let Some(owner) = parent {
+            let spec = owner.with_extension("spec.tr");
+            for path in [&owner, &spec] {
+                let path = if path.is_file() {
+                    path.canonicalize()
+                        .map_err(|_| crate::paths::invalid(path))?
+                } else if self.sources.contains_key(path) {
+                    path.clone()
+                } else {
+                    continue;
+                };
+                if !path.starts_with(self.base) {
+                    return Err(crate::paths::invalid(&path));
+                }
+                if let Some(span) = crate::imports::declaration_span(self.read(&path)?, member) {
+                    if let Some(module) = module {
+                        return Err(crate::stdlib::error(format!(
+                            "ambiguous import {name}: module {} and declaration {}:{}",
+                            module.display(),
+                            path.display(),
+                            span.start
+                        )));
                     }
+                    return Ok((owner.clone(), true));
                 }
             }
-            Ok((module, false))
-        } else {
-            parent.map(|p| (p, true)).ok_or_else(|| {
-                crate::stdlib::error(format!(
-                    "unresolved module import {name} under {}",
-                    self.base.display()
-                ))
-            })
         }
+        module.map(|p| (p, false)).ok_or_else(|| {
+            crate::stdlib::error(format!(
+                "unresolved module or item import {name} under {}",
+                self.base.display()
+            ))
+        })
     }
 
     fn visit(&mut self, path: &Path) -> Result<(), ManifestError> {
