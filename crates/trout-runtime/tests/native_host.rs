@@ -5,6 +5,13 @@
 mod contract;
 
 fn main() {
+    // `cargo nextest` asks for the test names, then for the ignored ones, before it runs anything.
+    if std::env::args().any(|arg| arg == "--list") {
+        if !std::env::args().any(|arg| arg == "--ignored") {
+            println!("native_host: test");
+        }
+        return;
+    }
     #[cfg(any(unix, windows))]
     contract::run();
 }

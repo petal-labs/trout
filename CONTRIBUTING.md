@@ -24,6 +24,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+`cargo test` runs one test program at a time. [cargo-nextest](https://nexte.st) runs them in parallel, as CI does. Most tests run the `trout` binary, so a lightly optimized build also helps when you run the whole suite:
+
+```sh
+CARGO_PROFILE_DEV_OPT_LEVEL=1 cargo nextest run --workspace
+```
+
+Development builds keep line numbers in backtraces but leave out variable information to save disk space. Set `CARGO_PROFILE_DEV_DEBUG=full` to inspect variables in a debugger.
+
 ### Documentation and examples
 
 The [language guide](docs/book/src/SUMMARY.md) uses mdBook. Each `trout` code block is a standalone program. The verifier script checks formatting, verifies contracts, runs tests, and runs programs that define `main`. Mark an example that should fail with `trout,compile-fail`.
@@ -40,17 +48,19 @@ The [WebAssembly examples](examples/wasm/) run with Node.js for freestanding mod
 
 ### Additional CI checks
 
-For the [PR checks](.github/workflows/ci.yml), install Python 3.11+, `cargo-deny`, `cargo-llvm-cov` and Rust's `llvm-tools-preview` component.
+For the [PR checks](.github/workflows/ci.yml), install Python 3.11+, `cargo-deny`, `cargo-llvm-cov`, `cargo-nextest` and Rust's `llvm-tools-preview` component.
 
 ```sh
 python3 ci/quality.py
 cargo deny --locked check advisories bans licenses
-cargo llvm-cov --workspace --locked --json --summary-only --output-path target/coverage.json
+cargo llvm-cov nextest --workspace --locked --json --summary-only --output-path target/coverage.json
 python3 ci/quality.py --coverage target/coverage.json
 cargo build -p trout-cli
 python3 ci/test_cli.py
 bash ci/spec-baseline.sh origin/main
 ```
+
+A pull request that changes only `docs/` or Markdown files in the repository root skips the build and test jobs. Changes under `docs/book/` still check the book's listings. [`ci/change_scope.py`](ci/change_scope.py) makes that decision, and the `CI gate` check reports the overall result.
 
 The coverage check enforces an 85% line minimum separately for the kernel, core, checker, verifier, MIR and registry crates. The [spec lock check](ci/spec-baseline.sh) compares the prefix sums sources and committed lock against the approved base revision.
 
