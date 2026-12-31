@@ -211,18 +211,18 @@ pub fn call_bad_ens() -> i64 ! FFI {
         approved.diagnostics
     );
 
-    // 2. Lower to MIR and verify `MirExternFn` imports + `trout_ffi_*` guarded wrappers exist!
+    // 2. Lower to MIR and verify `MirExternFn` imports + `trout.ffi.*` guarded wrappers exist!
     let mir = lower_to_mir("ffi_guard_mod", &[ast], &BTreeMap::new()).unwrap();
     assert_eq!(mir.extern_fns.len(), 3);
     assert!(
         mir.functions
             .iter()
-            .any(|f| f.export_name == "trout_ffi_c_checked_add")
+            .any(|f| f.export_name == "trout.ffi.c_checked_add")
     );
     assert!(
         mir.functions
             .iter()
-            .any(|f| f.export_name == "trout_ffi_c_buggy_neg")
+            .any(|f| f.export_name == "trout.ffi.c_buggy_neg")
     );
 
     // 3. Compile REAL C library + C driver and link against BOTH Cranelift and LLVM -O3 objects!
@@ -386,4 +386,28 @@ int main(int argc, char **argv) {
     }
 
     let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn only_called_externs_are_imported_and_wrappers_cannot_collide_with_trout_functions() {
+    let src = "trusted extern \"C\" {\n    fn foo() -> i64 ! FFI\n    fn never_called(x: i64) -> i64 ! FFI\n}\n\
+               pub fn ffi_foo() -> i64 { 7 }\n\
+               pub fn go() -> i64 ! FFI { foo() + ffi_foo() }\n";
+    let ast = parse_source(src).unwrap();
+    let mir = lower_to_mir("ffi_usage_mod", &[ast], &BTreeMap::new()).unwrap();
+    let imports: Vec<&str> = mir
+        .extern_fns
+        .iter()
+        .map(|f| f.name.as_str())
+        .filter(|n| !n.starts_with("trout_rt_"))
+        .collect();
+    assert_eq!(imports, ["foo"]);
+    let exports: Vec<&str> = mir
+        .functions
+        .iter()
+        .map(|f| f.export_name.as_str())
+        .collect();
+    assert!(exports.contains(&"trout.ffi.foo"));
+    assert!(exports.contains(&"trout_ffi_foo"));
+    assert!(!exports.iter().any(|n| n.contains("never_called")));
 }

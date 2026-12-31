@@ -452,7 +452,14 @@ impl Parser {
         self.expect(&TokenKind::LBrace, "`{`")?;
         let mut fns = Vec::new();
         while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
-            self.eat_kw(Keyword::Pub);
+            if self.at_kw(Keyword::Pub) {
+                return Err(ParseError {
+                    code: "E0106",
+                    message: "`pub` is not allowed inside `trusted extern`; wrap the extern in a `pub fn`"
+                        .into(),
+                    span: self.peek().span,
+                });
+            }
             fns.push(self.parse_fn_sig()?);
         }
         self.expect(&TokenKind::RBrace, "`}`")?;

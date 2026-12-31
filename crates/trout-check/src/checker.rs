@@ -323,6 +323,7 @@ pub fn check_workspace_with_policy(
                     }
                 }
                 TopItemKind::ExternBlock(ex) => {
+                    crate::extern_abi::check_block(ex, &mut diagnostics);
                     for sig in &ex.fns {
                         let audit_sym = if is_dep {
                             display_pkg_symbol(&sig.name, pkg_name)
@@ -422,6 +423,7 @@ pub fn check_workspace_with_policy(
     );
     crate::test_refs::check(files, &mut diagnostics);
     crate::duplicates::check(files, &mut diagnostics);
+    crate::extern_abi::check_shared_symbols(files, &mut diagnostics);
     for s in &struct_decls {
         let info = compute_struct_layout(s, &struct_layouts);
         struct_layouts.insert(s.name.clone(), info);
@@ -1397,6 +1399,8 @@ struct CallIndex<'a> {
     specs: BTreeMap<&'a str, &'a SpecDecl>,
     implementations: BTreeSet<(&'a str, &'a str)>,
     names: crate::callable_keys::CallableNames,
+    /// `trusted extern` signatures by C symbol; they take priority over Trout functions.
+    externs: BTreeMap<String, &'a FnSig>,
 }
 
 impl<'a> CallIndex<'a> {
@@ -1447,6 +1451,11 @@ impl<'a> CallIndex<'a> {
                                 }
                             }
                         }
+                    }
+                }
+                TopItemKind::ExternBlock(ex) => {
+                    for sig in &ex.fns {
+                        index.externs.entry(sig.name.clone()).or_insert(sig);
                     }
                 }
                 TopItemKind::Spec(s) => {
@@ -1762,6 +1771,61 @@ impl CallChecker<'_> {
                 self.expect(&arg.expr, ty);
             }
         }
+    }
+
+    /// Checks a call of a `trusted extern` function against its declared C signature.
+    fn check_extern_call(
+        &mut self,
+        call_span: Span,
+        sig: &FnSig,
+        args: &[CallArg],
+    ) -> Result<Option<ValueType>, String> {
+        if args.len() != sig.params.len() {
+            return Err(format!(
+                "`trusted extern` function `{}` expects {} arguments, got {}",
+                sig.name,
+                sig.params.len(),
+                args.len()
+            ));
+        }
+        for (param, arg) in sig.params.iter().zip(args) {
+            let Param::Named {
+                name,
+                ty: ParamType::Type(formal),
+                ..
+            } = param
+            else {
+                continue;
+            };
+            if arg.mode != ParamMode::In {
+                return Err(format!(
+                    "`trusted extern` function `{}` takes parameter `{name}` by value",
+                    sig.name
+                ));
+            }
+            let Some(expected) = ValueType::from_ast(formal, &BTreeMap::new()) else {
+                continue;
+            };
+            self.expect(&arg.expr, &expected);
+            if let Some(actual) = self.types.get(&arg.expr.span) {
+                let literal_fits = (expected.is_integer()
+                    && matches!(arg.expr.kind, ExprKind::IntLit(_)))
+                    || (expected.is_float() && matches!(arg.expr.kind, ExprKind::FloatLit(_)));
+                if !literal_fits && *actual != expected {
+                    return Err(format!(
+                        "expected `{}` for `{name}` of `trusted extern` function `{}`, found `{}`",
+                        expected.name, sig.name, actual.name
+                    ));
+                }
+            }
+        }
+        if sig.ret_type.is_none() {
+            self.unit_calls.insert(call_span);
+        }
+        Ok(sig
+            .ret_type
+            .as_ref()
+            .and_then(|t| ValueType::from_ast(t, &BTreeMap::new())))
     }
 
     /// Expected types of call arguments, from the parameters with the bindings known so far.
@@ -2211,6 +2275,9 @@ impl CallChecker<'_> {
             {
                 return Ok(Some(ret));
             }
+        }
+        if let Some(sig) = self.index.externs.get(&name).copied() {
+            return self.check_extern_call(call_span, sig, args);
         }
         let decl = if matches!(target.kind, ExprKind::Path(_)) {
             self.index.statics.get(&name)
