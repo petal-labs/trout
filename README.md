@@ -18,12 +18,13 @@ Trout compiles to native code and WebAssembly, uses explicit memory pools withou
 
 ## Quick start
 
-Install [Clang](docs/book/src/introduction.md#install-trout), then get Trout from [GitHub Releases](https://github.com/petal-labs/trout/releases), [build from source](CONTRIBUTING.md#build-from-source), or use Homebrew on macOS (Apple Silicon) or Linux (x86-64).
+Install the latest release on Linux x86-64 or Apple Silicon macOS.
 
 ```sh
-brew install petal-labs/tap/trout
-trout doctor
+curl -fsSL https://troutlang.com/install.sh | sh
 ```
+
+Follow the printed PATH instruction if needed, then run `trout doctor`. Native builds need [Clang](docs/book/src/introduction.md#install-trout). You can also use `brew install petal-labs/tap/trout`, download a [release archive](https://github.com/petal-labs/trout/releases/latest), or [build the development CLI](CONTRIBUTING.md#build-from-source).
 
 ## Check a rule with `spec`
 

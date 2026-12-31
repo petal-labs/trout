@@ -6,7 +6,13 @@ Trout is a systems programming language that compiles to native code and WebAsse
 
 Install **Clang** for native linking. On macOS it comes with the Xcode Command Line Tools. On Debian or Ubuntu, run `sudo apt-get install clang`. You can use Trout without installing Rust.
 
-Download the [release archive](https://github.com/petal-labs/trout/releases) for Linux x86-64 or macOS Apple Silicon and add its `bin` directory to your `PATH`. If you use Homebrew, run `brew install petal-labs/tap/trout` instead.
+On Linux x86-64 or Apple Silicon macOS, install the latest release in your home directory:
+
+```sh
+curl -fsSL https://troutlang.com/install.sh | sh
+```
+
+Follow the installer’s PATH instruction if it prints one. To install manually, download the [release archive](https://github.com/petal-labs/trout/releases) for Linux x86-64 or macOS Apple Silicon and add its `bin` directory to your `PATH`. If you use Homebrew, run `brew install petal-labs/tap/trout` instead.
 
 ```sh
 trout --version
