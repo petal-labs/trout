@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Paired native namespace workloads. See benchmarks/README.md for commands."""
 import argparse
+import gzip
 import hashlib
 import itertools
 import json
 import math
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -68,6 +70,17 @@ def digest(files):
 
 def command_version(command):
     return subprocess.check_output(command, text=True, stderr=subprocess.STDOUT).strip()
+
+
+def linker_version():
+    if os.name == "nt":
+        command = [os.environ.get("TROUT_LINKER", "lld-link"), "--version"]
+    elif sys.platform == "darwin":
+        command = [os.environ.get("TROUT_LINKER", "ld"), "-v"]
+    else:
+        command = [os.environ.get("TROUT_LINKER", "ld"), "--version"]
+    result = subprocess.run(command, capture_output=True, text=True)
+    return (result.stdout + result.stderr).strip().splitlines()[0]
 
 
 def toolchain(root, profile):
@@ -250,6 +263,10 @@ def compare(report):
                            f"{case}: incompatible object cache states")
                 expect(a["artifact"]["exports"] == b["artifact"]["exports"], "different entry symbols")
             for phase, metrics in a["phases"].items():
+                fields = {"wall_ms", "maxrss_kib"}
+                if phase.startswith("edit-"):
+                    fields.add("first_test_ms")
+                expect(set(metrics) == fields, f"{phase}: incomplete sample")
                 expect(metrics.keys() == b["phases"][phase].keys(), "incompatible metrics")
                 for metric, base in metrics.items():
                     cand = b["phases"][phase][metric]
@@ -282,6 +299,10 @@ def compare(report):
             else:
                 status = "pass"
             decisions[key] = dict(status=status, median=median, p95=p95)
+            if phase == "runtime" and metric == "wall_ms":
+                decisions[key]["executions_per_second"] = {"base": 1000 / median["base"], "candidate": 1000 / median["cand"]}
+            if metric == "first_test_ms":
+                decisions[key]["candidate_within_100ms"] = median["cand"] <= 100
     expect(bool(decisions), "empty comparison")
     return decisions
 
@@ -293,6 +314,9 @@ def capture(args):
                 backend=args.backend, pairs=args.pairs, warmups=args.warmups, aa=args.aa,
                 repeated=args.repeated, base_layout=args.base_layout, seed=SEED, rustc=command_version(["rustc", "-Vv"]),
                 cc=command_version([os.environ.get("TROUT_CC", "clang"), "--version"]),
+                linker=linker_version(), target=f"{platform.machine()}-{sys.platform}-native",
+                build_commands=["cargo build --locked " + ("--release " if args.profile == "release" else "") + "-p trout-cli",
+                                "cargo build --locked " + ("--profile runtime " if args.profile == "release" else "") + "-p trout-rt-abi"],
                 cache="fresh work directory per lane and trial; OS page cache retained")
     report = dict(schema=1, meta=meta, cases={}, unsupported=[
         "internal module-load, symbol lookup and proof invalidation counters",
@@ -348,7 +372,11 @@ def main():
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(report, separators=(",", ":")) + "\n")
     else:
-        report = json.loads(args.report.read_text())
+        if args.report.suffix == ".gz":
+            with gzip.open(args.report, "rt", encoding="utf-8") as stream:
+                report = json.load(stream)
+        else:
+            report = json.loads(args.report.read_text())
     decisions = compare(report)
     print(json.dumps(decisions, indent=2))
     statuses = {v["status"] for v in decisions.values()}
