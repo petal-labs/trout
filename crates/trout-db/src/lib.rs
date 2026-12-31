@@ -124,9 +124,11 @@ impl TroutDb {
         &mut self,
         changes: impl IntoIterator<Item = (String, String)>,
     ) -> Result<(), String> {
-        let mut changes = changes.into_iter().peekable();
-        let first_path = changes.peek().map(|(path, _)| PathBuf::from(path));
-        let mut roots: BTreeMap<_, _> = changes.collect();
+        // Preserve the entry before sorting. The CLI already owns a Vec, which the
+        // map's bulk collection can reuse once the first path has been recorded.
+        let changes: Vec<_> = changes.into_iter().collect();
+        let first_path = changes.first().map(|(path, _)| PathBuf::from(path));
+        let mut roots: BTreeMap<_, _> = changes.into_iter().collect();
         for path in &self.source_roots {
             roots
                 .entry(path.clone())

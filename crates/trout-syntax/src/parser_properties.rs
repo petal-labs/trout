@@ -12,7 +12,7 @@ fn structural_parse(source: &str) -> SourceFile {
     for token in &mut tokens {
         token.span = Span::default();
     }
-    Parser { tokens, pos: 0 }.parse_file().unwrap()
+    Parser::new(tokens).parse_file().unwrap()
 }
 
 fn round_trip(source: &str, ast: &SourceFile) {

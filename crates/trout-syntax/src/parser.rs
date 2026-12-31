@@ -17,30 +17,38 @@ pub fn parse_source(src: &str) -> Result<SourceFile, ParseError> {
         message: e.message,
         span: e.span,
     })?;
-    let mut parser = Parser { tokens, pos: 0 };
-    parser.parse_file()
+    Parser::new(tokens).parse_file()
 }
 
 struct Parser {
-    tokens: Vec<Token>,
-    pos: usize,
+    tokens: std::vec::IntoIter<Token>,
+    previous_span: Span,
 }
 
 impl Parser {
+    fn new(tokens: Vec<Token>) -> Self {
+        Self {
+            tokens: tokens.into_iter(),
+            previous_span: Span::default(),
+        }
+    }
+
     fn peek(&self) -> &Token {
-        &self.tokens[self.pos.min(self.tokens.len() - 1)]
+        &self.tokens.as_slice()[0]
     }
 
     fn peek_nth(&self, n: usize) -> &Token {
-        &self.tokens[(self.pos + n).min(self.tokens.len() - 1)]
+        &self.tokens.as_slice()[n.min(self.tokens.len() - 1)]
     }
 
     fn bump(&mut self) -> Token {
-        let tok = self.tokens[self.pos.min(self.tokens.len() - 1)].clone();
-        if self.pos < self.tokens.len() - 1 {
-            self.pos += 1;
+        // Leave the EOF sentinel available for lookahead after a truncated input.
+        if self.tokens.len() == 1 {
+            return self.peek().clone();
         }
-        tok
+        let token = self.tokens.next().expect("lexer supplies EOF");
+        self.previous_span = token.span;
+        token
     }
 
     fn at(&self, kind: &TokenKind) -> bool {
@@ -98,16 +106,13 @@ impl Parser {
     }
 
     fn expect_ident(&mut self) -> Result<(String, Span), ParseError> {
-        match &self.peek().kind {
-            TokenKind::Ident(name) => {
-                let name = name.clone();
-                let tok = self.bump();
-                Ok((name, tok.span))
-            }
+        let token = self.bump();
+        match token.kind {
+            TokenKind::Ident(name) => Ok((name, token.span)),
             other => Err(ParseError {
                 code: "E0102",
                 message: format!("expected identifier, found {other:?}"),
-                span: self.peek().span,
+                span: token.span,
             }),
         }
     }
@@ -121,8 +126,7 @@ impl Parser {
     }
 
     fn take_comments(&mut self) -> Vec<String> {
-        let idx = self.pos.min(self.tokens.len() - 1);
-        std::mem::take(&mut self.tokens[idx].leading_comments)
+        std::mem::take(&mut self.tokens.as_mut_slice()[0].leading_comments)
     }
 
     fn parse_file(&mut self) -> Result<SourceFile, ParseError> {
@@ -261,7 +265,7 @@ impl Parser {
             });
         };
 
-        let end = self.tokens[self.pos.saturating_sub(1)].span;
+        let end = self.previous_span;
         Ok(TopItem {
             comments,
             attrs,
@@ -328,7 +332,7 @@ impl Parser {
                     span: self.peek().span,
                 });
             };
-            let end = self.tokens[self.pos.saturating_sub(1)].span;
+            let end = self.previous_span;
             members.push(SpecMember {
                 comments,
                 attrs,
@@ -413,7 +417,7 @@ impl Parser {
                 f.sig.inherited_generics = generics.len();
                 f.sig.generics.extend_from_slice(&generics);
             }
-            let end = self.tokens[self.pos.saturating_sub(1)].span;
+            let end = self.previous_span;
             members.push(ImplMember {
                 comments,
                 attrs,
@@ -511,7 +515,7 @@ impl Parser {
                 ParamMode::In
             };
             if self.eat_kw(Keyword::SelfKw) {
-                let p_end = self.tokens[self.pos.saturating_sub(1)].span;
+                let p_end = self.previous_span;
                 params.push(Param::Receiver {
                     mode,
                     span: p_start.merge(p_end),
@@ -1519,7 +1523,7 @@ impl Parser {
             if self.at(&TokenKind::Dot) {
                 self.bump();
                 if self.eat_kw(Keyword::Await) {
-                    let end = self.tokens[self.pos.saturating_sub(1)].span;
+                    let end = self.previous_span;
                     let span = expr.span.merge(end);
                     expr = Expr {
                         kind: ExprKind::Await(Box::new(expr)),
@@ -1623,7 +1627,7 @@ impl Parser {
     // prefix as an indexed expression. Only a following call specializes it.
     fn brackets_before_call(&self) -> bool {
         let mut depth = 0;
-        for (i, token) in self.tokens[self.pos..].iter().enumerate() {
+        for (i, token) in self.tokens.as_slice().iter().enumerate() {
             match token.kind {
                 TokenKind::LBracket => depth += 1,
                 TokenKind::RBracket => {

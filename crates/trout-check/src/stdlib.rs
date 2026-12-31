@@ -49,10 +49,7 @@ pub fn logical_path(name: &str) -> PathBuf {
 fn physical_name(path: &Path, source: &str, root: Option<&Path>) -> Option<String> {
     let path = path.canonicalize().ok()?;
     let rel = match root {
-        Some(root) => path
-            .strip_prefix(root.canonicalize().ok()?)
-            .ok()?
-            .to_owned(),
+        Some(root) => path.strip_prefix(root).ok()?.to_owned(),
         None => path.ancestors().skip(1).find_map(|dir| {
             if dir.file_name()? != "std" {
                 return None;
@@ -230,9 +227,13 @@ pub fn link(mut inputs: Vec<SourceUnit>) -> Result<Vec<SourceUnit>, ManifestErro
         root: discovery(),
         ..Library::default()
     };
-    for (path, source, ast) in &mut inputs {
-        if ast.std_module.is_none() {
-            ast.std_module = physical_name(path, source, library.root.as_deref());
+    // Every explicit input is tested against the same installation. If a configured
+    // root is inaccessible, it cannot identify a physical std file.
+    if let Ok(root) = library.root.as_deref().map(Path::canonicalize).transpose() {
+        for (path, source, ast) in &mut inputs {
+            if ast.std_module.is_none() {
+                ast.std_module = physical_name(path, source, root.as_deref());
+            }
         }
     }
     for (_, _, ast) in &mut inputs {

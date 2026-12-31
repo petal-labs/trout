@@ -613,18 +613,20 @@ fn cached_reports(
 
 /// Verifies the workspace, answering from the proof disk cache when every symbol hits. On a
 /// miss the whole workspace is verified and every cacheable report is stored.
-pub(crate) fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
-    let files = db.files();
+pub(crate) fn verify_with_cache(
+    files: &[trout_syntax::SourceFile],
+    db: &mut TroutDb,
+) -> Vec<VerificationReport> {
     let fp = db
         .disk_cache_dir()
         .is_some()
         .then(|| db.workspace_fingerprint());
     if let Some(fp) = &fp
-        && let Some(reports) = cached_reports(db, &files, fp)
+        && let Some(reports) = cached_reports(db, files, fp)
     {
         return reports;
     }
-    let reports = verify_workspace(&files, &db.trust_modules, &db.policy);
+    let reports = verify_workspace(files, &db.trust_modules, &db.policy);
     if let Some(fp) = &fp {
         store_proven_reports(db, &reports, fp);
     }
@@ -1271,17 +1273,22 @@ fn cmd_verify(args: &[String]) -> ExitCode {
         lock_violations = verify_against_baseline(&computed, &baseline, local.as_ref());
     }
 
-    // 2. Static semantic checks via TroutDb
-    let checked = db.check(CheckOptions {
-        strict_verify: strict,
-    });
+    // Check the same loaded files used for the lock and local verification.
+    let checked = trout_check::check_workspace_with_policy(
+        &files,
+        &db.trust_modules,
+        &db.package_policy,
+        CheckOptions {
+            strict_verify: strict,
+        },
+    );
 
     // 3. Formal verification (Tier 0 Alethe kernel checking + disk proof cache fallback)
     // An unresolved call has no valid callee contract to send to the solver.
     let reports = if checked.diagnostics.iter().any(|d| d.code == "E0216") {
         Vec::new()
     } else {
-        verify_with_cache(&mut db)
+        verify_with_cache(&files, &mut db)
     };
 
     let all_ok = lock_violations.is_empty()
@@ -1592,7 +1599,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let reports = verify_with_cache(&mut db);
+    let reports = verify_with_cache(&files, &mut db);
     for r in &reports {
         if !r.overall.is_proven() && !allow_unverified {
             eprintln!(
@@ -1962,7 +1969,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let reports = verify_with_cache(&mut db);
+    let reports = verify_with_cache(&files, &mut db);
     for r in &reports {
         if !r.overall.is_proven() && !options.allow_unverified {
             eprintln!(
@@ -2143,7 +2150,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let reports = verify_with_cache(&mut db);
+    let reports = verify_with_cache(&files, &mut db);
     for r in &reports {
         if !r.overall.is_proven() && !options.allow_unverified {
             eprintln!(

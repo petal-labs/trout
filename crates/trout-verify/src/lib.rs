@@ -546,6 +546,9 @@ pub fn spec_gaps(files: &[SourceFile]) -> Vec<SpecGap> {
             }
         }
     }
+    if spec_fns.is_empty() {
+        return Vec::new();
+    }
     let mut gaps = Vec::new();
     let mut reported = std::collections::BTreeSet::new();
     let mut implemented = std::collections::BTreeSet::new();

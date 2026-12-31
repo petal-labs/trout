@@ -225,7 +225,7 @@ fn verify_registry_packages(
         .collect();
     let obligations =
         registry_obligations(&files, pkgs, &trusted_unverified, &declared_unverified)?;
-    let reports = crate::verify_with_cache(db);
+    let reports = crate::verify_with_cache(&files, db);
     check_coverage(&obligations, &reports)
 }
 
