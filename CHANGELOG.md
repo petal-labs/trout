@@ -11,6 +11,8 @@
 
 ### Changes
 
+- Fixed imports from dependency directory modules. A module in `widgets/mod.tr` and its paired `mod.spec.tr` are available under `widgets`, including through a dependency alias.
+
 - Reduced peak memory when loading loose files by streaming parser tokens. Plain `check` now consumes the loaded AST. The database computes source digests when a workspace fingerprint is first requested. Checking and strict verification share one parsed workspace snapshot. [#394 measurements](benchmarks/namespace-394-check.md)
 
 - Added a read-only declaration index for compiler clients. `TroutDb::declaration_index()` exposes stable package and module identities, declaration owners, and the source spans of paired signatures and bodies.

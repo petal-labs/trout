@@ -212,6 +212,39 @@ fn implementation_path(path: &Path) -> PathBuf {
     }
 }
 
+/// Module owner of a canonical source path relative to its package entry.
+pub(crate) fn module_segments(path: &Path, entry: &Path) -> Result<Vec<String>, String> {
+    let file = implementation_path(path);
+    let entry = implementation_path(entry);
+    let mut segments = Vec::new();
+    if file != entry {
+        let relative = file
+            .strip_prefix(entry.parent().unwrap_or(Path::new("")))
+            .map_err(|_| {
+                format!(
+                    "{} outside module root for {}",
+                    path.display(),
+                    entry.display()
+                )
+            })?;
+        let stem = relative.with_extension("");
+        for c in stem.components() {
+            let Component::Normal(s) = c else {
+                return Err(format!("invalid module path {}", path.display()));
+            };
+            segments.push(
+                s.to_str()
+                    .ok_or_else(|| format!("non-UTF-8 module path {}", path.display()))?
+                    .to_owned(),
+            );
+        }
+        if segments.last().is_some_and(|s| s == "mod") {
+            segments.pop();
+        }
+    }
+    Ok(segments)
+}
+
 impl IndexContext {
     pub fn loose(entry: &Path) -> Self {
         let package = PackageId {
@@ -339,34 +372,7 @@ impl IndexContext {
                     .collect(),
             }
         } else {
-            let file = implementation_path(&disk_path(path));
-            let entry = implementation_path(&root.entry);
-            let mut segments = Vec::new();
-            if file != entry {
-                let relative = file
-                    .strip_prefix(entry.parent().unwrap_or(Path::new("")))
-                    .map_err(|_| {
-                        format!(
-                            "{} outside module root for {}",
-                            path.display(),
-                            entry.display()
-                        )
-                    })?;
-                let stem = relative.with_extension("");
-                for c in stem.components() {
-                    let Component::Normal(s) = c else {
-                        return Err(format!("invalid module path {}", path.display()));
-                    };
-                    segments.push(
-                        s.to_str()
-                            .ok_or_else(|| format!("non-UTF-8 module path {}", path.display()))?
-                            .to_owned(),
-                    );
-                }
-                if segments.last().is_some_and(|s| s == "mod") {
-                    segments.pop();
-                }
-            }
+            let segments = module_segments(&disk_path(path), &root.entry)?;
             ModuleId {
                 package: root.package.clone(),
                 segments,

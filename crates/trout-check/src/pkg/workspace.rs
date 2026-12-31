@@ -1565,28 +1565,20 @@ fn load_package_bound_units(
     for (fpath, _, _) in &ordered {
         let mod_key = if !mangle_pkg {
             None
-        } else if fpath == &canon_entry {
-            Some(pkg.name.clone())
         } else {
-            let stem = fpath
-                .strip_prefix(&src_root)
-                .or_else(|_| fpath.strip_prefix(&pkg.root_dir))
-                .map_err(|_| crate::paths::invalid(fpath))?
-                .with_extension("")
-                .to_str()
-                .ok_or_else(|| crate::paths::invalid(fpath))?
-                .replace(['/', '\\'], "::");
-            let clean = stem.strip_suffix(".spec").unwrap_or(&stem);
-            if clean
-                == canon_entry
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-            {
+            let segments =
+                crate::identity::module_segments(fpath, &canon_entry).map_err(|message| {
+                    ManifestError {
+                        code: "E0164",
+                        message,
+                    }
+                })?;
+            if segments.is_empty() {
                 Some(pkg.name.clone())
             } else {
-                let full = format!("{}::{clean}", pkg.name);
-                local_submodules.insert(clean.to_string(), full.clone());
+                let module = segments.join("::");
+                let full = format!("{}::{module}", pkg.name);
+                local_submodules.insert(module, full.clone());
                 Some(full)
             }
         };

@@ -1390,3 +1390,79 @@ fn vendored_dir_outside_vendor_is_refused() {
     }
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn directory_module_has_the_same_owner_directly_and_through_a_dependency_alias() {
+    let base = fresh_temp_dir("directory_module");
+    let library = base.join("library");
+    write_pkg(
+        &library,
+        "[package]\nname = \"toolkit\"\nversion = \"0.1.0\"\nentry = \"src/lib.tr\"\n",
+        "lib.tr",
+        "use widgets\npub fn direct() -> i64 { widgets::value() }\n",
+    );
+    fs::create_dir_all(library.join("src/widgets")).unwrap();
+    fs::write(
+        library.join("src/widgets/mod.tr"),
+        "pub fn value() -> i64 { 7 }\n",
+    )
+    .unwrap();
+    fs::write(
+        library.join("src/widgets/mod.spec.tr"),
+        "pub fn default_value() -> i64 { 9 }\n",
+    )
+    .unwrap();
+    let app = base.join("app");
+    write_pkg(
+        &app,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.tr\"\n\n[dependencies]\nkit = { path = \"../library\", package = \"toolkit\" }\n",
+        "main.tr",
+        "use kit::widgets as ui\nuse kit::widgets::default_value as default_count\nfn main() -> i64 { ui::value() + default_count() }\n",
+    );
+    let opts = ResolveOptions {
+        cache_dir: Some(base.join("cache")),
+        ..ResolveOptions::default()
+    };
+    for root in [&library, &app] {
+        let project = resolve_project_with_options(root, &opts).unwrap();
+        let index = trout_check::identity::IndexContext::project(&project)
+            .unwrap()
+            .index(
+                project
+                    .files
+                    .iter()
+                    .map(|(path, src, ast)| (path.as_path(), src.as_str(), ast)),
+            )
+            .unwrap();
+        for name in ["value", "default_value"] {
+            let decl = index
+                .declarations()
+                .iter()
+                .find(|d| d.id.name.name == name)
+                .unwrap();
+            assert_eq!(decl.id.name.module.package.name, "toolkit");
+            assert_eq!(decl.id.name.module.segments, ["widgets"]);
+        }
+        let files: Vec<_> = project.files.into_iter().map(|(_, _, ast)| ast).collect();
+        let checked = check_workspace_with_policy(
+            &files,
+            &[],
+            &project.package_policy,
+            CheckOptions::default(),
+        );
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if root == &app {
+            let main = files
+                .iter()
+                .find(|file| file.package_id.as_deref() == Some("app"))
+                .unwrap();
+            let text = trout_syntax::format_file(main);
+            for name in ["value", "default_value"] {
+                let expected =
+                    trout_check::pkg::bind::qualified_pkg_symbol("toolkit::widgets", name);
+                assert!(text.contains(&expected), "{text}");
+            }
+        }
+    }
+    fs::remove_dir_all(base).unwrap();
+}
