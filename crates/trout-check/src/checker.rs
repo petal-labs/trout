@@ -244,9 +244,9 @@ pub fn check_workspace_with_policy(
                                     .chain(crate::callable_keys::type_call_path(imp, &f.sig.name))
                                     .collect()
                                 } else if !f.sig.generics.is_empty()
-                                    && let TypeKind::Named { path, .. } = imp.receiver_type().kind
+                                    && let Some(path) = imp.receiver_path()
                                 {
-                                    vec![format!("{}::{}", path.last_ident(), f.sig.name)]
+                                    vec![format!("{}::{}", path.owner_key(), f.sig.name)]
                                 } else {
                                     Vec::new()
                                 };
@@ -265,9 +265,9 @@ pub fn check_workspace_with_policy(
                                         ),
                                         None => {
                                             fn_sigs.add_method(&f.sig);
-                                            let key = match &imp.receiver_type().kind {
-                                                TypeKind::Named { path, .. } => {
-                                                    format!("{}::{}", path.last_ident(), f.sig.name)
+                                            let key = match imp.receiver_path() {
+                                                Some(path) => {
+                                                    format!("{}::{}", path.owner_key(), f.sig.name)
                                                 }
                                                 _ => f.sig.name.clone(),
                                             };
@@ -279,14 +279,12 @@ pub fn check_workspace_with_policy(
                                             );
                                             // A call with explicit brackets (`s.m[!Async]()`)
                                             // is rewritten for any method on a named type.
-                                            if let TypeKind::Named { path, .. } =
-                                                imp.receiver_type().kind
-                                            {
+                                            if let Some(path) = imp.receiver_path() {
                                                 fn_sigs
                                                     .bracketed_methods
                                                     .entry(format!(
                                                         "{}::{}",
-                                                        path.last_ident(),
+                                                        path.owner_key(),
                                                         f.sig.name
                                                     ))
                                                     .or_insert_with(|| f.sig.clone());
@@ -1210,7 +1208,8 @@ pub fn infer_type_arguments<T: Clone + Eq>(
 ) -> Result<(), String> {
     match &formal.kind {
         TypeKind::Named { path, args, .. } => {
-            let name = path.last_ident();
+            let owner = path.owner_key();
+            let name = owner.as_ref();
             if args.is_empty() && generics.iter().any(|g| !g.is_effect && g.name == name) {
                 match bindings.get(name) {
                     Some(bound) if bound != actual => {
@@ -1289,7 +1288,8 @@ impl ValueType {
             TypeKind::Named {
                 path, args, member, ..
             } => {
-                let name = path.last_ident();
+                let owner = path.owner_key();
+                let name = owner.as_ref();
                 if let Some(member) = member {
                     return Some(Self::named(&format!("{name}.{member}")));
                 }
@@ -1320,7 +1320,7 @@ impl ValueType {
                 name: "[]".into(),
                 args: vec![Self::from_ast(elem, bindings)?],
             }),
-            TypeKind::Dyn(path) => Some(Self::named(&format!("dyn {}", path.last_ident()))),
+            TypeKind::Dyn(path) => Some(Self::named(&format!("dyn {}", path.owner_key()))),
             TypeKind::Fn { .. } => Some(Self::named("fn")),
         }
     }
@@ -1393,8 +1393,8 @@ struct CallIndex<'a> {
     /// Every enum that declares each variant name, in declaration order, and whether that
     /// enum is declared in a std file.
     variants: BTreeMap<String, Vec<(String, bool)>>,
-    specs: BTreeMap<&'a str, &'a SpecDecl>,
-    implementations: BTreeSet<(&'a str, &'a str)>,
+    specs: BTreeMap<std::borrow::Cow<'a, str>, &'a SpecDecl>,
+    implementations: BTreeSet<(std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>)>,
     names: crate::callable_keys::CallableNames,
 }
 
@@ -1427,7 +1427,7 @@ impl<'a> CallIndex<'a> {
                     {
                         index
                             .implementations
-                            .insert((path.last_ident(), i.path.last_ident()));
+                            .insert((path.owner_key(), i.path.owner_key()));
                     }
                     for m in &i.members {
                         if let ImplMemberKind::Fn(f) = &m.kind {
@@ -1449,7 +1449,7 @@ impl<'a> CallIndex<'a> {
                     }
                 }
                 TopItemKind::Spec(s) => {
-                    index.specs.insert(s.path.last_ident(), s);
+                    index.specs.insert(s.path.owner_key(), s);
                     for m in &s.members {
                         match &m.kind {
                             SpecMemberKind::Struct(s) => {
@@ -1556,7 +1556,7 @@ impl<'a> CallIndex<'a> {
     }
 
     fn implements(&self, ty: &str, bound: &str) -> bool {
-        if self.implementations.contains(&(ty, bound)) {
+        if self.implementations.contains(&(ty.into(), bound.into())) {
             return true;
         }
         let Some(spec) = self.specs.get(bound) else {
@@ -1583,7 +1583,7 @@ impl<'a> CallIndex<'a> {
             .filter(|_| matches!(sig.params.first(), Some(Param::Receiver { .. })))
             .map(ImplDecl::receiver_type);
         let name = match receiver.as_ref().map(|r| &r.kind) {
-            Some(TypeKind::Named { path, .. }) => format!("{}::{}", path.last_ident(), sig.name),
+            Some(TypeKind::Named { path, .. }) => format!("{}::{}", path.owner_key(), sig.name),
             _ => sig.name.clone(),
         };
         self.functions.insert(name, CallDecl { sig, receiver });
@@ -1703,7 +1703,7 @@ impl CallChecker<'_> {
     /// Expected types of struct literal fields. The struct's type parameters bind from
     /// `outer` when it names the struct, then from earlier fields whose types are known.
     fn expect_fields(&mut self, path: &Path, fields: &[StructLitField], outer: Option<&ValueType>) {
-        let Some(decl) = self.index.structs.get(path.last_ident()) else {
+        let Some(decl) = self.index.structs.get(path.owner_key().as_ref()) else {
             return;
         };
         let mut bindings: BTreeMap<String, ValueType> = outer
@@ -2003,7 +2003,7 @@ impl CallChecker<'_> {
                 ValueType::from_ast(&field.ty, &bindings)
             }
             ExprKind::StructLit { path, fields } => {
-                let decl = self.index.structs.get(path.last_ident())?;
+                let decl = self.index.structs.get(path.owner_key().as_ref())?;
                 let mut bindings = BTreeMap::new();
                 for field in fields {
                     if let Some(f) = decl.fields.iter().find(|f| f.name == field.name)
@@ -2048,7 +2048,7 @@ impl CallChecker<'_> {
         let mut methods = param
             .bounds
             .iter()
-            .filter_map(|p| self.index.specs.get(p.last_ident()))
+            .filter_map(|p| self.index.specs.get(&p.owner_key()))
             .flat_map(|spec| &spec.members)
             .filter_map(|m| match &m.kind {
                 SpecMemberKind::FnSig(sig)
@@ -2328,7 +2328,7 @@ impl CallChecker<'_> {
                         || crate::callable_keys::is_builtin_receiver_type(&t.name))
                 {
                     for bound in &g.bounds {
-                        if !self.index.implements(&t.name, bound.last_ident()) {
+                        if !self.index.implements(&t.name, &bound.owner_key()) {
                             if t.name == "Bytes" && bound.last_ident().ends_with("Hash") {
                                 return Err(format!(
                                     "type `Bytes` cannot be used as hash keys: does not implement `{}`",
@@ -2412,7 +2412,7 @@ impl CallChecker<'_> {
                 continue;
             };
             for bound in &g.bounds {
-                let Some(spec) = self.index.specs.get(bound.last_ident()) else {
+                let Some(spec) = self.index.specs.get(&bound.owner_key()) else {
                     continue;
                 };
                 for m in &spec.members {

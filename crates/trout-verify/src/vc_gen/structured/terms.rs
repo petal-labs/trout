@@ -632,7 +632,8 @@ impl Engine<'_> {
                         ..
                     }) = ty
                     {
-                        let name_ty = path.last_ident();
+                        let owner = path.owner_key();
+                        let name_ty = owner.as_ref();
                         inner.types.insert(
                             name.clone(),
                             concrete

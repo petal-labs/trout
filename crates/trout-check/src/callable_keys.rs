@@ -32,16 +32,10 @@ pub fn is_builtin_receiver_type(name: &str) -> bool {
     )
 }
 
-/// The type an impl block's receiver methods are lowered on: the last segment of the
-/// impl's receiver type (its `for` type, else its path) when `is_receiver_type` says it names a
-/// struct, enum, or built-in receiver type.
+/// Resolved owner of a method lowered on a struct, enum, or built-in type.
 pub fn impl_struct(imp: &ImplDecl, is_struct: impl Fn(&str) -> bool) -> Option<String> {
-    match imp.receiver_type().kind {
-        TypeKind::Named { path, .. } if is_struct(path.last_ident()) => {
-            Some(path.last_ident().to_owned())
-        }
-        _ => None,
-    }
+    let owner = imp.receiver_path()?.owner_key();
+    is_struct(&owner).then(|| owner.into_owned())
 }
 
 /// Whether a function takes a receiver (`self`) as its first parameter.
@@ -65,7 +59,7 @@ pub fn member_key(struct_name: Option<&str>, sig: &FnSig) -> String {
 /// separators: lowering's `qualified_fns` key and the verifier's exact callee key for it.
 /// Each such path names one definition; the bare name is only a fallback.
 pub fn static_call_path(imp: &ImplDecl, name: &str) -> String {
-    format!("{}::{name}", imp.path.display_str().replace('.', "::"))
+    format!("{}::{name}", imp.path.owner_key())
 }
 
 /// The report symbol for member `name` of `imp`: `Type::Spec::name` for an impl of a spec
@@ -140,7 +134,7 @@ impl CallableNames {
                         .extend(e.variants.iter().map(|v| format!("{}::{}", e.name, v.name)));
                 }
                 TopItemKind::Spec(sp) => {
-                    let spec = sp.path.display_str().replace('.', "::");
+                    let spec = sp.path.owner_key();
                     for m in &sp.members {
                         if let SpecMemberKind::Const(c) = &m.kind {
                             names.members.insert(format!("{spec}::{}", c.name));
@@ -287,7 +281,7 @@ pub fn type_call_path(imp: &ImplDecl, name: &str) -> Option<String> {
         Some(TypeExpr {
             kind: TypeKind::Named { path, .. },
             ..
-        }) => Some(format!("{}::{name}", path.display_str().replace('.', "::"))),
+        }) => Some(format!("{}::{name}", path.owner_key())),
         _ => None,
     }
 }

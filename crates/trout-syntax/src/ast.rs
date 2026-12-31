@@ -48,6 +48,22 @@ impl Path {
         out
     }
 
+    /// Complete lookup key for a type or spec owner after import binding. Specs
+    /// can declare dotted paths, while call sites use namespace separators.
+    pub fn owner_key(&self) -> std::borrow::Cow<'_, str> {
+        if let [segment] = self.segments.as_slice() {
+            return std::borrow::Cow::Borrowed(&segment.name);
+        }
+        let mut key = String::new();
+        for (i, segment) in self.segments.iter().enumerate() {
+            if i != 0 {
+                key.push_str("::");
+            }
+            key.push_str(&segment.name);
+        }
+        key.into()
+    }
+
     pub fn last_ident(&self) -> &str {
         self.segments.last().map(|s| s.name.as_str()).unwrap_or("")
     }
@@ -128,6 +144,18 @@ pub struct ImplDecl {
 }
 
 impl ImplDecl {
+    /// The named owner of a receiver method, including every path segment.
+    pub fn receiver_path(&self) -> Option<&Path> {
+        match &self.for_type {
+            None => Some(&self.path),
+            Some(TypeExpr {
+                kind: TypeKind::Named { path, .. },
+                ..
+            }) => Some(path),
+            _ => None,
+        }
+    }
+
     /// The type of `self` in both inherent and spec implementations.
     pub fn receiver_type(&self) -> TypeExpr {
         self.for_type.clone().unwrap_or_else(|| TypeExpr {

@@ -474,7 +474,7 @@ impl WorkspaceIndex {
                         }
                     }
                     TopItemKind::Spec(sp) => {
-                        let spec_name = sp.path.last_ident().to_string();
+                        let spec_name = sp.path.owner_key().into_owned();
                         let mut method_sigs = Vec::new();
                         for m in &sp.members {
                             match &m.kind {
@@ -541,7 +541,7 @@ impl WorkspaceIndex {
                         }
                     }
                     TopItemKind::Impl(imp) => {
-                        let spec_name = imp.path.last_ident().to_string();
+                        let spec_name = imp.path.owner_key().into_owned();
                         let receiver_type = imp.receiver_type();
                         // Shared with the duplicate-definition check (`E0319`).
                         let target_struct = trout_check::callable_keys::impl_struct(imp, |s| {
@@ -575,10 +575,7 @@ impl WorkspaceIndex {
                                         imp,
                                         &decl.sig.name,
                                     );
-                                    let proven = *proven_symbols
-                                        .get(&qname)
-                                        .or_else(|| proven_symbols.get(&decl.sig.name))
-                                        .unwrap_or(&false);
+                                    let proven = *proven_symbols.get(&qname).unwrap_or(&false);
                                     let recv = if has_recv {
                                         target_struct.clone()
                                     } else {
@@ -841,11 +838,12 @@ impl WorkspaceIndex {
                 }
             }
             TypeKind::Named { path, args, .. } => {
-                let last = path.last_ident();
-                if let Some(sub) = subst.get(last) {
+                let owner = path.owner_key();
+                let name = owner.as_ref();
+                if let Some(sub) = subst.get(name) {
                     return Ok(sub.clone());
                 }
-                match last {
+                match name {
                     "unit" => Ok(ResolvedTy::Unit),
                     "TaskPool" => Ok(ResolvedTy::TaskPool),
                     "bool" => Ok(ResolvedTy::Int(IntKind::Bool)),
@@ -882,7 +880,7 @@ impl WorkspaceIndex {
                         _ => Err(err("`Box[...]` requires a target type argument")),
                     },
                     "PoolFull" | "Utf8Error" => Ok(ResolvedTy::Enum {
-                        name: last.into(),
+                        name: name.into(),
                         type_args: vec![],
                     }),
                     "Slice" => {
@@ -943,7 +941,7 @@ impl WorkspaceIndex {
                     other => Err(err(format!("unsupported type `{other}` in general MIR"))),
                 }
             }
-            TypeKind::Dyn(path) => Ok(ResolvedTy::DynSpec(path.last_ident().to_string())),
+            TypeKind::Dyn(path) => Ok(ResolvedTy::DynSpec(path.owner_key().into_owned())),
             TypeKind::Fn { .. } => Ok(ResolvedTy::FnClosure),
             _ => Err(err("unsupported non-scalar/aggregate type in general MIR")),
         }
@@ -2802,7 +2800,7 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             ExprKind::StructLit { path, fields } => {
-                let sname = path.last_ident().to_string();
+                let sname = path.owner_key().into_owned();
                 let decl = self
                     .index
                     .structs
@@ -5478,7 +5476,7 @@ impl<'a> FnLowerer<'a> {
                     let ok = ty.type_name().is_some_and(|name| {
                         self.index
                             .spec_impls
-                            .get(bound.last_ident())
+                            .get(bound.owner_key().as_ref())
                             .is_some_and(|impls| impls.contains(name))
                     });
                     if !ok {
