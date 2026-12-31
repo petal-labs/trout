@@ -512,3 +512,42 @@ fn main() ! IO { println(needs_left(B { n: 11 })) }";
         );
     }
 }
+
+#[test]
+fn spec_owned_records_keep_their_layout_and_methods_in_both_orders() {
+    let root = NativeScratch::create().unwrap();
+    let left = "spec a { struct S { n: i64 } }
+impl a::S {
+    fn new() -> a::S { a::S { n: 7 } }
+    fn read(self) -> i64 { self.n }
+}";
+    let right = "spec b { struct S { flag: bool, value: i64 } }
+impl b::S {
+    fn new() -> b::S { b::S { flag: true, value: 11 } }
+    fn read(self) -> i64 { self.value }
+}";
+    let run = |src: String| {
+        write(&root, "main.tr", &src);
+        let output = Command::new(env!("CARGO_BIN_EXE_trout"))
+            .current_dir(&*root)
+            .args(["run", "main.tr"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let main = "fn main() ! IO { println(a::S::new().read())\n println(b::S::new().read()) }";
+    for parts in [[left, right, main], [right, left, main]] {
+        assert_eq!(
+            run(parts.join("\n")).lines().collect::<Vec<_>>(),
+            ["7", "11"]
+        );
+    }
+    let legacy =
+        "fn read_s(s: S) -> i64 { s.read() }\nfn main() ! IO { println(read_s(a::S::new())) }";
+    assert_eq!(run(format!("{left}\n{legacy}")).trim(), "7");
+}

@@ -34,7 +34,7 @@ pub fn is_builtin_receiver_type(name: &str) -> bool {
 
 /// Resolved owner of a method lowered on a struct, enum, or built-in type.
 pub fn impl_struct(imp: &ImplDecl, is_struct: impl Fn(&str) -> bool) -> Option<String> {
-    let owner = imp.receiver_path()?.owner_key();
+    let owner = imp.receiver_key()?;
     is_struct(&owner).then(|| owner.into_owned())
 }
 

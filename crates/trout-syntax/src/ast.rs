@@ -156,11 +156,38 @@ impl ImplDecl {
         }
     }
 
+    /// A dotted inherent spec such as `finance.Budget` describes methods on
+    /// the concrete `Budget`. An explicit `for` type or a namespace-qualified
+    /// type owns its methods under the complete name.
+    pub fn receiver_key(&self) -> Option<std::borrow::Cow<'_, str>> {
+        let path = self.receiver_path()?;
+        if self.for_type.is_none() && path.segments.last()?.sep == PathSep::Dot {
+            Some(path.last_ident().into())
+        } else {
+            Some(path.owner_key())
+        }
+    }
+
     /// The type of `self` in both inherent and spec implementations.
     pub fn receiver_type(&self) -> TypeExpr {
         self.for_type.clone().unwrap_or_else(|| TypeExpr {
             kind: TypeKind::Named {
-                path: self.path.clone(),
+                path: if self
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|s| s.sep == PathSep::Dot)
+                {
+                    Path {
+                        segments: vec![PathSegment {
+                            name: self.path.last_ident().into(),
+                            sep: PathSep::None,
+                        }],
+                        span: self.path.span,
+                    }
+                } else {
+                    self.path.clone()
+                },
                 args: self.path_args.clone(),
                 member: None,
                 region: None,

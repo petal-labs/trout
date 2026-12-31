@@ -244,9 +244,9 @@ pub fn check_workspace_with_policy(
                                     .chain(crate::callable_keys::type_call_path(imp, &f.sig.name))
                                     .collect()
                                 } else if !f.sig.generics.is_empty()
-                                    && let Some(path) = imp.receiver_path()
+                                    && let Some(owner) = imp.receiver_key()
                                 {
-                                    vec![format!("{}::{}", path.owner_key(), f.sig.name)]
+                                    vec![format!("{}::{}", owner, f.sig.name)]
                                 } else {
                                     Vec::new()
                                 };
@@ -265,9 +265,9 @@ pub fn check_workspace_with_policy(
                                         ),
                                         None => {
                                             fn_sigs.add_method(&f.sig);
-                                            let key = match imp.receiver_path() {
-                                                Some(path) => {
-                                                    format!("{}::{}", path.owner_key(), f.sig.name)
+                                            let key = match imp.receiver_key() {
+                                                Some(owner) => {
+                                                    format!("{}::{}", owner, f.sig.name)
                                                 }
                                                 _ => f.sig.name.clone(),
                                             };
@@ -279,14 +279,10 @@ pub fn check_workspace_with_policy(
                                             );
                                             // A call with explicit brackets (`s.m[!Async]()`)
                                             // is rewritten for any method on a named type.
-                                            if let Some(path) = imp.receiver_path() {
+                                            if let Some(owner) = imp.receiver_key() {
                                                 fn_sigs
                                                     .bracketed_methods
-                                                    .entry(format!(
-                                                        "{}::{}",
-                                                        path.owner_key(),
-                                                        f.sig.name
-                                                    ))
+                                                    .entry(format!("{}::{}", owner, f.sig.name))
                                                     .or_insert_with(|| f.sig.clone());
                                             }
                                         }

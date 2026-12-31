@@ -99,7 +99,7 @@ pub(crate) fn check(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>
                     }
                 }
                 TopItemKind::Impl(imp) => {
-                    let ty = imp.receiver_path().unwrap_or(&imp.path).owner_key();
+                    let ty = imp.receiver_key().unwrap_or_else(|| imp.path.owner_key());
                     let lowered_on = callable_keys::impl_struct(imp, |s| {
                         structs.contains(s)
                             || enums.contains(s)

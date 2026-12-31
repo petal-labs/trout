@@ -370,7 +370,7 @@ impl<'a> Contracts<'a> {
                                 inline,
                             };
                             if matches!(sig.params.first(), Some(Param::Receiver { .. })) {
-                                let ty = imp.receiver_path().unwrap_or(&imp.path).owner_key();
+                                let ty = imp.receiver_key().unwrap_or_else(|| imp.path.owner_key());
                                 callees
                                     .methods
                                     .insert(format!("{ty}::{}", sig.name), callee);
