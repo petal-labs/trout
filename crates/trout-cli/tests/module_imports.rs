@@ -516,7 +516,10 @@ fn main() ! IO { println(needs_left(B { n: 11 })) }";
 #[test]
 fn spec_owned_records_keep_their_layout_and_methods_in_both_orders() {
     let root = NativeScratch::create().unwrap();
-    let left = "spec a { struct S { n: i64 } }
+    let left = "spec a { struct S { n: i64 }
+    fn S() -> i64
+}
+impl a { fn S() -> i64 { 3 } }
 impl a::S {
     fn new() -> a::S { a::S { n: 7 } }
     fn read(self) -> i64 { self.n }
@@ -547,7 +550,6 @@ impl b::S {
             ["7", "11"]
         );
     }
-    let legacy =
-        "fn read_s(s: S) -> i64 { s.read() }\nfn main() ! IO { println(read_s(a::S::new())) }";
-    assert_eq!(run(format!("{left}\n{legacy}")).trim(), "7");
+    let legacy = "fn read_s(s: S) -> i64 { s.read() }\nfn main() ! IO { println(read_s(a::S::new()) + a::S()) }";
+    assert_eq!(run(format!("{left}\n{legacy}")).trim(), "10");
 }

@@ -765,11 +765,11 @@ impl Bind<'_> {
         let names: Vec<&str> = p.segments.iter().map(|s| s.name.as_str()).collect();
         let pkg = package(self.module);
         if let Some((spec, end)) = self.spec_prefix(self.module, &names) {
-            return self.associated(p, self.module, &spec, end);
+            return self.associated(p, self.module, &spec, end, space);
         }
         let (mut owner, start) = if let Some(binding) = self.binding(head, Space::Type) {
             if let Some(member) = &binding.declaration {
-                return self.associated(p, &binding.module, &member.name, 1);
+                return self.associated(p, &binding.module, &member.name, 1, space);
             }
             (binding.module.clone(), 1)
         } else if self.symbols.modules[self.module]
@@ -778,7 +778,7 @@ impl Bind<'_> {
             .is_some_and(|ds| ds.iter().any(|d| d.kind.space() == Space::Type))
         {
             let name = head.to_owned();
-            return self.associated(p, self.module, &name, 1);
+            return self.associated(p, self.module, &name, 1, space);
         } else if let Some(member) = fmt_member(p) {
             return self.member_path(p, "std::fmt", member, p.segments.len(), space);
         } else if head == "std" {
@@ -870,7 +870,7 @@ impl Bind<'_> {
             *p = path;
             return Ok(());
         }
-        self.associated(p, owner, member, end)
+        self.associated(p, owner, member, end, space)
     }
     fn variant_path(
         &self,
@@ -898,6 +898,7 @@ impl Bind<'_> {
         owner: &str,
         name: &str,
         end: usize,
+        space: Space,
     ) -> Result<(), ManifestError> {
         let remaining = p.segments.len() - end;
         // Associated paths record the owning type. Its member keeps its exact suffix.
@@ -909,7 +910,8 @@ impl Bind<'_> {
         {
             self.record(decl, p.span, remaining);
         }
-        if let Some(member) = p.segments.get(end)
+        if (space == Space::Type || remaining > 1)
+            && let Some(member) = p.segments.get(end)
             && self.symbols.modules[owner]
                 .nested_types
                 .get(&member.name)
