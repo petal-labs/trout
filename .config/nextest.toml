@@ -1,0 +1,8 @@
+[profile.default]
+fail-fast = false
+
+# These take a minute or more. Starting them first keeps them from holding up the end of the run.
+# The first spends almost all of its time in one `clang -O3` run on x86-64.
+[[profile.default.overrides]]
+filter = 'test(=std_http_sim_test_deterministic_loopback) | binary(binary_size)'
+priority = 100
