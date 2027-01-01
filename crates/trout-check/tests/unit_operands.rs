@@ -171,8 +171,18 @@ fn corpus_has_no_unit_operand_or_negation_diagnostics() {
         let src = fs::read_to_string(path).unwrap();
         let name = path.display().to_string();
         let ast = parse_source(&src).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        let linked = stdlib::link(vec![(path.clone(), src, ast)])
-            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let linked = if ast.imports.iter().any(|i| i.path.segments[0].name != "std") {
+            let manifest = path
+                .ancestors()
+                .map(|p| p.join("trout.toml"))
+                .find(|p| p.is_file())
+                .unwrap();
+            trout_check::resolve_project(&manifest)
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"))
+                .files
+        } else {
+            stdlib::link(vec![(path.clone(), src, ast)]).unwrap_or_else(|e| panic!("{name}: {e:?}"))
+        };
         let asts: Vec<_> = linked.into_iter().map(|(_, _, ast)| ast).collect();
         for d in check_workspace(&asts, &[], CheckOptions::default()).diagnostics {
             if d.code == "E0181" || d.code == "E0182" {

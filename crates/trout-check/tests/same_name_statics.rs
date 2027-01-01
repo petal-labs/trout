@@ -122,8 +122,7 @@ fn a_method_call_needs_the_methods_effects_beside_a_same_name_static() {
     );
 }
 
-/// A call through a qualifier that names no candidate (`api::f`) means the top-level `f`,
-/// and is checked as a call of `f`: its type-parameter bounds and `mut` parameters.
+/// A free function checks its bounds and modes only for calls that resolve to it.
 #[test]
 fn a_qualified_call_of_a_top_level_function_checks_bounds_and_modes() {
     let show = "spec Show {\n    fn show(self) -> i64\n}\n\nstruct S {\n    v: i64,\n}\n\n\
@@ -143,9 +142,11 @@ fn a_qualified_call_of_a_top_level_function_checks_bounds_and_modes() {
             "{decls}pub fn caller() -> i64 {{\n    {body}\n}}\n"
         ));
         assert!(
-            diags
-                .iter()
-                .any(|(c, m)| *c == "E0216" && m.contains(message)),
+            diags.iter().any(|(c, m)| if body.contains("api::") {
+                *c == "E0319" && m.contains("api::f")
+            } else {
+                *c == "E0216" && m.contains(message)
+            }),
             "{body}: {diags:?}"
         );
     }

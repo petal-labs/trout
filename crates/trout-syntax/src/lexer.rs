@@ -232,10 +232,27 @@ pub struct LexError {
 }
 
 pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
+    tokens(src).collect()
+}
+
+// Emit one EOF token (including trailing trivia), or stop at the first lexical error.
+pub(crate) fn tokens(src: &str) -> impl Iterator<Item = Result<Token, LexError>> {
+    let mut offset = 0;
+    let mut finished = false;
+    std::iter::from_fn(move || {
+        if finished {
+            return None;
+        }
+        let next = scan(src, &mut offset);
+        finished = !matches!(&next, Ok(token) if token.kind != TokenKind::Eof);
+        Some(next)
+    })
+}
+
+fn scan(src: &str, offset: &mut usize) -> Result<Token, LexError> {
     let bytes = src.as_bytes();
     let len = bytes.len();
-    let mut i = 0;
-    let mut tokens = Vec::new();
+    let mut i = *offset;
     let mut newline_before = false;
     let mut pending_comments = Vec::new();
 
@@ -567,21 +584,19 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
             }
         };
 
-        tokens.push(Token {
+        *offset = i;
+        return Ok(Token {
             kind,
             span: Span::new(start, i),
             newline_before,
-            leading_comments: std::mem::take(&mut pending_comments),
+            leading_comments: pending_comments,
         });
-        newline_before = false;
     }
 
-    tokens.push(Token {
+    Ok(Token {
         kind: TokenKind::Eof,
         span: Span::new(len, len),
         newline_before,
         leading_comments: pending_comments,
-    });
-
-    Ok(tokens)
+    })
 }

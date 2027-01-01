@@ -14,6 +14,8 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use trout_check::identity::{DeclarationIndex, IndexContext};
 use trout_check::{
     AsyncFrameLayout, CheckOptions, CheckOutput, PackagePolicy, ResolvedProject, TargetProfile,
     TaskMemoryBudget, VerifierPolicy, check_workspace_with_policy, compute_spec_lock,
@@ -50,11 +52,39 @@ impl Drop for ObjectCacheAuthKey {
     }
 }
 
+// A loose-file client can link and drop a database without using the identity
+// query. Keep destruction of its trees in clients that actually create them.
+trait IndexResult<T>: fmt::Debug + Send + Sync {
+    fn result(&self) -> Result<&T, &str>;
+}
+
+impl<T: fmt::Debug + Send + Sync> IndexResult<T> for Result<T, String> {
+    fn result(&self) -> Result<&T, &str> {
+        self.as_ref().map_err(String::as_str)
+    }
+}
+
+#[derive(Debug)]
+enum IndexSource {
+    Loose(PathBuf),
+    Project(Box<dyn IndexResult<IndexContext>>),
+}
+
+#[derive(Debug)]
+struct ParsedSource {
+    text: String,
+    ast: SourceFile,
+    // Compute the digest on the first cache query against these exact source bytes.
+    content_hash: OnceLock<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct TroutDb {
-    sources: BTreeMap<String, String>,
+    index_source: Option<IndexSource>,
+    resolutions: trout_check::imports::ResolutionMap,
+    declaration_index: OnceLock<Box<dyn IndexResult<DeclarationIndex>>>,
     source_roots: BTreeSet<String>,
-    parsed: BTreeMap<String, (String, SourceFile)>, // path -> (src_hash, ast)
+    parsed: BTreeMap<String, ParsedSource>,
     proof_cache: BTreeMap<String, (ProofStatus, String)>, // proof_key -> (status, obligations)
     // Keep one generation per target and function so switching back is a hit.
     layout_cache: BTreeMap<(&'static str, String), (String, AsyncFrameLayout)>,
@@ -101,6 +131,19 @@ impl TroutDb {
         self.disk_cache_dir.as_deref()
     }
 
+    /// Open a loose CLI project on disk, following imports from all explicit inputs.
+    pub fn from_loose_files(entry: &Path, additional: &[String]) -> Result<Self, String> {
+        let inputs = trout_check::manifest::discover_loose_files(entry, additional)
+            .map_err(|e| e.to_string())?;
+        let (units, resolutions) = trout_check::stdlib::link_local(inputs.units, entry, "<loose>")
+            .map_err(|e| e.to_string())?;
+        let mut db = Self::new();
+        db.index_source = Some(IndexSource::Loose(entry.to_owned()));
+        db.set_resolved_files(units);
+        db.resolutions = resolutions;
+        Ok(db)
+    }
+
     pub fn set_file(
         &mut self,
         path: impl Into<String>,
@@ -114,11 +157,15 @@ impl TroutDb {
         &mut self,
         changes: impl IntoIterator<Item = (String, String)>,
     ) -> Result<(), String> {
+        // Preserve the entry before sorting. The CLI already owns a Vec, which the
+        // map's bulk collection can reuse once the first path has been recorded.
+        let changes: Vec<_> = changes.into_iter().collect();
+        let first_path = changes.first().map(|(path, _)| PathBuf::from(path));
         let mut roots: BTreeMap<_, _> = changes.into_iter().collect();
         for path in &self.source_roots {
             roots
                 .entry(path.clone())
-                .or_insert_with(|| self.sources[path].clone());
+                .or_insert_with(|| self.parsed[path].text.clone());
         }
         let inputs = roots
             .into_iter()
@@ -128,15 +175,30 @@ impl TroutDb {
                 Ok((PathBuf::from(path), src, ast))
             })
             .collect::<Result<_, String>>()?;
-        let units = trout_check::stdlib::link(inputs).map_err(|e| e.to_string())?;
+        let entry = match &self.index_source {
+            Some(IndexSource::Loose(path)) => path.as_path(),
+            _ => first_path.as_deref().unwrap_or(Path::new("")),
+        };
+        let (units, imports) =
+            trout_check::stdlib::link_local(inputs, entry, "<loose>").map_err(|e| e.to_string())?;
         self.parsed.clear();
-        self.sources.clear();
         self.source_roots.clear();
+        if self.index_source.is_none() {
+            self.index_source = first_path.map(IndexSource::Loose);
+        }
         self.set_resolved_files(units);
+        self.resolutions = imports;
         Ok(())
     }
 
     pub fn set_resolved_files(&mut self, units: Vec<trout_check::stdlib::SourceUnit>) {
+        self.resolutions = Default::default();
+        self.declaration_index.take();
+        if self.index_source.is_none() {
+            self.index_source = units
+                .first()
+                .map(|(path, _, _)| IndexSource::Loose(path.clone()));
+        }
         for (path, src, ast) in units {
             let key = path.display().to_string();
             let is_external_dep = ast.package_id.as_deref().is_some_and(|p| {
@@ -153,29 +215,66 @@ impl TroutDb {
             {
                 self.source_roots.insert(key.clone());
             }
-            let hash = sha256_prefixed(src.as_bytes());
-            self.sources.insert(key.clone(), src);
-            self.parsed.insert(key, (hash, ast));
+            self.parsed.insert(
+                key,
+                ParsedSource {
+                    text: src,
+                    ast,
+                    content_hash: OnceLock::new(),
+                },
+            );
         }
     }
 
     pub fn set_resolved_project(&mut self, proj: ResolvedProject) {
+        self.index_source = Some(IndexSource::Project(Box::new(IndexContext::project(&proj))));
         self.policy.rlimit = proj.manifest.rlimit;
         self.trust_modules = proj.manifest.effective_trust_entries();
         self.package_policy = proj.package_policy;
         self.parsed.clear();
-        self.sources.clear();
         self.source_roots.clear();
         self.set_resolved_files(proj.files);
+        self.resolutions = proj.resolutions;
+    }
+
+    /// Original declaration identities for this snapshot. Existing checking, lowering and
+    /// cache keys continue to use their current representations until the resolver cutover.
+    pub fn declaration_index(&self) -> Result<&DeclarationIndex, &str> {
+        self.declaration_index
+            .get_or_init(|| {
+                let units = self
+                    .parsed_entries()
+                    .into_iter()
+                    .map(|(p, src, ast)| (Path::new(p), src, ast));
+                Box::new(match &self.index_source {
+                    Some(IndexSource::Loose(entry)) => IndexContext::loose(entry)
+                        .index_with_resolutions(units, Some(&self.resolutions)),
+                    Some(IndexSource::Project(context)) => context
+                        .result()
+                        .map_err(str::to_owned)
+                        .and_then(|ctx| ctx.index_with_resolutions(units, Some(&self.resolutions))),
+                    None => Ok(DeclarationIndex::default()),
+                })
+            })
+            .result()
+    }
+
+    /// Original import owners selected when this snapshot was linked.
+    pub fn resolutions(&self) -> &trout_check::imports::ResolutionMap {
+        &self.resolutions
+    }
+
+    pub fn resolved_imports(&self) -> &trout_check::stdlib::ImportMap {
+        self.resolutions.imports()
     }
 
     pub fn files(&self) -> Vec<SourceFile> {
-        self.parsed.values().map(|(_, f)| f.clone()).collect()
+        self.parsed.values().map(|file| file.ast.clone()).collect()
     }
 
     /// Source files selected by the client, including its manifest modules.
     pub fn root_files(&self) -> impl Iterator<Item = &SourceFile> {
-        self.source_roots.iter().map(|path| &self.parsed[path].1)
+        self.source_roots.iter().map(|path| &self.parsed[path].ast)
     }
 
     /// Returns `(path_or_uri, raw_source, parsed_ast)` for root source files selected by the client.
@@ -183,9 +282,8 @@ impl TroutDb {
         self.source_roots
             .iter()
             .filter_map(|k| {
-                let (_, ast) = self.parsed.get(k)?;
-                let src = self.sources.get(k)?.as_str();
-                Some((k.as_str(), src, ast))
+                let file = self.parsed.get(k)?;
+                Some((k.as_str(), file.text.as_str(), &file.ast))
             })
             .collect()
     }
@@ -194,15 +292,18 @@ impl TroutDb {
     pub fn parsed_entries(&self) -> Vec<(&str, &str, &SourceFile)> {
         self.parsed
             .iter()
-            .filter_map(|(k, (_, ast))| {
-                let src = self.sources.get(k)?.as_str();
-                Some((k.as_str(), src, ast))
-            })
+            .map(|(path, file)| (path.as_str(), file.text.as_str(), &file.ast))
             .collect()
     }
 
     pub fn check(&self, opts: CheckOptions) -> CheckOutput {
         let files = self.files();
+        check_workspace_with_policy(&files, &self.trust_modules, &self.package_policy, opts)
+    }
+
+    /// Check a one-shot database, moving its files into checker order.
+    pub fn into_check(self, opts: CheckOptions) -> CheckOutput {
+        let files: Vec<_> = self.parsed.into_values().map(|file| file.ast).collect();
         check_workspace_with_policy(&files, &self.trust_modules, &self.package_policy, opts)
     }
 
@@ -360,7 +461,7 @@ impl TroutDb {
     /// suitable for workspace-level verification or build artifact caching.
     pub fn workspace_fingerprint(&self) -> String {
         let mut h = Sha256::new();
-        h.update(b"trout-workspace-v2\0");
+        h.update(b"trout-workspace-v3\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
         h.update(self.policy.canonical_str().as_bytes());
@@ -369,10 +470,25 @@ impl TroutDb {
             h.update(tm.as_bytes());
             h.update(b"\0");
         }
-        for (path, (src_hash, _)) in &self.parsed {
+        // Source bytes plus file owners and the direct package slots determine all
+        // bindings, even for a qualified reference written without a use declaration.
+        for (package, alias, target) in self.resolutions.dependency_aliases() {
+            for field in [package, alias, target] {
+                h.update(field.as_bytes());
+                h.update(b"\0");
+            }
+        }
+        for (path, file) in &self.parsed {
+            let src_hash = file
+                .content_hash
+                .get_or_init(|| sha256_prefixed(file.text.as_bytes()));
             h.update(path.as_bytes());
             h.update(b"=");
             h.update(src_hash.as_bytes());
+            if let Some(owner) = self.resolutions.module(Path::new(path)) {
+                h.update(b"\0");
+                h.update(owner.as_bytes());
+            }
             h.update(b"\0");
         }
         format!("sha256:{}", h.finalize_hex())
@@ -654,9 +770,9 @@ impl TroutDb {
                 h.update(&sz.to_le_bytes());
             }
             // Include formatted files so body layout diffs are captured cleanly
-            for (path, (_, ast)) in &self.parsed {
+            for (path, file) in &self.parsed {
                 h.update(path.as_bytes());
-                h.update(format_file(ast).as_bytes());
+                h.update(format_file(&file.ast).as_bytes());
             }
             format!("sha256:{}", h.finalize_hex())
         };
@@ -941,6 +1057,29 @@ mod tests {
             db.symbol_disk_key("sym", "spec", "ws"),
             format!("sha256:{}", h.finalize_hex())
         );
+    }
+
+    #[test]
+    fn source_digests_follow_the_published_snapshot() {
+        let mut db = TroutDb::new();
+        let path = "a.tr";
+        let original = "fn a() {}";
+        db.set_file(path, original).unwrap();
+        db.check(CheckOptions::default());
+        assert!(db.parsed[path].content_hash.get().is_none());
+        let first = db.workspace_fingerprint();
+        assert_eq!(
+            db.parsed[path].content_hash.get(),
+            Some(&sha256_prefixed(original.as_bytes()))
+        );
+        assert!(db.set_file(path, "fn {").is_err());
+        assert_eq!(db.workspace_fingerprint(), first);
+
+        db.set_file(path, "fn a() {} // edited").unwrap();
+        assert!(db.parsed[path].content_hash.get().is_none());
+        assert_ne!(db.workspace_fingerprint(), first);
+        db.set_file(path, original).unwrap();
+        assert_eq!(db.workspace_fingerprint(), first);
     }
 
     #[test]

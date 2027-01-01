@@ -1,0 +1,420 @@
+//! Bind names in declarations, lexical scopes, contracts, patterns, and executable expressions.
+use super::*;
+
+impl Bind<'_> {
+    fn ty(&mut self, t: &mut TypeExpr) -> Result<(), ManifestError> {
+        match &mut t.kind {
+            TypeKind::Named { path, args, .. } => {
+                self.path(path, Space::Type)?;
+                for a in args {
+                    if let TypeArg::Type(t) = a {
+                        self.ty(t)?;
+                    }
+                }
+            }
+            TypeKind::Array { elem, len } => {
+                self.ty(elem)?;
+                self.expr(len)?;
+            }
+            TypeKind::Tuple(ts) => {
+                for t in ts {
+                    self.ty(t)?;
+                }
+            }
+            TypeKind::Dyn(p) => self.path(p, Space::Type)?,
+            TypeKind::Fn { params, ret, .. } => {
+                for t in params {
+                    self.ty(t)?;
+                }
+                if let Some(t) = ret {
+                    self.ty(t)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn clauses(&mut self, cs: &mut [ContractClause]) -> Result<(), ManifestError> {
+        for c in cs {
+            self.expr(&mut c.expr)?;
+        }
+        Ok(())
+    }
+    fn generics(&mut self, gs: &mut [GenericParam]) -> Result<(), ManifestError> {
+        self.type_params
+            .extend(gs.iter().filter(|g| !g.is_effect).map(|g| g.name.clone()));
+        for g in gs {
+            if !g.is_effect {
+                for bound in &mut g.bounds {
+                    self.path(bound, Space::Type)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn sig(&mut self, s: &mut FnSig) -> Result<(), ManifestError> {
+        self.generics(&mut s.generics)?;
+        for p in &mut s.params {
+            if let Param::Named {
+                ty: ParamType::Type(t),
+                ..
+            } = p
+            {
+                self.ty(t)?;
+            }
+        }
+        if let Some(t) = &mut s.ret_type {
+            self.ty(t)?;
+        }
+        self.clauses(&mut s.contracts)
+    }
+    fn scoped_sig(&mut self, s: &mut FnSig, body: Option<&mut Block>) -> Result<(), ManifestError> {
+        let saved = self.locals.clone();
+        for p in &s.params {
+            if let Param::Named { name, .. } = p {
+                self.locals.insert(name.clone());
+            }
+        }
+        let params = self.type_params.clone();
+        self.sig(s)?;
+        if let Some(body) = body {
+            self.block(body)?;
+        }
+        self.type_params = params;
+        self.locals = saved;
+        Ok(())
+    }
+    fn function(&mut self, f: &mut FnDecl) -> Result<(), ManifestError> {
+        self.scoped_sig(&mut f.sig, Some(&mut f.body))
+    }
+    fn pattern(&mut self, p: &mut Pattern) -> Result<(), ManifestError> {
+        match p {
+            Pattern::Ident(n, _) | Pattern::MutIdent(n, _) => {
+                self.locals.insert(n.clone());
+            }
+            Pattern::Variant { path, args, .. } => {
+                self.path(path, Space::Value)?;
+                for pat in args {
+                    self.pattern(pat)?;
+                }
+            }
+            Pattern::Tuple(ps, _) => {
+                for pat in ps {
+                    self.pattern(pat)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    pub(super) fn item(&mut self, i: &mut TopItem) -> Result<(), ManifestError> {
+        let params = self.type_params.clone();
+        match &mut i.kind {
+            TopItemKind::Fn(d) | TopItemKind::GhostFn(d) => {
+                self.local(&mut d.sig.name);
+                self.function(d)?;
+            }
+            TopItemKind::Struct(d) => {
+                self.local(&mut d.name);
+                self.generics(&mut d.generics)?;
+                for f in &mut d.fields {
+                    self.ty(&mut f.ty)?;
+                }
+                self.clauses(&mut d.invariants)?;
+            }
+            TopItemKind::Enum(d) => {
+                self.local(&mut d.name);
+                self.generics(&mut d.generics)?;
+                for v in &mut d.variants {
+                    self.local(&mut v.name);
+                    for t in &mut v.fields {
+                        self.ty(t)?;
+                    }
+                }
+            }
+            TopItemKind::TypeAlias(d) => {
+                self.local(&mut d.name);
+                self.generics(&mut d.generics)?;
+                if let Some(t) = &mut d.target {
+                    self.ty(t)?;
+                }
+            }
+            TopItemKind::Const(d) => {
+                self.local(&mut d.name);
+                self.ty(&mut d.ty)?;
+                self.expr(&mut d.value)?;
+            }
+            TopItemKind::Impl(d) => {
+                self.generics(&mut d.generics)?;
+                self.path(&mut d.path, Space::Type)?;
+                for a in &mut d.path_args {
+                    if let TypeArg::Type(t) = a {
+                        self.ty(t)?;
+                    }
+                }
+                if let Some(t) = &mut d.for_type {
+                    self.ty(t)?;
+                }
+                for m in &mut d.members {
+                    match &mut m.kind {
+                        ImplMemberKind::Fn(f) | ImplMemberKind::GhostFn(f) => {
+                            self.function(f)?;
+                        }
+                        ImplMemberKind::Const(c) => {
+                            self.ty(&mut c.ty)?;
+                            self.expr(&mut c.value)?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            TopItemKind::Spec(d) => {
+                for bound in &mut d.bounds {
+                    self.path(bound, Space::Type)?;
+                }
+                self.generics(&mut d.generics)?;
+                self.path(&mut d.path, Space::Type)?;
+                for m in &mut d.members {
+                    match &mut m.kind {
+                        SpecMemberKind::Const(c) => {
+                            self.ty(&mut c.ty)?;
+                            self.expr(&mut c.value)?;
+                        }
+                        SpecMemberKind::Struct(d) => {
+                            let params = self.type_params.clone();
+                            self.generics(&mut d.generics)?;
+                            for field in &mut d.fields {
+                                self.ty(&mut field.ty)?;
+                            }
+                            self.clauses(&mut d.invariants)?;
+                            self.type_params = params;
+                        }
+                        SpecMemberKind::TypeAlias(d) => {
+                            let params = self.type_params.clone();
+                            self.generics(&mut d.generics)?;
+                            if let Some(t) = &mut d.target {
+                                self.ty(t)?;
+                            }
+                            self.type_params = params;
+                        }
+                        SpecMemberKind::Enum(d) => {
+                            let params = self.type_params.clone();
+                            self.generics(&mut d.generics)?;
+                            for v in &mut d.variants {
+                                for t in &mut v.fields {
+                                    self.ty(t)?;
+                                }
+                            }
+                            self.type_params = params;
+                        }
+                        SpecMemberKind::FnSig(s) => self.scoped_sig(s, None)?,
+                        SpecMemberKind::GhostFn(f) => {
+                            self.function(f)?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            TopItemKind::ExternBlock(d) => {
+                for s in &mut d.fns {
+                    self.scoped_sig(s, None)?;
+                }
+            }
+        }
+        self.type_params = params;
+        Ok(())
+    }
+    fn block(&mut self, b: &mut Block) -> Result<(), ManifestError> {
+        let saved = self.locals.clone();
+        for st in &mut b.stmts {
+            match &mut st.kind {
+                StmtKind::Let {
+                    pattern, ty, value, ..
+                } => {
+                    if let Some(t) = ty {
+                        self.ty(t)?;
+                    }
+                    self.expr(value)?;
+                    self.pattern(pattern)?;
+                }
+                StmtKind::Pool { name, value } => {
+                    self.expr(value)?;
+                    self.locals.insert(name.clone());
+                }
+                StmtKind::Expr(value) => self.expr(value)?,
+                StmtKind::Assign { target, value, .. } => {
+                    self.expr(target)?;
+                    self.expr(value)?;
+                }
+            }
+        }
+        if let Some(e) = &mut b.tail {
+            self.expr(e)?;
+        }
+        self.locals = saved;
+        Ok(())
+    }
+    fn expr(&mut self, e: &mut Expr) -> Result<(), ManifestError> {
+        match &mut e.kind {
+            ExprKind::Path(p) => {
+                self.path(p, Space::Value)?;
+                if p.segments.len() == 1 {
+                    e.kind = ExprKind::Ident(p.last_ident().into());
+                }
+            }
+            ExprKind::Ident(n) => {
+                if reserved(n)
+                    && !self.symbols.modules[self.module]
+                        .names
+                        .get(n)
+                        .is_some_and(|ds| ds.iter().any(|d| d.kind == Kind::Extern))
+                {
+                    return Err(error("standard symbols must be accessed through an import"));
+                }
+                if !self.locals.contains(n) {
+                    if let Some(decl) = self
+                        .binding(n, Space::Value)
+                        .and_then(|b| b.declaration.as_ref())
+                        && let Some(path) = self.variant_path(decl, e.span)
+                    {
+                        self.record(decl, e.span, 0);
+                        e.kind = ExprKind::Path(path);
+                        return Ok(());
+                    }
+                    self.reference(n, Space::Value, e.span);
+                    if let Some(target) = self.symbols.struct_aliases.get(n) {
+                        n.clone_from(target);
+                    }
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                self.expr(callee)?;
+                for a in args {
+                    self.expr(&mut a.expr)?;
+                }
+            }
+            ExprKind::Bracket { target, items } => {
+                self.expr(target)?;
+                for it in items {
+                    match it {
+                        BracketItem::Expr(e) => {
+                            self.expr(e)?;
+                        }
+                        BracketItem::Type(t) => self.ty(t)?,
+                        _ => {}
+                    }
+                }
+            }
+            ExprKind::Block(b) => self.block(b)?,
+            ExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.expr(cond)?;
+                self.block(then_branch)?;
+                if let Some(e) = else_branch {
+                    self.expr(e)?;
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.expr(scrutinee)?;
+                for a in arms {
+                    let saved = self.locals.clone();
+                    self.pattern(&mut a.pattern)?;
+                    self.expr(&mut a.body)?;
+                    self.locals = saved;
+                }
+            }
+            ExprKind::For {
+                var,
+                iter,
+                contracts,
+                body,
+            } => {
+                self.expr(iter)?;
+                let saved = self.locals.clone();
+                self.locals.insert(var.clone());
+                self.clauses(contracts)?;
+                self.block(body)?;
+                self.locals = saved;
+            }
+            ExprKind::While {
+                cond,
+                contracts,
+                body,
+            } => {
+                self.expr(cond)?;
+                self.clauses(contracts)?;
+                self.block(body)?;
+            }
+            ExprKind::Closure { params, body } => {
+                let saved = self.locals.clone();
+                self.locals.extend(params.iter().cloned());
+                self.expr(body)?;
+                self.locals = saved;
+            }
+            ExprKind::Grouped(x)
+            | ExprKind::Field { target: x, .. }
+            | ExprKind::Unary { expr: x, .. }
+            | ExprKind::Try(x)
+            | ExprKind::Old(x)
+            | ExprKind::Await(x)
+            | ExprKind::Return(Some(x)) => self.expr(x)?,
+            ExprKind::Quant {
+                var, domain, body, ..
+            } => {
+                self.expr(domain)?;
+                let inserted = self.locals.insert(var.clone());
+                self.expr(body)?;
+                if inserted {
+                    self.locals.remove(var);
+                }
+            }
+            ExprKind::Binary { lhs, rhs, .. } => {
+                self.expr(lhs)?;
+                self.expr(rhs)?;
+            }
+            ExprKind::Cast { expr, ty } => {
+                self.expr(expr)?;
+                self.ty(ty)?;
+            }
+            ExprKind::StructLit { path, fields } => {
+                self.path(path, Space::Type)?;
+                // A v0.3 whole-millisecond literal predates the fractional field.
+                // Expand it before passing the same initializer to all consumers.
+                if self
+                    .symbols
+                    .fractional_clock_types
+                    .contains(path.last_ident())
+                    && matches!(fields.as_slice(), [f] if f.name == "millis")
+                {
+                    let span = path.span;
+                    fields.push(StructLitField {
+                        name: "submillis".into(),
+                        value: Expr {
+                            kind: ExprKind::IntLit("0".into()),
+                            span,
+                        },
+                        span,
+                    });
+                }
+                for f in fields {
+                    self.expr(&mut f.value)?;
+                }
+            }
+            ExprKind::ArrayLit(es) | ExprKind::Tuple(es) => {
+                for e in es {
+                    self.expr(e)?;
+                }
+            }
+            ExprKind::AsyncScope {
+                pool_expr, body, ..
+            } => {
+                self.expr(&mut pool_expr.expr)?;
+                self.block(body)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}

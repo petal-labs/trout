@@ -255,20 +255,8 @@ pub(crate) fn load_db_with_options(
         }
         return Ok(db);
     }
-    if paths.is_empty() {
-        return Err(missing_manifest_error());
-    }
-    let mut db = TroutDb::new();
-    let sources = trout_check::paths::unique_inputs(paths)
-        .into_iter()
-        .map(|p| {
-            fs::read_to_string(p)
-                .map(|src| (p.clone(), src))
-                .map_err(|e| format!("failed to read `{p}`: {e}"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    db.set_files(sources)?;
-    Ok(db)
+    let (entry, additional) = paths.split_first().ok_or_else(missing_manifest_error)?;
+    TroutDb::from_loose_files(Path::new(entry), additional)
 }
 
 fn collect_project_tr_files(root: &Path) -> Result<Vec<PathBuf>, String> {
@@ -470,7 +458,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let out = db.check(CheckOptions {
+    let out = db.into_check(CheckOptions {
         strict_verify: strict,
     });
 
@@ -613,18 +601,20 @@ fn cached_reports(
 
 /// Verifies the workspace, answering from the proof disk cache when every symbol hits. On a
 /// miss the whole workspace is verified and every cacheable report is stored.
-pub(crate) fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
-    let files = db.files();
+pub(crate) fn verify_with_cache(
+    files: &[trout_syntax::SourceFile],
+    db: &mut TroutDb,
+) -> Vec<VerificationReport> {
     let fp = db
         .disk_cache_dir()
         .is_some()
         .then(|| db.workspace_fingerprint());
     if let Some(fp) = &fp
-        && let Some(reports) = cached_reports(db, &files, fp)
+        && let Some(reports) = cached_reports(db, files, fp)
     {
         return reports;
     }
-    let reports = verify_workspace(&files, &db.trust_modules, &db.policy);
+    let reports = verify_workspace(files, &db.trust_modules, &db.policy);
     if let Some(fp) = &fp {
         store_proven_reports(db, &reports, fp);
     }
@@ -1271,17 +1261,26 @@ fn cmd_verify(args: &[String]) -> ExitCode {
         lock_violations = verify_against_baseline(&computed, &baseline, local.as_ref());
     }
 
-    // 2. Static semantic checks via TroutDb
-    let checked = db.check(CheckOptions {
-        strict_verify: strict,
-    });
+    // Check the same loaded files used for the lock and local verification.
+    let checked = trout_check::check_workspace_with_policy(
+        &files,
+        &db.trust_modules,
+        &db.package_policy,
+        CheckOptions {
+            strict_verify: strict,
+        },
+    );
 
     // 3. Formal verification (Tier 0 Alethe kernel checking + disk proof cache fallback)
     // An unresolved call has no valid callee contract to send to the solver.
-    let reports = if checked.diagnostics.iter().any(|d| d.code == "E0216") {
+    let reports = if checked
+        .diagnostics
+        .iter()
+        .any(|d| matches!(d.code, "E0216" | "E0319"))
+    {
         Vec::new()
     } else {
-        verify_with_cache(&mut db)
+        verify_with_cache(&files, &mut db)
     };
 
     let all_ok = lock_violations.is_empty()
@@ -1592,7 +1591,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let reports = verify_with_cache(&mut db);
+    let reports = verify_with_cache(&files, &mut db);
     for r in &reports {
         if !r.overall.is_proven() && !allow_unverified {
             eprintln!(
@@ -1962,7 +1961,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let reports = verify_with_cache(&mut db);
+    let reports = verify_with_cache(&files, &mut db);
     for r in &reports {
         if !r.overall.is_proven() && !options.allow_unverified {
             eprintln!(
@@ -2143,7 +2142,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let reports = verify_with_cache(&mut db);
+    let reports = verify_with_cache(&files, &mut db);
     for r in &reports {
         if !r.overall.is_proven() && !options.allow_unverified {
             eprintln!(

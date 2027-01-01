@@ -1,0 +1,12 @@
+{
+  "cases": {
+    "unique": {
+      "input_sha256": "d9ef4fbaedf59aef97d0856e5e4976805f717e8b9d4334ed74c6ba090c188209",
+      "identity_sha256": "f692cd840966c936ae764067da701097ef46f08352fad3c714e3c33c6462f335"
+    },
+    "nested": {
+      "input_sha256": "dbd9464ad7a013349f99e44bab5fd5fff7ea3ebf35c672d95fada6a731d22def",
+      "identity_sha256": "37f7556e578a2c772eee86173b39db85fb60098406b585ca56a8fee16961b772"
+    }
+  }
+}

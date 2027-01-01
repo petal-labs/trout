@@ -165,6 +165,29 @@ jobs:
           target/debug/trout fmt --check benchmarks/concurrency/*.tr
           TROUT_BIN="$PWD/target/debug/trout" python3 -m unittest -v benchmarks/test_concurrency.py benchmarks/test_measurement.py
 
+      - name: Namespace fixture determinism and pre-cutover controls
+        run: |
+          python3 -m unittest -v benchmarks/test_namespaces.py benchmarks/test_namespace_bench.py
+          python3 benchmarks/namespace_bench.py ab --aa --base-root . --candidate-root . --profile debug --pairs 1 --warmups 0 --out "$RUNNER_TEMP/namespace-paired.json"
+          python3 benchmarks/namespaces.py smoke --trout-bin target/debug/trout --rt target/debug/libtrout_rt.a --std std > "$RUNNER_TEMP/namespace-controls.json"
+
+      - name: Check declaration identities across shuffled inputs and relocations
+        run: |
+          cargo build --locked -p trout-db --example namespace_load
+          python3 benchmarks/namespace_bench.py ab --aa --load-only --base-root . --candidate-root . --profile debug --modules 10 --depths 4 --pairs 1 --warmups 0 --out "$RUNNER_TEMP/namespace-load.json"
+          cargo build --locked -p trout-check --example namespace_index
+          python3 benchmarks/namespace_index.py --binary target/debug/examples/namespace_index --pairs 1 --modules 10 --depth 4 --compare-identities benchmarks/baselines/issue-394-ci-identities.json --out "$RUNNER_TEMP/namespace-index.json"
+
+      - name: Upload namespace control results
+        uses: actions/upload-artifact@v4
+        with:
+          name: namespace-controls-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/namespace-controls.json
+            ${{ runner.temp }}/namespace-paired.json
+            ${{ runner.temp }}/namespace-index.json
+            ${{ runner.temp }}/namespace-load.json
+
       - name: Describe benchmark harness tests and correctness smoke run
         run: |
           python3 -m unittest -v benchmarks/test_describe_bench.py
@@ -237,6 +260,12 @@ jobs:
           cargo test --locked -p trout-llvm --test wasm_codegen --test wasm_link
           cargo test --locked -p trout-cli --test wasm_build --test wasm_run_test --test wasm_differential
           cargo test --locked -p trout-cli --test std_compress --test std_deflate --test std_hash_vectors --test std_json_csv --test std_toml
+
+      - name: Run namespace controls on both Wasm targets
+        run: |
+          for target in wasm32-wasip1 wasm32-unknown-unknown; do
+            python3 benchmarks/namespaces.py smoke --target "$target" --trout-bin target/debug/trout --rt "$RUNNER_TEMP/$target/lib/libtrout_rt.a" --std std > "$RUNNER_TEMP/namespace-$target.json"
+          done
       - name: Run standalone starter programs with Wasmtime and Node.js
         run: |
           for target in wasm32-wasip1 wasm32-unknown-unknown; do

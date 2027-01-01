@@ -56,7 +56,7 @@ fn strict_verification_agrees_at_the_precondition_boundary() {
     exercise(SPEND, "spend(INPUT)", 1);
     exercise(BUDGET, "Budget::spend(INPUT)", 1);
     exercise(BUDGET, "spend(INPUT)", 1);
-    exercise(SPEND, "stats::spend(INPUT)", 1);
+
     exercise(&format!("{SPEND}\n{APPLY}"), "apply(spend, INPUT)", 1);
     exercise(
         &format!("{BUDGET}\n{APPLY}"),
@@ -134,6 +134,7 @@ fn strict_verification_agrees_at_the_precondition_boundary() {
 fn malformed_member_calls_are_resolution_errors_even_with_valid_inputs() {
     let path = std::env::temp_dir().join(format!("trout_call_shape_{}.tr", std::process::id()));
     for (decls, call, reason) in [
+        (SPEND, "stats::spend(N)", "stats::spend"),
         (
             METHOD,
             "let b = Budget { amount: N }\n Budget::spend(b)",
@@ -158,7 +159,13 @@ fn malformed_member_calls_are_resolution_errors_even_with_valid_inputs() {
                     .unwrap();
                 let json = String::from_utf8(out.stdout).unwrap();
                 assert!(
-                    !out.status.success() && json.contains("E0216") && json.contains(reason),
+                    !out.status.success()
+                        && json.contains(if call.starts_with("stats::") {
+                            "E0319"
+                        } else {
+                            "E0216"
+                        })
+                        && json.contains(reason),
                     "{src}\n{json}"
                 );
                 if cmd == "verify" {

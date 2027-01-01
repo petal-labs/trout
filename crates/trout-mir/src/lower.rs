@@ -740,10 +740,7 @@ impl WorkspaceIndex {
                 "ambiguous reference `{reference}`: it names no single function; name one by \
                  its own path"
             ))),
-            Resolution::NotCallable => Ok(reference
-                .rsplit_once("::")
-                .map_or(reference, |(_, leaf)| leaf)
-                .to_owned()),
+            Resolution::NotCallable => Ok(reference.to_owned()),
         }
     }
 

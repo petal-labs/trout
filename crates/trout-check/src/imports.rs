@@ -1,0 +1,962 @@
+//! Resolve imports once on original source identifiers, then rewrite each selected
+//! reference for the checker, verifier and lowering using the same bindings.
+mod rewrite;
+use crate::identity::{DeclarationId, DeclarationName, IndexContext, Kind, Space};
+use crate::{
+    manifest::ManifestError,
+    pkg::bind::BoundUnit,
+    stdlib::{error, fmt_member, import_path},
+};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use trout_syntax::Span;
+use trout_syntax::ast::*;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportTarget {
+    /// Resolved package and file-module segments, independent of the importing alias.
+    pub module: String,
+    pub definition: Arc<Path>,
+    pub declaration: Option<Arc<DeclarationTarget>>,
+    pub use_span: Span,
+}
+impl ImportTarget {
+    pub fn declaration_id(&self, context: &IndexContext) -> Option<DeclarationId> {
+        self.declaration.as_ref()?.declaration_id(context)
+    }
+}
+
+/// Bindings by source file and alias. A spelling can bind distinct type and value items.
+pub type FileImports = BTreeMap<String, Vec<ImportTarget>>;
+pub type ImportMap = BTreeMap<PathBuf, FileImports>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeclarationTarget {
+    pub module: Arc<str>,
+    pub name: String,
+    public: bool,
+    pub file: Arc<Path>,
+    pub span: Span,
+    pub kind: Kind,
+    pub enum_owner: Option<String>,
+}
+impl DeclarationTarget {
+    pub fn declaration_id(&self, context: &IndexContext) -> Option<DeclarationId> {
+        Some(DeclarationId {
+            kind: self.kind,
+            name: DeclarationName {
+                module: context.import_module(&self.module)?.into(),
+                name: self.name.clone(),
+                space: self.kind.space(),
+                owner: self
+                    .enum_owner
+                    .as_ref()
+                    .map(|n| vec!["@enum".into(), n.clone()])
+                    .unwrap_or_default()
+                    .into(),
+            },
+        })
+    }
+}
+/// A source path selects this declaration before any remaining associated members.
+#[derive(Clone, Debug)]
+pub struct Reference {
+    pub declaration: Arc<DeclarationTarget>,
+    pub remaining_segments: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ResolutionMap {
+    imports: ImportMap,
+    /// File ownership and direct dependency slots used to bind this snapshot.
+    modules: BTreeMap<PathBuf, String>,
+    dependencies: BTreeMap<String, Arc<BTreeMap<String, String>>>,
+    references: BTreeMap<PathBuf, BTreeMap<(usize, usize), Reference>>,
+}
+impl ResolutionMap {
+    pub fn imports(&self) -> &ImportMap {
+        &self.imports
+    }
+    pub fn module(&self, file: &Path) -> Option<&str> {
+        self.modules.get(file).map(String::as_str)
+    }
+    pub fn dependency_aliases(&self) -> impl Iterator<Item = (&str, &str, &str)> {
+        self.dependencies.iter().flat_map(|(package, deps)| {
+            deps.iter()
+                .map(move |(alias, slot)| (package.as_str(), alias.as_str(), slot.as_str()))
+        })
+    }
+    pub fn reference(&self, file: &Path, span: Span) -> Option<&Reference> {
+        self.references.get(file)?.get(&(span.start, span.end))
+    }
+    pub fn references(&self, file: &Path) -> impl Iterator<Item = (Span, &Reference)> {
+        self.references
+            .get(file)
+            .into_iter()
+            .flatten()
+            .map(|(&(start, end), r)| (Span { start, end }, r))
+    }
+}
+struct Module {
+    file: std::sync::Arc<Path>,
+    dependency: bool,
+    names: BTreeMap<String, Vec<Arc<DeclarationTarget>>>,
+    spec_prefixes: BTreeSet<String>,
+    variants: BTreeSet<(String, String)>,
+}
+#[derive(Default)]
+struct Symbols {
+    modules: BTreeMap<String, Module>,
+    shared_names: BTreeSet<String>,
+    fractional_clock_types: BTreeSet<String>,
+    struct_aliases: BTreeMap<String, String>,
+}
+
+fn item_name(i: &TopItemKind) -> Option<&str> {
+    match i {
+        TopItemKind::Fn(d) | TopItemKind::GhostFn(d) => Some(&d.sig.name),
+        TopItemKind::Struct(d) => Some(&d.name),
+        TopItemKind::Enum(d) => Some(&d.name),
+        TopItemKind::Const(d) => Some(&d.name),
+        TopItemKind::TypeAlias(d) => Some(&d.name),
+        TopItemKind::Spec(d) if d.path.segments.len() == 1 => Some(d.path.last_ident()),
+        _ => None,
+    }
+}
+
+pub(crate) fn declaration_span(file: &SourceFile, name: &str) -> Option<Span> {
+    file.items.iter().find_map(|item| match &item.kind {
+        _ if item_name(&item.kind) == Some(name) => Some(item.span),
+        TopItemKind::Enum(e) => e.variants.iter().find(|v| v.name == name).map(|v| v.span),
+        TopItemKind::ExternBlock(b) => b.fns.iter().find(|f| f.name == name).map(|f| f.span),
+        _ => None,
+    })
+}
+
+fn reserved(name: &str) -> bool {
+    name.starts_with("std__") || name.starts_with("pkg__")
+}
+fn package(module: &str) -> &str {
+    module.split("::").next().unwrap_or(module)
+}
+
+impl Symbols {
+    fn collect(units: &[BoundUnit]) -> Result<Self, ManifestError> {
+        let mut result = Self::default();
+        for u in units {
+            let module_name: Arc<str> = u.module_key.as_str().into();
+            let file: std::sync::Arc<Path> = u.path.as_path().into();
+            let module = result
+                .modules
+                .entry(u.module_key.clone())
+                .or_insert_with(|| Module {
+                    file: file.clone(),
+                    dependency: u.is_dependency,
+                    names: BTreeMap::new(),
+                    spec_prefixes: BTreeSet::new(),
+                    variants: BTreeSet::new(),
+                });
+            if crate::identity::implementation_path(&module.file)
+                != crate::identity::implementation_path(&file)
+            {
+                return Err(error(format!(
+                    "competing files for module {}: {} and {}",
+                    u.module_key,
+                    module.file.display(),
+                    file.display()
+                )));
+            }
+            if !u.path.to_string_lossy().ends_with(".spec.tr") {
+                module.file = file.clone();
+            }
+            for i in &u.ast.items {
+                let mut decls = Vec::new();
+                let spec_name;
+                let kind = match &i.kind {
+                    TopItemKind::Fn(_) => Some(Kind::Function),
+                    TopItemKind::GhostFn(_) => Some(Kind::Ghost),
+                    TopItemKind::Struct(_) => Some(Kind::Struct),
+                    TopItemKind::Enum(_) => Some(Kind::Enum),
+                    TopItemKind::TypeAlias(_) => Some(Kind::Alias),
+                    TopItemKind::Const(_) => Some(Kind::Constant),
+                    TopItemKind::Spec(_) => Some(Kind::Spec),
+                    _ => None,
+                };
+                if let Some(kind) = kind {
+                    decls.push((
+                        if let TopItemKind::Spec(spec) = &i.kind {
+                            spec_name = spec.path.display_str().replace('.', "::");
+                            if spec.path.segments.len() > 1 {
+                                module
+                                    .spec_prefixes
+                                    .insert(spec.path.segments[0].name.clone());
+                            }
+                            &spec_name
+                        } else {
+                            item_name(&i.kind).expect("named declaration")
+                        },
+                        i.span,
+                        kind,
+                        None,
+                    ));
+                }
+                if let TopItemKind::ExternBlock(block) = &i.kind {
+                    decls.extend(
+                        block
+                            .fns
+                            .iter()
+                            .map(|f| (f.name.as_str(), f.span, Kind::Extern, None)),
+                    );
+                }
+                if let TopItemKind::Enum(e) = &i.kind {
+                    for v in &e.variants {
+                        module.variants.insert((e.name.clone(), v.name.clone()));
+                        decls.push((&v.name, v.span, Kind::Variant, Some(e.name.clone())));
+                    }
+                }
+                for (name, span, kind, enum_owner) in decls {
+                    let root_abi = kind == Kind::Extern
+                        && !u.is_dependency
+                        && u.dep_aliases.is_empty()
+                        && name.starts_with("pkg__");
+                    if (reserved(name) && !root_abi) || name == "std" {
+                        return Err(error(format!(
+                            "reserved declaration {name} at {}:{}",
+                            file.display(),
+                            span.start
+                        )));
+                    }
+                    let declarations = module.names.entry(name.to_owned()).or_default();
+                    if let Some(first) = declarations
+                        .iter()
+                        .find(|d| d.kind.space() == kind.space() && d.enum_owner == enum_owner)
+                        && (u.is_dependency
+                            || u.ast.std_module.is_some()
+                            || !matches!(kind, Kind::Function | Kind::Ghost | Kind::Extern))
+                    {
+                        return Err(error(format!(
+                            "duplicate declaration {name} in {} at {}:{} and {}:{}",
+                            u.module_key,
+                            first.file.display(),
+                            first.span.start,
+                            file.display(),
+                            span.start
+                        )));
+                    }
+                    declarations.push(Arc::new(DeclarationTarget {
+                        module: module_name.clone(),
+                        name: name.to_owned(),
+                        public: i.is_pub,
+                        file: file.clone(),
+                        span,
+                        kind,
+                        enum_owner,
+                    }));
+                }
+                if u.module_key == "std::clock"
+                    && let TopItemKind::Struct(d) = &i.kind
+                    && matches!(d.name.as_str(), "Duration" | "Instant")
+                    && d.fields.iter().any(|f| f.name == "submillis")
+                {
+                    result
+                        .fractional_clock_types
+                        .insert(qualified(&u.module_key, &d.name));
+                }
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for (owner, module) in &result.modules {
+            if module.dependency || package(owner) == "std" {
+                continue;
+            }
+            for (name, member) in &module.names {
+                if member.iter().any(|d| d.kind != Kind::Variant) && !seen.insert(name) {
+                    result.shared_names.insert(name.clone());
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    fn linked(&self, module: &str, name: &str) -> String {
+        let m = &self.modules[module];
+        if m.names
+            .get(name)
+            .is_some_and(|ds| ds.iter().any(|d| d.kind == Kind::Extern))
+        {
+            name.to_owned()
+        } else if package(module) == "std" {
+            qualified(module, name)
+        } else if m.dependency
+            || (module.contains("::")
+                && self.shared_names.contains(name)
+                && m.names
+                    .get(name)
+                    .is_some_and(|ds| ds.iter().any(|d| d.kind != Kind::Variant)))
+        {
+            crate::pkg::qualified_pkg_symbol(module, name)
+        } else {
+            name.to_owned()
+        }
+    }
+
+    fn visible(
+        &self,
+        from: &str,
+        module: &str,
+        name: &str,
+        space: Option<Space>,
+    ) -> Result<&Arc<DeclarationTarget>, ManifestError> {
+        let m = self
+            .modules
+            .get(module)
+            .ok_or_else(|| error(format!("unknown module {module}")))?;
+        let mut candidates = m
+            .names
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter(|d| space.is_none_or(|s| s == d.kind.space()));
+        let first = candidates.next();
+        if let (Some(first), Some(other)) = (first, candidates.next()) {
+            return Err(error(format!(
+                "ambiguous item {module}::{name}: declarations at {}:{} and {}:{}",
+                first.file.display(),
+                first.span.start,
+                other.file.display(),
+                other.span.start
+            )));
+        }
+        let visible = first.filter(|d| {
+            d.public
+                || from == module
+                || (package(module) != "std" && package(from) == package(module))
+        });
+        visible.ok_or_else(|| {
+            let kind = if package(module) == "std" {
+                "standard"
+            } else {
+                "package"
+            };
+            error(format!("unknown or private {kind} symbol {module}::{name}"))
+        })
+    }
+
+    fn imports(&self, unit: &BoundUnit) -> Result<FileImports, ManifestError> {
+        let mut bindings: FileImports = BTreeMap::new();
+        let pkg = package(&unit.module_key);
+        for i in &unit.ast.imports {
+            if i.span.end == 0 {
+                continue;
+            }
+            let path = import_path(i);
+            let head = &i.path.segments[0].name;
+            let alias = i.alias.as_deref().unwrap_or(i.path.last_ident());
+            let at = || format!("{}:{}..{}", unit.path.display(), i.span.start, i.span.end);
+            if alias == "std" || reserved(alias) {
+                return Err(error(format!("reserved import alias {alias} at {}", at())));
+            }
+            let root = if head == "std" {
+                "std"
+            } else if let Some(target) = unit.dep_aliases.get(head) {
+                let local = format!("{pkg}::{head}");
+                if self.modules.contains_key(&local)
+                    || self
+                        .modules
+                        .get(pkg)
+                        .is_some_and(|m| m.names.contains_key(head))
+                {
+                    return Err(error(format!(
+                        "ambiguous local and dependency name {head} at {}",
+                        at()
+                    )));
+                }
+                target
+            } else {
+                pkg
+            };
+            let full = if head == "std" {
+                path.clone()
+            } else if unit.dep_aliases.contains_key(head) {
+                format!("{root}{}", &path[head.len()..])
+            } else {
+                format!("{root}::{path}")
+            };
+            let module = self.modules.get(&full);
+            let member = full.rsplit_once("::").filter(|(owner, n)| {
+                self.modules
+                    .get(*owner)
+                    .is_some_and(|m| m.names.contains_key(*n))
+            });
+            let (owner, definition, declaration) = match (module, member) {
+                (Some(m), None) => (full.as_str(), m.file.clone(), None),
+                (None, Some((owner, n))) => {
+                    let d = self
+                        .visible(&unit.module_key, owner, n, None)
+                        .map_err(|e| error(format!("{} at {}", e.message, at())))?;
+                    (owner, d.file.clone(), Some(d))
+                }
+                (Some(m), Some((owner, n))) => {
+                    return Err(error(format!(
+                        "ambiguous import {path} at {}: module {} and declaration {}:{}",
+                        at(),
+                        m.file.display(),
+                        self.modules[owner].names[n][0].file.display(),
+                        self.modules[owner].names[n][0].span.start
+                    )));
+                }
+                (None, None) => {
+                    return Err(error(format!(
+                        "unresolved module or item import {path} at {}",
+                        at()
+                    )));
+                }
+            };
+            let kind = declaration.map(|d| d.kind);
+            let overlaps = |other: Option<Kind>| {
+                kind.is_none() || other.is_none() || kind.map(Kind::space) == other.map(Kind::space)
+            };
+            let aliases = bindings.entry(alias.to_owned()).or_default();
+            if let Some(other) = aliases
+                .iter()
+                .find(|d| overlaps(d.declaration.as_ref().map(|t| t.kind)))
+            {
+                return Err(error(format!(
+                    "duplicate import alias {alias} at {} and {}",
+                    other.use_span.start,
+                    at()
+                )));
+            }
+            if let Some(d) = self.modules[&unit.module_key]
+                .names
+                .get(alias)
+                .and_then(|ds| ds.iter().find(|d| overlaps(Some(d.kind))))
+            {
+                return Err(error(format!(
+                    "import alias {alias} at {} conflicts with {}:{}",
+                    at(),
+                    d.file.display(),
+                    d.span.start
+                )));
+            }
+            aliases.push(ImportTarget {
+                module: owner.to_owned(),
+                declaration: declaration.cloned(),
+                definition,
+                use_span: i.span,
+            });
+        }
+        Ok(bindings)
+    }
+}
+
+/// Detect cycles in the selected graph, including explicit loose inputs and toolchain files.
+fn check_cycles(units: &[BoundUnit], scopes: &[FileImports]) -> Result<(), ManifestError> {
+    let mut edges = BTreeMap::<&str, Vec<(&str, &Path, Span)>>::new();
+    for (u, scope) in units.iter().zip(scopes) {
+        for target in scope.values().flatten() {
+            if target.module == u.module_key && target.declaration.is_some() {
+                continue;
+            }
+            edges.entry(&u.module_key).or_default().push((
+                &target.module,
+                &u.path,
+                target.use_span,
+            ));
+        }
+    }
+    let mut done = BTreeSet::new();
+    for root in edges.keys().copied() {
+        let mut active = Vec::new();
+        let mut stack = vec![(root, 0)];
+        let mut visiting = BTreeSet::new();
+        while let Some((node, next)) = stack.last_mut() {
+            if done.contains(node) {
+                stack.pop();
+                continue;
+            }
+            visiting.insert(*node);
+            if let Some(&(target, file, span)) = edges.get(node).and_then(|v| v.get(*next)) {
+                *next += 1;
+                if done.contains(target) {
+                    continue;
+                }
+                if visiting.contains(target) {
+                    let mut cycle: Vec<_> = active
+                        .iter()
+                        .skip_while(|(owner, _, _)| *owner != target)
+                        .map(|(owner, path, offset): &(&str, &Path, usize)| {
+                            format!("{owner} at {}:{offset}", path.display())
+                        })
+                        .collect();
+                    cycle.push(format!("{node} at {}:{}", file.display(), span.start));
+                    cycle.push(target.to_owned());
+                    return Err(ManifestError {
+                        code: "E0151",
+                        message: format!("cyclic module import: {}", cycle.join(" -> ")),
+                    });
+                }
+                active.push((*node, file, span.start));
+                stack.push((target, 0));
+            } else {
+                done.insert(*node);
+                visiting.remove(node);
+                stack.pop();
+                active.pop();
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, ManifestError> {
+    let mut symbols = Symbols::collect(units)?;
+    let scopes = units
+        .iter()
+        .map(|u| symbols.imports(u))
+        .collect::<Result<Vec<_>, _>>()?;
+    check_cycles(units, &scopes)?;
+    symbols.struct_aliases = struct_aliases(units, &scopes, &symbols)?;
+    let mut map = ResolutionMap::default();
+    for (u, imports) in units.iter_mut().zip(scopes) {
+        map.modules.insert(u.path.clone(), u.module_key.clone());
+        if !u.dep_aliases.is_empty() {
+            map.dependencies
+                .entry(package(&u.module_key).into())
+                .or_insert_with(|| u.dep_aliases.clone());
+        }
+        let mut binder = Bind {
+            module: &u.module_key,
+            imports: &imports,
+            symbols: &symbols,
+            locals: BTreeSet::new(),
+            type_params: BTreeSet::new(),
+            dependencies: &u.dep_aliases,
+            references: Default::default(),
+        };
+        for item in &mut u.ast.items {
+            binder.item(item)?;
+        }
+        let references = binder.references.into_inner();
+        if !references.is_empty() {
+            map.references.insert(u.path.clone(), references);
+        }
+        if !imports.is_empty() {
+            map.imports.insert(u.path.clone(), imports);
+        }
+    }
+    Ok(map)
+}
+// Resolve transparent aliases to concrete standard structs in their defining
+// module. All later phases then see the original type, including its inherent
+// methods, spec implementations, region, and linear-handle restrictions.
+fn struct_aliases(
+    units: &[BoundUnit],
+    scopes: &[FileImports],
+    symbols: &Symbols,
+) -> Result<BTreeMap<String, String>, ManifestError> {
+    let mut structs = BTreeSet::new();
+    let mut direct = BTreeMap::new();
+    for (u, imports) in units.iter().zip(scopes) {
+        let file = &u.ast;
+        let Some(module) = &file.std_module else {
+            continue;
+        };
+        let binder = Bind {
+            module,
+            imports,
+            symbols,
+            dependencies: &u.dep_aliases,
+            references: Default::default(),
+            locals: BTreeSet::new(),
+            type_params: BTreeSet::new(),
+        };
+        for item in &file.items {
+            match &item.kind {
+                TopItemKind::Struct(d) if item.is_pub && d.generics.is_empty() => {
+                    structs.insert(qualified(module, &d.name));
+                }
+                TopItemKind::TypeAlias(d) if d.generics.is_empty() => {
+                    if let Some(TypeExpr {
+                        kind:
+                            TypeKind::Named {
+                                path,
+                                args,
+                                member: None,
+                                region: None,
+                            },
+                        ..
+                    }) = &d.target
+                        && args.is_empty()
+                    {
+                        let mut target = path.clone();
+                        binder.resolve_path(&mut target, Space::Type)?;
+                        if target.segments.len() == 1 {
+                            direct
+                                .insert(qualified(module, &d.name), target.last_ident().to_owned());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut resolved = BTreeMap::new();
+    for (alias, target) in &direct {
+        let mut name = target;
+        let mut seen = BTreeSet::new();
+        while let Some(next) = direct.get(name) {
+            if !seen.insert(name) {
+                return Err(error(format!("cyclic standard type alias {alias}")));
+            }
+            name = next;
+        }
+        if structs.contains(name) {
+            resolved.insert(alias.clone(), name.clone());
+        }
+    }
+    Ok(resolved)
+}
+struct Bind<'a> {
+    module: &'a str,
+    locals: BTreeSet<String>,
+    type_params: BTreeSet<String>,
+    imports: &'a FileImports,
+    dependencies: &'a BTreeMap<String, String>,
+    references: RefCell<BTreeMap<(usize, usize), Reference>>,
+    symbols: &'a Symbols,
+}
+fn qualified(module: &str, name: &str) -> String {
+    let encoded = module
+        .split("::")
+        .chain(std::iter::once(name))
+        .map(|s| {
+            if s.contains("::") || s.contains("__") || s.starts_with('_') || s.ends_with('_') {
+                format!(
+                    "{}x{}",
+                    s.len(),
+                    s.as_bytes()
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                )
+            } else {
+                s.to_owned()
+            }
+        })
+        .collect::<Vec<_>>();
+    encoded.join("__")
+}
+impl Bind<'_> {
+    fn local(&self, name: &mut String) {
+        if self.symbols.modules[self.module].names.contains_key(name) {
+            *name = self.symbols.linked(self.module, name);
+        }
+    }
+    fn binding(&self, name: &str, space: Space) -> Option<&ImportTarget> {
+        self.imports.get(name)?.iter().find(|b| {
+            b.declaration
+                .as_ref()
+                .is_none_or(|d| d.kind.space() == space)
+        })
+    }
+    fn reference(&self, name: &mut String, space: Space, span: Span) {
+        if let Some(binding) = self.binding(name, space)
+            && let Some(member) = &binding.declaration
+        {
+            self.record(member, span, 0);
+            *name = self.symbols.linked(&binding.module, &member.name);
+        } else {
+            self.local(name);
+        }
+    }
+    fn path(&self, p: &mut trout_syntax::ast::Path, space: Space) -> Result<(), ManifestError> {
+        self.resolve_path(p, space)?;
+        if let Some(head) = p.segments.first_mut()
+            && let Some(target) = self.symbols.struct_aliases.get(&head.name)
+        {
+            head.name.clone_from(target);
+        }
+        Ok(())
+    }
+
+    fn resolve_path(
+        &self,
+        p: &mut trout_syntax::ast::Path,
+        space: Space,
+    ) -> Result<(), ManifestError> {
+        if p.segments.iter().any(|s| reserved(&s.name)) {
+            return Err(error("internal symbols must be accessed through an import"));
+        }
+        let Some(first) = p.segments.first() else {
+            return Ok(());
+        };
+        if space == Space::Type && self.type_params.contains(&first.name) {
+            return Ok(());
+        }
+        if p.segments.len() == 1 {
+            self.reference(&mut p.segments[0].name, space, p.span);
+            return Ok(());
+        }
+        let head = first.name.as_str();
+        let names: Vec<&str> = p.segments.iter().map(|s| s.name.as_str()).collect();
+        let pkg = package(self.module);
+        if let Some((spec, end)) = self.spec_prefix(self.module, &names) {
+            return self.associated(p, self.module, &spec, end);
+        }
+        let (mut owner, start) = if let Some(binding) = self.binding(head, Space::Type) {
+            if let Some(member) = &binding.declaration {
+                return self.associated(p, &binding.module, &member.name, 1);
+            }
+            (binding.module.clone(), 1)
+        } else if self.symbols.modules[self.module]
+            .names
+            .get(head)
+            .is_some_and(|ds| ds.iter().any(|d| d.kind.space() == Space::Type))
+        {
+            let name = head.to_owned();
+            return self.associated(p, self.module, &name, 1);
+        } else if let Some(member) = fmt_member(p) {
+            return self.member_path(p, "std::fmt", member, p.segments.len(), space);
+        } else if head == "std" {
+            ("std".to_owned(), 1)
+        } else if let Some(dep) = self.dependencies.get(head) {
+            (dep.clone(), 1)
+        } else {
+            (pkg.to_owned(), 0)
+        };
+        // Resolve the longest exact module prefix, including directory-only prefixes.
+        let mut found = (start != 0).then(|| (owner.clone(), start));
+        for (i, segment) in names[..names.len() - 1].iter().enumerate().skip(start) {
+            owner.push_str("::");
+            owner.push_str(segment);
+            if self.symbols.modules.contains_key(&owner) {
+                found = Some((owner.clone(), i + 1));
+            }
+        }
+        let Some((owner, next)) = found else {
+            if space == Space::Type && p.segments.iter().any(|s| s.sep == PathSep::ColonColon) {
+                return Err(error(format!(
+                    "unresolved type qualifier in {} at {}..{}",
+                    p.display_str(),
+                    p.span.start,
+                    p.span.end
+                )));
+            }
+            return Ok(());
+        };
+        if head == "std"
+            && !self.imports.values().flatten().any(|b| b.module == owner)
+            && owner != self.module
+        {
+            return Err(error(format!("missing use {owner}")));
+        }
+        if let Some((spec, end)) = self.spec_prefix(&owner, &names[next..]) {
+            return self.member_path(p, &owner, &spec, next + end, space);
+        }
+        let name = names[next].to_owned();
+        self.member_path(p, &owner, &name, next + 1, space)
+    }
+
+    fn spec_prefix(&self, owner: &str, segments: &[&str]) -> Option<(String, usize)> {
+        let module = self.symbols.modules.get(owner)?;
+        if !module.spec_prefixes.contains(*segments.first()?) {
+            return None;
+        }
+        (2..=segments.len()).rev().find_map(|end| {
+            let key = segments[..end].join("::");
+            module.names.get(&key).map(|_| (key, end))
+        })
+    }
+
+    fn record(&self, declaration: &Arc<DeclarationTarget>, span: Span, remaining_segments: usize) {
+        self.references.borrow_mut().insert(
+            (span.start, span.end),
+            Reference {
+                declaration: declaration.clone(),
+                remaining_segments,
+            },
+        );
+    }
+
+    fn member_path(
+        &self,
+        p: &mut trout_syntax::ast::Path,
+        owner: &str,
+        member: &str,
+        end: usize,
+        space: Space,
+    ) -> Result<(), ManifestError> {
+        let declaration = self
+            .symbols
+            .visible(
+                self.module,
+                owner,
+                member,
+                Some(if end < p.segments.len() {
+                    Space::Type
+                } else {
+                    space
+                }),
+            )
+            .map_err(|e| error(format!("{} at {}..{}", e.message, p.span.start, p.span.end)))?;
+        self.record(declaration, p.span, p.segments.len() - end);
+        if end == p.segments.len()
+            && let Some(path) = self.variant_path(declaration, p.span)
+        {
+            *p = path;
+            return Ok(());
+        }
+        self.associated(p, owner, member, end)
+    }
+    fn variant_path(
+        &self,
+        declaration: &DeclarationTarget,
+        span: Span,
+    ) -> Option<trout_syntax::ast::Path> {
+        let owner = declaration.enum_owner.as_ref()?;
+        Some(trout_syntax::ast::Path {
+            span,
+            segments: vec![
+                PathSegment {
+                    name: self.symbols.linked(&declaration.module, owner),
+                    sep: PathSep::None,
+                },
+                PathSegment {
+                    name: self.symbols.linked(&declaration.module, &declaration.name),
+                    sep: PathSep::ColonColon,
+                },
+            ],
+        })
+    }
+    fn associated(
+        &self,
+        p: &mut trout_syntax::ast::Path,
+        owner: &str,
+        name: &str,
+        end: usize,
+    ) -> Result<(), ManifestError> {
+        let remaining = p.segments.len() - end;
+        // Associated paths record the owning type. Its member keeps its exact suffix.
+        if remaining > 0
+            && let Some(decl) = self.symbols.modules[owner]
+                .names
+                .get(name)
+                .and_then(|ds| ds.iter().find(|d| d.kind.space() == Space::Type))
+        {
+            self.record(decl, p.span, remaining);
+        }
+        let linked = self.symbols.linked(owner, name);
+        if linked.contains("::") {
+            // A local dotted spec retains its declared path in reports and spec locks.
+            p.segments.splice(
+                ..end,
+                linked.split("::").enumerate().map(|(i, name)| PathSegment {
+                    name: name.into(),
+                    sep: if i == 0 { PathSep::None } else { PathSep::Dot },
+                }),
+            );
+            return Ok(());
+        }
+        p.segments.splice(
+            ..end,
+            [PathSegment {
+                name: linked,
+                sep: PathSep::None,
+            }],
+        );
+        if let [_, variant] = p.segments.as_mut_slice()
+            && self.symbols.modules[owner]
+                .variants
+                .contains(&(name.to_owned(), variant.name.clone()))
+        {
+            variant.name = self.symbols.linked(owner, &variant.name);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stdlib::logical_path;
+    use trout_syntax::parse_source;
+
+    fn module(name: &str, source: &str) -> BoundUnit {
+        let mut file = parse_source(source).unwrap();
+        file.std_module = Some(name.into());
+        BoundUnit {
+            path: logical_path(name),
+            source: source.into(),
+            ast: file,
+            module_key: name.into(),
+            is_dependency: false,
+            dep_aliases: Default::default(),
+        }
+    }
+
+    #[test]
+    fn chained_struct_aliases_bind_to_the_original_declaration() {
+        let mut units = vec![
+            module("std::storage", "pub struct Handle { n: i64 }"),
+            module(
+                "std::io",
+                "use std::storage as s\npub type Handle = s::Handle",
+            ),
+            module("std::api", "use std::io\npub type Reader = io::Handle"),
+        ];
+        let mut consumer =
+            parse_source("use std::api\nfn me(r: api::Reader) -> api::Reader { r }").unwrap();
+        units.push(BoundUnit {
+            path: "main.tr".into(),
+            source: String::new(),
+            ast: consumer,
+            module_key: "app".into(),
+            is_dependency: false,
+            dep_aliases: Default::default(),
+        });
+        workspace(&mut units).unwrap();
+        consumer = units.pop().unwrap().ast;
+        let TopItemKind::Fn(f) = &consumer.items[0].kind else {
+            panic!()
+        };
+        let Some(TypeExpr {
+            kind: TypeKind::Named { path, .. },
+            ..
+        }) = &f.sig.ret_type
+        else {
+            panic!()
+        };
+        assert_eq!(path.last_ident(), "std__storage__Handle");
+    }
+
+    #[test]
+    fn aliases_check_visibility_and_reject_cycles() {
+        let mut units = vec![
+            module("std::storage", "struct Hidden { n: i64 }"),
+            module(
+                "std::io",
+                "use std::storage\npub type Handle = storage::Hidden",
+            ),
+        ];
+        assert!(
+            workspace(&mut units)
+                .err()
+                .unwrap()
+                .message
+                .contains("private standard symbol std::storage::Hidden")
+        );
+        let cycle = module("std::io", "pub type A = B\npub type B = A");
+        assert!(
+            workspace(&mut [cycle])
+                .err()
+                .unwrap()
+                .message
+                .contains("cyclic standard type alias")
+        );
+    }
+}

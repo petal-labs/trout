@@ -61,7 +61,14 @@ pub(crate) struct LspState {
 impl LspState {
     pub(crate) fn index_symbols(&self) -> Vec<IndexedSymbol> {
         let mut out = Vec::new();
-        for (uri, src, ast) in self.db.parsed_entries() {
+        for (file, src, ast) in self.db.parsed_entries() {
+            let normalized;
+            let uri = if std::path::Path::new(file).is_absolute() {
+                normalized = trout_check::paths::file_uri(std::path::Path::new(file));
+                &normalized
+            } else {
+                file
+            };
             for item in &ast.items {
                 match &item.kind {
                     TopItemKind::Fn(decl) => {

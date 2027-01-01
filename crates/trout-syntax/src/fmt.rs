@@ -27,6 +27,13 @@ pub fn format_file(file: &SourceFile) -> String {
     f.out
 }
 
+/// Canonical type spelling without source spans or trivia.
+pub fn format_type(ty: &TypeExpr) -> String {
+    let mut formatter = Formatter::new();
+    formatter.fmt_type(ty);
+    formatter.out
+}
+
 struct Formatter {
     out: String,
     indent: usize,

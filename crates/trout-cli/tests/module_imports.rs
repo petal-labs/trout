@@ -1,0 +1,462 @@
+//! Import bindings retain the source declaration across package boundaries and CLI workflows.
+use std::{fs, path::Path, process::Command};
+use trout_check::{identity::IndexContext, resolve_project};
+use trout_db::TroutDb;
+use trout_llvm::NativeScratch;
+
+fn write(root: &Path, path: &str, source: &str) {
+    let path = root.join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, source).unwrap();
+}
+
+fn manifest(name: &str) -> String {
+    format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nentry = \"src/main.tr\"\n")
+}
+
+#[test]
+fn direct_and_dependency_imports_share_definition_ids_and_runtime_values() {
+    let root = NativeScratch::create().unwrap();
+    write(
+        &root,
+        "trout.toml",
+        "[workspace]\nmembers = [\"app\", \"wire\"]\n",
+    );
+    write(&root, "wire/trout.toml", &manifest("wire"));
+    write(
+        &root,
+        "app/trout.toml",
+        &(manifest("app")
+            + "[dependencies]\nremote = { package = \"wire\", path = \"../wire\" }\n"),
+    );
+    let imports =
+        "use json::encode as j\nuse html as h\nuse json::Packet as P\nuse html::OFFSET as k\n";
+    let main =
+        "fn main() ! IO { println(j(P { n: 40 }))\n println(h::encode(h::Packet { n: 40 }) + k) }";
+    let local = root.join("wire");
+    write(&local, "src/main.tr", &format!("{imports}{main}"));
+    for (module, offset) in [("json", 2), ("html", 3)] {
+        write(
+            &local,
+            &format!("src/{module}.tr"),
+            &format!(
+                "pub struct Packet {{ n: i64 }}\npub const OFFSET: i64 = {offset}\npub fn encode(p: Packet) -> i64 {{ p.n + OFFSET }}\n"
+            ),
+        );
+    }
+    write(&local, "src/extra/mod.tr", "pub fn answer() -> i64 { 7 }\n");
+    let remote = root.join("app");
+    write(
+        &remote,
+        "src/main.tr",
+        &format!(
+            "use remote::extra::answer as only_consumer_uses_this\n{}{main}",
+            imports.replace("use ", "use remote::")
+        ),
+    );
+    let load = |dir: &Path| {
+        let project = resolve_project(dir).unwrap();
+        let ctx = IndexContext::project(&project).unwrap();
+        let mut db = TroutDb::new();
+        db.set_resolved_project(project);
+        let aliases = &db.resolved_imports()[&dir.join("src/main.tr").canonicalize().unwrap()];
+        let declaration = aliases["j"][0].declaration_id(&ctx).unwrap();
+        assert_eq!(declaration.name.module.segments, ["json"]);
+        assert_eq!(declaration.name.module.package.name, "wire");
+        let file = dir.join("src/main.tr").canonicalize().unwrap();
+        let source = fs::read_to_string(&file).unwrap();
+        let start = source.find("j(P").unwrap();
+        let bound = db
+            .resolutions()
+            .reference(
+                &file,
+                trout_syntax::Span {
+                    start,
+                    end: start + 1,
+                },
+            )
+            .unwrap();
+        assert_eq!(bound.declaration.declaration_id(&ctx).unwrap(), declaration);
+        let index = db.declaration_index().unwrap();
+        assert_eq!(
+            index
+                .get(index.find(&declaration.name).unwrap())
+                .unwrap()
+                .id,
+            declaration
+        );
+        for args in [
+            vec!["check", "--manifest", "trout.toml"],
+            vec!["run", "--manifest", "trout.toml"],
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_trout"))
+                .current_dir(dir)
+                .env("TROUT_CACHE_DIR", root.join("cache"))
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if args[0] == "run" {
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .collect::<Vec<_>>(),
+                    ["42", "46"]
+                );
+            }
+        }
+        declaration
+    };
+    assert_eq!(load(&local), load(&remote));
+}
+
+#[test]
+fn unknown_qualifiers_never_borrow_a_free_function_or_its_contract() {
+    let root = NativeScratch::create().unwrap();
+    let common =
+        "fn encode(n: i64) -> i64 req n >= 0 { n }\nfn apply(f: fn(i64) -> i64) -> i64 { f(1) }\n";
+    for extra in [
+        "fn main() -> i64 { jsno::encode(1) }",
+        "fn main() -> i64 { apply(jsno::encode) }",
+        "spec Client { fn read(n: i64) -> i64 req jsno::encode(n) >= 0 }",
+        "fn main() -> i64 { jsno::absent(1) }",
+    ] {
+        write(&root, "main.tr", &format!("{common}{extra}"));
+        for cmd in ["check", "verify"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_trout"))
+                .args([cmd, "--strict", "--json", "main.tr"])
+                .current_dir(&*root)
+                .output()
+                .unwrap();
+            let json = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                !out.status.success() && json.contains("E0319") && json.contains("jsno::"),
+                "{cmd} {extra}: {json}"
+            );
+            if cmd == "verify" {
+                assert!(json.contains("\"reports\": []"), "{json}");
+            }
+        }
+    }
+}
+
+#[test]
+fn diamond_and_toolchain_item_aliases_preserve_owners_and_diagnose_conflicts() {
+    let root = NativeScratch::create().unwrap();
+    write(&root, "trout.toml", &manifest("probe"));
+    write(
+        &root,
+        "src/main.tr",
+        "use left\nuse right\nuse std::math::is_nan as nan\nfn main() -> bool { nan(0.0) }",
+    );
+    write(
+        &root,
+        "src/left.tr",
+        "use leaf::val as read\nfn left_val() -> i64 { read() }",
+    );
+    write(
+        &root,
+        "src/right.tr",
+        "use leaf as l\nfn right_val() -> i64 { l::val() }",
+    );
+    write(&root, "src/leaf.tr", "pub fn val() -> i64 { 1 }");
+    let project = resolve_project(&root).unwrap();
+    assert_eq!(
+        project
+            .files
+            .iter()
+            .filter(|(p, _, _)| p.ends_with("leaf.tr"))
+            .count(),
+        1
+    );
+    let nan =
+        &project.resolutions.imports()[&root.join("src/main.tr").canonicalize().unwrap()]["nan"][0];
+    assert_eq!(
+        nan.declaration_id(&IndexContext::project(&project).unwrap())
+            .unwrap()
+            .name
+            .module
+            .package
+            .source,
+        "toolchain"
+    );
+    for (src, expected) in [
+        ("use left as l\nuse left as l", "duplicate import alias l"),
+        ("use left as std", "reserved import alias std"),
+        ("use leaf::missing", "unresolved module or item import"),
+        ("use left::val", "unresolved module or item import"),
+    ] {
+        write(&root, "src/main.tr", src);
+        let err = resolve_project(&root).unwrap_err();
+        assert!(
+            err.message.contains(expected) && err.message.contains("main.tr"),
+            "{err}"
+        );
+    }
+    write(&root, "src/main.tr", "use left");
+    write(&root, "src/leaf.tr", "use left\npub fn val() -> i64 { 1 }");
+    let err = resolve_project(&root).unwrap_err();
+    assert!(
+        err.code == "E0151" && err.message.contains("leaf.tr") && err.message.contains("left.tr"),
+        "{err}"
+    );
+    write(&root, "src/leaf.tr", "pub fn val() -> i64 { 1 }");
+    write(&root, "src/leaf/val.tr", "fn other() {}");
+    write(&root, "src/main.tr", "use leaf::val as v");
+    let err = resolve_project(&root).unwrap_err();
+    assert!(
+        err.message.contains("ambiguous")
+            && err.message.contains("val.tr")
+            && err.message.contains("leaf.tr"),
+        "{err}"
+    );
+    write(&root, "src/leaf/mod.tr", "fn other() {}");
+    let err = resolve_project(&root).unwrap_err();
+    assert!(
+        err.message.contains("competing module files") && err.message.contains("mod.tr"),
+        "{err}"
+    );
+}
+
+#[test]
+fn file_aliases_have_separate_type_and_value_spaces_and_edits_are_atomic() {
+    let mut db = TroutDb::new();
+    let src = "use wire::Datum as Item\nuse sizes::width as Item\nfn count(v: Item) -> i64 { Item() + v.n }\nfn generic[Item](v: Item) -> Item { v }";
+    db.set_files([
+        ("main.tr".into(), src.into()),
+        ("wire.tr".into(), "pub struct Datum { n: i64 }".into()),
+        ("sizes.tr".into(), "pub fn width() -> i64 { 5 }".into()),
+    ])
+    .unwrap();
+    let targets = &db.resolved_imports()[Path::new("main.tr")]["Item"];
+    assert_eq!(targets.len(), 2);
+    assert!(db.check(Default::default()).diagnostics.is_empty());
+    let before = db.workspace_fingerprint();
+    assert!(
+        db.set_file("main.tr", src.replace("sizes::width", "sizes::missing"))
+            .is_err()
+    );
+    assert_eq!(db.workspace_fingerprint(), before);
+    assert_eq!(db.resolved_imports()[Path::new("main.tr")]["Item"].len(), 2);
+}
+
+#[test]
+fn a_module_alias_wins_in_expressions_and_cannot_export_a_private_dependency_item() {
+    let root = NativeScratch::create().unwrap();
+    write(
+        &root,
+        "app/trout.toml",
+        &(manifest("app") + "[dependencies]\nweb = { package=\"wire\", path=\"../wire\" }\n"),
+    );
+    write(&root, "wire/trout.toml", &manifest("wire"));
+    write(
+        &root,
+        "wire/src/main.tr",
+        "pub fn count() -> i64 { 5 }\nfn hidden() -> i64 { 4 }",
+    );
+    write(&root, "app/src/local.tr", "pub fn count() -> i64 { 9 }");
+    let src = "use local as web\nuse web::count as remote\nfn main() ! IO { println(web::count())\n println(remote()) }";
+    write(&root, "app/src/main.tr", src);
+    let out = Command::new(env!("CARGO_BIN_EXE_trout"))
+        .current_dir(root.join("app"))
+        .args(["run", "--manifest", "trout.toml"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["9", "5"]
+    );
+    write(
+        &root,
+        "app/src/main.tr",
+        &src.replace("web::count as remote", "web::hidden as remote"),
+    );
+    let err = resolve_project(&root.join("app")).unwrap_err();
+    assert!(
+        err.message.contains("private") && err.message.contains("main.tr"),
+        "{err}"
+    );
+    write(&root, "app/src/web.tr", "pub fn count() -> i64 { 3 }");
+    let err = resolve_project(&root.join("app")).unwrap_err();
+    assert!(err.message.contains("conflicts with a dependency"), "{err}");
+}
+
+#[test]
+fn an_unsaved_workspace_import_discovers_the_new_dependency_module() {
+    use std::collections::BTreeMap;
+    use trout_check::manifest::resolve_project_with_sources;
+    let root = NativeScratch::create().unwrap();
+    write(
+        &root,
+        "app/trout.toml",
+        &(manifest("app") + "[dependencies]\nwire={path=\"../wire\"}\n"),
+    );
+    write(&root, "wire/trout.toml", &manifest("wire"));
+    write(&root, "wire/src/main.tr", "");
+    write(&root, "wire/src/a.tr", "pub fn read() -> i64 { 1 }");
+    write(&root, "wire/src/b.tr", "pub fn read() -> i64 { 2 }");
+    let file = root.join("app/src/main.tr");
+    let a = "use wire::a::read as value\nfn main() -> i64 { value() }";
+    write(&root, "app/src/main.tr", a);
+    let edited = a.replace("wire::a", "wire::b");
+    let sources = BTreeMap::from([(file.canonicalize().unwrap(), edited.as_str())]);
+    let project =
+        resolve_project_with_sources(&root.join("app"), &Default::default(), &sources).unwrap();
+    assert_eq!(
+        project.resolutions.imports()[&file.canonicalize().unwrap()]["value"][0].module,
+        "wire::b"
+    );
+    assert!(!project.files.iter().any(|(p, _, _)| p.ends_with("a.tr")));
+    assert_eq!(fs::read_to_string(file).unwrap(), a);
+}
+
+#[test]
+fn a_bad_qualifier_cannot_select_a_same_named_type() {
+    let mut db = TroutDb::new();
+    for use_site in [
+        "fn f(p: jsno::Packet) {}",
+        "fn f() { let p = jsno::Packet { n: 1 } }",
+    ] {
+        let error = db
+            .set_file("main.tr", format!("struct Packet {{ n: i64 }}\n{use_site}"))
+            .unwrap_err();
+        assert!(error.contains("jsno::Packet"), "{error}");
+    }
+}
+
+#[test]
+fn loose_entry_discovers_transitive_siblings_and_explicit_seeds_once() {
+    let root = NativeScratch::create().unwrap();
+    write(
+        &root,
+        "main.tr",
+        "use left\nuse right\nfn main() ! IO { println(left::value() + right::value()) }",
+    );
+    write(
+        &root,
+        "left.tr",
+        "use shared::leaf as l\npub fn value() -> i64 { l::answer() }",
+    );
+    write(
+        &root,
+        "right/mod.tr",
+        "use shared::leaf::answer as get\npub fn value() -> i64 { get() }",
+    );
+    write(
+        &root,
+        "shared/leaf.tr",
+        "pub fn answer() -> i64 { 21 }\n@test\nfn sibling_test() { assert_eq(answer(), 21) }",
+    );
+    write(
+        &root,
+        "extra.tr",
+        "use other\nfn extra() -> i64 { other::number() }",
+    );
+    write(&root, "other.tr", "pub fn number() -> i64 { 1 }");
+    write(&root, "unrelated.tr", "invalid source");
+    let invoke = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_trout"))
+            .current_dir(&*root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(invoke(&["check", "--json", "main.tr"]).trim(), "[]");
+    assert_eq!(invoke(&["run", "main.tr"]).trim(), "42");
+    assert!(invoke(&["test", "--json", "main.tr"]).contains("\"passed\": 1"));
+    let additional =
+        ["shared/leaf.tr", "./left.tr", "extra.tr"].map(|p| root.join(p).display().to_string());
+    let graph =
+        trout_check::manifest::discover_loose_files(&root.join("main.tr"), &additional).unwrap();
+    assert_eq!((graph.units.len(), graph.source_reads), (6, 6));
+}
+
+#[test]
+fn loose_inputs_load_paired_specs_from_either_spelling() {
+    let root = NativeScratch::create().unwrap();
+    write(&root, "main.tr", "fn main() -> i64 { marker() }");
+    write(
+        &root,
+        "main.spec.tr",
+        "pub ghost fn valid(x: i64) -> bool { x > 0 }",
+    );
+    write(&root, "marker.tr", "fn marker() -> i64 { 42 }");
+    for entry in ["main.spec.tr", "main.tr", "marker.tr"] {
+        let additional = if entry == "marker.tr" {
+            "main.spec.tr"
+        } else {
+            "marker.tr"
+        };
+        let db = TroutDb::from_loose_files(
+            &root.join(entry),
+            &[root.join(additional).display().to_string()],
+        )
+        .unwrap();
+        assert_eq!(db.parsed_entries().len(), 3);
+        assert!(db.declaration_index().is_ok());
+    }
+}
+
+#[test]
+fn loose_check_reports_missing_imports_and_cycles_at_the_importing_file() {
+    let root = NativeScratch::create().unwrap();
+    write(&root, "main.tr", "use view\nfn f() {}");
+    for (source, expected) in [
+        (
+            "use nonexist\nfn f() {}",
+            "unresolved module or item import nonexist",
+        ),
+        ("use missing::nested\nfn f() {}", "missing::nested"),
+        ("use main\nfn f() {}", "cyclic module import"),
+    ] {
+        write(&root, "view.tr", source);
+        let out = Command::new(env!("CARGO_BIN_EXE_trout"))
+            .current_dir(&*root)
+            .args(["check", "main.tr"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains(expected) && err.contains("view.tr:"),
+            "{err}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn loose_imports_and_explicit_seeds_stay_inside_the_entry_directory() {
+    let root = NativeScratch::create().unwrap();
+    write(&root, "outside.tr", "pub fn value() -> i64 { 1 }");
+    write(&root, "src/main.tr", "use view");
+    std::os::unix::fs::symlink(root.join("outside.tr"), root.join("src/view.tr")).unwrap();
+    let load = |args: &[String]| {
+        trout_check::manifest::discover_loose_files(&root.join("src/main.tr"), args)
+            .err()
+            .expect("a source outside the entry directory must be refused")
+    };
+    assert!(load(&[]).message.contains("view.tr"));
+    write(&root, "src/main.tr", "fn main() {}");
+    assert!(
+        load(&[root.join("outside.tr").display().to_string()])
+            .message
+            .contains("outside.tr")
+    );
+}

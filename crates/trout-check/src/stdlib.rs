@@ -6,7 +6,9 @@ use std::{
     path::{Path, PathBuf},
 };
 use trout_syntax::{ast::*, parse_source};
-mod bind;
+
+pub use crate::imports::{FileImports, ImportMap, ImportTarget, ResolutionMap};
+use crate::pkg::bind::BoundUnit;
 
 pub type SourceUnit = (PathBuf, String, SourceFile);
 const BUNDLED: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/std.rs"));
@@ -46,13 +48,10 @@ pub fn logical_path(name: &str) -> PathBuf {
 /// Name a file as a std module. With an installed std root the path decides;
 /// otherwise a file is std only if it sits under a `std/` directory and its text
 /// equals the embedded copy, so identity never depends on where this binary was built.
-fn physical_name(path: &Path, source: &str, root: Option<&Path>) -> Option<String> {
+fn physical_name(path: &Path, source: &str, canonical_root: Option<&Path>) -> Option<String> {
     let path = path.canonicalize().ok()?;
-    let rel = match root {
-        Some(root) => path
-            .strip_prefix(root.canonicalize().ok()?)
-            .ok()?
-            .to_owned(),
+    let rel = match canonical_root {
+        Some(root) => path.strip_prefix(root).ok()?.to_owned(),
         None => path.ancestors().skip(1).find_map(|dir| {
             if dir.file_name()? != "std" {
                 return None;
@@ -81,92 +80,145 @@ fn physical_name(path: &Path, source: &str, root: Option<&Path>) -> Option<Strin
 struct Library {
     root: Option<PathBuf>,
     modules: BTreeMap<String, SourceUnit>,
-    visiting: BTreeSet<String>,
+    explicit: BTreeMap<String, usize>,
 }
 impl Library {
-    fn source(&self, name: &str) -> Result<(PathBuf, String), ManifestError> {
+    fn source_path(&self, name: &str) -> Result<Option<PathBuf>, ManifestError> {
         let suffix = name
             .strip_prefix("std::")
-            .ok_or_else(|| error("expected std::module"))?
-            .replace("::", "/");
+            .ok_or_else(|| error("expected std::module"))?;
         if suffix
-            .split('/')
+            .split("::")
             .any(|s| s.is_empty() || !s.chars().all(|c| c == '_' || c.is_alphanumeric()))
         {
             return Err(error("invalid standard module path"));
         }
-        let candidates = [format!("{suffix}.tr"), format!("{suffix}/mod.tr")];
         if let Some(root) = &self.root {
-            let root = root
-                .canonicalize()
-                .map_err(|e| error(format!("invalid standard library root: {e}")))?;
-            for file in candidates {
-                let path = root.join(file);
-                match path.canonicalize() {
-                    Ok(p) if p.starts_with(&root) => {
-                        return fs::read_to_string(&p)
-                            .map(|s| (p, s))
-                            .map_err(|e| error(format!("reading {name}: {e}")));
-                    }
-                    Ok(_) => {
-                        return Err(error(format!(
-                            "{name} resolves outside the standard library"
-                        )));
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(error(format!("resolving {name}: {e}"))),
+            return crate::manifest::locate_module(suffix, root);
+        }
+        let rel = suffix.replace("::", "/");
+        let mut found = None;
+        for file in [format!("{rel}.tr"), format!("{rel}/mod.tr")] {
+            if BUNDLED.iter().any(|(key, _)| *key == file) {
+                if found.is_some() {
+                    return Err(error(format!("competing bundled files for {name}")));
                 }
-            }
-        } else {
-            for file in candidates {
-                if let Some((_, s)) = BUNDLED.iter().find(|(k, _)| *k == file) {
-                    return Ok((logical_path(name), (*s).into()));
-                }
+                found = Some(file.into());
             }
         }
-        Err(error(format!("unresolved standard module `{name}`")))
+        Ok(found)
     }
-    fn visit(&mut self, name: &str) -> Result<(), ManifestError> {
-        if self.modules.contains_key(name) {
-            return Ok(());
+    fn source<'a>(
+        &'a mut self,
+        name: &str,
+        inputs: &'a [BoundUnit],
+    ) -> Result<Option<(&'a Path, &'a SourceFile)>, ManifestError> {
+        if let Some(&idx) = self.explicit.get(name) {
+            return Ok(Some((&inputs[idx].path, &inputs[idx].ast)));
         }
-        if !self.visiting.insert(name.into()) {
-            return Err(ManifestError {
-                code: "E0151",
-                message: format!("cyclic standard module import at {name}"),
-            });
+        if !self.modules.contains_key(name) {
+            let Some(path) = self.source_path(name)? else {
+                return Ok(None);
+            };
+            let source = if self.root.is_some() {
+                fs::read_to_string(&path)
+                    .map_err(|e| error(format!("reading {}: {e}", path.display())))?
+            } else {
+                BUNDLED
+                    .iter()
+                    .find(|(file, _)| Path::new(file) == path)
+                    .expect("selected bundled file")
+                    .1
+                    .to_owned()
+            };
+            let mut ast = parse_source(&source)
+                .map_err(|e| error(format!("{}: {}", path.display(), e.message)))?;
+            ast.std_module = Some(name.to_owned());
+            prelude(&mut ast);
+            self.modules
+                .insert(name.to_owned(), (logical_path(name), source, ast));
         }
-        let (path, src) = self.source(name)?;
-        let mut ast =
-            parse_source(&src).map_err(|e| error(format!("{}: {}", path.display(), e.message)))?;
-        ast.std_module = Some(name.into());
-        prelude(&mut ast);
-        self.dependencies(&ast)?;
-        self.visiting.remove(name);
-        self.modules
-            .insert(name.into(), (logical_path(name), src, ast));
-        Ok(())
+        let (path, _, ast) = &self.modules[name];
+        Ok(Some((path, ast)))
     }
-    fn dependencies(&mut self, ast: &SourceFile) -> Result<(), ManifestError> {
-        for imp in &ast.imports {
-            let name = import_path(imp);
-            if name.starts_with("std::") {
-                self.visit(&name)?;
-            } else if ast.std_module.is_some() {
+
+    fn discover(&mut self, inputs: &[BoundUnit]) -> Result<BTreeSet<String>, ManifestError> {
+        let mut requests = std::collections::VecDeque::new();
+        fn enqueue(
+            requests: &mut std::collections::VecDeque<(String, PathBuf, trout_syntax::Span)>,
+            path: &Path,
+            ast: &SourceFile,
+        ) -> Result<(), ManifestError> {
+            for import in &ast.imports {
+                let name = import_path(import);
+                if name.starts_with("std::") {
+                    requests.push_back((name, path.to_owned(), import.span));
+                } else if ast.std_module.is_some() {
+                    return Err(error(format!(
+                        "standard module cannot import project path {name} at {}:{}",
+                        path.display(),
+                        import.span.start
+                    )));
+                }
+            }
+            Ok(())
+        }
+        for input in inputs {
+            enqueue(&mut requests, &input.path, &input.ast)?;
+        }
+        let mut selected: BTreeSet<_> = self.explicit.keys().cloned().collect();
+        let mut resolved = BTreeSet::new();
+        while let Some((name, from, span)) = requests.pop_front() {
+            if !resolved.insert(name.clone()) {
+                continue;
+            }
+            let exact = self.source(&name, inputs)?.map(|(p, _)| p.to_owned());
+            let (parent, leaf) = name.rsplit_once("::").expect("std module path");
+            let parent_source = if parent != "std" {
+                self.source(parent, inputs)?
+            } else {
+                None
+            };
+            if let Some((parent_file, ast)) = parent_source
+                && let Some(file) = &exact
+                && let Some(declaration) = crate::imports::declaration_span(ast, leaf)
+            {
                 return Err(error(format!(
-                    "standard module cannot import project path {name}"
+                    "ambiguous import {name} at {}:{}: module {} and declaration {}:{}",
+                    from.display(),
+                    span.start,
+                    file.display(),
+                    parent_file.display(),
+                    declaration.start
                 )));
             }
+            let owner = if exact.is_some() {
+                name.as_str()
+            } else if parent_source.is_some() {
+                parent
+            } else {
+                return Err(error(format!(
+                    "unresolved standard module `{name}` at {}:{}",
+                    from.display(),
+                    span.start
+                )));
+            };
+            if selected.insert(owner.to_owned()) {
+                let (path, _, ast) = &self.modules[owner];
+                enqueue(&mut requests, path, ast)?;
+            }
         }
-        Ok(())
+        Ok(selected)
     }
 }
-fn fmt_member(p: &trout_syntax::ast::Path) -> Option<&str> {
+pub(crate) fn fmt_member(p: &trout_syntax::ast::Path) -> Option<&'static str> {
     let [namespace, method] = p.segments.as_slice() else {
         return None;
     };
     match (namespace.name.as_str(), method.name.as_str()) {
-        ("fmt", n @ ("concat" | "concat_i64" | "concat_u64")) => Some(n),
+        ("fmt", "concat") => Some("concat"),
+        ("fmt", "concat_i64") => Some("concat_i64"),
+        ("fmt", "concat_u64") => Some("concat_u64"),
         ("u64", "parse") => Some("parse_u64"),
         ("i64", "parse") => Some("parse_i64"),
         ("f64", "parse") => Some("parse_f64"),
@@ -225,48 +277,95 @@ fn prelude(ast: &mut SourceFile) {
 }
 /// Link selected inputs with just their reachable standard modules. Path aliases,
 /// diagnostics and source spans are preserved; internal names never depend on installation paths.
-pub fn link(mut inputs: Vec<SourceUnit>) -> Result<Vec<SourceUnit>, ManifestError> {
+pub fn link(inputs: Vec<SourceUnit>) -> Result<Vec<SourceUnit>, ManifestError> {
+    let entry = inputs.first().map(|u| u.0.clone()).unwrap_or_default();
+    Ok(link_local(inputs, &entry, "<loose>")?.0)
+}
+
+pub(crate) fn module_key(
+    package: &str,
+    path: &Path,
+    entry: &Path,
+) -> Result<String, ManifestError> {
+    let parts = crate::identity::module_segments(path, entry).map_err(error)?;
+    Ok(std::iter::once(package)
+        .chain(parts.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join("::"))
+}
+
+pub fn link_local(
+    inputs: Vec<SourceUnit>,
+    entry: &Path,
+    package: &str,
+) -> Result<(Vec<SourceUnit>, ResolutionMap), ManifestError> {
+    let entry = crate::identity::disk_path(entry);
+    let aliases = std::sync::Arc::default();
+    let mut units = Vec::with_capacity(inputs.len());
+    for (path, source, ast) in inputs {
+        let module_key = module_key(package, &crate::identity::disk_path(&path), &entry)?;
+        units.push(BoundUnit {
+            path,
+            source,
+            ast,
+            module_key,
+            dep_aliases: std::sync::Arc::clone(&aliases),
+            is_dependency: false,
+        });
+    }
+    link_bound(units)
+}
+
+pub(crate) fn link_bound(
+    mut inputs: Vec<BoundUnit>,
+) -> Result<(Vec<SourceUnit>, ResolutionMap), ManifestError> {
     let mut library = Library {
         root: discovery(),
         ..Library::default()
     };
-    for (path, source, ast) in &mut inputs {
-        if ast.std_module.is_none() {
-            ast.std_module = physical_name(path, source, library.root.as_deref());
+    let root = library.root.as_deref().and_then(|p| p.canonicalize().ok());
+    for (idx, unit) in inputs.iter_mut().enumerate() {
+        if unit.ast.std_module.is_none() {
+            unit.ast.std_module = physical_name(&unit.path, &unit.source, root.as_deref());
         }
+        if let Some(name) = &unit.ast.std_module {
+            unit.module_key.clone_from(name);
+            library.explicit.insert(name.clone(), idx);
+        }
+        prelude(&mut unit.ast);
     }
-    for (_, _, ast) in &mut inputs {
-        prelude(ast);
-        library.dependencies(ast)?;
-    }
-    let roots: BTreeSet<_> = inputs
-        .iter()
-        .filter_map(|(_, _, a)| a.std_module.clone())
-        .collect();
-    inputs.extend(
-        library
-            .modules
-            .into_iter()
-            .filter(|(n, _)| !roots.contains(n))
-            .map(|(_, unit)| unit),
-    );
-    // A caller may select an alternate std tree. Its directory and module names
-    // identify its exports, but cannot grant the built-in process implementation's authority.
-    for (_, source, ast) in &mut inputs {
-        if let Some(module) = &ast.std_module {
-            let path = module.trim_start_matches("std::").replace("::", "/");
-            let file = format!("{path}.tr");
-            let directory = format!("{path}/mod.tr");
-            ast.bundled_std = BUNDLED.iter().any(|(name, text)| {
-                (*name == file || *name == directory) && *text == source.as_str()
+    let selected = library.discover(&inputs)?;
+    let aliases = std::sync::Arc::default();
+    for (name, (path, source, ast)) in library.modules {
+        if selected.contains(&name) {
+            inputs.push(BoundUnit {
+                path,
+                source,
+                ast,
+                module_key: name,
+                dep_aliases: std::sync::Arc::clone(&aliases),
+                is_dependency: false,
             });
         }
     }
-    let symbols = bind::symbols(&inputs)?;
-    for (_, _, ast) in &mut inputs {
-        bind::file(ast, &symbols)?;
+    for unit in &mut inputs {
+        if let Some(module) = &unit.ast.std_module {
+            let path = module.trim_start_matches("std::").replace("::", "/");
+            let file = format!("{path}.tr");
+            let directory = format!("{path}/mod.tr");
+            unit.ast.bundled_std = BUNDLED.iter().any(|(name, text)| {
+                (*name == file || *name == directory) && *text == unit.source.as_str()
+            });
+        }
     }
-    Ok(inputs)
+    let imports = crate::imports::workspace(&mut inputs)?;
+    Ok((
+        inputs
+            .into_iter()
+            .map(|u| (u.path, u.source, u.ast))
+            .collect(),
+        imports,
+    ))
 }
 
 #[cfg(test)]
@@ -349,7 +448,7 @@ mod tests {
     fn explicit_root_unchanged() {
         let s = Scratch::new("root");
         let p = s.write("alt/foo/bar.tr", "anything");
-        let root = s.0.join("alt");
+        let root = s.0.join("alt").canonicalize().unwrap();
         assert_eq!(
             physical_name(&p, "anything", Some(&root)).as_deref(),
             Some("std::foo::bar")

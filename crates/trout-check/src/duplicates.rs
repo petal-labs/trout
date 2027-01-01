@@ -32,7 +32,6 @@ use crate::pkg::display_pkg_symbol;
 use std::collections::BTreeSet;
 use trout_syntax::ast::*;
 use trout_syntax::span::Span;
-use trout_syntax::visit;
 
 /// The type an impl block adds methods to, as the verifier's callee index keys it.
 fn impl_type_name(imp: &ImplDecl) -> &str {
@@ -178,35 +177,38 @@ fn ambiguous_references(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnos
     let names = callable_keys::CallableNames::index(files);
     for file in files {
         let pkg = file.package_id.as_deref();
-        for decl in visit::functions(file) {
-            let mut scan = |target: &Expr| {
-                let reference = match &target.kind {
-                    // An identifier with `::` is a generic method call the checker rewrote.
-                    ExprKind::Ident(n) if !n.contains("::") => n.clone(),
-                    ExprKind::Path(p) => p.display_str(),
-                    _ => return,
-                };
-                if names.resolve(&reference) == callable_keys::Resolution::Ambiguous {
-                    let place = pkg.map_or_else(String::new, |p| format!(" in package `{p}`"));
-                    diagnostics.push(CheckDiagnostic {
-                        code: "E0319",
-                        severity: "error",
-                        symbol: decl.sig.name.clone(),
-                        message: format!(
+        crate::declaration_exprs::walk(file, |_| false, true, &mut |owner, target| {
+            let reference = match &target.kind {
+                // An identifier with `::` is a generic method call the checker rewrote.
+                ExprKind::Ident(n) if !n.contains("::") => n.clone(),
+                ExprKind::Path(p) => p.display_str(),
+                _ => return,
+            };
+            let ambiguous = names.resolve(&reference) == callable_keys::Resolution::Ambiguous;
+            if ambiguous || names.unknown_qualifier(&reference) {
+                let place = pkg.map_or_else(String::new, |p| format!(" in package `{p}`"));
+                diagnostics.push(CheckDiagnostic {
+                    code: "E0319",
+                    severity: "error",
+                    symbol: owner.to_owned(),
+                    message: if !ambiguous
+                        || reference
+                            .rsplit_once("::")
+                            .is_some_and(|(_, leaf)| names.is_free(leaf))
+                    {
+                        format!("unresolved qualified reference `{reference}`{place}")
+                    } else {
+                        format!(
                             "ambiguous reference to `{reference}`{place}: it names no single \
                              function (several receiverless functions or spec declarations \
                              share the name, or the path names none of them); name one by its \
                              own path, and rename any local of that name"
-                        ),
-                        span: target.span,
-                    });
-                }
-            };
-            for c in &decl.sig.contracts {
-                visit::expr(&c.expr, &mut scan);
+                        )
+                    },
+                    span: target.span,
+                });
             }
-            visit::block(&decl.body, &mut scan);
-        }
+        });
     }
 }
 

@@ -477,7 +477,7 @@ impl CallChecker<'_> {
                 let key = match self.index.names.resolve(&path) {
                     crate::callable_keys::Resolution::Free(k)
                     | crate::callable_keys::Resolution::Path(k) => k.to_owned(),
-                    _ => p.last_ident().to_owned(),
+                    _ => path.clone(),
                 };
                 let decl = self
                     .index

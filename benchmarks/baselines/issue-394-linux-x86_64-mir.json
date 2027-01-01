@@ -1,0 +1,45 @@
+{
+  "binary_sha256": "c5b5567e6a528d3b9ebdf4b1ab853dbe7f41387cf0833a91e3f7adfa31a506a2",
+  "cases": {
+    "flat-json-html": {
+      "inputs": [
+        "main.tr"
+      ],
+      "sources": {
+        "main.tr": "3c029750692b65c3eeb18de8bf39261cbee833d6f689328634bd669e88ff0952"
+      },
+      "stdout": "42\n43\n7\n11\n",
+      "exit": 0
+    },
+    "flat-html-json": {
+      "inputs": [
+        "main.tr"
+      ],
+      "sources": {
+        "main.tr": "d60ba2f560a92fd932f2874903a0502d2f61723e827a8b2ae9ee65188b4933ea"
+      },
+      "stdout": "42\n43\n7\n11\n",
+      "exit": 0
+    },
+    "qualifier-control": {
+      "inputs": [
+        "main.tr"
+      ],
+      "sources": {
+        "main.tr": "3e563d3eeaa2fbe566befad3599100f2f54bfa4b9fcd873ef47208e9cb2575fd"
+      },
+      "stdout": "41\n",
+      "exit": 0
+    },
+    "box-control": {
+      "inputs": [
+        "main.tr"
+      ],
+      "sources": {
+        "main.tr": "85d878211749790e72713782cbd250c1d3c8994bab4e622c12f0078a1ab141df"
+      },
+      "stdout": "42\n",
+      "exit": 0
+    }
+  }
+}

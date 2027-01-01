@@ -121,15 +121,18 @@ fn node_calls_stripped_exports_and_shares_the_moving_average_layout() {
     let path = scratch.join("math.wasm");
     let add = scratch.join("add.tr");
     fs::write(&add, "pub fn add(x: i64, y: i64) -> i64 { x + y }\n").unwrap();
+    for file in ["stats.spec.tr", "stats.tr"] {
+        fs::copy(
+            root().join("examples/moving_avg").join(file),
+            scratch.join(file),
+        )
+        .unwrap();
+    }
     success(
-        trout("build", Some(FREE), &root())
+        trout("build", Some(FREE), &scratch)
             .args(["--bin", "-o"])
             .arg(&path)
-            .args([
-                "examples/moving_avg/stats.spec.tr",
-                "examples/moving_avg/stats.tr",
-            ])
-            .arg(add),
+            .args(["stats.spec.tr", "stats.tr", "add.tr"]),
     );
     success(
         Command::new("node")

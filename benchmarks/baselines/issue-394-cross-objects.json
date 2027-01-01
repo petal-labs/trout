@@ -1,0 +1,304 @@
+{
+  "base": {
+    "build": {
+      "commit": "9d8b5a1bb41280a8e48c3bcc547cedaf6eb12eeb",
+      "version": "trout 0.2.0+9d8b5a1bb41280a8e48c3bcc547cedaf6eb12eeb",
+      "cli": "f5f75c9528547be19375720712477a870161de0a8c1e97eb7b350865ef0b20ec",
+      "rt": "a287c35629562641a9a538950cc291a6f20833f3bca08304da17bf43a2fb89bc",
+      "std": "89c861481eb878fa5523deab9569b98f3d9c26d0288c889ef51c746a091b5a5c",
+      "lock": "8016fca886b064d65d67a999fcf93fce307183bbdda3886c506955772c57eaa9"
+    },
+    "cases": {
+      "aarch64-unknown-linux-gnu/llvm": {
+        "args": [
+          "build",
+          "--json",
+          "--backend",
+          "llvm",
+          "--target",
+          "aarch64-unknown-linux-gnu",
+          "-o",
+          "flat.o",
+          "main.tr"
+        ],
+        "exports": [
+          "trout_HtmlClient__read",
+          "trout_JsonClient__read",
+          "trout_html_encode",
+          "trout_json_encode",
+          "trout_main",
+          "trout_new",
+          "trout_static.1.new"
+        ],
+        "bytes": 2360
+      },
+      "aarch64-unknown-linux-gnu/cranelift": {
+        "args": [
+          "build",
+          "--json",
+          "--backend",
+          "cranelift",
+          "--target",
+          "aarch64-unknown-linux-gnu",
+          "-o",
+          "flat.o",
+          "main.tr"
+        ],
+        "exports": [
+          "trout_HtmlClient__read",
+          "trout_JsonClient__read",
+          "trout_html_encode",
+          "trout_json_encode",
+          "trout_main",
+          "trout_new",
+          "trout_static.1.new"
+        ],
+        "bytes": 1632
+      },
+      "x86_64-pc-windows-msvc/llvm": {
+        "args": [
+          "build",
+          "--json",
+          "--backend",
+          "llvm",
+          "--target",
+          "x86_64-pc-windows-msvc",
+          "-o",
+          "flat.o",
+          "main.tr"
+        ],
+        "exports": [
+          "trout_HtmlClient__read",
+          "trout_JsonClient__read",
+          "trout_html_encode",
+          "trout_json_encode",
+          "trout_main",
+          "trout_new",
+          "trout_static.1.new"
+        ],
+        "bytes": 1552
+      },
+      "x86_64-pc-windows-msvc/cranelift": {
+        "args": [
+          "build",
+          "--json",
+          "--backend",
+          "cranelift",
+          "--target",
+          "x86_64-pc-windows-msvc",
+          "-o",
+          "flat.o",
+          "main.tr"
+        ],
+        "exports": [
+          "trout_HtmlClient__read",
+          "trout_JsonClient__read",
+          "trout_html_encode",
+          "trout_json_encode",
+          "trout_main",
+          "trout_new",
+          "trout_static.1.new"
+        ],
+        "bytes": 2792
+      },
+      "aarch64-apple-darwin/llvm": {
+        "args": [
+          "build",
+          "--json",
+          "--backend",
+          "llvm",
+          "--target",
+          "aarch64-apple-darwin",
+          "-o",
+          "flat.o",
+          "main.tr"
+        ],
+        "exports": [
+          "trout_HtmlClient__read",
+          "trout_JsonClient__read",
+          "trout_html_encode",
+          "trout_json_encode",
+          "trout_main",
+          "trout_new",
+          "trout_static.1.new"
+        ],
+        "bytes": 1256
+      },
+      "aarch64-apple-darwin/cranelift": {
+        "args": [
+          "build",
+          "--json",
+          "--backend",
+          "cranelift",
+          "--target",
+          "aarch64-apple-darwin",
+          "-o",
+          "flat.o",
+          "main.tr"
+        ],
+        "exports": [
+          "trout_HtmlClient__read",
+          "trout_JsonClient__read",
+          "trout_html_encode",
+          "trout_json_encode",
+          "trout_main",
+          "trout_new",
+          "trout_static.1.new"
+        ],
+        "bytes": 1032
+      }
+    },
+    "input_sha256": "bac06721af0043b7dcf03fe8ba5e7ce65afd11f64363506c70acf6def3cfd51c"
+  },
+  "candidate": {
+    "build": {
+      "commit": "c193a4f6c45cbe428e3be2170aa405476d90545d",
+      "version": "trout 0.2.0+c193a4f6c45cbe428e3be2170aa405476d90545d",
+      "cli": "91949a873026f755cfc9d99ac501215870d796078ab125313f835cc134d7982a",
+      "rt": "a287c35629562641a9a538950cc291a6f20833f3bca08304da17bf43a2fb89bc",
+      "std": "89c861481eb878fa5523deab9569b98f3d9c26d0288c889ef51c746a091b5a5c",
+      "lock": "8016fca886b064d65d67a999fcf93fce307183bbdda3886c506955772c57eaa9"
+    },
+    "cases": {
+      "aarch64-unknown-linux-gnu/llvm": {
+        "args": [
+          "build",
+          "--json",
+          "--backend",
+          "llvm",
+          "--target",
+          "aarch64-unknown-linux-gnu",
+          "-o",
+          "flat.o",
+          "main.tr"
+        ],
+        "exports": [
+          "trout_HtmlClient__read",
+          "trout_JsonClient__read",
+          "trout_html_encode",
+          "trout_json_encode",
+          "trout_main",
+          "trout_new",
+          "trout_static.1.new"
+        ],
+        "bytes": 2360
+      },
+      "aarch64-unknown-linux-gnu/cranelift": {
+        "args": [
+          "build",
+          "--json",
+          "--backend",
+          "cranelift",
+          "--target",
+          "aarch64-unknown-linux-gnu",
+          "-o",
+          "flat.o",
+          "main.tr"
+        ],
+        "exports": [
+          "trout_HtmlClient__read",
+          "trout_JsonClient__read",
+          "trout_html_encode",
+          "trout_json_encode",
+          "trout_main",
+          "trout_new",
+          "trout_static.1.new"
+        ],
+        "bytes": 1632
+      },
+      "x86_64-pc-windows-msvc/llvm": {
+        "args": [
+          "build",
+          "--json",
+          "--backend",
+          "llvm",
+          "--target",
+          "x86_64-pc-windows-msvc",
+          "-o",
+          "flat.o",
+          "main.tr"
+        ],
+        "exports": [
+          "trout_HtmlClient__read",
+          "trout_JsonClient__read",
+          "trout_html_encode",
+          "trout_json_encode",
+          "trout_main",
+          "trout_new",
+          "trout_static.1.new"
+        ],
+        "bytes": 1552
+      },
+      "x86_64-pc-windows-msvc/cranelift": {
+        "args": [
+          "build",
+          "--json",
+          "--backend",
+          "cranelift",
+          "--target",
+          "x86_64-pc-windows-msvc",
+          "-o",
+          "flat.o",
+          "main.tr"
+        ],
+        "exports": [
+          "trout_HtmlClient__read",
+          "trout_JsonClient__read",
+          "trout_html_encode",
+          "trout_json_encode",
+          "trout_main",
+          "trout_new",
+          "trout_static.1.new"
+        ],
+        "bytes": 2792
+      },
+      "aarch64-apple-darwin/llvm": {
+        "args": [
+          "build",
+          "--json",
+          "--backend",
+          "llvm",
+          "--target",
+          "aarch64-apple-darwin",
+          "-o",
+          "flat.o",
+          "main.tr"
+        ],
+        "exports": [
+          "trout_HtmlClient__read",
+          "trout_JsonClient__read",
+          "trout_html_encode",
+          "trout_json_encode",
+          "trout_main",
+          "trout_new",
+          "trout_static.1.new"
+        ],
+        "bytes": 1256
+      },
+      "aarch64-apple-darwin/cranelift": {
+        "args": [
+          "build",
+          "--json",
+          "--backend",
+          "cranelift",
+          "--target",
+          "aarch64-apple-darwin",
+          "-o",
+          "flat.o",
+          "main.tr"
+        ],
+        "exports": [
+          "trout_HtmlClient__read",
+          "trout_JsonClient__read",
+          "trout_html_encode",
+          "trout_json_encode",
+          "trout_main",
+          "trout_new",
+          "trout_static.1.new"
+        ],
+        "bytes": 1032
+      }
+    },
+    "input_sha256": "bac06721af0043b7dcf03fe8ba5e7ce65afd11f64363506c70acf6def3cfd51c"
+  }
+}

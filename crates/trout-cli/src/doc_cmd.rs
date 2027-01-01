@@ -148,7 +148,7 @@ pub(crate) fn cmd_doc(args: &[String]) -> ExitCode {
     let reports: Vec<VerificationReport> = if skip_verify {
         Vec::new()
     } else {
-        verify_with_cache(&mut db)
+        verify_with_cache(&db.files(), &mut db)
     };
     let report_map: BTreeMap<String, &VerificationReport> =
         reports.iter().map(|r| (r.symbol.clone(), r)).collect();

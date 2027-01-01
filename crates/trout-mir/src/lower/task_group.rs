@@ -980,7 +980,7 @@ impl FnLowerer<'_> {
                 let key = match self.index.names.resolve(&path) {
                     trout_check::callable_keys::Resolution::Free(k)
                     | trout_check::callable_keys::Resolution::Path(k) => k.to_owned(),
-                    _ => p.last_ident().to_owned(),
+                    _ => path.clone(),
                 };
                 let tmpl = self
                     .index
@@ -1181,7 +1181,7 @@ impl FnLowerer<'_> {
                             Some(match index.names.resolve(&path) {
                                 trout_check::callable_keys::Resolution::Free(k)
                                 | trout_check::callable_keys::Resolution::Path(k) => k.to_owned(),
-                                _ => p.last_ident().to_owned(),
+                                _ => path.clone(),
                             })
                         }
                         _ => None,

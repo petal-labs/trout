@@ -68,6 +68,8 @@ Trout is an **agentic-first, zero-GC systems programming language** built around
 
 ### 2.3 Core EBNF Grammar
 
+For the breaking alpha revision to file ownership and import resolution, see [File-based modules and declaration identity](spec-module-namespaces.md).
+
 ```ebnf
 File           := { Import } { TopItem } ;
 Import         := "use" Path [ "as" Ident ] ;

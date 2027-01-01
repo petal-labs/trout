@@ -995,7 +995,9 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
 /// letter; `_` is kept here because path and git packages already use it.
 pub fn valid_package_name(name: &str) -> Result<(), &'static str> {
     let b = name.as_bytes();
-    if b.is_empty() || b.len() > 64 {
+    if name == "std" {
+        Err("reserved for the toolchain")
+    } else if b.is_empty() || b.len() > 64 {
         Err("must be 1 to 64 characters")
     } else if !b
         .iter()
@@ -1038,6 +1040,7 @@ pub struct ResolvedProject {
     pub root_dir: PathBuf,
     pub workspace_root: PathBuf,
     pub files: Vec<(PathBuf, String, SourceFile)>,
+    pub resolutions: crate::imports::ResolutionMap,
     pub package_policy: PackagePolicy,
     pub packages: BTreeMap<String, ResolvedPackage>,
     pub lockfile: Option<Lockfile>,
@@ -1065,6 +1068,16 @@ pub fn resolve_project_with_options(
     manifest_or_dir: &Path,
     opts: &ResolveOptions,
 ) -> Result<ResolvedProject, ManifestError> {
+    resolve_project_with_sources(manifest_or_dir, opts, &BTreeMap::new())
+}
+
+/// Resolve editor buffers through the same package, visibility and trust checks as disk builds.
+/// Keys are absolute source paths. Callers keep the previous snapshot on error.
+pub fn resolve_project_with_sources(
+    manifest_or_dir: &Path,
+    opts: &ResolveOptions,
+    sources: &BTreeMap<PathBuf, &str>,
+) -> Result<ResolvedProject, ManifestError> {
     let manifest_path = if manifest_or_dir.is_dir() {
         manifest_or_dir.join("trout.toml")
     } else {
@@ -1082,38 +1095,30 @@ pub fn resolve_project_with_options(
     // use the full MVS + capability-gated package resolver.
     let enclosing_ws = crate::pkg::workspace::find_enclosing_workspace(&root_dir)?;
     if manifest.has_dependencies() || enclosing_ws.is_some() || opts.locked {
-        return crate::pkg::workspace::resolve_project_via_workspace(&manifest_path, opts);
+        return crate::pkg::workspace::resolve_project_via_workspace(&manifest_path, opts, sources);
     }
 
     // Fast path for standalone single-package manifests (preserves exact v0.1 behavior)
     let entry_path = manifest.resolved_entry_path(&root_dir);
-    let src_root = entry_path
-        .parent()
-        .unwrap_or(root_dir.as_path())
-        .to_path_buf();
-
-    let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut visiting: Vec<PathBuf> = Vec::new();
-    let mut ordered: Vec<(PathBuf, String, SourceFile)> = Vec::new();
-
-    visit_local_module(
+    let ordered = discover_sources(
         &entry_path,
-        &src_root,
         &root_dir,
-        &BTreeSet::new(),
-        &mut visited,
-        &mut visiting,
-        &mut ordered,
-    )?;
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        sources,
+    )?
+    .units;
 
     validate_module_trust(&root_dir, &manifest, &manifest.package_name, &ordered)?;
     let package_policy = PackagePolicy::from_standalone_manifest(&manifest);
 
+    let (files, imports) = crate::stdlib::link_local(ordered, &entry_path, &manifest.package_name)?;
     Ok(ResolvedProject {
         manifest,
         workspace_root: root_dir.clone(),
         root_dir,
-        files: crate::stdlib::link(ordered)?,
+        files,
+        resolutions: imports,
         package_policy,
         packages: BTreeMap::new(),
         lockfile: None,
@@ -1165,137 +1170,370 @@ pub(crate) fn validate_module_trust(
     Ok(())
 }
 
-pub(crate) fn visit_local_module(
-    path: &Path,
-    src_root: &Path,
-    root_dir: &Path,
-    external_dep_aliases: &BTreeSet<String>,
-    visited: &mut BTreeSet<PathBuf>,
-    visiting: &mut Vec<PathBuf>,
-    ordered: &mut Vec<(PathBuf, String, SourceFile)>,
-) -> Result<(), ManifestError> {
-    let canon = path.canonicalize().map_err(|e| ManifestError {
-        code: "E0150",
-        message: format!("failed resolving module `{}`: {e}", path.display()),
-    })?;
-    if !root_dir
-        .canonicalize()
-        .is_ok_and(|root| canon.starts_with(root))
-    {
-        return Err(crate::paths::invalid(&canon));
-    }
-    if visited.contains(&canon) {
-        return Ok(());
-    }
-    if let Some(pos) = visiting.iter().position(|p| p == &canon) {
-        let mut chain: Vec<String> = visiting[pos..]
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect();
-        chain.push(canon.display().to_string());
-        return Err(ManifestError {
-            code: "E0151",
-            message: format!("cyclic module import detected: {}", chain.join(" -> ")),
-        });
-    }
-
-    let src = std::fs::read_to_string(&canon).map_err(|e| ManifestError {
-        code: "E0150",
-        message: format!("failed reading module `{}`: {e}", canon.display()),
-    })?;
-    let ast = parse_source(&src).map_err(|e| ManifestError {
-        code: "E0101",
-        message: format!(
-            "parse error in `{}` ({}): {}",
-            canon.display(),
-            e.code,
-            e.message
-        ),
-    })?;
-
-    visiting.push(canon.clone());
-
-    // First auto-load sibling `.spec.tr` if present
-    if let Some(stem) = canon.file_stem().and_then(|s| s.to_str())
-        && !stem.ends_with(".spec")
-    {
-        let sibling_spec = canon.with_file_name(format!("{stem}.spec.tr"));
-        if sibling_spec.exists() && !visited.contains(&sibling_spec) {
-            visit_local_module(
-                &sibling_spec,
-                src_root,
-                root_dir,
-                external_dep_aliases,
-                visited,
-                visiting,
-                ordered,
-            )?;
-        }
-    }
-
-    for imp in &ast.imports {
-        let first = imp
-            .path
-            .segments
-            .first()
-            .map(|s| s.name.as_str())
-            .unwrap_or("");
-        // Toolchain imports and external package imports are resolved separately.
-        if first == "std" || external_dep_aliases.contains(first) {
-            continue;
-        }
-        let target = locate_import(&imp.path.display_str(), src_root, root_dir)?;
-        visit_local_module(
-            &target,
-            src_root,
-            root_dir,
-            external_dep_aliases,
-            visited,
-            visiting,
-            ordered,
-        )?;
-    }
-
-    visiting.pop();
-    visited.insert(canon.clone());
-    ordered.push((canon, src, ast));
-    Ok(())
+/// Source discovery statistics for one package. Hits count reused parsed files and
+/// completed visits. A new project load starts a fresh discovery session.
+pub struct DiscoveredModules {
+    pub units: Vec<crate::stdlib::SourceUnit>,
+    pub source_reads: usize,
+    pub cache_hits: usize,
 }
 
-pub(crate) fn locate_import(
-    import_path: &str,
-    src_root: &Path,
-    root_dir: &Path,
-) -> Result<PathBuf, ManifestError> {
-    let rel_parts: Vec<&str> = import_path
-        .split(['.', ':'])
-        .filter(|s| !s.is_empty())
-        .collect();
-    if rel_parts.is_empty() {
-        return Err(ManifestError {
-            code: "E0150",
-            message: format!("empty import path `{import_path}`"),
-        });
+/// Discover the sources of a standalone package before binding.
+pub fn discover_modules(entry: &Path, root: &Path) -> Result<DiscoveredModules, ManifestError> {
+    discover_sources(
+        entry,
+        root,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
+}
+
+pub(crate) type ModuleRequests = BTreeMap<String, (PathBuf, trout_syntax::Span)>;
+
+pub(crate) fn discover_sources(
+    entry: &Path,
+    root: &Path,
+    aliases: &BTreeMap<String, String>,
+    requests: &ModuleRequests,
+    sources: &BTreeMap<PathBuf, &str>,
+) -> Result<DiscoveredModules, ManifestError> {
+    let entry = entry.canonicalize().map_err(|e| {
+        crate::stdlib::error(format!("failed resolving module {}: {e}", entry.display()))
+    })?;
+    let base = entry
+        .parent()
+        .ok_or_else(|| crate::paths::invalid(&entry))?;
+    if !entry.starts_with(
+        root.canonicalize()
+            .map_err(|_| crate::paths::invalid(root))?,
+    ) {
+        return Err(crate::paths::invalid(&entry));
     }
-    let rel = rel_parts.join("/");
-    let candidates = [
-        src_root.join(format!("{rel}.tr")),
-        src_root.join(format!("{rel}/mod.tr")),
-        root_dir.join(format!("{rel}.tr")),
-        root_dir.join(format!("src/{rel}.tr")),
-    ];
-    for c in &candidates {
-        if c.exists() {
-            return Ok(c.clone());
+    let mut loader = ModuleLoader::new(&entry, base, aliases, sources);
+    loader.visit(&entry)?;
+    for path in sources.keys().filter(|p| p.starts_with(base)) {
+        loader.visit(path)?;
+    }
+    for (path, (from, span)) in requests {
+        loader
+            .select(path)
+            .and_then(|(target, _)| loader.visit(&target))
+            .map_err(|e| ManifestError {
+                code: e.code,
+                message: format!(
+                    "{} (imported at {}:{}..{})",
+                    e.message,
+                    from.display(),
+                    span.start,
+                    span.end
+                ),
+            })?;
+    }
+    Ok(loader.finish())
+}
+
+/// Load the first loose input and every explicitly requested or imported module
+/// into one graph. In-memory editor buffers continue to use their caller's file set.
+pub fn discover_loose_files(
+    first: &Path,
+    additional: &[String],
+) -> Result<DiscoveredModules, ManifestError> {
+    fn canonical(path: &Path) -> Result<PathBuf, ManifestError> {
+        path.canonicalize()
+            .map_err(|e| crate::stdlib::error(format!("failed to read `{}`: {e}", path.display())))
+    }
+
+    let first = canonical(first)?;
+    let base = first
+        .parent()
+        .ok_or_else(|| crate::paths::invalid(&first))?;
+    // A paired spec selects its implementation as the entry. Explicit standalone
+    // specs also occur in verification inputs with separately named implementations.
+    let implementation = crate::identity::implementation_path(&first);
+    let entry = if implementation != first && implementation.is_file() {
+        canonical(&implementation)?
+    } else {
+        first.clone()
+    };
+    let aliases = BTreeMap::new();
+    let sources = BTreeMap::new();
+    let mut loader = ModuleLoader::new(&entry, base, &aliases, &sources);
+    loader.visit(&entry)?;
+    if entry != first {
+        loader.visit(&first)?;
+    }
+    for extra in additional {
+        let path = canonical(Path::new(extra))?;
+        loader.visit(&path)?;
+        let implementation = crate::identity::implementation_path(&path);
+        if implementation != path && implementation.is_file() {
+            loader.visit(&canonical(&implementation)?)?;
         }
     }
-    Err(ManifestError {
-        code: "E0150",
-        message: format!(
-            "unresolved module import `{import_path}` (searched `{}`)",
-            candidates[0].display()
-        ),
-    })
+    Ok(loader.finish())
+}
+
+struct ModuleLoader<'a> {
+    sources: &'a BTreeMap<PathBuf, &'a str>,
+    source_reads: usize,
+    cache_hits: usize,
+    base: &'a Path,
+    entry: &'a Path,
+    aliases: &'a BTreeMap<String, String>,
+    visited: BTreeMap<PathBuf, usize>,
+    visiting: Vec<PathBuf>,
+    ordered: Vec<crate::stdlib::SourceUnit>,
+    pending: BTreeMap<PathBuf, (String, SourceFile)>,
+}
+impl<'a> ModuleLoader<'a> {
+    fn new(
+        entry: &'a Path,
+        base: &'a Path,
+        aliases: &'a BTreeMap<String, String>,
+        sources: &'a BTreeMap<PathBuf, &'a str>,
+    ) -> Self {
+        Self {
+            base,
+            sources,
+            entry,
+            aliases,
+            visited: Default::default(),
+            visiting: Vec::new(),
+            ordered: Vec::new(),
+            pending: Default::default(),
+            source_reads: 0,
+            cache_hits: 0,
+        }
+    }
+
+    fn finish(self) -> DiscoveredModules {
+        DiscoveredModules {
+            units: self.ordered,
+            source_reads: self.source_reads,
+            cache_hits: self.cache_hits,
+        }
+    }
+
+    fn read(&mut self, path: &Path) -> Result<&SourceFile, ManifestError> {
+        if let Some(&i) = self.visited.get(path) {
+            self.cache_hits += 1;
+            return Ok(&self.ordered[i].2);
+        }
+        let entry = self.pending.entry(path.to_owned());
+        let unit = match entry {
+            std::collections::btree_map::Entry::Occupied(o) => {
+                self.cache_hits += 1;
+                o.into_mut()
+            }
+            std::collections::btree_map::Entry::Vacant(v) => {
+                let src = if let Some(source) = self.sources.get(path) {
+                    (*source).to_owned()
+                } else {
+                    self.source_reads += 1;
+                    std::fs::read_to_string(path).map_err(|e| {
+                        crate::stdlib::error(format!("reading {}: {e}", path.display()))
+                    })?
+                };
+                let ast = parse_source(&src).map_err(|e| ManifestError {
+                    code: "E0101",
+                    message: format!(
+                        "parse error in {} ({}): {}",
+                        path.display(),
+                        e.code,
+                        e.message
+                    ),
+                })?;
+                v.insert((src, ast))
+            }
+        };
+        Ok(&unit.1)
+    }
+
+    fn locate(&self, name: &str) -> Result<Option<PathBuf>, ManifestError> {
+        let disk = locate_module(name, self.base)?;
+        if self.sources.is_empty() {
+            return Ok(disk);
+        }
+        let rel = name.replace("::", "/");
+        let mut selected = disk;
+        for path in [
+            self.base.join(format!("{rel}.tr")),
+            self.base.join(rel).join("mod.tr"),
+        ] {
+            if self.sources.contains_key(&path) {
+                if let Some(other) = &selected
+                    && other != &path
+                {
+                    return Err(crate::stdlib::error(format!(
+                        "competing module files for {name}: {} and {}",
+                        other.display(),
+                        path.display()
+                    )));
+                }
+                selected = Some(path);
+            }
+        }
+        Ok(selected)
+    }
+
+    fn select(&mut self, name: &str) -> Result<(PathBuf, bool), ManifestError> {
+        let module = self.locate(name)?;
+        let (parent, member) = match name.rsplit_once("::") {
+            Some((parent, member)) => (self.locate(parent)?, member),
+            None => (Some(self.entry.to_owned()), name),
+        };
+        if let Some(owner) = parent {
+            let spec = owner.with_extension("spec.tr");
+            for path in [&owner, &spec] {
+                let path = if path.is_file() {
+                    path.canonicalize()
+                        .map_err(|_| crate::paths::invalid(path))?
+                } else if self.sources.contains_key(path) {
+                    path.clone()
+                } else {
+                    continue;
+                };
+                if !path.starts_with(self.base) {
+                    return Err(crate::paths::invalid(&path));
+                }
+                if let Some(span) = crate::imports::declaration_span(self.read(&path)?, member) {
+                    if let Some(module) = module {
+                        return Err(crate::stdlib::error(format!(
+                            "ambiguous import {name}: module {} and declaration {}:{}",
+                            module.display(),
+                            path.display(),
+                            span.start
+                        )));
+                    }
+                    return Ok((owner.clone(), true));
+                }
+            }
+        }
+        module.map(|p| (p, false)).ok_or_else(|| {
+            crate::stdlib::error(format!(
+                "unresolved module or item import {name} under {}",
+                self.base.display()
+            ))
+        })
+    }
+
+    fn visit(&mut self, path: &Path) -> Result<(), ManifestError> {
+        if self.visited.contains_key(path) {
+            self.cache_hits += 1;
+            return Ok(());
+        }
+        if let Some(pos) = self.visiting.iter().position(|p| p == path) {
+            let chain = self.visiting[pos..]
+                .iter()
+                .map(|p| p.display().to_string())
+                .chain(std::iter::once(path.display().to_string()))
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            return Err(ManifestError {
+                code: "E0151",
+                message: format!("cyclic module import detected: {chain}"),
+            });
+        }
+        if !path.starts_with(self.base) {
+            return Err(crate::paths::invalid(path));
+        }
+        let imports = self.read(path)?.imports.clone();
+        self.visiting.push(path.to_owned());
+        if !path.to_string_lossy().ends_with(".spec.tr") {
+            let spec = path.with_extension("spec.tr");
+            if spec.is_file() {
+                self.visit(
+                    &spec
+                        .canonicalize()
+                        .map_err(|_| crate::paths::invalid(&spec))?,
+                )?;
+            }
+        }
+        for imp in imports {
+            let head = &imp.path.segments[0].name;
+            if head == "std" {
+                continue;
+            }
+            if self.aliases.contains_key(head) {
+                if self.locate(head)?.is_some() || self.base.join(head).is_dir() {
+                    return Err(crate::stdlib::error(format!(
+                        "local module {head} conflicts with a dependency at {}:{}",
+                        path.display(),
+                        imp.span.start
+                    )));
+                }
+                continue;
+            }
+            let name = crate::stdlib::import_path(&imp);
+            let edge = (|| {
+                let (target, item) = self.select(&name)?;
+                if !item || crate::identity::implementation_path(path) != target {
+                    self.visit(&target)?;
+                }
+                Ok::<_, ManifestError>(())
+            })();
+            edge.map_err(|e| ManifestError {
+                code: e.code,
+                message: format!(
+                    "{} (use {name} at {}:{}..{})",
+                    e.message,
+                    path.display(),
+                    imp.span.start,
+                    imp.span.end
+                ),
+            })?;
+        }
+        self.visiting.pop();
+        self.visited.insert(path.to_owned(), self.ordered.len());
+        let (src, ast) = self.pending.remove(path).expect("visited module was read");
+        self.ordered.push((path.to_owned(), src, ast));
+        Ok(())
+    }
+}
+
+/// The manifest entry's directory is the sole source base for this package.
+pub(crate) fn locate_module(name: &str, root: &Path) -> Result<Option<PathBuf>, ManifestError> {
+    let rel = name.replace("::", "/");
+    let direct = root.join(format!("{rel}.tr"));
+    let directory = root.join(rel).join("mod.tr");
+    let mut found = None;
+    for path in [&direct, &directory] {
+        match std::fs::metadata(path) {
+            Ok(m) if m.is_file() => {
+                if found.is_some() {
+                    return Err(crate::stdlib::error(format!(
+                        "competing module files for {name}: {} and {}",
+                        direct.display(),
+                        directory.display()
+                    )));
+                }
+                let canon = path
+                    .canonicalize()
+                    .map_err(|_| crate::paths::invalid(path))?;
+                if !canon.starts_with(
+                    root.canonicalize()
+                        .map_err(|_| crate::paths::invalid(root))?,
+                ) {
+                    return Err(crate::paths::invalid(path));
+                }
+                found = Some(canon);
+            }
+            Ok(_) => return Err(crate::paths::invalid(path)),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(e) => {
+                return Err(crate::stdlib::error(format!(
+                    "resolving {}: {e}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Normalize only path values in local manifest leaves. Reformatting the entire
