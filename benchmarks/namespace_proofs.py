@@ -47,6 +47,9 @@ def sample(binary, root, sources, phase):
         raise ValueError(f"{phase}: {result['stderr']} {result['stdout'][:800]}")
     report = json.loads(result["stdout"])
     verdicts = {r["symbol"]: r["status"] for r in report["reports"]}
+    expected = len(sources) + int(phase == "unrelated")
+    if len(verdicts) != expected or len(report["reports"]) != expected:
+        raise ValueError(f"{phase}: expected {expected} distinct function reports")
     failures = {s for s, verdict in verdicts.items() if verdict != "proven"}
     if report["check_diagnostics"] or failures != ({"caller"} if phase == "retarget" else set()):
         raise ValueError(f"{phase}: unexpected diagnostics or verdicts {failures}")
