@@ -78,7 +78,7 @@ fn trout_mcp_binary_end_to_end_all_12_tools() {
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#.to_string(),
         format!(
             r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"trout_surface","arguments":{{"manifest":"{}"}}}}}}"#,
-            trout_check::paths::file_uri(&demo_manifest)
+            trout_check::paths::file_uri(&root.join("examples/prefix_sums/trout.toml"))
         ),
         format!(
             r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"trout_verify","arguments":{{"manifest":"{}"}}}}}}"#,

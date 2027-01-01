@@ -107,7 +107,7 @@ fn direct_and_dependency_imports_share_definition_ids_and_runtime_values() {
             &local,
             &format!("src/{module}.tr"),
             &format!(
-                "pub struct Packet {{ n: i64 }}\npub const OFFSET: i64 = {offset}\npub fn encode(p: Packet) -> i64 {{ p.n + OFFSET }}\n"
+                "pub struct Packet {{ pub n: i64 }}\npub const OFFSET: i64 = {offset}\npub fn encode(p: Packet) -> i64 {{ p.n + OFFSET }}\n"
             ),
         );
     }
@@ -295,7 +295,7 @@ fn file_aliases_have_separate_type_and_value_spaces_and_edits_are_atomic() {
     let src = "use wire::Datum as Item\nuse sizes::width as Item\nfn count(v: Item) -> i64 { Item() + v.n }\nfn generic[Item](v: Item) -> Item { v }";
     db.set_files([
         ("main.tr".into(), src.into()),
-        ("wire.tr".into(), "pub struct Datum { n: i64 }".into()),
+        ("wire.tr".into(), "pub struct Datum { pub(package) n: i64 }".into()),
         ("sizes.tr".into(), "pub fn width() -> i64 { 5 }".into()),
     ])
     .unwrap();
