@@ -1,5 +1,5 @@
 // Benchmark 2: moving_avg specification with exact ghost sum & bounded binary64
-spec math.stats {
+pub spec math.stats {
     ghost fn exact_window_sum(xs: Slice[f64], start: usize, len: usize) -> real {
         if len == 0 {
             0.0 as real
@@ -8,7 +8,7 @@ spec math.stats {
         }
     }
 
-    ghost fn exact_avg(xs: Slice[f64], start: usize, window: usize) -> real {
+    pub ghost fn exact_avg(xs: Slice[f64], start: usize, window: usize) -> real {
         exact_window_sum(xs, start, window) / (window as real)
     }
 
