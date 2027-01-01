@@ -278,6 +278,7 @@ impl<'a> Callees<'a> {
 }
 
 struct Contracts<'a> {
+    owners: &'a BTreeMap<String, String>,
     specs: BTreeMap<String, &'a FnSig>,
     callees: Callees<'a>,
 }
@@ -290,7 +291,11 @@ fn member_key(path: &Path, name: &str) -> String {
 impl<'a> Contracts<'a> {
     /// `files` are the callable (non-test) files; `all_files` also hold the test code, so
     /// a call to an excluded function is known to be one.
-    fn index(files: &'a [SourceFile], all_files: &[SourceFile]) -> Self {
+    fn index(
+        files: &'a [SourceFile],
+        all_files: &[SourceFile],
+        owners: &'a BTreeMap<String, String>,
+    ) -> Self {
         // Collect specs first so an implementation can precede its spec in any file.
         let items = files.iter().flat_map(|f| &f.items);
         let mut specs = BTreeMap::new();
@@ -384,7 +389,11 @@ impl<'a> Contracts<'a> {
             }
         }
         callees.free = free;
-        Self { specs, callees }
+        Self {
+            specs,
+            callees,
+            owners,
+        }
     }
 }
 
@@ -394,6 +403,17 @@ pub fn verify_workspace(
     trust_modules: &[String],
     policy: &VerifierPolicy,
 ) -> Vec<VerificationReport> {
+    verify_workspace_with_owners(files, trust_modules, policy, &BTreeMap::new())
+}
+
+/// Verify a resolved snapshot with the canonical declaration fingerprints for
+/// its report symbols. They form part of each regenerated VC certificate key.
+pub fn verify_workspace_with_owners(
+    files: &[SourceFile],
+    trust_modules: &[String],
+    policy: &VerifierPolicy,
+    owners: &BTreeMap<String, String>,
+) -> Vec<VerificationReport> {
     let lock = compute_spec_lock(files, trust_modules, policy);
 
     // Non-test code is verified against non-test code only: test code is stripped from
@@ -401,7 +421,7 @@ pub fn verify_workspace(
     let all_files = files;
     let non_test = trout_check::strip_test_items(files);
     let files = non_test.as_slice();
-    let contracts = Contracts::index(files, all_files);
+    let contracts = Contracts::index(files, all_files, owners);
     // Specs that declare at least one function signature.
     let indexed_specs: std::collections::BTreeSet<String> = files
         .iter()
@@ -798,6 +818,9 @@ fn verify_fn(
         };
     }
 
+    let owner = contracts.owners.get(qname).map_or(qname, String::as_str);
+    let proof_context = sha256_prefixed(format!("{owner}\0{spec_hash}").as_bytes());
+
     // Check arithmetic overflow before symbolic execution.
     check_overflow_obligations(
         qname,
@@ -805,7 +828,7 @@ fn verify_fn(
         impl_decl,
         &req_facts,
         files,
-        spec_hash,
+        &proof_context,
         policy,
         &mut obligations,
     );
@@ -817,7 +840,7 @@ fn verify_fn(
         impl_decl,
         &contracts.callees,
         files,
-        spec_hash,
+        &proof_context,
         policy,
         &mut obligations,
     );

@@ -259,6 +259,64 @@ impl TroutDb {
             .result()
     }
 
+    /// Report symbols are linkage names. Join them to original declarations by
+    /// their definition locations while the linked and parsed spans still agree.
+    /// A missing or ambiguous identity is ineligible for persistent proof reuse.
+    pub fn proof_owners(&self) -> BTreeMap<String, String> {
+        use trout_check::identity::Kind;
+        use trout_syntax::ast::{ImplMemberKind, TopItemKind};
+
+        let Ok(index) = self.declaration_index() else {
+            return BTreeMap::new();
+        };
+        let ids: BTreeMap<_, _> = index
+            .declarations()
+            .iter()
+            .filter(|d| d.id.kind == Kind::Function && !d.ambiguous)
+            .filter_map(|d| {
+                let loc = d.definition.as_ref()?;
+                Some(((loc.file.as_ref(), loc.span.start, loc.span.end), &d.id))
+            })
+            .collect();
+        let mut owners = BTreeMap::new();
+        for (path, file) in &self.parsed {
+            let mut add = |symbol: String, span: trout_syntax::Span| {
+                let owner = ids
+                    .get(&(Path::new(path), span.start, span.end))
+                    .map(|id| sha256_prefixed(&id.encode()));
+                owners
+                    .entry(symbol)
+                    .and_modify(|o| *o = None)
+                    .or_insert(owner);
+            };
+            for item in &file.ast.items {
+                if trout_check::verifier_skips(&item.attrs) {
+                    continue;
+                }
+                match &item.kind {
+                    TopItemKind::Fn(f) => add(f.sig.name.clone(), item.span),
+                    TopItemKind::Impl(imp) => {
+                        for member in &imp.members {
+                            if let ImplMemberKind::Fn(f) = &member.kind
+                                && !trout_check::verifier_skips(&member.attrs)
+                            {
+                                add(
+                                    trout_check::callable_keys::member_symbol(imp, &f.sig.name),
+                                    member.span,
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        owners
+            .into_iter()
+            .filter_map(|(s, id)| Some((s, id?)))
+            .collect()
+    }
+
     /// Original import owners selected when this snapshot was linked.
     pub fn resolutions(&self) -> &trout_check::imports::ResolutionMap {
         &self.resolutions
@@ -461,7 +519,7 @@ impl TroutDb {
     /// suitable for workspace-level verification or build artifact caching.
     pub fn workspace_fingerprint(&self) -> String {
         let mut h = Sha256::new();
-        h.update(b"trout-workspace-v3\0");
+        h.update(b"trout-workspace-v4\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
         h.update(self.policy.canonical_str().as_bytes());
@@ -478,11 +536,28 @@ impl TroutDb {
                 h.update(b"\0");
             }
         }
+        let module_ids: BTreeMap<_, _> = self
+            .declaration_index()
+            .ok()
+            .into_iter()
+            .flat_map(|i| i.modules())
+            .flat_map(|(id, paths)| paths.iter().map(move |p| (p.as_ref(), id)))
+            .collect();
         for (path, file) in &self.parsed {
             let src_hash = file
                 .content_hash
                 .get_or_init(|| sha256_prefixed(file.text.as_bytes()));
-            h.update(path.as_bytes());
+            if let Some(id) = module_ids.get(Path::new(path)) {
+                h.update(b"module\0");
+                h.update(&id.encode());
+                h.update(&[
+                    u8::from(path.ends_with(".spec.tr")),
+                    u8::from(file.ast.bundled_std),
+                ]);
+            } else {
+                h.update(b"path\0");
+                h.update(path.as_bytes());
+            }
             h.update(b"=");
             h.update(src_hash.as_bytes());
             if let Some(owner) = self.resolutions.module(Path::new(path)) {
@@ -554,7 +629,8 @@ impl TroutDb {
         // v9: Tier 1 is gone, so an entry's obligations carry no evidence column and only
         // Tier 0 verdicts are stored. v10 binds the policy directly, even if
         // a caller supplies a workspace fingerprint from a different target.
-        h.update(b"trout-sym-proof-v10\0");
+        // v11 binds CLI verdicts to the encoded declaration ID in the resolved snapshot.
+        h.update(b"trout-sym-proof-v11\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
         h.update(self.policy.canonical_str().as_bytes());
@@ -1042,12 +1118,12 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// The proof cache key is versioned `trout-sym-proof-v10`: verdicts under older keys
+    /// The proof cache key is versioned `trout-sym-proof-v11`: verdicts under older keys
     /// (see `symbol_disk_key`) are never reused.
     #[test]
-    fn symbol_disk_key_is_versioned_v10() {
+    fn symbol_disk_key_is_versioned_v11() {
         let mut h = Sha256::new();
-        h.update(b"trout-sym-proof-v10\0");
+        h.update(b"trout-sym-proof-v11\0");
         h.update(KERNEL_VERSION.as_bytes());
         let db = TroutDb::new();
         h.update(b"\0");

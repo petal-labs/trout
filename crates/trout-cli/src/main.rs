@@ -47,7 +47,7 @@ use trout_syntax::{
 };
 use trout_verify::{
     PackageProofCounts, VerificationReport, VerificationSummary, package_proof_counts,
-    trust_exempt_symbols, verify_workspace,
+    trust_exempt_symbols, verify_workspace_with_owners,
 };
 
 fn main() -> ExitCode {
@@ -494,7 +494,12 @@ fn cmd_check(args: &[String]) -> ExitCode {
 /// Caches the verdict of every report whose obligations are all proven, together with those
 /// obligations (`trout_verify::cache`). A key shared by a report that may not be cached is
 /// never answered from the cache.
-fn store_proven_reports(db: &mut TroutDb, reports: &[VerificationReport], ws_fp: &str) {
+fn store_proven_reports(
+    db: &mut TroutDb,
+    reports: &[VerificationReport],
+    ws_fp: &str,
+    owners: &BTreeMap<String, String>,
+) {
     let encoded: Vec<Option<String>> = reports
         .iter()
         .map(|r| {
@@ -513,9 +518,10 @@ fn store_proven_reports(db: &mut TroutDb, reports: &[VerificationReport], ws_fp:
     for (r, enc) in reports.iter().zip(&encoded) {
         if let Some(obligations) = enc
             && cacheable[&(r.symbol.as_str(), r.spec_closure_hash.as_str())]
+            && let Some(owner) = owners.get(&r.symbol)
         {
             db.store_cached_verified_symbol(
-                &r.symbol,
+                owner,
                 &r.spec_closure_hash,
                 ws_fp,
                 &r.overall,
@@ -530,6 +536,7 @@ fn cached_reports(
     db: &mut TroutDb,
     files: &[trout_syntax::ast::SourceFile],
     ws_fp: &str,
+    owners: &BTreeMap<String, String>,
 ) -> Option<Vec<VerificationReport>> {
     let lock = compute_spec_lock(files, &db.trust_modules, &db.policy);
     let mut expected_syms: Vec<(String, String, String)> = Vec::new();
@@ -586,7 +593,8 @@ fn cached_reports(
     }
     let mut reports = Vec::with_capacity(expected_syms.len());
     for (sym, shash, package) in expected_syms {
-        let (status, obligations) = db.load_cached_verified_symbol(&sym, &shash, ws_fp)?;
+        let (status, obligations) =
+            db.load_cached_verified_symbol(owners.get(&sym)?, &shash, ws_fp)?;
         reports.push(VerificationReport {
             symbol: sym,
             spec_closure_hash: shash,
@@ -605,18 +613,19 @@ pub(crate) fn verify_with_cache(
     files: &[trout_syntax::SourceFile],
     db: &mut TroutDb,
 ) -> Vec<VerificationReport> {
+    let owners = db.proof_owners();
     let fp = db
         .disk_cache_dir()
         .is_some()
         .then(|| db.workspace_fingerprint());
     if let Some(fp) = &fp
-        && let Some(reports) = cached_reports(db, files, fp)
+        && let Some(reports) = cached_reports(db, files, fp, &owners)
     {
         return reports;
     }
-    let reports = verify_workspace(files, &db.trust_modules, &db.policy);
+    let reports = verify_workspace_with_owners(files, &db.trust_modules, &db.policy, &owners);
     if let Some(fp) = &fp {
-        store_proven_reports(db, &reports, fp);
+        store_proven_reports(db, &reports, fp, &owners);
     }
     reports
 }
@@ -2588,7 +2597,8 @@ fn cmd_bench(args: &[String]) -> ExitCode {
         }
     };
     let files = db.files();
-    let reports = verify_workspace(&files, &db.trust_modules, &db.policy);
+    let reports =
+        verify_workspace_with_owners(&files, &db.trust_modules, &db.policy, &db.proof_owners());
     let proven = mir_proven_map(&reports);
     let mir = match lower_to_mir("trout_bench", &files, &proven) {
         Ok(m) => m,
@@ -2916,7 +2926,12 @@ fn cmd_query(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         "proof" => {
-            let reports = verify_workspace(&files, &db.trust_modules, &db.policy);
+            let reports = verify_workspace_with_owners(
+                &files,
+                &db.trust_modules,
+                &db.policy,
+                &db.proof_owners(),
+            );
             if json {
                 let arr: Vec<JsonVal> = reports.iter().map(report_to_json).collect();
                 println!("{}", JsonVal::Array(arr).to_pretty_string());
