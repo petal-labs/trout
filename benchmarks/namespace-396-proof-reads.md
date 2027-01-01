@@ -1,6 +1,6 @@
 # Strict verification after local edits
 
-This follow-up to the [first #396 comparison](namespace-396-proof-bindings.md) uses the same 100 modules, distinct preconditions and caller. It compares the previous proof cache (`be3599e`) with verifier read tracking (`cc91718`). Each edit starts from a separate copy of the cache populated by the cold run.
+This run uses the same 100 modules, distinct preconditions and caller as the first #396 comparison. It compares the previous proof cache (`be3599e`) with verifier read tracking (`cc91718`). Each edit starts from a separate copy of the cache populated by the cold run.
 
 ## Invalidation and verdicts
 
@@ -22,17 +22,19 @@ Verification paths that read the entire workspace still validate the workspace f
 
 ## Wall time and peak memory
 
-Each release binary ran nine times per case with alternating first position on a Linux x86-64 host. The benchmark was pinned to CPU 4 while the workspace coverage build used CPUs 0–2. Times are median milliseconds from launch to exit. The final two columns give median peak process RSS in MiB.
+Each release binary ran nine times per case with alternating first position on a Linux x86-64 host. The benchmark was pinned to CPU 4 after the workspace tests and coverage export finished. Times are median milliseconds from launch to exit. The final two columns give median peak process RSS in MiB.
 
 | Case | Same name, parent | Same name, candidate | Unique, parent | Unique, candidate | Same name RSS | Unique RSS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Cold | 26.18 | 22.26 | 22.93 | 31.44 | 8.47 → 8.36 | 8.41 → 8.36 |
-| Warm | 13.77 | 10.94 | 14.20 | 13.79 | 7.82 → 7.91 | 7.96 → 7.91 |
-| Rename alias | 31.37 | 13.06 | 33.47 | 15.20 | 8.47 → 8.29 | 8.33 → 8.25 |
-| Retarget alias | 31.15 | 15.61 | 32.60 | 14.54 | 8.42 → 8.25 | 8.45 → 8.29 |
-| Edit contract | 30.14 | 15.55 | 33.80 | 15.46 | 8.42 → 8.34 | 8.40 → 8.24 |
-| Edit layout | 32.72 | 15.33 | 34.05 | 15.48 | 8.28 → 8.26 | 8.48 → 8.25 |
-| Add unrelated function | 32.80 | 14.37 | 34.26 | 14.80 | 8.44 → 8.09 | 8.40 → 8.09 |
+| Cold | 21.15 | 24.95 | 19.87 | 24.35 | 8.46 → 8.70 | 8.40 → 8.65 |
+| Warm | 10.21 | 11.50 | 9.95 | 11.19 | 7.86 → 8.07 | 8.02 → 8.20 |
+| Rename alias | 21.10 | 11.74 | 21.26 | 10.94 | 8.41 → 8.44 | 8.44 → 8.58 |
+| Retarget alias | 20.78 | 11.23 | 20.00 | 10.58 | 8.37 → 8.45 | 8.45 → 8.57 |
+| Edit contract | 19.35 | 11.67 | 20.30 | 11.03 | 8.42 → 8.58 | 8.39 → 8.58 |
+| Edit layout | 19.06 | 13.28 | 20.15 | 11.27 | 8.41 → 8.52 | 8.42 → 8.45 |
+| Add unrelated function | 19.42 | 11.19 | 18.97 | 11.09 | 8.39 → 8.33 | 8.43 → 8.33 |
+
+Across both naming schemes, post-edit verification took 10.58–13.28 ms. Cold verification added 3.80 ms with shared names and 4.48 ms with unique names.
 
 ## Reproduce
 
@@ -46,4 +48,4 @@ taskset -c 4 python3 benchmarks/namespace_proofs.py \
 
 For a mixed cache result the driver repeats the command outside the timer, with a fresh copy of the seed cache and `TROUT_TRACE_PROOF_RECHECKS=1`. It checks the verdicts and hit count against the timed run and records the names of the rechecked functions.
 
-[Raw measurements, binary digests, per-symbol verdicts and invalidation sets](baselines/issue-396-proof-reads.json.gz)
+[First #396 comparison](namespace-396-proof-bindings.md) · [Raw measurements, binary digests, per-symbol verdicts and invalidation sets](baselines/issue-396-proof-reads.json.gz)
