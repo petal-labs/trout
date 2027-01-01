@@ -80,6 +80,7 @@ impl DeclarationTarget {
 pub struct Reference {
     pub declaration: Arc<DeclarationTarget>,
     pub remaining_segments: usize,
+    member: Option<Arc<SpecItem>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -123,11 +124,20 @@ impl ResolutionMap {
             .map(|(&(start, end), r)| (Span { start, end }, r))
     }
 }
+#[derive(Debug)]
+struct SpecItem {
+    name: String,
+    visibility: Visibility,
+    file: Arc<Path>,
+    span: Span,
+}
+
 struct Module {
     file: std::sync::Arc<Path>,
     dependency: bool,
     names: BTreeMap<String, Vec<Arc<DeclarationTarget>>>,
     spec_prefixes: BTreeSet<String>,
+    spec_items: BTreeMap<String, BTreeMap<String, Arc<SpecItem>>>,
     spec_constants: BTreeMap<String, BTreeSet<String>>,
     variants: BTreeSet<(String, String)>,
     /// Spec-owned records and enums, indexed by leaf within their declaring spec.
@@ -210,6 +220,7 @@ impl Symbols {
                     dependency: u.is_dependency,
                     names: BTreeMap::new(),
                     spec_prefixes: BTreeSet::new(),
+                    spec_items: BTreeMap::new(),
                     spec_constants: BTreeMap::new(),
                     variants: BTreeSet::new(),
                     nested_types: BTreeMap::new(),
@@ -245,6 +256,21 @@ impl Symbols {
                         if let TopItemKind::Spec(spec) = &i.kind {
                             spec_name = spec.path.display_str().replace('.', "::");
                             for member in &spec.members {
+                                if let Some(name) = member.name() {
+                                    module
+                                        .spec_items
+                                        .entry(spec_name.clone())
+                                        .or_default()
+                                        .insert(
+                                            name.into(),
+                                            Arc::new(SpecItem {
+                                                name: format!("{spec_name}::{name}"),
+                                                visibility: member.visibility.min(i.visibility),
+                                                file: file.clone(),
+                                                span: member.span,
+                                            }),
+                                        );
+                                }
                                 if let SpecMemberKind::Const(c) = &member.kind {
                                     module
                                         .spec_constants
@@ -1105,6 +1131,7 @@ impl Bind<'_> {
             Reference {
                 declaration: declaration.clone(),
                 remaining_segments,
+                member: None,
             },
         );
     }
@@ -1180,6 +1207,28 @@ impl Bind<'_> {
                 .and_then(|ds| ds.iter().find(|d| d.kind.space() == Space::Type))
         {
             self.record(decl, p.span, remaining);
+            if let Some(m) = self.symbols.modules[owner]
+                .spec_items
+                .get(name)
+                .and_then(|items| items.get(&p.segments[end].name))
+            {
+                if !m.visibility.accessible_from(owner, self.module) {
+                    return Err(error(format!(
+                        "inaccessible member {} at {}..{}; defined at {}:{}..{}",
+                        m.name,
+                        p.span.start,
+                        p.span.end,
+                        m.file.display(),
+                        m.span.start,
+                        m.span.end
+                    )));
+                }
+                self.references
+                    .borrow_mut()
+                    .get_mut(&(p.span.start, p.span.end))
+                    .expect("recorded owner")
+                    .member = Some(m.clone());
+            }
         }
         if (space == Space::Type || remaining > 1)
             && let Some(member) = p.segments.get(end)

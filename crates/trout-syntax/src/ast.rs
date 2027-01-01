@@ -215,6 +215,20 @@ pub enum SpecMemberKind {
     Const(ConstDecl),
 }
 
+impl SpecMember {
+    pub fn name(&self) -> Option<&str> {
+        Some(match &self.kind {
+            SpecMemberKind::Import(_) => return None,
+            SpecMemberKind::FnSig(f) => &f.name,
+            SpecMemberKind::GhostFn(f) => &f.sig.name,
+            SpecMemberKind::Struct(s) => &s.name,
+            SpecMemberKind::Enum(e) => &e.name,
+            SpecMemberKind::TypeAlias(t) => &t.name,
+            SpecMemberKind::Const(c) => &c.name,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImplDecl {
     pub generics: Vec<GenericParam>,

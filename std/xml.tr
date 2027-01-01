@@ -2002,6 +2002,10 @@ pub struct XmlWriter @p {
     root_closed: bool,
 }
 
+pub ghost fn writer_length(w: XmlWriter) -> i64 {
+    w.used
+}
+
 /// Creates a compact tag-balanced `XmlWriter` with capacity `capacity` bytes.
 pub fn writer(mut p: @stack, capacity: i64) -> Result[XmlWriter, XmlError] @p ! Alloc(p) {
     writer_with(mut p, capacity, 0, 128)
@@ -2046,7 +2050,7 @@ pub fn writer_with(mut p: @stack, capacity: i64, indent: i64, max_depth: i64) ->
 
 impl XmlWriter {
     pub fn written(self) -> i64
-      ens ret == self.used
+      ens ret == writer_length(self)
     {
         self.used
     }

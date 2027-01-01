@@ -62,6 +62,8 @@ impl CallChecker<'_> {
                 let mut calls = ResolvedCalls::new();
                 let mut typed = (**body).clone();
                 let mut checker = CallChecker {
+                    contract_visibility: self.contract_visibility,
+                    member_callees: Default::default(),
                     thread_library: self.thread_library,
                     generics: self.generics,
                     index: self.index,

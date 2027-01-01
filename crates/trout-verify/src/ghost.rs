@@ -313,3 +313,80 @@ pub(super) fn verify(
         status,
     })
 }
+
+/// A public ghost accessor can describe private state without adding an executable
+/// getter. Expand only the defining expression of a bound, unary field projection.
+pub(super) fn projection(f: &FnDecl) -> Option<&str> {
+    let [
+        Param::Named {
+            name,
+            mode: ParamMode::In,
+            ..
+        },
+    ] = f.sig.params.as_slice()
+    else {
+        return None;
+    };
+    if !f.sig.generics.is_empty()
+        || !f.sig.effects.is_empty()
+        || !f.sig.contracts.is_empty()
+        || !f.body.stmts.is_empty()
+    {
+        return None;
+    }
+    let ExprKind::Field {
+        target,
+        name: field,
+    } = &f.body.tail.as_ref()?.kind
+    else {
+        return None;
+    };
+    matches!(&target.kind, ExprKind::Ident(base) if base == name).then_some(field)
+}
+
+pub(super) fn expand_projections<'a>(
+    sig: &'a FnSig,
+    callees: &Callees<'_>,
+) -> std::borrow::Cow<'a, FnSig> {
+    use trout_syntax::visit::{self, VisitMut};
+    struct Expand<'a, 'b>(&'a Callees<'b>);
+    impl VisitMut for Expand<'_, '_> {
+        // Block-local bindings have their own scope. Leave these to the ordinary prover.
+        fn block(&mut self, _: &mut Block) {}
+        fn expr(&mut self, expr: &mut Expr) {
+            visit::walk_expr_mut(expr, self);
+            let ExprKind::Call { callee, args } = &expr.kind else {
+                return;
+            };
+            let ExprKind::Ident(name) = &callee.kind else {
+                return;
+            };
+            let [arg] = args.as_slice() else { return };
+            if arg.mode == ParamMode::In
+                && matches!(arg.expr.kind, ExprKind::Ident(_) | ExprKind::SelfRef)
+                && let Some(field) = self.0.projected_field(name)
+            {
+                expr.kind = ExprKind::Field {
+                    target: Box::new(arg.expr.clone()),
+                    name: field.into(),
+                };
+            }
+        }
+    }
+    let mut output = std::borrow::Cow::Borrowed(sig);
+    for (i, c) in sig.contracts.iter().enumerate() {
+        let mut has_projection = false;
+        visit::expr(&c.expr, &mut |e| {
+            if let ExprKind::Call { callee, .. } = &e.kind
+                && let ExprKind::Ident(name) = &callee.kind
+                && callees.projected_field(name).is_some()
+            {
+                has_projection = true;
+            }
+        });
+        if has_projection {
+            Expand(callees).expr(&mut output.to_mut().contracts[i].expr);
+        }
+    }
+    output
+}

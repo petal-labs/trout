@@ -9,6 +9,10 @@ pub struct Writer {
     used: i64,
 }
 
+pub ghost fn writer_length(w: Writer) -> i64 {
+    w.used
+}
+
 pub fn writer(mut p: @stack, capacity: i64) -> Result[Writer, PoolFull] ! Alloc(p) {
     let b = Bytes::try_alloc(mut p, capacity, 0)?
     Ok(Writer { buffer: b, used: 0 })
@@ -32,13 +36,13 @@ pub fn remaining(w: Writer) -> i64
 }
 
 pub fn written(w: Writer) -> i64
-  ens ret == w.used
+  ens ret == writer_length(w)
 {
     w.used
 }
 
 pub fn clear(mut w: Writer)
-  ens w.used == 0
+  ens writer_length(w) == 0
 {
     w.used = 0
 }
@@ -361,7 +365,7 @@ impl Writer {
     }
 
     pub fn written(self) -> i64
-      ens ret == self.used
+      ens ret == writer_length(self)
     {
         self.used
     }
@@ -371,7 +375,7 @@ impl Writer {
     }
 
     pub fn clear(mut self)
-      ens self.used == 0
+      ens writer_length(self) == 0
     {
         self.used = 0
     }

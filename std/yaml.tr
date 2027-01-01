@@ -2963,6 +2963,10 @@ pub struct YamlWriter @p {
     indent: i64,
 }
 
+pub ghost fn writer_length(w: YamlWriter) -> i64 {
+    w.used
+}
+
 /// Creates a `YamlWriter` with default 2-space indentation and `capacity` byte buffer.
 pub fn writer(mut p: @stack, capacity: i64) -> Result[YamlWriter, YamlError] @p ! Alloc(p) {
     writer_with(mut p, capacity, 2)
@@ -2989,7 +2993,7 @@ pub fn writer_with(mut p: @stack, capacity: i64, indent: i64) -> Result[YamlWrit
 
 impl YamlWriter {
     pub fn written(self) -> i64
-      ens ret == self.used
+      ens ret == writer_length(self)
     {
         self.used
     }
@@ -2999,7 +3003,7 @@ impl YamlWriter {
     }
 
     pub fn clear(mut self)
-      ens self.used == 0
+      ens writer_length(self) == 0
     {
         self.used = 0
     }

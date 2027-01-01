@@ -2,6 +2,10 @@ pub struct Char {
     scalar: u32,
 }
 
+pub ghost fn scalar_value(c: Char) -> u32 {
+    c.scalar
+}
+
 pub fn is_valid_scalar(v: u32) -> bool
   ens ret == (v <= 1114111 && (v < 55296 || v > 57343))
 {
@@ -46,7 +50,7 @@ impl Char {
 
     pub fn utf8_len(self) -> i64
       ens ret >= 1 && ret <= 4
-      ens (ret == 1) == (self.scalar < 128)
+      ens (ret == 1) == (scalar_value(self) < 128)
     {
         utf8_len_scalar(self.scalar)
     }

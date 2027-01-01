@@ -724,7 +724,7 @@ impl TroutDb {
         // a caller supplies a workspace fingerprint from a different target.
         // v11 binds CLI verdicts to the encoded declaration ID in the resolved snapshot.
         // v15 binds unqualified values within their lexical module or impl.
-        h.update(b"trout-sym-proof-v15\0");
+        h.update(b"trout-sym-proof-v16\0");
         for trusted in &self.trust_modules {
             h.update(trusted.as_bytes());
             h.update(b"\0");
@@ -1220,7 +1220,7 @@ mod tests {
     #[test]
     fn symbol_disk_key_binds_v15_and_trust_modules() {
         let mut h = Sha256::new();
-        h.update(b"trout-sym-proof-v15\0trusted\0\0");
+        h.update(b"trout-sym-proof-v16\0trusted\0\0");
         h.update(KERNEL_VERSION.as_bytes());
         let mut db = TroutDb::new();
         db.trust_modules = vec!["trusted".into()];

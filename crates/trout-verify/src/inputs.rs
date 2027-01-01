@@ -10,6 +10,7 @@ pub(super) struct Callees<'a> {
     direct: BTreeMap<String, Callee<'a>>,
     methods: BTreeMap<String, Callee<'a>>,
     records: BTreeMap<String, &'a StructDecl>,
+    projections: BTreeMap<&'a str, &'a str>,
     unit_variants: BTreeSet<String>,
     /// Verified top-level functions by name.
     free: BTreeMap<String, Callee<'a>>,
@@ -31,6 +32,16 @@ impl<'a> Callees<'a> {
             names: trout_check::callable_keys::CallableNames::index(all_files),
             ..Callees::default()
         };
+        for file in files.iter().filter(|f| f.origin.is_some()) {
+            for item in &file.items {
+                if let TopItemKind::GhostFn(f) = &item.kind
+                    && item.attrs.is_empty()
+                    && let Some(field) = super::ghost::projection(f)
+                {
+                    callees.projections.insert(&f.sig.name, field);
+                }
+            }
+        }
         for (name, &sig) in specs {
             if !matches!(sig.params.first(), Some(Param::Receiver { .. })) {
                 callees.direct.insert(
@@ -199,6 +210,15 @@ impl<'a> Callees<'a> {
         self.methods.values().filter(move |f| f.sig.name == name)
     }
 
+    pub(super) fn projected_field(&self, name: &str) -> Option<&'a str> {
+        // Ordinary source identifiers cannot impersonate a bound ghost.
+        if !name.starts_with("pkg__") && !name.starts_with("std__") {
+            return None;
+        }
+        self.read("projection", name);
+        self.projections.get(name).copied()
+    }
+
     pub(super) fn record(&self, name: &str) -> Option<&'a StructDecl> {
         self.read("record", name);
         self.records.get(name).copied()
@@ -251,6 +271,7 @@ impl<'a> Callees<'a> {
                     let span = Span::new(start.parse().ok()?, end.parse().ok()?);
                     h.update(format!("{:?}", self.resolve_ghost(owner, helper, span)).as_bytes());
                 }
+                "projection" => h.update(format!("{:?}", self.projections.get(name)).as_bytes()),
                 "record" => h.update(format!("{:?}", self.records.get(name)).as_bytes()),
                 "variant" => h.update(&[u8::from(self.unit_variants.contains(name))]),
                 "workspace" if name.is_empty() => h.update(workspace.as_bytes()),

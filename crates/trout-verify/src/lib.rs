@@ -659,6 +659,9 @@ fn verify_fn(
         spec_sig
     };
 
+    let expanded = ghost::expand_projections(spec_sig, &contracts.callees);
+    let spec_sig = expanded.as_ref();
+
     // Respect explicit rlimit == 0 -> deterministic Unknown(RlimitExceeded), NEVER fabricate counterexample!
     if policy.rlimit == 0 {
         let status = ProofStatus::Unknown {

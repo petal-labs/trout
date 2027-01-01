@@ -1,4 +1,4 @@
-fn clamp[T](x: T, lo: T, hi: T) -> T {
+pub(package) fn clamp[T](x: T, lo: T, hi: T) -> T {
     if x < lo {
         lo
     } else if x > hi {
@@ -8,7 +8,7 @@ fn clamp[T](x: T, lo: T, hi: T) -> T {
     }
 }
 
-fn gcd(a: i64, b: i64) -> i64 {
+pub(package) fn gcd(a: i64, b: i64) -> i64 {
     if b == 0 {
         a
     } else {

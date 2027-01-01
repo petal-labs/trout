@@ -10,6 +10,19 @@ impl Bind<'_> {
                 return Ok(());
             }
             for (&(start, end), r) in refs.range((span.start, 0)..=(span.end, usize::MAX)) {
+                if let Some(m) = &r.member
+                    && end <= span.end
+                    && m.visibility < visibility
+                {
+                    return Err(error(format!(
+                        "{}API exposes inaccessible {} at {start}..{end}; defined at {}:{}..{}",
+                        visibility.prefix(),
+                        m.name,
+                        m.file.display(),
+                        m.span.start,
+                        m.span.end
+                    )));
+                }
                 let d = &r.declaration;
                 if end <= span.end && d.visibility < visibility {
                     return Err(error(format!(

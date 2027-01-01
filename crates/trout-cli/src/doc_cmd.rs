@@ -589,7 +589,7 @@ fn module_has_any_pub(ast: &SourceFile) -> bool {
         }
         match &item.kind {
             TopItemKind::Impl(imp) => imp.members.iter().any(|m| m.visibility.is_public()),
-            TopItemKind::Spec(sp) => sp.members.iter().any(|m| m.visibility.is_public()),
+            TopItemKind::Spec(_) => false,
             _ => false,
         }
     })
@@ -812,7 +812,7 @@ fn extract_module_items(
                     spec_closure_hash: None,
                 });
             }
-            TopItemKind::Spec(sp) => {
+            TopItemKind::Spec(sp) if top.visibility.is_public() || show_all => {
                 let prefix = sp.path.display_str();
                 items.push(DocItem {
                     kind: "spec",
@@ -832,6 +832,9 @@ fn extract_module_items(
                     spec_closure_hash: None,
                 });
                 for m in &sp.members {
+                    if !m.visibility.is_public() && !show_all {
+                        continue;
+                    }
                     let mdocs = clean_doc_comments(&m.comments);
                     match &m.kind {
                         SpecMemberKind::FnSig(sig) => {
