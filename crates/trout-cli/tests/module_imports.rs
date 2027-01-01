@@ -943,8 +943,7 @@ fn invalid_public_exports_identify_the_binding_and_cause() {
     ] {
         write(&root, "src/main.tr", src);
         let error = resolve_project(&root)
-            .err()
-            .expect("expected invalid facade")
+            .expect_err("expected invalid facade")
             .message;
         for part in fragments {
             assert!(error.contains(part), "{src}: {error}");
