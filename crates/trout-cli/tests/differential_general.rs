@@ -164,12 +164,12 @@ fn three_way_differential_general_ast_lowering_interp_cranelift_llvm_o3() {
     assert!(
         mir.functions
             .iter()
-            .any(|f| f.export_name == "trout_clamp__i64")
+            .any(|f| f.export_name == "trout_mono.5xclamp.3xi64")
     );
     assert!(
         mir.functions
             .iter()
-            .any(|f| f.export_name == "trout_clamp__f64")
+            .any(|f| f.export_name == "trout_mono.5xclamp.3xf64")
     );
 
     // 1. Reference MIR interpreter

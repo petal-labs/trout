@@ -230,29 +230,27 @@ impl ResolvedTy {
             Self::U128 => "u128".into(),
             Self::F32 => "f32".into(),
             Self::F64 => "f64".into(),
-            Self::StrLit | Self::Str => "str".into(),
+            Self::StrLit => "strlit".into(),
+            Self::Str => "str".into(),
             Self::Bytes => "bytes".into(),
             Self::StackPool => "pool".into(),
             Self::TaskPool => "tasks".into(),
-            Self::Pool { kind, elem, .. } => format!("{kind:?}_{}", elem.mangle()),
-            Self::Span(elem) => format!("span_{}", elem.mangle()),
-            Self::PoolKey(kind, elem) => format!("key_{kind:?}_{}", elem.mangle()),
+            Self::Pool { kind, elem, typed } => {
+                format!("pool.{kind:?}.{}.{}", u8::from(*typed), elem.mangle())
+            }
+            Self::Span(elem) => format!("span.{}", elem.mangle()),
+            Self::PoolKey(kind, elem) => format!("key.{kind:?}.{}", elem.mangle()),
             Self::Chunk => "chunk".into(),
-            Self::DynSpec(s) => format!("dyn_{s}"),
+            Self::DynSpec(s) => format!("dyn.{}", symbol_part(s)),
             Self::FnClosure => "fn".into(),
-            Self::Slice(elem) => format!("slice_{}", elem.mangle()),
-            Self::Struct { name, type_args } | Self::Enum { name, type_args } => {
-                if type_args.is_empty() {
-                    name.clone()
-                } else {
-                    let args: Vec<String> = type_args.iter().map(Self::mangle).collect();
-                    format!("{name}_{}", args.join("_"))
-                }
+            Self::Slice(elem) => format!("slice.{}", elem.mangle()),
+            Self::Struct { name, type_args } => {
+                format!("struct.{}.{}", symbol_part(name), type_list(type_args))
             }
-            Self::Tuple(es) => {
-                let args: Vec<String> = es.iter().map(Self::mangle).collect();
-                format!("tup_{}", args.join("_"))
+            Self::Enum { name, type_args } => {
+                format!("enum.{}.{}", symbol_part(name), type_list(type_args))
             }
+            Self::Tuple(items) => format!("tuple.{}", type_list(items)),
         }
     }
 
@@ -280,6 +278,15 @@ impl ResolvedTy {
     }
 }
 
+// Lengths frame components even when names or nested types contain separators.
+fn symbol_part(name: &str) -> String {
+    format!("{}x{name}", name.len())
+}
+
+fn type_list(types: &[ResolvedTy]) -> String {
+    types.iter().map(|ty| symbol_part(&ty.mangle())).collect()
+}
+
 #[derive(Debug, Clone)]
 struct FnTemplate {
     qname: String,
@@ -303,14 +310,18 @@ struct MonoInstanceKey {
 
 impl MonoInstanceKey {
     fn export_name(&self) -> String {
-        let mut base = if self.type_args.is_empty() {
-            format!("trout_{}", self.fn_name)
-        } else {
-            let suffix: Vec<String> = self.type_args.iter().map(ResolvedTy::mangle).collect();
-            format!("trout_{}__{}", self.fn_name, suffix.join("__"))
-        };
+        if self.type_args.is_empty() && self.closure_tag.is_none() {
+            return format!("trout_{}", self.fn_name);
+        }
+        // A dot cannot occur in a source identifier. A specialization cannot
+        // alias an ordinary function, even one named e.g. echo__i64.
+        let mut base = format!(
+            "trout_mono.{}.{}",
+            symbol_part(&self.fn_name),
+            type_list(&self.type_args)
+        );
         if let Some(tag) = self.closure_tag {
-            base.push_str(&format!("__cl{tag}"));
+            base.push_str(&format!(".closure.{tag}"));
         }
         base
     }

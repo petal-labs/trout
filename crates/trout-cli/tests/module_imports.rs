@@ -620,3 +620,36 @@ impl b::S {
     let legacy = "fn read_s(s: S) -> i64 { s.read() }\nfn main() ! IO { println(read_s(a::S::new()) + a::S()) }";
     assert_eq!(run(format!("{left}\n{legacy}")).trim(), "10");
 }
+
+#[test]
+fn specialization_does_not_capture_a_function_named_like_its_old_linkage() {
+    let root = NativeScratch::create().unwrap();
+    write(
+        &root,
+        "main.tr",
+        "fn echo[T](v: T) -> T { v }
+fn echo__i64(v: i64) -> i64 { v + 100 }
+fn main() ! IO { println(echo[i64](7))
+ println(echo__i64(7)) }",
+    );
+    for backend in ["cranelift", "llvm"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_trout"))
+            .current_dir(&*root)
+            .env("TROUT_CACHE_DIR", root.join("cache"))
+            .args(["run", "--backend", backend, "main.tr"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["7", "107"]
+        );
+    }
+}

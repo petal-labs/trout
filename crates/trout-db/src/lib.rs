@@ -489,8 +489,8 @@ impl TroutDb {
         mir_fingerprint: &str,
     ) -> String {
         let mut h = Sha256::new();
-        // v5: per-task memory budgets, atomic frames-pool rollback, and runtime transfer guards (#233).
-        h.update(b"trout-object-cache-v5\0");
+        // v6: owner-qualified call targets and structurally framed specializations.
+        h.update(b"trout-object-cache-v6\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
         h.update(triple.as_bytes());
