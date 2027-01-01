@@ -38,11 +38,38 @@ def corpus(count, shared, edit):
     return files
 
 
+def rechecked_symbols(binary, root, args, report, verdicts, phase):
+    hits = report["disk_proof_hits"]
+    if hits == 0:
+        return sorted(verdicts)
+    if hits == len(verdicts):
+        return []
+    # Only mixed runs need a trace. Repeat outside the timer from a separate
+    # copy of the original seed so the measured process does no trace I/O.
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        shutil.copytree(root / "seed", tmp, dirs_exist_ok=True)
+        trace_args = ["--cache-dir", tmp, *args]
+        traced = subprocess.run([binary, "verify", *trace_args], cwd=root, capture_output=True,
+                                text=True, env={**os.environ, "TROUT_TRACE_PROOF_RECHECKS": "1"})
+    actual = json.loads(traced.stdout)
+    if (traced.returncode != int(phase == "retarget") or actual["reports"] != report["reports"]
+            or actual["disk_proof_hits"] != hits):
+        raise ValueError(f"{phase}: traced replay differs from timed replay")
+    names = sorted(line.split("\t", 1)[1] for line in traced.stderr.splitlines()
+                   if line.startswith("proof-recheck\t"))
+    if not names:
+        return None  # older compilers expose only aggregate hits
+    if len(names) != len(verdicts) - hits or len(set(names)) != len(names) or set(names) - verdicts.keys():
+        raise ValueError(f"{phase}: recheck trace disagrees with reports or disk hits")
+    return names
+
+
 def sample(binary, root, sources, phase):
     write_sources(root, sources)
-    args = ["verify", "--strict", "--json", "--cache-dir", "cache", "main.tr",
-            *sorted(name for name in sources if name != "main.tr")]
-    result = measure_command([str(binary), *args], cwd=root, env={**os.environ, "TROUT_TRACE_PROOF_RECHECKS": "1"})
+    args = ["--strict", "--json", "main.tr", *sorted(name for name in sources if name != "main.tr")]
+    env = os.environ.copy()
+    env.pop("TROUT_TRACE_PROOF_RECHECKS", None)
+    result = measure_command([str(binary), "verify", "--cache-dir", "cache", *args], cwd=root, env=env)
     if result["returncode"] != int(phase == "retarget"):
         raise ValueError(f"{phase}: {result['stderr']} {result['stdout'][:800]}")
     report = json.loads(result["stdout"])
@@ -56,16 +83,7 @@ def sample(binary, root, sources, phase):
     if phase == "retarget" and verdicts["caller"] != "refuted":
         raise ValueError("retargeted precondition must produce a counterexample")
     hits = report["disk_proof_hits"]
-    # Older compilers expose only aggregate hits. The opt-in verifier trace
-    # identifies individual rechecks in a mixed run without changing CLI JSON.
-    traced = sorted(line.split("\t", 1)[1] for line in result["stderr"].splitlines()
-                    if line.startswith("proof-recheck\t"))
-    if traced and (len(traced) != len(verdicts) - hits or set(traced) - verdicts.keys()):
-        raise ValueError(f"{phase}: recheck trace disagrees with reports or disk hits")
-    if traced or hits == len(verdicts):
-        rechecked = traced
-    else:
-        rechecked = sorted(verdicts) if hits == 0 else None
+    rechecked = rechecked_symbols(binary, root, args, report, verdicts, phase)
     return {
         "rechecked_symbols": rechecked, "reports_without_a_disk_hit": len(verdicts) - hits,
         "wall_ms": result["wall_ms"], "maxrss_kib": result["maxrss_kib"],
