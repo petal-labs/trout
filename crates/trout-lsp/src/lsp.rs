@@ -741,11 +741,19 @@ fn build_definition(state: &LspState, uri: &str, pos: (usize, usize)) -> JsonVal
                 dest.display().to_string()
             };
             if let Some(source) = state.raw_docs.get(&target_uri) {
-                return make_location(
-                    &target_uri,
-                    reference.declaration.span,
-                    &EditorMap::new(&target_uri, source),
-                );
+                let declaration = reference.declaration.span;
+                let span = state
+                    .db
+                    .parsed_entries()
+                    .into_iter()
+                    .find(|(file, _, _)| std::path::Path::new(file) == dest.as_ref())
+                    .and_then(|(_, _, ast)| ast.items.iter().find(|item| item.span == declaration))
+                    .map(|item| match &item.kind {
+                        TopItemKind::Fn(f) | TopItemKind::GhostFn(f) => f.sig.span,
+                        _ => declaration,
+                    })
+                    .unwrap_or(declaration);
+                return make_location(&target_uri, span, &EditorMap::new(&target_uri, source));
             }
         }
     }
