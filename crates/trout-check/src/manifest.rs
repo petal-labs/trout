@@ -1241,7 +1241,9 @@ pub(crate) fn discover_sources(
     for path in sources.keys().filter(|p| p.starts_with(base)) {
         loader.visit(path)?;
     }
-    for (path, (from, span)) in requests {
+    let mut sites: Vec<_> = requests.iter().collect();
+    sites.sort_by_key(|(_, (from, span))| (from, span.start));
+    for (path, (from, span)) in sites {
         loader
             .visit_import(path, from, *span, false)
             .map_err(|e| ManifestError {

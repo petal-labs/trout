@@ -30,13 +30,13 @@ def artifact(cli, root, size, env):
     build = [cli, "build", "--release", "--lto=off", "--cache-dir", root / "objects"]
     bench.sample([*build, "-o", "code.o", "main.tr"], root, env)
     bench.sample([*build, "--bin", "-o", "program", "main.tr"], root, env)
-    disasm = subprocess.check_output(["llvm-objdump", "-dr", "code.o"], cwd=root, text=True)
-    symbols = subprocess.check_output(["llvm-nm", "--defined-only", "code.o"], cwd=root, text=True)
-    output = subprocess.run([root / "program"], cwd=root, capture_output=True, check=False)
-    bench.expect(output.returncode == (size - 1) % 97 + 1, f"unexpected result: {output}")
+    disasm = subprocess.check_output(["objdump", "-dr", "code.o"], cwd=root, text=True)
+    symbols = subprocess.check_output(["nm", "--defined-only", "code.o"], cwd=root, text=True)
+    output = bench.describe_bench.measure_command([str(root / "program")], cwd=root, env=env)
+    bench.expect(output["returncode"] == (size - 1) % 97 + 1, f"unexpected result: {output}")
     return dict(disassembly=bench.digest(disasm), symbols=bench.digest(symbols),
-                executable_bytes=(root / "program").stat().st_size, exit=output.returncode,
-                stdout=output.stdout.decode())
+                executable_bytes=(root / "program").stat().st_size, sections=bench.run.elf_sections(root / "program"),
+                exit=output["returncode"], stdout=output["stdout"]), output["maxrss_kib"]
 
 
 def measure(bins, root, count, error_at, env):
@@ -66,19 +66,23 @@ def run(args):
                                 for name in ("trout", "namespace_resolve", "namespace_group_syntax")}
                             for k, v in sides.items()},
                   runtime=bench.run.sha256_file(Path(os.environ["TROUT_RT_ARCHIVE"])),
+                  lock=bench.run.sha256_file(bench.ROOT / "Cargo.lock"),
+                  std=bench.digest({p.relative_to(bench.ROOT / "std").as_posix(): bench.run.sha256_file(p)
+                                    for p in (bench.ROOT / "std").rglob("*.tr")}),
                   rustc=bench.command_version(["rustc", "-Vv"]), rounds=args.rounds, warmups=2, cases={})
     for count in (1, 10, 100, 1000):
         with tempfile.TemporaryDirectory() as tmp:
             env = dict(os.environ, TROUT_CACHE_DIR=tmp + "/cache")
             roots = {k: Path(tmp) / ("parent" if k == "repeat" else k) for k in sides}
-            cases = report["cases"][count] = dict(fixtures={}, allocations={}, artifacts={}, samples=[], comparison={})
+            cases = report["cases"][count] = dict(fixtures={}, allocations={}, artifacts={}, program_rss_kib={}, samples=[], comparison={})
             errors = {}
             for label in ("parent", "single", "group"):
                 root, bins = roots[label], sides[label]
                 cases["fixtures"][label], errors[label] = fixture(root, count, label == "group")
-                cases["artifacts"][label] = artifact(bins / "trout", root, count, env)
+                cases["artifacts"][label], cases["program_rss_kib"][label] = artifact(bins / "trout", root, count, env)
                 bench.expect(cases["artifacts"][label] == cases["artifacts"]["parent"], "generated code differs")
                 cases["allocations"][label] = allocations([bins / "trout", "check", "main.tr"], root, args.profiler)
+            bench.expect(cases["fixtures"]["parent"] == cases["fixtures"]["single"], "control sources differ")
             bindings = {}
             for label in ("single", "group"):
                 listing, _ = bench.sample([sides[label] / "namespace_resolve", roots[label], "--bindings"],

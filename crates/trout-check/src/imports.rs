@@ -798,6 +798,7 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
             }
         }
         let mut binder = Bind {
+            file: &u.path,
             module: &u.module_key,
             imports: &imports,
             symbols: &symbols,
@@ -926,6 +927,7 @@ fn struct_aliases(
             continue;
         };
         let binder = Bind {
+            file: &u.path,
             module,
             imports,
             symbols,
@@ -987,6 +989,7 @@ fn struct_aliases(
     Ok(resolved)
 }
 struct Bind<'a> {
+    file: &'a Path,
     module: &'a str,
     member_scope: BTreeMap<String, trout_syntax::ast::Path>,
     spec_scope: String,

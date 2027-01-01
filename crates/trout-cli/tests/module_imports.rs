@@ -987,24 +987,29 @@ fn reexported_dependency_requires_original_effect_and_trust_grants() {
         "engine/src/main.tr",
         "@unverified\npub fn fast() -> i64 ! Net { 1 }\n",
     );
-    write(&root, "web/src/main.tr", "pub use engine::fast as call\n");
-    write(
-        &root,
-        "app/src/main.tr",
-        "use web::call\nfn main() -> i64 ! Net { call() }\n",
-    );
-    let mut db = TroutDb::new();
-    db.set_resolved_project(resolve_project(&root.join("app")).unwrap());
-    let checked = db.check(Default::default());
-    for code in ["E0317", "L0102"] {
-        assert!(
-            checked
-                .diagnostics
-                .iter()
-                .any(|d| d.code == code && d.message.contains("engine")),
-            "{:?}",
-            checked.diagnostics
+    for (facade, consumer) in [
+        ("pub use engine::fast as call", "use web::call"),
+        ("pub use engine::{fast as call}", "use web::{call}"),
+    ] {
+        write(&root, "web/src/main.tr", facade);
+        write(
+            &root,
+            "app/src/main.tr",
+            &format!("{consumer}\nfn main() -> i64 ! Net {{ call() }}\n"),
         );
+        let mut db = TroutDb::new();
+        db.set_resolved_project(resolve_project(&root.join("app")).unwrap());
+        let checked = db.check(Default::default());
+        for code in ["E0317", "L0102"] {
+            assert!(
+                checked
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == code && d.message.contains("engine")),
+                "{facade}: {:?}",
+                checked.diagnostics
+            );
+        }
     }
 }
 
@@ -1224,7 +1229,14 @@ fn invalid_group_members_report_their_source_range() {
     );
     for (source, member) in [
         ("use owner::{a, missing}", "missing"),
+        ("use std::{zMissing, aMissing}", "zMissing"),
+        (
+            "pub use owner::{restricted as z, restricted as a}",
+            "restricted as z",
+        ),
         ("use owner::{a, b as a}", "b as a"),
+        ("spec S { use owner::{b as a} fn a() }", "b as a"),
+        ("impl S { use owner::{b as a} fn a() {} }", "b as a"),
         ("use owner::a\nuse owner::{b as a}", "b as a"),
         ("pub use owner::{a, b as a}", "b as a"),
         (

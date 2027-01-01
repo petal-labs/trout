@@ -79,6 +79,7 @@ impl Symbols {
             source: String,
         }
         let mut pending = BTreeMap::<String, Site>::new();
+        let mut order = Vec::new();
         for unit in units {
             let mut group_prefix = None;
             for import in unit.ast.imports.iter().filter(|i| i.reexport) {
@@ -126,6 +127,7 @@ impl Symbols {
                 {
                     return Err(conflict(&module.file, Span::default()));
                 }
+                order.push(path.clone());
                 pending.insert(
                     path,
                     Site {
@@ -137,7 +139,10 @@ impl Symbols {
             }
         }
         let mut prefixes = BTreeMap::new();
-        while let Some(root) = pending.keys().next().cloned() {
+        for root in order {
+            if !pending.contains_key(&root) {
+                continue;
+            }
             let mut stack = vec![root.clone()];
             let mut active = BTreeSet::from([root]);
             while let Some(path) = stack.last() {

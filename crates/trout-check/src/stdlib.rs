@@ -132,8 +132,15 @@ impl Library {
                     .1
                     .to_owned()
             };
-            let mut ast = parse_source(&source)
-                .map_err(|e| error(format!("{}: {}", path.display(), e.message)))?;
+            let mut ast = parse_source(&source).map_err(|e| {
+                error(format!(
+                    "{}:{}..{}: {}",
+                    path.display(),
+                    e.span.start,
+                    e.span.end,
+                    e.message
+                ))
+            })?;
             ast.std_module = Some(name.to_owned());
             prelude(&mut ast);
             self.modules
@@ -163,9 +170,10 @@ impl Library {
                     requests.push_back((name, path.to_owned(), import.span));
                 } else if ast.std_module.is_some() {
                     return Err(error(format!(
-                        "standard module cannot import project path {name} at {}:{}",
+                        "standard module cannot import project path {name} at {}:{}..{}",
                         path.display(),
-                        import.span.start
+                        import.span.start,
+                        import.span.end
                     )));
                 }
             }
@@ -193,9 +201,10 @@ impl Library {
                 && let Some(declaration) = crate::imports::declaration_span(ast, leaf)
             {
                 return Err(error(format!(
-                    "ambiguous import {name} at {}:{}: module {} and declaration {}:{}",
+                    "ambiguous import {name} at {}:{}..{}: module {} and declaration {}:{}",
                     from.display(),
                     span.start,
+                    span.end,
                     file.display(),
                     parent_file.display(),
                     declaration.start
@@ -238,9 +247,10 @@ impl Library {
                     }
                     if !target.starts_with("std::") {
                         return Err(error(format!(
-                            "standard module cannot import project path {target} at {}:{}",
+                            "standard module cannot import project path {target} at {}:{}..{}",
                             file.display(),
-                            site.start
+                            site.start,
+                            site.end
                         )));
                     }
                     chains.insert(target.clone(), chain);
@@ -249,9 +259,10 @@ impl Library {
                     continue;
                 }
                 return Err(error(format!(
-                    "unresolved standard module `{name}` at {}:{}",
+                    "unresolved standard module `{name}` at {}:{}..{}",
                     from.display(),
-                    span.start
+                    span.start,
+                    span.end
                 )));
             };
             if selected.insert(owner.to_owned()) {
