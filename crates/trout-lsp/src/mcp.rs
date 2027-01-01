@@ -240,10 +240,15 @@ fn make_tool(
 
 fn list_all_tools() -> Vec<JsonVal> {
     // 1. trout_surface
+    let mut surface_props = workspace_input_props();
+    surface_props.insert(
+        "module".into(),
+        prop_str("Optional exact file-module path for a versioned namespace surface."),
+    );
     let surface = make_tool(
         "trout_surface",
         "Return token-minimal public signatures, contracts, pools, and effects for Trout files or a trout.toml workspace.",
-        workspace_input_props(),
+        surface_props,
         &[],
     );
 
@@ -406,8 +411,25 @@ fn list_all_tools() -> Vec<JsonVal> {
         &[],
     );
 
+    let mut namespace_props = workspace_input_props();
+    namespace_props.insert(
+        "query".into(),
+        prop_str("modules, surface, declaration, references or implementations"),
+    );
+    namespace_props.insert("module".into(), prop_str("Exact parent or surface module"));
+    namespace_props.insert(
+        "symbol".into(),
+        prop_str("Qualified declaration or public alias"),
+    );
+    let namespace = make_tool(
+        "trout_namespace",
+        "Query the resolved project namespace with stable declaration IDs and source ranges.",
+        namespace_props,
+        &["query"],
+    );
     vec![
         surface,
+        namespace,
         verify,
         effects,
         layout,
@@ -846,6 +868,19 @@ fn dispatch_tool(name: &str, args: Option<&JsonVal>) -> Result<JsonVal, String> 
 
     let mut db = load_db_from_args(args)?;
 
+    let field = |key| -> Result<Option<&str>, String> {
+        args.and_then(|a| json_obj_get(a, key))
+            .map(|v| json_str(v).ok_or_else(|| format!("Q0401: {key} must be a string")))
+            .transpose()
+    };
+    if name == "trout_namespace" || (name == "trout_surface" && field("module")?.is_some()) {
+        let op = if name == "trout_surface" {
+            "surface"
+        } else {
+            field("query")?.ok_or("Q0401: missing query")?
+        };
+        return db.query_namespace(op, field("module")?, field("symbol")?);
+    }
     match name {
         "trout_check" => {
             let strict = args

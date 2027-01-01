@@ -7,6 +7,7 @@
 //!    rebuilds caller layouts WITHOUT invalidating valid caller proofs!
 
 mod atomic;
+pub mod namespace;
 pub use atomic::replace as publish_cache_file;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,7 +24,7 @@ use trout_check::{
 };
 use trout_core::{Sha256, sha256_prefixed};
 use trout_kernel::{KERNEL_VERSION, ProofStatus, ProofTier};
-use trout_syntax::{SourceFile, fmt::format_expanded_imports, parse_source};
+use trout_syntax::{SourceFile, documents::parse_document, fmt::format_expanded_imports};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DbMetrics {
@@ -91,6 +92,7 @@ struct ParsedSource {
 pub struct TroutDb {
     index_source: Option<IndexSource>,
     resolutions: trout_check::imports::ResolutionMap,
+    namespace: OnceLock<Result<namespace::Namespace, String>>,
     declaration_index: OnceLock<Box<dyn IndexResult<DeclarationIndex>>>,
     source_roots: BTreeSet<String>,
     parsed: BTreeMap<String, ParsedSource>,
@@ -180,7 +182,7 @@ impl TroutDb {
         let inputs = roots
             .into_iter()
             .map(|(path, src)| {
-                let ast = parse_source(&src)
+                let ast = parse_document(Path::new(&path), &src)
                     .map_err(|e| format!("{path}:{:?}: {}", e.span, e.message))?;
                 Ok((PathBuf::from(path), src, ast))
             })
@@ -204,6 +206,7 @@ impl TroutDb {
     pub fn set_resolved_files(&mut self, units: Vec<trout_check::stdlib::SourceUnit>) {
         self.resolutions = Default::default();
         self.declaration_index.take();
+        self.namespace.take();
         if self.index_source.is_none() {
             self.index_source = units
                 .first()
@@ -245,6 +248,35 @@ impl TroutDb {
         self.source_roots.clear();
         self.set_resolved_files(proj.files);
         self.resolutions = proj.resolutions;
+    }
+
+    pub fn query_namespace(
+        &self,
+        op: &str,
+        module: Option<&str>,
+        symbol: Option<&str>,
+    ) -> Result<trout_core::JsonVal, String> {
+        if (module.is_some() && !matches!(op, "surface" | "modules"))
+            || (symbol.is_some() && !matches!(op, "declaration" | "references" | "implementations"))
+        {
+            return Err("Q0401: selector is not valid for this query".into());
+        }
+        if let Some(d) = self
+            .check(Default::default())
+            .diagnostics
+            .into_iter()
+            .find(|d| d.code == "E0150")
+        {
+            return Err(format!("{}: {}", d.code, d.message));
+        }
+        self.namespace()?.query(op, module, symbol)
+    }
+
+    pub fn namespace(&self) -> Result<&namespace::Namespace, &str> {
+        self.namespace
+            .get_or_init(|| namespace::Namespace::build(self))
+            .as_ref()
+            .map_err(String::as_str)
     }
 
     /// Original declaration identities for this linked snapshot.

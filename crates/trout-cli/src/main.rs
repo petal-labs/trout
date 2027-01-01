@@ -136,7 +136,7 @@ fn print_usage() {
          \x20 trout guide [topic] [--json]\n\
          \x20 trout describe [topic [item]] [--json]\n\
          \x20 trout spec lock [--target TRIPLE] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>] [-o trout.lock.spec]\n\
-         \x20 trout query <surface|proof|effects|layout|trust-audit> [--target TRIPLE] [--json] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>]\n\
+         \x20 trout query <surface|modules|declaration|references|implementations|proof|effects|layout|trust-audit> [--module PATH] [--symbol PATH] [--target TRIPLE] [--json] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>]\n\
          \x20 trout lsp\n\
          \x20 trout mcp",
         env!("CARGO_PKG_VERSION")
@@ -2771,17 +2771,35 @@ fn cmd_spec(args: &[String]) -> ExitCode {
 fn cmd_query(args: &[String]) -> ExitCode {
     let Some(sub) = args.first().map(String::as_str) else {
         eprintln!(
-            "usage: trout query <surface|proof|effects|layout|trust-audit> [--json] <files...>"
+            "usage: trout query <surface|modules|declaration|references|implementations|proof|effects|layout|trust-audit> [--module PATH] [--symbol PATH] [--json] <files...>"
         );
         return ExitCode::FAILURE;
     };
+    let mut module = None;
+    let mut symbol = None;
     let mut json = false;
     let mut target = None;
     let mut resolve_opts = ResolveOptions::default();
     let mut paths = Vec::new();
     let mut qi = 1;
     while qi < args.len() {
-        if args[qi] == "--json" {
+        if matches!(args[qi].as_str(), "--module" | "--symbol") {
+            let flag = &args[qi];
+            qi += 1;
+            let Some(value) = args.get(qi).filter(|v| !v.starts_with('-')) else {
+                eprintln!("Q0401: {flag} requires a selector");
+                return ExitCode::FAILURE;
+            };
+            let dest = if flag == "--module" {
+                &mut module
+            } else {
+                &mut symbol
+            };
+            if dest.replace(value.as_str()).is_some() {
+                eprintln!("Q0401: duplicate {flag}");
+                return ExitCode::FAILURE;
+            }
+        } else if args[qi] == "--json" {
             json = true;
         } else if args[qi] == "--target" {
             qi += 1;
@@ -2810,6 +2828,32 @@ fn cmd_query(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if module.is_some()
+        || symbol.is_some()
+        || matches!(
+            sub,
+            "modules" | "declaration" | "references" | "implementations"
+        )
+    {
+        match db.query_namespace(sub, module, symbol) {
+            Ok(value) => {
+                if json {
+                    println!("{}", value.to_pretty_string());
+                } else if let JsonVal::Object(obj) = &value
+                    && let JsonVal::Array(rows) = &obj["results"]
+                {
+                    for row in rows {
+                        println!("{}", row.to_pretty_string());
+                    }
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let files = db.files();
     let checked = db.check(CheckOptions {
         strict_verify: false,

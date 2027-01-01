@@ -10,7 +10,7 @@ use crate::pkg::semver::{SemVer, VersionReq};
 use crate::pkg::{Lockfile, PackagePolicy, ResolveOptions, ResolvedPackage};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use trout_syntax::{SourceFile, parse_source};
+use trout_syntax::{SourceFile, documents::parse_document};
 
 /// Ambient side-effect capabilities denied by default for all dependency packages.
 pub const AMBIENT_EFFECTS: &[&str] = &[
@@ -1369,7 +1369,7 @@ impl<'a> ModuleLoader<'a> {
                         crate::stdlib::error(format!("reading {}: {e}", path.display()))
                     })?
                 };
-                let ast = parse_source(&src).map_err(|e| ManifestError {
+                let ast = parse_document(path, &src).map_err(|e| ManifestError {
                     code: "E0101",
                     message: format!(
                         "parse error in {}:{}..{} ({}): {}",

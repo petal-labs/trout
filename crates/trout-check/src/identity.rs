@@ -369,7 +369,7 @@ impl IndexContext {
     ) -> Result<DeclarationIndex, String> {
         let mut index = DeclarationIndex::default();
         for (path, src, linked) in units {
-            let original = trout_syntax::parse_source(src)
+            let original = trout_syntax::documents::parse_document(path, src)
                 .map_err(|e| format!("{}: {}", path.display(), e.message))?;
             self.add_file(
                 &mut index,

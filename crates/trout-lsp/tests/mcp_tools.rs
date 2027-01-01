@@ -112,7 +112,7 @@ fn mcp_exposes_all_12_tools_and_executes_in_process_tools() {
     let JsonVal::Array(tools) = json_obj_get(list_res, "tools").unwrap() else {
         panic!("expected tools array");
     };
-    assert_eq!(tools.len(), 12, "expected exactly 12 MCP tools");
+    assert_eq!(tools.len(), 13, "expected exactly 13 MCP tools");
     let names: BTreeSet<&str> = tools
         .iter()
         .filter_map(|t| json_obj_get(t, "name").and_then(json_str))
@@ -123,6 +123,7 @@ fn mcp_exposes_all_12_tools_and_executes_in_process_tools() {
         "trout_effects",
         "trout_layout",
         "trout_trust_audit",
+        "trout_namespace",
         "trout_definition",
         "trout_check",
         "trout_test",

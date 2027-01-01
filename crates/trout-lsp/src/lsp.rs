@@ -59,6 +59,15 @@ pub(crate) struct LspState {
 }
 
 impl LspState {
+    pub(crate) fn document_key(&self, path: &std::path::Path) -> String {
+        let raw = path.to_string_lossy();
+        if self.raw_docs.contains_key(raw.as_ref()) || !path.is_absolute() {
+            raw.into_owned()
+        } else {
+            trout_check::paths::file_uri(path)
+        }
+    }
+
     /// Manifest bindings use canonical filesystem paths (including verbatim Windows
     /// paths). Loose editor buffers can instead be keyed by the original URI.
     pub(crate) fn binding_path(&self, uri: &str) -> std::path::PathBuf {
@@ -239,6 +248,10 @@ impl LspState {
 }
 
 pub fn run_lsp(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(), String> {
+    trout_syntax::documents::with_editor_documents(|| serve(reader, writer))
+}
+
+fn serve(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(), String> {
     let mut session = Session::default();
     let mut shutdown_requested = false;
 
@@ -412,6 +425,20 @@ pub fn run_lsp(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(),
                 if let Some(req_id) = id {
                     let hints = build_inlay_hints(state, &uri, params);
                     write_lsp_message(writer, &rpc_result(req_id, hints))?;
+                }
+            }
+            "trout/namespaceStats" => {
+                if let Some(req_id) = id {
+                    write_lsp_message(
+                        writer,
+                        &rpc_result(
+                            req_id,
+                            JsonVal::Object(BTreeMap::from([(
+                                "parsed_units".into(),
+                                JsonVal::Int(trout_syntax::documents::parse_count() as i128),
+                            )])),
+                        ),
+                    )?;
                 }
             }
             "textDocument/references" => {
@@ -674,6 +701,37 @@ pub(crate) fn publish_diagnostics_notif(uri: &str, diags: Vec<JsonVal>) -> JsonV
 }
 
 fn build_hover(state: &LspState, uri: &str, pos: (usize, usize)) -> JsonVal {
+    if let Some(src) = state.raw_docs.get(uri)
+        && let Ok(ns) = state.db.namespace()
+        && let Some(n) = ns
+            .at(
+                &state.binding_path(uri),
+                crate::positions::lsp_pos_to_offset(src, pos.0, pos.1),
+            )
+            .and_then(|o| o.symbol)
+    {
+        let sym = &ns.symbols[n];
+        let mut value = format!("**{}**\n```trout\n{}\n```", sym.canonical, sym.detail);
+        if let Some(report) =
+            verify_workspace(&state.db.files(), &state.db.trust_modules, &state.db.policy)
+                .iter()
+                .find(|r| {
+                    let location = sym.location();
+                    state
+                        .db
+                        .parsed_entries()
+                        .iter()
+                        .find(|(f, _, _)| std::path::Path::new(f) == location.file.as_ref())
+                        .and_then(|(_, _, ast)| ast.items.iter().find(|i| i.span == location.span))
+                        .is_some_and(
+                            |i| matches!(&i.kind,TopItemKind::Fn(f) if f.sig.name==r.symbol),
+                        )
+                })
+        {
+            value.push_str(&format!("\nProof: {}", report.overall.tag()));
+        }
+        return make_markdown_hover(value);
+    }
     let symbols = state.index_symbols();
     let files = state.db.files();
     let reports: Vec<VerificationReport> =
@@ -763,6 +821,15 @@ fn build_definition(state: &LspState, uri: &str, pos: (usize, usize)) -> JsonVal
     let offset = crate::positions::lsp_pos_to_offset(src, pos.0, pos.1);
     let path = state.binding_path(uri);
     let resolutions = state.db.resolutions();
+    if let Ok(ns) = state.db.namespace()
+        && let Some(n) = ns.at(&path, offset).and_then(|o| o.symbol)
+    {
+        let loc = ns.symbols[n].location();
+        let dest = state.document_key(&loc.file);
+        if let Some(text) = state.raw_docs.get(&dest) {
+            return make_location(&dest, loc.span, &EditorMap::new(&dest, text));
+        }
+    }
     let imported = resolutions
         .imports()
         .get(&path)
@@ -841,7 +908,6 @@ pub(crate) fn make_location(uri: &str, span: Span, map: &EditorMap) -> JsonVal {
 }
 
 fn build_completions(state: &LspState, uri: &str, pos: (usize, usize)) -> JsonVal {
-    let symbols = state.index_symbols();
     let line_prefix = state
         .raw_docs
         .get(uri)
@@ -854,6 +920,35 @@ fn build_completions(state: &LspState, uri: &str, pos: (usize, usize)) -> JsonVa
     let mut items = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
 
+    if is_colon {
+        let prefix = line_prefix
+            .trim_end()
+            .strip_suffix("::")
+            .unwrap()
+            .trim_end();
+        let qualifier = prefix
+            .rsplit(|c: char| !c.is_alphanumeric() && c != '_' && c != ':')
+            .next()
+            .unwrap_or("");
+        if qualifier != "StackPool"
+            && let Ok(ns) = state.db.namespace()
+        {
+            let candidates = ns.completions(&state.db, &state.binding_path(uri), qualifier);
+            return JsonVal::Array(
+                candidates
+                    .into_iter()
+                    .map(|(name, detail)| {
+                        make_completion_item(
+                            &name,
+                            if detail.starts_with("module ") { 9 } else { 6 },
+                            &detail,
+                        )
+                    })
+                    .collect(),
+            );
+        }
+    }
+    let symbols = state.index_symbols();
     if is_dot {
         for sym in &symbols {
             if (sym.lsp_kind == 6 || sym.lsp_kind == 8) && seen.insert(sym.name.clone()) {

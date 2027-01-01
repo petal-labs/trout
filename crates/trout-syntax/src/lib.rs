@@ -1,6 +1,7 @@
 //! Trout syntax crate: lexer, AST, parser, and zero-config canonical formatter.
 
 pub mod ast;
+pub mod documents;
 pub mod fmt;
 pub mod lexer;
 pub mod parser;
