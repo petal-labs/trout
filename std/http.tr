@@ -225,7 +225,7 @@ pub struct Server {
 
 /// Request handler interface for `serve_conn`, `serve_tls_conn`, and `Server`.
 pub spec Handler {
-    fn handle(mut self, mut p: @stack, request_msg: Request) -> Result[Response, HttpError] @p ! Alloc(p)
+    pub fn handle(mut self, mut p: @stack, request_msg: Request) -> Result[Response, HttpError] @p ! Alloc(p)
 }
 
 /// Default parser and framing bounds (100 headers, 16 KiB header block, 8 KiB line, 1 MiB body).

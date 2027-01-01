@@ -275,7 +275,7 @@ fn assert_strict_taint(label: &str, src: &str) {
     clean_up(&file);
 }
 
-const CALL_IT_MAIN: &str = "pub fn call_it[T: Q](t: T) -> i64 {\n    t.q(1)\n}\n\n\
+const CALL_IT_MAIN: &str = "fn call_it[T: Q](t: T) -> i64 {\n    t.q(1)\n}\n\n\
      fn main() -> i64 ! IO {\n    println(call_it(U { v: 0 }))\n    0\n}\n";
 
 #[test]
@@ -402,7 +402,7 @@ fn typed_call_on_a_generic_struct_to_an_unverified_method_is_refused_under_stric
 fn contract_typed_call_keeps_its_own_effects() {
     let src = format!(
         "{STRUCTS_SU}{IMPL_S_PURE}impl U {{\n    pub fn m(self) -> i64 ! Thread {{\n        2\n    }}\n}}\n\n\
-         pub fn guarded(s: S) -> i64\n    req s.m() > 0\n{{\n    1\n}}\n\n\
+         fn guarded(s: S) -> i64\n    req s.m() > 0\n{{\n    1\n}}\n\n\
          fn main() -> i64 ! IO {{\n    println(guarded(S {{ v: 0 }}))\n    0\n}}\n"
     );
     let file = write_program("contract_typed", &src);

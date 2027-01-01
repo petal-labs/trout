@@ -1,5 +1,5 @@
 // Benchmark 1 (Milestone 1): prefix_sums & try_prefix_sums specification
-spec math.prefix {
+pub spec math.prefix {
     pub fn prefix_sums(xs: Slice[i64], mut p: @stack) -> Slice[i64] @p ! Alloc(p)
       req xs.len <= 1_000_000
       req forall i in 0..xs.len => xs[i] >= -1_000_000 && xs[i] <= 1_000_000

@@ -135,7 +135,13 @@ fn doc_json_reports_runtime_checked_count() {
     let f = d.write(REPRO);
     let out = trout(
         &d.cache(),
-        &["doc", "--json", "-o", d.0.join("out").to_str().unwrap()],
+        &[
+            "doc",
+            "--include-private",
+            "--json",
+            "-o",
+            d.0.join("out").to_str().unwrap(),
+        ],
         &f,
     );
     let so = stdout(&out);

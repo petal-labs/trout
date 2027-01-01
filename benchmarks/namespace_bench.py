@@ -45,7 +45,7 @@ fn observes_value() ! Clock, IO {
 """
 
 
-def workflow(edit=None, explicit=True):
+def workflow(edit=None, explicit=True, paired_test=True):
     target = "beta" if edit == "import" else "alpha"
     value = 8 if edit == "body" else 7
     bound = 1 if edit == "contract" else 0
@@ -55,7 +55,8 @@ def workflow(edit=None, explicit=True):
         "alpha.tr": f"pub fn alpha_value() -> i64\n  ens ret >= {bound}\n{{\n    {value}\n}}\n",
         "beta.tr": "pub fn beta_value() -> i64 {\n    13\n}\n",
         "unrelated.tr": f"fn unused() -> i64 {{\n    {int(edit == 'unrelated')}\n}}\n",
-        "test.tr": ("use selected\n\n" if explicit else "") + TEST,
+        # The test exercises the entry module's private selector.
+        ("main.spec.tr" if paired_test else "test.tr"): ("use selected\n\n" if explicit and not paired_test else "") + TEST,
     }
     return files, f"{13 if target == 'beta' else value}\n"
 
@@ -127,7 +128,7 @@ def lifecycle(side, directory, backend):
     binary, env, _ = side
     original, expected = workflow()
     write_sources(directory, original)
-    inputs = [p for p in original if p != "test.tr"]
+    inputs = [p for p in original if p != "main.spec.tr"]
     phases = {}
     commands = {}
     counters = {}
@@ -168,7 +169,7 @@ def lifecycle(side, directory, backend):
     artifact = {"sections": run.elf_sections(app), "stripped_bytes": run.stripped_size(app, directory),
                 "exports": exports, "exports_from": "object" if nm else None}
 
-    test_args = ["test", "--backend", backend, "--json", *inputs, "test.tr"]
+    test_args = ["test", "--backend", backend, "--json", *inputs, "main.spec.tr"]
     edits = {}
     for edit in ("body", "import", "contract", "unrelated"):
         files, answer = workflow(edit)
@@ -255,7 +256,7 @@ def compare(report):
         expect(len(trials) == meta["pairs"], f"{case}: incomplete pairs")
         series = {}
         if case == "workflow":
-            files, oracle = workflow(explicit=meta.get("explicit_imports", False))
+            files, oracle = workflow(explicit=meta.get("explicit_imports", False), paired_test=meta.get("paired_test", False))
             hashes = [digest(files)] * 2
         else:
             modules, depth = map(int, case.split("/"))
@@ -286,7 +287,7 @@ def compare(report):
                     exports = sample_["artifact"]["exports"]
                     expect(exports is None or exports in (WORKFLOW_EXPORTS, MODULE_EXPORTS), "incorrect program exports")
                     for edit in ("body", "import", "contract", "unrelated"):
-                        changed, answer = workflow(edit, explicit=meta.get("explicit_imports", False))
+                        changed, answer = workflow(edit, explicit=meta.get("explicit_imports", False), paired_test=meta.get("paired_test", False))
                         expect(sample_["edits"][edit] == {"input_sha256": digest(changed), "output": answer},
                                f"{case}: incorrect {edit} trial")
             if case != "workflow":
@@ -360,7 +361,7 @@ def capture(args):
             cli, _, side = sides[name]
             side["loader"] = run.sha256_file(cli.parent / "examples" / ("namespace_load" + cli.suffix))
             side["loader_source"] = run.sha256_file(root / "crates/trout-db/examples/namespace_load.rs")
-    meta = dict(explicit_imports=True, host=concurrency.host_info(), rss_source=run.rss_source(), profile=args.profile,
+    meta = dict(explicit_imports=True, paired_test=True, host=concurrency.host_info(), rss_source=run.rss_source(), profile=args.profile,
                 backend=args.backend, pairs=args.pairs, warmups=args.warmups, aa=args.aa,
                 repeated=args.repeated, base_layout=args.base_layout, load_only=args.load_only, seed=SEED, rustc=command_version(["rustc", "-Vv"]),
                 cc=command_version([os.environ.get("TROUT_CC", "clang"), "--version"]),

@@ -540,7 +540,7 @@ impl WorkspaceIndex {
                                     std_code: f.std_module.is_some(),
                                     exported: (trout_check::is_test_attrs(&item.attrs)
                                         && tests.selects(&decl.sig.name))
-                                        || (f.std_module.is_none() && item.is_pub),
+                                        || (f.std_module.is_none() && item.visibility.is_public()),
                                 },
                             );
                         }
@@ -611,7 +611,7 @@ impl WorkspaceIndex {
                                             && f.std_module.as_deref() == Some("std::channel"),
                                         std_code: f.std_module.is_some(),
                                         exported: trout_check::is_test_attrs(&m.attrs)
-                                            || (f.std_module.is_none() && m.is_pub),
+                                            || (f.std_module.is_none() && m.visibility.is_public()),
                                     };
                                     if !has_recv {
                                         // Calls name a static by its source path.

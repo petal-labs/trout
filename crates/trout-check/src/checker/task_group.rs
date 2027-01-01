@@ -552,6 +552,8 @@ impl CallChecker<'_> {
                     None
                 };
                 let mut checker = CallChecker {
+                    contract_visibility: self.contract_visibility,
+                    member_callees: Default::default(),
                     thread_library: self.thread_library,
                     generics: self.generics,
                     index: self.index,

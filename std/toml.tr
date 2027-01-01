@@ -823,6 +823,10 @@ pub struct TomlWriter @p {
     complete: bool,
 }
 
+pub ghost fn writer_length(w: TomlWriter) -> i64 {
+    w.used
+}
+
 pub fn writer(mut p: @stack, capacity: i64) -> Result[TomlWriter, PoolFull] @p ! Alloc(p) {
     let bytes = Bytes::try_alloc(mut p, capacity, 0)?
     Ok(TomlWriter { buffer: bytes, used: 0, complete: false })
@@ -849,7 +853,7 @@ impl TomlWriter {
     }
 
     pub fn written(self) -> i64
-      ens ret == self.used
+      ens ret == writer_length(self)
     {
         self.used
     }
@@ -859,7 +863,7 @@ impl TomlWriter {
     }
 
     pub fn clear(mut self)
-      ens self.used == 0
+      ens writer_length(self) == 0
     {
         self.used = 0
         self.complete = false

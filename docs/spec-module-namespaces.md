@@ -43,7 +43,7 @@ A selective import such as `use response::json::encode as encode_json` makes `en
 
 ## Visibility and exports (P1)
 
-A declaration with no visibility is accessible within its defining module, including its paired spec, implementation and module tests. A sibling or a nested child is a different module. `pub(package)` permits access throughout that resolved package. A second workspace member is another package. `pub` permits access through a public path from a dependent package. File module paths are traversable. Apply visibility to the selected declaration, each exposed member or field and each re-export. A public signature or contract may reference only dependencies visible to its consumers. Ghost/spec members visible in contracts do not thereby become executable functions.
+A declaration with no visibility is accessible within its defining module, including its paired spec, implementation and module tests. A sibling or a nested child is a different module. `pub(package)` permits access throughout that resolved package. A second workspace member is another package. `pub` permits access through a public path from a dependent package. File module paths are traversable. Apply visibility to the selected declaration, each exposed member or field and each re-export. A public signature or contract may reference only dependencies visible to its consumers. A visible ghost function can describe a private field in its defining module. Consumers may use that function in contracts. Ghost declarations have no executable export. An exposed field or alias must use a type at least as visible as the field or alias. `trout query surface` lists public signatures. A visibility edit is checked when a dependent package next loads, including on a warm build.
 
 `pub use response::json::Client as JsonClient` creates a public path to the original public type. A re-export cannot widen a restricted target. Resolve chains to their defining declaration, diagnose a cycle with its paths, and diagnose competing export names at both spans. An ordinary import is local to its file. Paired files can declare their own aliases independently.
 
@@ -73,7 +73,7 @@ The fixture outputs below are decimal lines in call order. Flat controls use uni
 | Root exports `JsonClient` as above (P1) | `web::JsonClient` and `web::response::json::Client` are the same type | Use the original unique public type |
 | Sibling imports private `response::html::escape` (P1) | Private access error at use, pointing to the definition | Call through a public function |
 
-For migration, replace an implicit sibling name with a selective import or qualify it with a module binding. Replace a path that worked only by its final segment with the exact defining path. Move a declaration into the file that owns its intended module, and move its paired spec with it. Rename a local alias on collision. For intended sibling-only APIs, use `pub(package)` when P1 lands. Preserve existing external link names when renaming source declarations.
+For migration, replace an implicit sibling name with a selective import or qualify it with a module binding. Replace a path that worked only by its final segment with the exact defining path. Move a declaration into the file that owns its intended module, and move its paired spec with it. Rename a local alias on collision. For intended sibling-only APIs, use `pub(package)` for sibling access. Preserve existing external link names when renaming source declarations.
 
 ## Declaration index API (P0)
 

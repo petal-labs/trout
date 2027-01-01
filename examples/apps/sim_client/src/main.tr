@@ -183,7 +183,7 @@ fn run_rpc_with_listener(mut p: @stack, mut listener: net::TcpListener, payload:
     Ok(RpcResult { attempts: attempts, reply_len: reply_len, server_sent: server_sent })
 }
 
-pub fn run_framed_rpc(payload: Str, inject_fault: bool, timeout_ms: i64) -> Result[RpcResult, net::NetError] ! Async, Clock, Net {
+fn run_framed_rpc(payload: Str, inject_fault: bool, timeout_ms: i64) -> Result[RpcResult, net::NetError] ! Async, Clock, Net {
     let clamped_timeout = policy::clamp_timeout_ms(timeout_ms, 5, 5_000)
     pool p = StackPool::fixed(4096)
     let mut listener = net::listen(mut p, "127.0.0.1:0")?

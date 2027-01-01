@@ -277,7 +277,7 @@ fn digits_at(s: Str, at: i64, count: i64) -> Option[i64] {
 
 pub struct Temporal {
     tag: i64,
-    dt: time::DateTime,
+    pub(package) dt: time::DateTime,
 }
 
 pub fn temporal(s: Str) -> Option[Temporal] {

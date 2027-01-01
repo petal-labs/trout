@@ -1,6 +1,7 @@
 //! Resolve imports once on original source identifiers, then rewrite each selected
 //! reference for the checker, verifier and lowering using the same bindings.
 mod rewrite;
+mod surface;
 use crate::identity::{DeclarationId, DeclarationName, IndexContext, Kind, Space};
 use crate::{
     manifest::ManifestError,
@@ -50,7 +51,7 @@ pub type ImportMap = BTreeMap<PathBuf, FileImports>;
 pub struct DeclarationTarget {
     pub module: Arc<str>,
     pub name: String,
-    public: bool,
+    visibility: Visibility,
     pub file: Arc<Path>,
     pub span: Span,
     pub kind: Kind,
@@ -79,6 +80,7 @@ impl DeclarationTarget {
 pub struct Reference {
     pub declaration: Arc<DeclarationTarget>,
     pub remaining_segments: usize,
+    member: Option<Arc<SpecItem>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -122,11 +124,21 @@ impl ResolutionMap {
             .map(|(&(start, end), r)| (Span { start, end }, r))
     }
 }
+#[derive(Debug)]
+struct SpecItem {
+    space: Space,
+    name: String,
+    visibility: Visibility,
+    file: Arc<Path>,
+    span: Span,
+}
+
 struct Module {
     file: std::sync::Arc<Path>,
     dependency: bool,
     names: BTreeMap<String, Vec<Arc<DeclarationTarget>>>,
     spec_prefixes: BTreeSet<String>,
+    spec_items: BTreeMap<String, BTreeMap<String, Arc<SpecItem>>>,
     spec_constants: BTreeMap<String, BTreeSet<String>>,
     variants: BTreeSet<(String, String)>,
     /// Spec-owned records and enums, indexed by leaf within their declaring spec.
@@ -209,6 +221,7 @@ impl Symbols {
                     dependency: u.is_dependency,
                     names: BTreeMap::new(),
                     spec_prefixes: BTreeSet::new(),
+                    spec_items: BTreeMap::new(),
                     spec_constants: BTreeMap::new(),
                     variants: BTreeSet::new(),
                     nested_types: BTreeMap::new(),
@@ -244,6 +257,27 @@ impl Symbols {
                         if let TopItemKind::Spec(spec) = &i.kind {
                             spec_name = spec.path.display_str().replace('.', "::");
                             for member in &spec.members {
+                                if let Some(name) = member.name() {
+                                    module
+                                        .spec_items
+                                        .entry(spec_name.clone())
+                                        .or_default()
+                                        .insert(
+                                            name.into(),
+                                            Arc::new(SpecItem {
+                                                space: match member.kind {
+                                                    SpecMemberKind::Struct(_)
+                                                    | SpecMemberKind::Enum(_)
+                                                    | SpecMemberKind::TypeAlias(_) => Space::Type,
+                                                    _ => Space::Value,
+                                                },
+                                                name: format!("{spec_name}::{name}"),
+                                                visibility: member.visibility.min(i.visibility),
+                                                file: file.clone(),
+                                                span: member.span,
+                                            }),
+                                        );
+                                }
                                 if let SpecMemberKind::Const(c) = &member.kind {
                                     module
                                         .spec_constants
@@ -322,7 +356,14 @@ impl Symbols {
                     declarations.push(Arc::new(DeclarationTarget {
                         module: module_name.clone(),
                         name: name.to_owned(),
-                        public: i.is_pub,
+                        visibility: match &i.kind {
+                            TopItemKind::ExternBlock(block) => block
+                                .visibility
+                                .get(&span.start)
+                                .copied()
+                                .unwrap_or(i.visibility),
+                            _ => i.visibility,
+                        },
                         file: file.clone(),
                         span,
                         kind,
@@ -422,19 +463,22 @@ impl Symbols {
                 other.span.start
             )));
         }
-        let visible = first.filter(|d| {
-            d.public
-                || from == module
-                || (package(module) != "std" && package(from) == package(module))
-        });
-        visible.ok_or_else(|| {
-            let kind = if package(module) == "std" {
-                "standard"
-            } else {
-                "package"
-            };
-            error(format!("unknown or private {kind} symbol {module}::{name}"))
-        })
+        let kind = if package(module) == "std" {
+            "standard"
+        } else {
+            "package"
+        };
+        let declaration = first
+            .ok_or_else(|| error(format!("unknown or private {kind} symbol {module}::{name}")))?;
+        if !declaration.visibility.accessible_from(module, from) {
+            return Err(error(format!(
+                "unknown or private {kind} symbol {module}::{name} from {from}; defined at {}:{}..{}",
+                declaration.file.display(),
+                declaration.span.start,
+                declaration.span.end
+            )));
+        }
+        Ok(declaration)
     }
 
     fn imports<'a>(
@@ -647,6 +691,10 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
     });
     let mut map = ResolutionMap::default();
     for ((u, imports), spec_scopes) in units.iter_mut().zip(scopes).zip(spec_scopes) {
+        u.ast.origin = Some(ModuleSource {
+            module: u.module_key.clone(),
+            file: u.path.clone(),
+        });
         map.modules.insert(u.path.clone(), u.module_key.clone());
         if !u.dep_aliases.is_empty() {
             map.dependencies
@@ -671,6 +719,7 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
             dependencies: &u.dep_aliases,
             member_scope: BTreeMap::new(),
             spec_scope: String::new(),
+            local_member_reads: Default::default(),
             spec_imports: None,
             unbound_values: Default::default(),
             lock_reads: Default::default(),
@@ -689,7 +738,10 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
                         | TopItemKind::Enum(_)
                 );
             *binder.lock_reads.get_mut() = track.then(BTreeSet::new);
-            binder.item(item)?;
+            binder
+                .item(item)
+                .and_then(|()| binder.check_surface(item))
+                .map_err(|e| error(format!("{} (in {})", e.message, u.path.display())))?;
             if let Some(reads) = binder.lock_reads.take() {
                 u.ast
                     .lock_reads
@@ -792,6 +844,7 @@ fn struct_aliases(
             dependencies: &u.dep_aliases,
             member_scope: BTreeMap::new(),
             spec_scope: String::new(),
+            local_member_reads: Default::default(),
             spec_imports: None,
             unbound_values: Default::default(),
             lock_reads: Default::default(),
@@ -801,7 +854,7 @@ fn struct_aliases(
         };
         for item in &file.items {
             match &item.kind {
-                TopItemKind::Struct(d) if item.is_pub && d.generics.is_empty() => {
+                TopItemKind::Struct(d) if item.visibility.is_public() && d.generics.is_empty() => {
                     structs.insert(qualified(module, &d.name));
                 }
                 TopItemKind::TypeAlias(d) if d.generics.is_empty() => {
@@ -849,6 +902,7 @@ struct Bind<'a> {
     module: &'a str,
     member_scope: BTreeMap<String, trout_syntax::ast::Path>,
     spec_scope: String,
+    local_member_reads: RefCell<BTreeMap<(usize, usize), Arc<SpecItem>>>,
     locals: BTreeSet<String>,
     type_params: BTreeSet<String>,
     imports: &'a FileImports,
@@ -932,6 +986,22 @@ impl Bind<'_> {
             });
         }
     }
+    fn local_spec_member(&self, name: &str, space: Space, span: Span) -> bool {
+        if self.spec_scope.is_empty() {
+            return false;
+        }
+        let member = self.symbols.modules[self.module]
+            .spec_items
+            .get(&self.spec_scope)
+            .and_then(|members| members.get(name))
+            .filter(|member| member.space == space);
+        if let Some(member) = member {
+            self.local_member_reads
+                .borrow_mut()
+                .insert((span.start, span.end), member.clone());
+        }
+        member.is_some()
+    }
     fn path(&self, p: &mut trout_syntax::ast::Path, space: Space) -> Result<(), ManifestError> {
         self.resolve_path(p, space)?;
         if let Some(head) = p.segments.first_mut()
@@ -957,6 +1027,7 @@ impl Bind<'_> {
             return Ok(());
         }
         let module = &self.symbols.modules[self.module];
+        let local_member = self.local_spec_member(&first.name, space, p.span);
         if (space == Space::Type || p.segments.len() > 1)
             && let Some(owners) = module.nested_types.get(&first.name)
         {
@@ -974,6 +1045,9 @@ impl Bind<'_> {
             }
         }
         if p.segments.len() == 1 {
+            if local_member {
+                return Ok(());
+            }
             if space == Space::Type && self.foreign_type(&first.name) {
                 return Err(error(format!(
                     "unresolved type `{}` in {} at {}..{}; import it from its declaring module",
@@ -1087,6 +1161,7 @@ impl Bind<'_> {
             Reference {
                 declaration: declaration.clone(),
                 remaining_segments,
+                member: None,
             },
         );
     }
@@ -1162,6 +1237,28 @@ impl Bind<'_> {
                 .and_then(|ds| ds.iter().find(|d| d.kind.space() == Space::Type))
         {
             self.record(decl, p.span, remaining);
+            if let Some(m) = self.symbols.modules[owner]
+                .spec_items
+                .get(name)
+                .and_then(|items| items.get(&p.segments[end].name))
+            {
+                if !m.visibility.accessible_from(owner, self.module) {
+                    return Err(error(format!(
+                        "inaccessible member {} at {}..{}; defined at {}:{}..{}",
+                        m.name,
+                        p.span.start,
+                        p.span.end,
+                        m.file.display(),
+                        m.span.start,
+                        m.span.end
+                    )));
+                }
+                self.references
+                    .borrow_mut()
+                    .get_mut(&(p.span.start, p.span.end))
+                    .expect("recorded owner")
+                    .member = Some(m.clone());
+            }
         }
         if (space == Space::Type || remaining > 1)
             && let Some(member) = p.segments.get(end)

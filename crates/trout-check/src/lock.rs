@@ -269,7 +269,7 @@ pub fn compute_spec_lock(
             // The v1 lock format serializes named specs as public surfaces.
             comments: Vec::new(),
             attrs: item.attrs.clone(),
-            is_pub: true,
+            visibility: Visibility::Public,
             kind: TopItemKind::Spec(normalized),
             span: sp.path.span,
         });
@@ -440,11 +440,12 @@ fn canonical_top_item(item: &TopItem) -> String {
     let stripped = TopItem {
         comments: Vec::new(),
         attrs: item.attrs.clone(),
-        is_pub: item.is_pub,
+        visibility: item.visibility,
         kind: item.kind.clone(),
         span: item.span,
     };
     let sf = SourceFile {
+        origin: None,
         unbound_values: None,
         lock_reads: Default::default(),
         std_module: None,

@@ -96,9 +96,7 @@ impl Formatter {
         self.fmt_comments(&item.comments);
         self.fmt_attrs(&item.attrs);
         self.write_indent();
-        if item.is_pub {
-            self.out.push_str("pub ");
-        }
+        self.out.push_str(item.visibility.prefix());
         match &item.kind {
             TopItemKind::Spec(s) => self.fmt_spec(s),
             TopItemKind::Impl(i) => self.fmt_impl(i),
@@ -167,9 +165,7 @@ impl Formatter {
                 }
                 _ => {
                     self.write_indent();
-                    if m.is_pub {
-                        self.out.push_str("pub ");
-                    }
+                    self.out.push_str(m.visibility.prefix());
                 }
             }
             match &m.kind {
@@ -213,9 +209,7 @@ impl Formatter {
                 }
                 _ => {
                     self.write_indent();
-                    if m.is_pub {
-                        self.out.push_str("pub ");
-                    }
+                    self.out.push_str(m.visibility.prefix());
                 }
             }
             match &m.kind {
@@ -238,6 +232,9 @@ impl Formatter {
         self.indent += 1;
         for sig in &ex.fns {
             self.write_indent();
+            if let Some(vis) = ex.visibility.get(&sig.span.start) {
+                self.out.push_str(vis.prefix());
+            }
             self.fmt_fn_sig(sig, false);
             self.out.push('\n');
         }
@@ -350,9 +347,7 @@ impl Formatter {
         self.indent += 1;
         for f in &s.fields {
             self.write_indent();
-            if f.is_pub {
-                self.out.push_str("pub ");
-            }
+            self.out.push_str(f.visibility.prefix());
             self.out.push_str(&f.name);
             self.out.push_str(": ");
             self.fmt_type(&f.ty);

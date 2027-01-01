@@ -96,30 +96,30 @@ pub enum SeekFrom {
 }
 
 pub spec Read {
-    fn read(mut self, mut buf: Bytes) -> Result[i64, IoError]
+    pub fn read(mut self, mut buf: Bytes) -> Result[i64, IoError]
 }
 
 pub spec Write {
-    fn write(mut self, data: Bytes) -> Result[i64, IoError]
+    pub fn write(mut self, data: Bytes) -> Result[i64, IoError]
 
-    fn flush(mut self) -> Result[bool, IoError]
+    pub fn flush(mut self) -> Result[bool, IoError]
 }
 
 pub spec Seek {
-    fn seek(mut self, pos: SeekFrom) -> Result[i64, IoError]
+    pub fn seek(mut self, pos: SeekFrom) -> Result[i64, IoError]
 }
 
 /// A single scatter read or gather write may transfer a prefix of the buffers.
 pub spec ReadVectored {
-    fn read_vectored(mut self, mut buffers: Slice[Bytes]) -> Result[i64, IoError]
+    pub fn read_vectored(mut self, mut buffers: Slice[Bytes]) -> Result[i64, IoError]
 
-    fn read_vectored2(mut self, mut first: Bytes, mut second: Bytes) -> Result[i64, IoError]
+    pub fn read_vectored2(mut self, mut first: Bytes, mut second: Bytes) -> Result[i64, IoError]
 }
 
 pub spec WriteVectored {
-    fn write_vectored(mut self, buffers: Slice[Bytes]) -> Result[i64, IoError]
+    pub fn write_vectored(mut self, buffers: Slice[Bytes]) -> Result[i64, IoError]
 
-    fn write_vectored2(mut self, first: Bytes, second: Bytes) -> Result[i64, IoError]
+    pub fn write_vectored2(mut self, first: Bytes, second: Bytes) -> Result[i64, IoError]
 }
 
 pub fn transfer_result(status: i64) -> Result[i64, IoError] {

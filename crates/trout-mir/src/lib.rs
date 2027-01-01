@@ -692,7 +692,7 @@ fn lower_to_mir_internal(
                     try_lower_slice_kernel(&qname, &symbol, &prefix, decl, proven)?
                 {
                     specialized_exports.insert(function.export_name.clone());
-                    function.exported = f.std_module.is_none() && member.is_pub;
+                    function.exported = f.std_module.is_none() && member.visibility.is_public();
                     functions.push(function);
                 }
             }

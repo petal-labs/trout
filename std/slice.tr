@@ -46,7 +46,7 @@ pub fn ordering_from_i64(n: i64) -> Ordering {
 }
 
 pub spec Ord {
-    fn cmp(self, other: Self) -> Ordering
+    pub fn cmp(self, other: Self) -> Ordering
 }
 
 impl Ord for bool {

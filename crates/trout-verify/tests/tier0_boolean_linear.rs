@@ -82,21 +82,25 @@ fn all_std_modules_including_net_valid_count_and_rand_reduce_verify_strictly_on_
     let mut saw_reduce = false;
     let mut saw_cert = false;
 
-    for path in entries {
-        let src = std::fs::read_to_string(&path).expect("read std module");
-        let file = parse_source(&src)
-            .unwrap_or_else(|e| panic!("failed to parse {}: {e:?}", path.display()));
-        let reports = verify_workspace(&[file], &[], &VerifierPolicy::default());
-        for rep in &reports {
-            if path.ends_with("net.tr") && rep.symbol == "valid_count" {
-                saw_valid_count = true;
-            }
-            if path.ends_with("rand.tr") && rep.symbol == "reduce" {
-                saw_reduce = true;
-            }
-            saw_cert |= rep.overall.cert().is_some();
-            assert_proven_tier0(rep);
-        }
+    let inputs = entries
+        .into_iter()
+        .map(|path| {
+            let src = std::fs::read_to_string(&path).expect("read std module");
+            let file = parse_source(&src)
+                .unwrap_or_else(|e| panic!("failed to parse {}: {e:?}", path.display()));
+            (path, src, file)
+        })
+        .collect();
+    let files: Vec<_> = trout_check::stdlib::link(inputs)
+        .expect("bind standard library")
+        .into_iter()
+        .map(|(_, _, file)| file)
+        .collect();
+    for rep in verify_workspace(&files, &[], &VerifierPolicy::default()) {
+        saw_valid_count |= rep.symbol == "std__net__valid_count";
+        saw_reduce |= rep.symbol == "std__rand__reduce";
+        saw_cert |= rep.overall.cert().is_some();
+        assert_proven_tier0(&rep);
     }
     assert!(saw_cert, "expected at least one Tier0 certificate");
 

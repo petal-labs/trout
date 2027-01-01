@@ -47,8 +47,8 @@ fn test_stack_pool_formatting_and_slices() {
 Beyond bump-allocated `@stack` scratch pools, Trout provides fixed-capacity typed pools and zero-GC dynamic dispatch via 2-word static vtables (`dyn Spec` and `Box[dyn Spec] @p`):
 
 ```trout
-spec Metric {
-    fn compute(self, x: i64) -> i64
+pub spec Metric {
+    pub fn compute(self, x: i64) -> i64
 }
 
 pub struct DoubleMetric {

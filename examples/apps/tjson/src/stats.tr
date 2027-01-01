@@ -1,12 +1,12 @@
-pub struct Summary {
-    matched: i64,
-    filtered_out: i64,
-    skipped_invalid: i64,
-    skipped_oversized: i64,
-    max_latency_ms: i64,
+pub(package) struct Summary {
+    pub(package) matched: i64,
+    pub(package) filtered_out: i64,
+    pub(package) skipped_invalid: i64,
+    pub(package) skipped_oversized: i64,
+    pub(package) max_latency_ms: i64,
 }
 
-pub fn empty_summary() -> Summary {
+pub(package) fn empty_summary() -> Summary {
     Summary { matched: 0, filtered_out: 0, skipped_invalid: 0, skipped_oversized: 0, max_latency_ms: 0 }
 }
 
@@ -54,7 +54,7 @@ pub fn saturating_inc(count: i64) -> i64
     }
 }
 
-pub fn record_match(mut s: Summary, latency_ms: i64)
+pub(package) fn record_match(mut s: Summary, latency_ms: i64)
   req s.matched >= 0 && s.max_latency_ms >= 0 && latency_ms >= 0
   ens s.matched >= old(s.matched) && s.matched >= 0
   ens s.max_latency_ms >= old(s.max_latency_ms) && s.max_latency_ms >= latency_ms
@@ -63,28 +63,28 @@ pub fn record_match(mut s: Summary, latency_ms: i64)
     s.max_latency_ms = update_max_latency(s.max_latency_ms, latency_ms)
 }
 
-pub fn record_filtered(mut s: Summary)
+pub(package) fn record_filtered(mut s: Summary)
   req s.filtered_out >= 0
   ens s.filtered_out >= old(s.filtered_out) && s.filtered_out >= 0
 {
     s.filtered_out = saturating_inc(s.filtered_out)
 }
 
-pub fn record_invalid(mut s: Summary)
+pub(package) fn record_invalid(mut s: Summary)
   req s.skipped_invalid >= 0
   ens s.skipped_invalid >= old(s.skipped_invalid) && s.skipped_invalid >= 0
 {
     s.skipped_invalid = saturating_inc(s.skipped_invalid)
 }
 
-pub fn record_oversized(mut s: Summary)
+pub(package) fn record_oversized(mut s: Summary)
   req s.skipped_oversized >= 0
   ens s.skipped_oversized >= old(s.skipped_oversized) && s.skipped_oversized >= 0
 {
     s.skipped_oversized = saturating_inc(s.skipped_oversized)
 }
 
-pub fn note_match(mut s: Summary, latency_ms: i64) {
+pub(package) fn note_match(mut s: Summary, latency_ms: i64) {
     let cur_matched = s.matched
     if cur_matched >= 0 {
         s.matched = saturating_inc(cur_matched)
@@ -95,21 +95,21 @@ pub fn note_match(mut s: Summary, latency_ms: i64) {
     }
 }
 
-pub fn note_filtered(mut s: Summary) {
+pub(package) fn note_filtered(mut s: Summary) {
     let cur = s.filtered_out
     if cur >= 0 {
         s.filtered_out = saturating_inc(cur)
     }
 }
 
-pub fn note_invalid(mut s: Summary) {
+pub(package) fn note_invalid(mut s: Summary) {
     let cur = s.skipped_invalid
     if cur >= 0 {
         s.skipped_invalid = saturating_inc(cur)
     }
 }
 
-pub fn note_oversized(mut s: Summary) {
+pub(package) fn note_oversized(mut s: Summary) {
     let cur = s.skipped_oversized
     if cur >= 0 {
         s.skipped_oversized = saturating_inc(cur)

@@ -8,7 +8,7 @@ trusted extern "C" {
       ens ret >= 0
 }
 
-struct Pair { a: i64, b: f64 }
+pub struct Pair { a: i64, b: f64 }
 
 pub fn pair(x: i64, y: f64) -> Pair {
     Pair { a: x + 1, b: y * 2.0 }

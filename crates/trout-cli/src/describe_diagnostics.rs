@@ -335,9 +335,9 @@ const CORE_DIAGNOSTICS: &[DiagnosticEntry] = &[
         "E0150",
         "manifest",
         "resolve",
-        "Missing or invalid module path in package.",
-        "A declared entry file or `use`d module path could not be resolved inside the package root or `std/`.",
-        "Check that the file exists under the package root and that module names match filenames.",
+        "Missing or inaccessible declaration or module path.",
+        "An entry file or module path could not be resolved, or a reference exceeds its declaration’s visibility.",
+        "Check the module path. For visibility errors, compare the use and definition locations and the scope of the enclosing API.",
         &[single_error_variant(
             "unresolved_module",
             "Entry point or imported module file could not be resolved.",

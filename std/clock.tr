@@ -1,14 +1,14 @@
 use std::bytes
 
 pub struct Instant {
-    millis: i64,
-    submillis: i64,
+    pub millis: i64,
+    pub submillis: i64,
     inv self.submillis >= 0 && self.submillis < 1000000
 }
 
 pub struct Duration {
-    millis: i64,
-    submillis: i64,
+    pub millis: i64,
+    pub submillis: i64,
     inv self.submillis >= 0 && self.submillis < 1000000
 }
 

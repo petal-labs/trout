@@ -78,7 +78,14 @@ fn trout_doc_generates_markdown_and_html_for_stdlib_and_project_demo() {
     // 2. HTML docs with live formal verification badges for `examples/project_demo/trout.toml`
     let demo = root.join("examples/project_demo/trout.toml");
     let out_html = Command::new(trout_bin())
-        .args(["doc", "--format", "html", "--json", "-o"])
+        .args([
+            "doc",
+            "--include-private",
+            "--format",
+            "html",
+            "--json",
+            "-o",
+        ])
         .arg(&html_dir)
         .args(["--manifest"])
         .arg(&demo)

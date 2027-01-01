@@ -413,7 +413,10 @@ pub fn verify_reports(
                             // helper: verified against its own contract, under the
                             // workspace hash rather than the spec's closure.
                             let no_signatures = !indexed_specs.contains(&sp_name);
-                            if spec_locked && spec_sig.is_none() && (m.is_pub || no_signatures) {
+                            if spec_locked
+                                && spec_sig.is_none()
+                                && (m.visibility.is_public() || no_signatures)
+                            {
                                 reports.push(spec_gap_report(
                                     &qname,
                                     &sp_name,
@@ -655,6 +658,9 @@ fn verify_fn(
     } else {
         spec_sig
     };
+
+    let expanded = ghost::expand_projections(spec_sig, &contracts.callees);
+    let spec_sig = expanded.as_ref();
 
     // Respect explicit rlimit == 0 -> deterministic Unknown(RlimitExceeded), NEVER fabricate counterexample!
     if policy.rlimit == 0 {

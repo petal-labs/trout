@@ -318,7 +318,9 @@ fn registry_obligations(
             // (verifier symbol, why the verifier skips it, whether it is `pub`)
             let mut names: Vec<(String, Option<&'static str>, bool)> = Vec::new();
             match &item.kind {
-                TopItemKind::Fn(decl) => names.push((decl.sig.name.clone(), skipped, item.is_pub)),
+                TopItemKind::Fn(decl) => {
+                    names.push((decl.sig.name.clone(), skipped, item.visibility.is_public()))
+                }
                 TopItemKind::Impl(imp) => {
                     for m in &imp.members {
                         if let ImplMemberKind::Fn(decl) = &m.kind {
@@ -326,7 +328,7 @@ fn registry_obligations(
                             names.push((
                                 trout_check::callable_keys::member_symbol(imp, &decl.sig.name),
                                 member_skip,
-                                m.is_pub,
+                                m.visibility.is_public(),
                             ));
                         }
                     }

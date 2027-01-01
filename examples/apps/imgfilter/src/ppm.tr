@@ -14,12 +14,12 @@ pub enum PpmError {
     PpmPoolFull,
 }
 
-pub struct Image @p {
-    format: PpmFormat,
-    width: i64,
-    height: i64,
-    maxval: i64,
-    pixels: Slice[u8],
+pub(package) struct Image @p {
+    pub(package) format: PpmFormat,
+    pub(package) width: i64,
+    pub(package) height: i64,
+    pub(package) maxval: i64,
+    pub(package) pixels: Slice[u8],
 }
 
 struct Cursor {
@@ -110,7 +110,7 @@ pub fn checked_rgb_len(width: i64, height: i64) -> Option[i64] {
     Some(row_bytes * height)
 }
 
-pub fn parse_ppm(mut p: @stack, data: Bytes) -> Result[Image, PpmError] @p ! Alloc(p) {
+pub(package) fn parse_ppm(mut p: @stack, data: Bytes) -> Result[Image, PpmError] @p ! Alloc(p) {
     if data.len < 2 || core::octet(data, 0) != 80 {
         return Err(InvalidHeader)
     }
@@ -188,7 +188,7 @@ pub fn parse_ppm(mut p: @stack, data: Bytes) -> Result[Image, PpmError] @p ! All
     Ok(Image { format: format, width: width, height: height, maxval: maxval, pixels: pixels.freeze() })
 }
 
-pub fn encode_ppm(mut p: @stack, img: Image, format: PpmFormat) -> Result[Bytes, PpmError] ! Alloc(p) {
+pub(package) fn encode_ppm(mut p: @stack, img: Image, format: PpmFormat) -> Result[Bytes, PpmError] ! Alloc(p) {
     if img.maxval != 255 {
         return Err(UnsupportedMaxval)
     }
