@@ -83,7 +83,8 @@ impl Formatter {
     fn fmt_import(&mut self, imp: &Import) {
         self.fmt_comments(&imp.comments);
         self.write_indent();
-        self.out.push_str("use ");
+        self.out
+            .push_str(if imp.reexport { "pub use " } else { "use " });
         self.out.push_str(&imp.path.display_str());
         if let Some(alias) = &imp.alias {
             self.out.push_str(" as ");

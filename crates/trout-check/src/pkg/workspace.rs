@@ -261,13 +261,16 @@ impl ResolvedWorkspace {
         ) {
             let pkg = &self.packages[name];
             let mut units = Vec::new();
-            load_package_bound_units(
+            let forwarded = load_package_bound_units(
                 pkg,
                 (name == member_name).then_some(self),
                 &requested.remove(name).unwrap_or_default(),
                 sources,
                 &mut units,
             )?;
+            for (package, paths) in forwarded {
+                requested.entry(package).or_default().extend(paths);
+            }
             for unit in &units {
                 for imp in unit.ast.module_imports() {
                     if let Some(dep) = pkg.dep_aliases.get(&imp.path.segments[0].name)
@@ -1562,16 +1565,16 @@ fn load_package_bound_units(
     requests: &ModuleRequests,
     sources: &BTreeMap<PathBuf, &str>,
     out: &mut Vec<BoundUnit>,
-) -> Result<(), ManifestError> {
+) -> Result<BTreeMap<String, ModuleRequests>, ManifestError> {
     let entry_path = pkg.manifest.resolved_entry_path(&pkg.root_dir);
-    let ordered = discover_sources(
+    let discovered = discover_sources(
         &entry_path,
         &pkg.root_dir,
         &pkg.dep_aliases,
         requests,
         sources,
-    )?
-    .units;
+    )?;
+    let ordered = discovered.units;
     if let Some(ws) = workspace {
         crate::manifest::validate_module_trust(
             &ws.root_dir,
@@ -1594,7 +1597,7 @@ fn load_package_bound_units(
             dep_aliases: aliases.clone(),
         });
     }
-    Ok(())
+    Ok(discovered.forwarded)
 }
 
 #[derive(Debug, Clone)]

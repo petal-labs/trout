@@ -75,6 +75,7 @@ module.exports = grammar({
   rules: {
     source_file: $ => repeat(choice(
       $.use_declaration,
+      $.public_use_declaration,
       $._top_item,
     )),
 
@@ -83,6 +84,8 @@ module.exports = grammar({
     // -------------------------------------------------------------------------
     // Imports & Paths
     // -------------------------------------------------------------------------
+
+    public_use_declaration: $ => seq('pub', $.use_declaration),
 
     use_declaration: $ => seq(
       'use',

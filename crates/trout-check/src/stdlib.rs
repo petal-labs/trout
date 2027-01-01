@@ -270,6 +270,7 @@ fn prelude(ast: &mut SourceFile) {
     }
     let span = trout_syntax::span::Span { start: 0, end: 0 };
     ast.imports.push(Import {
+        reexport: false,
         resolved: None,
         comments: vec![],
         alias: None,

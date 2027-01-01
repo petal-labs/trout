@@ -1173,6 +1173,7 @@ pub(crate) fn validate_module_trust(
 /// Source discovery statistics for one package. Hits count reused parsed files and
 /// completed visits. A new project load starts a fresh discovery session.
 pub struct DiscoveredModules {
+    pub(crate) forwarded: BTreeMap<String, ModuleRequests>,
     pub units: Vec<crate::stdlib::SourceUnit>,
     pub source_reads: usize,
     pub cache_hits: usize,
@@ -1217,8 +1218,7 @@ pub(crate) fn discover_sources(
     }
     for (path, (from, span)) in requests {
         loader
-            .select(path)
-            .and_then(|(target, _)| loader.visit(&target))
+            .visit_import(path, from, *span, false)
             .map_err(|e| ManifestError {
                 code: e.code,
                 message: format!(
@@ -1275,6 +1275,7 @@ pub fn discover_loose_files(
 }
 
 struct ModuleLoader<'a> {
+    forwarded: BTreeMap<String, ModuleRequests>,
     sources: &'a BTreeMap<PathBuf, &'a str>,
     source_reads: usize,
     cache_hits: usize,
@@ -1298,6 +1299,7 @@ impl<'a> ModuleLoader<'a> {
             sources,
             entry,
             aliases,
+            forwarded: Default::default(),
             visited: Default::default(),
             visiting: Vec::new(),
             ordered: Vec::new(),
@@ -1309,6 +1311,7 @@ impl<'a> ModuleLoader<'a> {
 
     fn finish(self) -> DiscoveredModules {
         DiscoveredModules {
+            forwarded: self.forwarded,
             units: self.ordered,
             source_reads: self.source_reads,
             cache_hits: self.cache_hits,
@@ -1377,7 +1380,7 @@ impl<'a> ModuleLoader<'a> {
         Ok(selected)
     }
 
-    fn select(&mut self, name: &str) -> Result<(PathBuf, bool), ManifestError> {
+    fn select(&mut self, name: &str) -> Result<Option<(PathBuf, bool)>, ManifestError> {
         let module = self.locate(name)?;
         let (parent, member) = match name.rsplit_once("::") {
             Some((parent, member)) => (self.locate(parent)?, member),
@@ -1406,16 +1409,103 @@ impl<'a> ModuleLoader<'a> {
                             span.start
                         )));
                     }
-                    return Ok((owner.clone(), true));
+                    return Ok(Some((owner.clone(), true)));
                 }
             }
         }
-        module.map(|p| (p, false)).ok_or_else(|| {
-            crate::stdlib::error(format!(
-                "unresolved module or item import {name} under {}",
-                self.base.display()
-            ))
-        })
+        Ok(module.map(|p| (p, false)))
+    }
+
+    fn visit_import(
+        &mut self,
+        name: &str,
+        from: &Path,
+        span: trout_syntax::Span,
+        local: bool,
+    ) -> Result<(), ManifestError> {
+        let mut name = name.to_owned();
+        let mut followed = BTreeSet::new();
+        loop {
+            if let Some((target, item)) = self.select(&name)? {
+                if !item || !local || crate::identity::implementation_path(from) != target {
+                    self.visit(&target)?;
+                }
+                return Ok(());
+            }
+            // A public module alias can precede a descendant which only this importer requests.
+            // Visit the facade too, so its binding and definition location survive discovery.
+            let mut prefix = name.as_str();
+            let mut selected = None;
+            loop {
+                let (owner, leaf) = match prefix.rsplit_once("::") {
+                    Some((parent, leaf)) => (self.locate(parent)?, leaf),
+                    None => (Some(self.entry.to_owned()), prefix),
+                };
+                if let Some(owner) = owner {
+                    for path in [&owner, &owner.with_extension("spec.tr")] {
+                        if !path.is_file() && !self.sources.contains_key(path) {
+                            continue;
+                        }
+                        let path = crate::identity::disk_path(path);
+                        if !path.starts_with(self.base) {
+                            return Err(crate::paths::invalid(&path));
+                        }
+                        if let Some(export) = self.read(&path)?.imports.iter().find(|i| {
+                            i.reexport && i.alias.as_deref().unwrap_or(i.path.last_ident()) == leaf
+                        }) {
+                            selected = Some((
+                                owner.clone(),
+                                crate::stdlib::import_path(export),
+                                export.span,
+                                prefix.len(),
+                            ));
+                            break;
+                        }
+                    }
+                }
+                if selected.is_some() {
+                    break;
+                }
+                let Some((parent, _)) = prefix.rsplit_once("::") else {
+                    break;
+                };
+                prefix = parent;
+            }
+            let Some((owner, source, definition, end)) = selected else {
+                return Err(crate::stdlib::error(format!(
+                    "unresolved module or item import {name} under {}",
+                    self.base.display()
+                )));
+            };
+            if !local || crate::identity::implementation_path(from) != owner {
+                self.visit(&owner)?;
+            }
+            if end == name.len() {
+                return Ok(());
+            }
+            if !followed.insert((owner.clone(), definition.start)) {
+                return Err(crate::stdlib::error(format!(
+                    "cyclic public export {name} at {}:{}..{}",
+                    owner.display(),
+                    definition.start,
+                    definition.end
+                )));
+            }
+            name = format!("{source}{}", &name[end..]);
+            if let Some((head, tail)) = name.split_once("::") {
+                if let Some(dep) = self.aliases.get(head) {
+                    self.forwarded
+                        .entry(dep.clone())
+                        .or_default()
+                        .entry(tail.to_owned())
+                        .or_insert_with(|| (from.to_owned(), span));
+                    return Ok(());
+                }
+                if head == "std" {
+                    return Ok(());
+                }
+            }
+        }
     }
 
     fn visit(&mut self, path: &Path) -> Result<(), ManifestError> {
@@ -1466,13 +1556,7 @@ impl<'a> ModuleLoader<'a> {
                 continue;
             }
             let name = crate::stdlib::import_path(&imp);
-            let edge = (|| {
-                let (target, item) = self.select(&name)?;
-                if !item || crate::identity::implementation_path(path) != target {
-                    self.visit(&target)?;
-                }
-                Ok::<_, ManifestError>(())
-            })();
+            let edge = self.visit_import(&name, path, imp.span, true);
             edge.map_err(|e| ManifestError {
                 code: e.code,
                 message: format!(
