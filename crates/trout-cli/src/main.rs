@@ -41,10 +41,7 @@ use trout_llvm::{
 };
 use trout_mir::{MirType, lower_to_mir, lower_to_mir_with_selected_tests};
 use trout_runtime::run_canonical_planner_sim;
-use trout_syntax::{
-    ast::{ImplMemberKind, TopItemKind},
-    format_file, parse_source,
-};
+use trout_syntax::{ast::TopItemKind, format_file, parse_source};
 use trout_verify::{
     PackageProofCounts, VerificationReport, VerificationSummary, package_proof_counts,
     trust_exempt_symbols, verify_workspace_with_bindings,
