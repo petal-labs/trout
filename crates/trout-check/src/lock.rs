@@ -13,7 +13,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use trout_core::Sha256;
 use trout_kernel::KERNEL_VERSION;
 use trout_syntax::ast::*;
-use trout_syntax::format_file;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifierPolicy {
@@ -455,7 +454,7 @@ fn canonical_top_item(item: &TopItem) -> String {
         items: vec![stripped],
         trailing_comments: Vec::new(),
     };
-    format_file(&sf)
+    trout_syntax::fmt::format_expanded_imports(&sf)
 }
 
 /// Linked inputs carry the reads observed in the declaration's lexical scope.

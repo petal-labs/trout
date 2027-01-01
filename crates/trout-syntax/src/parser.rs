@@ -171,7 +171,8 @@ impl<I: Iterator<Item = Token>> Parser<I> {
                 || (self.at_kw(Keyword::Pub)
                     && self.peek_nth(1).kind == TokenKind::Kw(Keyword::Use))
             {
-                imports.push(self.parse_import()?);
+                let comments = self.take_comments();
+                self.parse_import(&mut imports, comments)?;
             } else {
                 items.push(self.parse_top_item()?);
             }
@@ -190,32 +191,103 @@ impl<I: Iterator<Item = Token>> Parser<I> {
         })
     }
 
-    fn parse_import(&mut self) -> Result<Import, ParseError> {
-        let comments = self.take_comments();
+    fn parse_import(
+        &mut self,
+        out: &mut Vec<Import>,
+        mut comments: Vec<String>,
+    ) -> Result<(), ParseError> {
         let start = self.peek().span;
         let reexport = self.eat_kw(Keyword::Pub);
+        comments.extend(self.take_comments());
         self.expect_kw(Keyword::Use)?;
-        let path = self.parse_path()?;
-        let mut end = path.span;
-        let alias = if self.eat_kw(Keyword::As) {
-            let (name, sp) = self.expect_ident()?;
-            end = sp;
-            Some(name)
+        comments.extend(self.take_comments());
+        let prefix = self.parse_path_until_group(Some(&mut comments))?;
+        if !self.at(&TokenKind::ColonColon) {
+            let (alias, end) = self.import_alias(prefix.span, &mut comments)?;
+            out.push(Import {
+                group: None,
+                reexport,
+                resolved: None,
+                comments,
+                path: prefix,
+                alias,
+                span: start.merge(end),
+            });
         } else {
-            None
-        };
+            comments.extend(self.take_comments());
+            self.bump();
+            comments.extend(self.take_comments());
+            self.expect(&TokenKind::LBrace, "`{`")?;
+            let first = out.len();
+            loop {
+                let mut member_comments = self.take_comments();
+                let (name, name_span) = self.function_name()?;
+                let (alias, end) = self.import_alias(name_span, &mut member_comments)?;
+                if self.at(&TokenKind::Comma) {
+                    member_comments.extend(self.take_comments());
+                }
+                let mut path = prefix.clone();
+                path.segments.push(PathSegment {
+                    name,
+                    sep: PathSep::ColonColon,
+                });
+                // Only the leaf is contiguous with its alias in the source text.
+                path.span = name_span;
+                out.push(Import {
+                    group: None,
+                    reexport,
+                    resolved: None,
+                    comments: member_comments,
+                    path,
+                    alias,
+                    span: name_span.merge(end),
+                });
+                if !self.eat(&TokenKind::Comma) || self.at(&TokenKind::RBrace) {
+                    break;
+                }
+            }
+            let trailing_comments = self.take_comments();
+            let end = self
+                .expect(&TokenKind::RBrace, "`,` or `}` in import group")?
+                .span;
+            let group = std::sync::Arc::new(ImportGroup {
+                prefix,
+                span: start.merge(end),
+                comments,
+                trailing_comments,
+            });
+            for member in &mut out[first..] {
+                member.group = Some(group.clone());
+            }
+        }
         self.eat(&TokenKind::Semi);
-        Ok(Import {
-            reexport,
-            resolved: None,
-            comments,
-            path,
-            alias,
-            span: start.merge(end),
-        })
+        Ok(())
+    }
+
+    fn import_alias(
+        &mut self,
+        end: Span,
+        comments: &mut Vec<String>,
+    ) -> Result<(Option<String>, Span), ParseError> {
+        if self.at_kw(Keyword::As) {
+            comments.extend(self.take_comments());
+            self.bump();
+            comments.extend(self.take_comments());
+            let (name, span) = self.expect_ident()?;
+            Ok((Some(name), span))
+        } else {
+            Ok((None, end))
+        }
     }
 
     fn parse_path(&mut self) -> Result<Path, ParseError> {
+        self.parse_path_until_group(None)
+    }
+
+    fn parse_path_until_group(
+        &mut self,
+        mut import_comments: Option<&mut Vec<String>>,
+    ) -> Result<Path, ParseError> {
         let (first, first_span) = self.expect_ident()?;
         let mut segments = vec![PathSegment {
             name: first,
@@ -225,7 +297,16 @@ impl<I: Iterator<Item = Token>> Parser<I> {
 
         loop {
             if self.at(&TokenKind::ColonColon) {
+                if import_comments.is_some() && self.peek_nth(1).kind == TokenKind::LBrace {
+                    break;
+                }
+                if let Some(c) = &mut import_comments {
+                    c.extend(self.take_comments());
+                }
                 self.bump();
+                if let Some(c) = &mut import_comments {
+                    c.extend(self.take_comments());
+                }
                 let (name, seg_span) = self.function_name()?;
                 span = span.merge(seg_span);
                 segments.push(PathSegment {
@@ -235,7 +316,13 @@ impl<I: Iterator<Item = Token>> Parser<I> {
             } else if self.at(&TokenKind::Dot)
                 && matches!(self.peek_nth(1).kind, TokenKind::Ident(_))
             {
+                if let Some(c) = &mut import_comments {
+                    c.extend(self.take_comments());
+                }
                 self.bump();
+                if let Some(c) = &mut import_comments {
+                    c.extend(self.take_comments());
+                }
                 let (name, seg_span) = self.expect_ident()?;
                 span = span.merge(seg_span);
                 segments.push(PathSegment {
@@ -360,16 +447,15 @@ impl<I: Iterator<Item = Token>> Parser<I> {
             let comments = self.take_comments();
             let start = self.peek().span;
             if self.at_kw(Keyword::Use) {
-                let mut imp = self.parse_import()?;
-                imp.comments = comments;
-                let sp = imp.span;
-                members.push(SpecMember {
+                let mut imports = Vec::new();
+                self.parse_import(&mut imports, comments)?;
+                members.extend(imports.into_iter().map(|imp| SpecMember {
                     comments: Vec::new(),
                     attrs: Vec::new(),
                     visibility: Visibility::Module,
+                    span: imp.span,
                     kind: SpecMemberKind::Import(imp),
-                    span: sp,
-                });
+                }));
                 continue;
             }
             let attrs = self.parse_attrs()?;
@@ -433,16 +519,15 @@ impl<I: Iterator<Item = Token>> Parser<I> {
             let comments = self.take_comments();
             let start = self.peek().span;
             if self.at_kw(Keyword::Use) {
-                let mut imp = self.parse_import()?;
-                imp.comments = comments;
-                let sp = imp.span;
-                members.push(ImplMember {
+                let mut imports = Vec::new();
+                self.parse_import(&mut imports, comments)?;
+                members.extend(imports.into_iter().map(|imp| ImplMember {
                     comments: Vec::new(),
                     attrs: Vec::new(),
                     visibility: Visibility::Module,
+                    span: imp.span,
                     kind: ImplMemberKind::Import(imp),
-                    span: sp,
-                });
+                }));
                 continue;
             }
             let attrs = self.parse_attrs()?;

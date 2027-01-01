@@ -34,17 +34,26 @@ pub enum LockRead {
 }
 
 impl SourceFile {
-    /// Module edges for discovery. Each spec's imports retain their own lexical scope.
+    /// Module edges for discovery, including imports local to specs and implementations.
     pub fn module_imports(&self) -> impl Iterator<Item = &Import> {
         self.imports.iter().chain(
             self.items
                 .iter()
-                .filter_map(|item| match &item.kind {
-                    TopItemKind::Spec(spec) => Some(spec),
-                    _ => None,
-                })
-                .flat_map(SpecDecl::imports),
+                .flat_map(|item| item.kind.scoped_imports()),
         )
+    }
+}
+
+impl TopItemKind {
+    pub fn scoped_imports(&self) -> impl Iterator<Item = &Import> {
+        let (spec, implementation) = match self {
+            Self::Spec(d) => (d.members.as_slice(), &[][..]),
+            Self::Impl(d) => (&[][..], d.members.as_slice()),
+            _ => (&[][..], &[][..]),
+        };
+        spec.iter()
+            .filter_map(|m| m.kind.as_import())
+            .chain(implementation.iter().filter_map(|m| m.kind.as_import()))
     }
 }
 
@@ -118,8 +127,18 @@ pub struct ResolvedImport {
     pub member: Option<String>,
 }
 
+/// Syntax shared by the explicit bindings expanded from a single import group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportGroup {
+    pub prefix: Path,
+    pub span: Span,
+    pub comments: Vec<String>,
+    pub trailing_comments: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Import {
+    pub group: Option<std::sync::Arc<ImportGroup>>,
     /// A file-level public path to the original module or declaration.
     pub reexport: bool,
     pub resolved: Option<Box<ResolvedImport>>,
@@ -217,6 +236,16 @@ pub enum SpecMemberKind {
     Const(ConstDecl),
 }
 
+impl SpecMemberKind {
+    pub fn as_import(&self) -> Option<&Import> {
+        if let Self::Import(i) = self {
+            Some(i)
+        } else {
+            None
+        }
+    }
+}
+
 impl SpecMember {
     pub fn name(&self) -> Option<&str> {
         Some(match &self.kind {
@@ -309,6 +338,16 @@ pub enum ImplMemberKind {
     Fn(FnDecl),
     GhostFn(FnDecl),
     Const(ConstDecl),
+}
+
+impl ImplMemberKind {
+    pub fn as_import(&self) -> Option<&Import> {
+        if let Self::Import(i) = self {
+            Some(i)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -64,6 +64,7 @@ module.exports = grammar({
   conflicts: $ => [
     [$._non_struct_expression, $.struct_literal],
     [$.path, $.scoped_path],
+    [$.import_path],
     [$.qualified_type_path, $._type_identifier],
     [$.qualified_type_path, $._non_struct_expression],
     [$._type_identifier, $._non_struct_expression],
@@ -89,10 +90,19 @@ module.exports = grammar({
 
     use_declaration: $ => seq(
       'use',
-      field('path', $.path),
-      optional(seq('as', field('alias', $.identifier))),
+      field('path', alias($.import_path, $.path)),
+      optional(choice(
+        seq('as', field('alias', $.identifier)),
+        seq('::', field('group', $.import_group)),
+      )),
       optional(';'),
     ),
+
+    import_path: $ => seq($.identifier, repeat(seq(choice('::', '.'), $.identifier))),
+
+    import_group: $ => seq('{', $.import_member, repeat(seq(',', $.import_member)), optional(','), '}'),
+
+    import_member: $ => seq(field('name', $.identifier), optional(seq('as', field('alias', $.identifier)))),
 
     path: $ => prec.right(seq(
       $.identifier,

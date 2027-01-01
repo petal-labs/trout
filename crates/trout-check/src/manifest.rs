@@ -1241,7 +1241,9 @@ pub(crate) fn discover_sources(
     for path in sources.keys().filter(|p| p.starts_with(base)) {
         loader.visit(path)?;
     }
-    for (path, (from, span)) in requests {
+    let mut sites: Vec<_> = requests.iter().collect();
+    sites.sort_by_key(|(_, (from, span))| (from, span.start));
+    for (path, (from, span)) in sites {
         loader
             .visit_import(path, from, *span, false)
             .map_err(|e| ManifestError {
@@ -1300,6 +1302,7 @@ pub fn discover_loose_files(
 }
 
 struct ModuleLoader<'a> {
+    last_owner: Option<(String, Option<PathBuf>)>,
     directory_entries: DirectoryEntries,
     forwarded: BTreeMap<String, ModuleRequests>,
     sources: &'a BTreeMap<PathBuf, &'a str>,
@@ -1326,6 +1329,7 @@ impl<'a> ModuleLoader<'a> {
             entry,
             aliases,
             forwarded: Default::default(),
+            last_owner: None,
             directory_entries: Default::default(),
             visited: Default::default(),
             visiting: Vec::new(),
@@ -1368,8 +1372,10 @@ impl<'a> ModuleLoader<'a> {
                 let ast = parse_source(&src).map_err(|e| ManifestError {
                     code: "E0101",
                     message: format!(
-                        "parse error in {} ({}): {}",
+                        "parse error in {}:{}..{} ({}): {}",
                         path.display(),
+                        e.span.start,
+                        e.span.end,
                         e.code,
                         e.message
                     ),
@@ -1407,10 +1413,21 @@ impl<'a> ModuleLoader<'a> {
         Ok(selected)
     }
 
+    fn locate_owner(&mut self, prefix: &str) -> Result<Option<PathBuf>, ManifestError> {
+        if let Some((name, path)) = &self.last_owner
+            && name == prefix
+        {
+            return Ok(path.clone());
+        }
+        let path = self.locate(prefix)?;
+        self.last_owner = Some((prefix.to_owned(), path.clone()));
+        Ok(path)
+    }
+
     fn select(&mut self, name: &str) -> Result<Option<(PathBuf, bool)>, ManifestError> {
         let module = self.locate(name)?;
         let (parent, member) = match name.rsplit_once("::") {
-            Some((parent, member)) => (self.locate(parent)?, member),
+            Some((parent, member)) => (self.locate_owner(parent)?, member),
             None => (Some(self.entry.to_owned()), name),
         };
         if let Some(owner) = parent {
@@ -1465,7 +1482,7 @@ impl<'a> ModuleLoader<'a> {
             let mut selected = None;
             loop {
                 let (owner, leaf) = match prefix.rsplit_once("::") {
-                    Some((parent, leaf)) => (self.locate(parent)?, leaf),
+                    Some((parent, leaf)) => (self.locate_owner(parent)?, leaf),
                     None => (Some(self.entry.to_owned()), prefix),
                 };
                 if let Some(owner) = owner {

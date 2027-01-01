@@ -488,3 +488,42 @@ impl[K: Hash + Eq, V] HashMap[K, V] {
               target: (self)
               field: (identifier))))))))
 
+
+
+==================
+Grouped imports and re-exports
+==================
+
+pub use response::json::{Packet, encode as send,}
+use routes::{Handler}
+
+---
+
+(source_file
+  (public_use_declaration (use_declaration
+    path: (path (identifier) (identifier))
+    group: (import_group
+      (import_member name: (identifier))
+      (import_member name: (identifier) alias: (identifier)))))
+  (use_declaration path: (path (identifier))
+    group: (import_group (import_member name: (identifier)))))
+
+==================
+Malformed last member preserves the following declaration
+==================
+
+use owner::{good, bad as }
+fn next() {}
+
+---
+
+(source_file
+  (use_declaration
+    path: (path (identifier))
+    group: (import_group
+      (import_member name: (identifier))
+      (import_member name: (identifier))
+      (ERROR)))
+  (function_declaration
+    (function_signature name: (identifier) parameters: (parameter_list))
+    body: (block)))

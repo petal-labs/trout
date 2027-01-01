@@ -23,7 +23,7 @@ use trout_check::{
 };
 use trout_core::{Sha256, sha256_prefixed};
 use trout_kernel::{KERNEL_VERSION, ProofStatus, ProofTier};
-use trout_syntax::{SourceFile, format_file, parse_source};
+use trout_syntax::{SourceFile, fmt::format_expanded_imports, parse_source};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DbMetrics {
@@ -954,7 +954,7 @@ impl TroutDb {
             // Include formatted files so body layout diffs are captured cleanly
             for (path, file) in &self.parsed {
                 h.update(path.as_bytes());
-                h.update(format_file(&file.ast).as_bytes());
+                h.update(format_expanded_imports(&file.ast).as_bytes());
             }
             format!("sha256:{}", h.finalize_hex())
         };

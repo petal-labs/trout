@@ -987,24 +987,29 @@ fn reexported_dependency_requires_original_effect_and_trust_grants() {
         "engine/src/main.tr",
         "@unverified\npub fn fast() -> i64 ! Net { 1 }\n",
     );
-    write(&root, "web/src/main.tr", "pub use engine::fast as call\n");
-    write(
-        &root,
-        "app/src/main.tr",
-        "use web::call\nfn main() -> i64 ! Net { call() }\n",
-    );
-    let mut db = TroutDb::new();
-    db.set_resolved_project(resolve_project(&root.join("app")).unwrap());
-    let checked = db.check(Default::default());
-    for code in ["E0317", "L0102"] {
-        assert!(
-            checked
-                .diagnostics
-                .iter()
-                .any(|d| d.code == code && d.message.contains("engine")),
-            "{:?}",
-            checked.diagnostics
+    for (facade, consumer) in [
+        ("pub use engine::fast as call", "use web::call"),
+        ("pub use engine::{fast as call}", "use web::{call}"),
+    ] {
+        write(&root, "web/src/main.tr", facade);
+        write(
+            &root,
+            "app/src/main.tr",
+            &format!("{consumer}\nfn main() -> i64 ! Net {{ call() }}\n"),
         );
+        let mut db = TroutDb::new();
+        db.set_resolved_project(resolve_project(&root.join("app")).unwrap());
+        let checked = db.check(Default::default());
+        for code in ["E0317", "L0102"] {
+            assert!(
+                checked
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == code && d.message.contains("engine")),
+                "{facade}: {:?}",
+                checked.diagnostics
+            );
+        }
     }
 }
 
@@ -1162,4 +1167,118 @@ fn only_exact_file_and_directory_spellings_bind_a_facade() {
             assert!(err.message.contains(import), "{err}");
         }
     }
+}
+
+#[test]
+fn grouped_dependencies_and_public_module_aliases_select_the_same_declarations() {
+    let root = NativeScratch::create().unwrap();
+    write(
+        &root,
+        "app/trout.toml",
+        &(manifest("app") + "[dependencies]\nweb={path=\"../web\"}\n"),
+    );
+    write(&root, "web/trout.toml", &manifest("web"));
+    write(
+        &root,
+        "web/src/owner.tr",
+        "pub struct Router { pub n: i64 }\npub fn score(r: Router) -> i64 { r.n }",
+    );
+    write(&root, "web/src/api.tr", "pub use owner as routing");
+    let mut results = Vec::new();
+    for (public, consumer) in [
+        (
+            "pub use api::routing::Router\npub use api::routing::score as get",
+            "use web::Router as R\nuse web::get",
+        ),
+        (
+            "pub use api::routing::{Router, score as get,}",
+            "use web::{Router as R, get}",
+        ),
+    ] {
+        write(&root, "web/src/main.tr", public);
+        write(
+            &root,
+            "app/src/main.tr",
+            &format!("{consumer}\nfn main() -> i64 {{ get(R {{ n: 42 }}) }}"),
+        );
+        let project = resolve_project(&root.join("app")).unwrap();
+        let ctx = IndexContext::project(&project).unwrap();
+        let files: Vec<_> = project.files.iter().map(|(p, _, _)| p.clone()).collect();
+        let mut db = TroutDb::new();
+        db.set_resolved_project(project);
+        let imports = db.resolved_imports();
+        let local = &imports[&root.join("app/src/main.tr").canonicalize().unwrap()];
+        let ids: Vec<_> = ["R", "get"]
+            .iter()
+            .map(|name| local[*name][0].declaration_id(&ctx).unwrap())
+            .collect();
+        assert!(db.check(Default::default()).diagnostics.is_empty());
+        results.push((ids, files));
+    }
+    assert_eq!(results[0], results[1]);
+}
+
+#[test]
+fn invalid_group_members_report_their_source_range() {
+    let root = NativeScratch::create().unwrap();
+    write(&root, "trout.toml", &manifest("lib"));
+    write(
+        &root,
+        "src/owner.tr",
+        "pub fn a() {}\npub fn b() {}\npub(package) fn restricted() {}",
+    );
+    for (source, member) in [
+        ("use owner::{a, missing}", "missing"),
+        ("use std::{zMissing, aMissing}", "zMissing"),
+        (
+            "pub use owner::{restricted as z, restricted as a}",
+            "restricted as z",
+        ),
+        ("use owner::{a, b as a}", "b as a"),
+        ("spec S { use owner::{b as a} fn a() }", "b as a"),
+        ("impl S { use owner::{b as a} fn a() {} }", "b as a"),
+        ("use owner::a\nuse owner::{b as a}", "b as a"),
+        ("pub use owner::{a, b as a}", "b as a"),
+        (
+            "pub use owner::{a, restricted as leak}",
+            "restricted as leak",
+        ),
+        ("use owner::{a, b as }", "}"),
+    ] {
+        write(&root, "src/main.tr", source);
+        let err = resolve_project(&root).unwrap_err().message;
+        let start = source.rfind(member).unwrap();
+        assert!(
+            err.contains(&format!("main.tr:{start}..{}", start + member.len())),
+            "{source}: {err}"
+        );
+    }
+}
+
+#[test]
+fn grouped_impl_imports_discover_siblings_and_remain_local() {
+    let root = NativeScratch::create().unwrap();
+    write(
+        &root,
+        "owner.tr",
+        "pub fn a() -> i64 { 1 }\npub fn b() -> i64 { 2 }",
+    );
+    let src = "spec S { fn sum() -> i64 }\nimpl S { use owner::{a, b as second}\nfn sum() -> i64 { a() + second() } }";
+    let main = root.join("main.tr");
+    write(&root, "main.tr", src);
+    let db = TroutDb::from_loose_files(&main, &[]).unwrap();
+    assert!(db.check(Default::default()).diagnostics.is_empty());
+    let imports = db.resolved_imports();
+    assert!(
+        imports
+            .get(&main.canonicalize().unwrap())
+            .is_none_or(|i| !i.contains_key("second"))
+    );
+    let uses: Vec<_> = db
+        .resolutions()
+        .references(&main.canonicalize().unwrap())
+        .filter(|(span, _)| src.get(span.start..span.end) == Some("second"))
+        .map(|(_, r)| r.declaration.name.as_str())
+        .collect();
+    assert_eq!(uses, ["b"]);
 }

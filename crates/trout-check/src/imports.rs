@@ -8,7 +8,7 @@ use crate::identity::{DeclarationId, DeclarationName, IndexContext, Kind, Space}
 use crate::{
     manifest::ManifestError,
     pkg::bind::BoundUnit,
-    stdlib::{error, fmt_member, import_path},
+    stdlib::{error, fmt_member},
 };
 use std::{
     cell::RefCell,
@@ -489,10 +489,15 @@ impl Symbols {
         Ok(declaration)
     }
 
-    fn absolute_import(&self, unit: &BoundUnit, i: &Import) -> Result<String, ManifestError> {
+    fn absolute_import(
+        &self,
+        unit: &BoundUnit,
+        path: &trout_syntax::ast::Path,
+        span: Span,
+    ) -> Result<String, ManifestError> {
         let pkg = package(&unit.module_key);
-        let path = import_path(i);
-        let head = &i.path.segments[0].name;
+        let head = &path.segments[0].name;
+        let path = path.owner_key();
         let root = if head == "std" {
             "std"
         } else if let Some(target) = unit.dep_aliases.get(head) {
@@ -505,7 +510,7 @@ impl Symbols {
             {
                 return Err(error(format!(
                     "ambiguous local and dependency name {head} at {}",
-                    format_args!("{}:{}..{}", unit.path.display(), i.span.start, i.span.end)
+                    format_args!("{}:{}..{}", unit.path.display(), span.start, span.end)
                 )));
             }
             target
@@ -513,7 +518,7 @@ impl Symbols {
             pkg
         };
         Ok(if head == "std" {
-            path.clone()
+            path.into_owned()
         } else if unit.dep_aliases.contains_key(head) {
             format!("{root}{}", &path[head.len()..])
         } else {
@@ -552,8 +557,53 @@ impl Symbols {
             use_span: span,
         })
     }
-    fn import_target(&self, unit: &BoundUnit, i: &Import) -> Result<ImportTarget, ManifestError> {
-        let full = self.absolute_import(unit, i)?;
+    /// Parsing expands a group into contiguous explicit bindings. Keep its absolute
+    /// prefix (and, after export collection, its final module) for the next member.
+    fn group_path(
+        &self,
+        unit: &BoundUnit,
+        i: &Import,
+        group: &ImportGroup,
+        cached: &mut Option<(Span, String)>,
+        resolve_exports: bool,
+    ) -> Result<String, ManifestError> {
+        if cached.as_ref().is_none_or(|(span, _)| *span != group.span) {
+            let mut prefix = self.absolute_import(unit, &group.prefix, group.prefix.span)?;
+            if resolve_exports && !self.exports.is_empty() {
+                prefix = self
+                    .expand_exports(&prefix, |_| false)
+                    .expect("complete export index")
+                    .into_owned();
+            }
+            *cached = Some((group.span, prefix));
+        }
+        let (_, prefix) = cached.as_ref().expect("initialized group prefix");
+        Ok(format!("{prefix}::{}", i.path.last_ident()))
+    }
+
+    fn import_target(
+        &self,
+        unit: &BoundUnit,
+        i: &Import,
+        cached: &mut Option<(Span, String)>,
+    ) -> Result<ImportTarget, ManifestError> {
+        if i.reexport {
+            let alias = i.alias.as_deref().unwrap_or(i.path.last_ident());
+            return Ok(self.exports[&format!("{}::{alias}", unit.module_key)]
+                .target
+                .clone());
+        }
+        if let Some(group) = &i.group {
+            let full = self.group_path(unit, i, group, cached, true)?;
+            if let Some(export) = self.exports.get(&full) {
+                return Ok(ImportTarget {
+                    use_span: i.span,
+                    ..export.target.clone()
+                });
+            }
+            return self.lookup(&unit.module_key, &full, i.span);
+        }
+        let full = self.absolute_import(unit, &i.path, i.span)?;
         if self.exports.is_empty() {
             return self.lookup(&unit.module_key, &full, i.span);
         }
@@ -570,6 +620,7 @@ impl Symbols {
         file_scope: bool,
     ) -> Result<FileImports, ManifestError> {
         let mut bindings: FileImports = BTreeMap::new();
+        let mut group_prefix = None;
         for i in imports {
             if i.span.end == 0 {
                 continue;
@@ -580,7 +631,7 @@ impl Symbols {
                 return Err(error(format!("reserved import alias {alias} at {}", at())));
             }
             let target = self
-                .import_target(unit, i)
+                .import_target(unit, i, &mut group_prefix)
                 .map_err(|e| error(format!("{} at {}", e.message, at())))?;
             let declaration = target.declaration.as_ref();
             let kind = declaration.map(|d| d.kind);
@@ -635,10 +686,10 @@ impl Symbols {
 fn check_cycles(
     units: &[BoundUnit],
     scopes: &[FileImports],
-    spec_scopes: &[BTreeMap<usize, FileImports>],
+    item_scopes: &[BTreeMap<usize, FileImports>],
 ) -> Result<(), ManifestError> {
     let mut edges = BTreeMap::<&str, Vec<(&str, &Path, Span)>>::new();
-    for ((u, scope), specs) in units.iter().zip(scopes).zip(spec_scopes) {
+    for ((u, scope), specs) in units.iter().zip(scopes).zip(item_scopes) {
         for target in std::iter::once(scope)
             .chain(specs.values())
             .flat_map(|s| s.values().flatten())
@@ -704,21 +755,20 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
         .iter()
         .map(|u| symbols.imports(u, u.ast.imports.iter(), true))
         .collect::<Result<Vec<_>, _>>()?;
-    let spec_scopes = units
+    let item_scopes = units
         .iter()
         .map(|u| {
             let mut scopes = BTreeMap::new();
             for item in &u.ast.items {
-                if let TopItemKind::Spec(spec) = &item.kind
-                    && spec.imports().next().is_some()
-                {
-                    scopes.insert(item.span.start, symbols.imports(u, spec.imports(), false)?);
+                let mut imports = item.kind.scoped_imports().peekable();
+                if imports.peek().is_some() {
+                    scopes.insert(item.span.start, symbols.imports(u, imports, false)?);
                 }
             }
             Ok(scopes)
         })
         .collect::<Result<Vec<_>, ManifestError>>()?;
-    check_cycles(units, &scopes, &spec_scopes)?;
+    check_cycles(units, &scopes, &item_scopes)?;
     symbols.struct_aliases = struct_aliases(units, &scopes, &symbols)?;
     let has_specs = units.iter().any(|u| {
         u.ast
@@ -727,7 +777,7 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
             .any(|i| matches!(i.kind, TopItemKind::Spec(_)))
     });
     let mut map = ResolutionMap::default();
-    for ((u, imports), spec_scopes) in units.iter_mut().zip(scopes).zip(spec_scopes) {
+    for ((u, imports), item_scopes) in units.iter_mut().zip(scopes).zip(item_scopes) {
         u.ast.origin = Some(ModuleSource {
             module: u.module_key.clone(),
             file: u.path.clone(),
@@ -748,6 +798,7 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
             }
         }
         let mut binder = Bind {
+            file: &u.path,
             module: &u.module_key,
             imports: &imports,
             symbols: &symbols,
@@ -757,13 +808,13 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
             member_scope: BTreeMap::new(),
             spec_scope: String::new(),
             local_member_reads: Default::default(),
-            spec_imports: None,
+            scoped_imports: None,
             unbound_values: Default::default(),
             lock_reads: Default::default(),
             references: Default::default(),
         };
         for item in &mut u.ast.items {
-            binder.spec_imports = spec_scopes.get(&item.span.start);
+            binder.scoped_imports = item_scopes.get(&item.span.start);
             let track = has_specs
                 && matches!(
                     item.kind,
@@ -876,6 +927,7 @@ fn struct_aliases(
             continue;
         };
         let binder = Bind {
+            file: &u.path,
             module,
             imports,
             symbols,
@@ -883,7 +935,7 @@ fn struct_aliases(
             member_scope: BTreeMap::new(),
             spec_scope: String::new(),
             local_member_reads: Default::default(),
-            spec_imports: None,
+            scoped_imports: None,
             unbound_values: Default::default(),
             lock_reads: Default::default(),
             references: Default::default(),
@@ -937,6 +989,7 @@ fn struct_aliases(
     Ok(resolved)
 }
 struct Bind<'a> {
+    file: &'a Path,
     module: &'a str,
     member_scope: BTreeMap<String, trout_syntax::ast::Path>,
     spec_scope: String,
@@ -944,7 +997,7 @@ struct Bind<'a> {
     locals: BTreeSet<String>,
     type_params: BTreeSet<String>,
     imports: &'a FileImports,
-    spec_imports: Option<&'a FileImports>,
+    scoped_imports: Option<&'a FileImports>,
     unbound_values: BTreeSet<usize>,
     lock_reads: RefCell<Option<BTreeSet<LockRead>>>,
     dependencies: &'a BTreeMap<String, String>,
@@ -983,7 +1036,7 @@ impl Bind<'_> {
         }
     }
     fn binding(&self, name: &str, space: Space) -> Option<&ImportTarget> {
-        self.spec_imports
+        self.scoped_imports
             .into_iter()
             .chain([self.imports])
             .filter_map(|s| s.get(name))
@@ -1161,7 +1214,7 @@ impl Bind<'_> {
         };
         if head == "std"
             && !self
-                .spec_imports
+                .scoped_imports
                 .into_iter()
                 .chain([self.imports])
                 .flat_map(|s| s.values().flatten())

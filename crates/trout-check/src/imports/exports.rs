@@ -26,22 +26,50 @@ impl Symbols {
         for segment in segments {
             path.push_str("::");
             path.push_str(segment);
-            if let Some(export) = self.exports.get(&path) {
-                path.clone_from(&export.target.module);
-                if let Some(d) = &export.target.declaration {
-                    path.push_str("::");
-                    path.push_str(&d.name);
-                }
-                changed = true;
-            } else if pending(&path) {
-                return Err(path);
-            }
+            changed |= self.expand_binding(&mut path, &pending)?;
         }
         Ok(if changed {
             Cow::Owned(path)
         } else {
             Cow::Borrowed(full)
         })
+    }
+
+    fn expand_binding(
+        &self,
+        path: &mut String,
+        pending: impl Fn(&str) -> bool,
+    ) -> Result<bool, String> {
+        if let Some(export) = self.exports.get(path) {
+            path.clone_from(&export.target.module);
+            if let Some(d) = &export.target.declaration {
+                path.push_str("::");
+                path.push_str(&d.name);
+            }
+            Ok(true)
+        } else if pending(path) {
+            Err(path.clone())
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Cache only fully resolved prefixes. An unfinished dependency must still
+    /// suspend the current DFS frame so cycles have the same path as single imports.
+    fn expand_export_group(
+        &self,
+        source: &str,
+        prefixes: &mut BTreeMap<String, String>,
+        pending: impl Fn(&str) -> bool,
+    ) -> Result<String, String> {
+        let (prefix, leaf) = source.rsplit_once("::").expect("group member has a prefix");
+        if !prefixes.contains_key(prefix) {
+            let owner = self.expand_exports(prefix, &pending)?.into_owned();
+            prefixes.insert(prefix.to_owned(), owner);
+        }
+        let mut target = format!("{}::{leaf}", prefixes[prefix]);
+        self.expand_binding(&mut target, pending)?;
+        Ok(target)
     }
 
     pub(super) fn collect_exports(&mut self, units: &[BoundUnit]) -> Result<(), ManifestError> {
@@ -51,11 +79,17 @@ impl Symbols {
             source: String,
         }
         let mut pending = BTreeMap::<String, Site>::new();
+        let mut order = Vec::new();
         for unit in units {
+            let mut group_prefix = None;
             for import in unit.ast.imports.iter().filter(|i| i.reexport) {
                 let name = import.alias.as_deref().unwrap_or(import.path.last_ident());
                 let path = format!("{}::{name}", unit.module_key);
-                let source = self.absolute_import(unit, import)?;
+                let source = if let Some(group) = &import.group {
+                    self.group_path(unit, import, group, &mut group_prefix, false)?
+                } else {
+                    self.absolute_import(unit, &import.path, import.span)?
+                };
                 if !unit.module_key.contains("::")
                     && let Some(dep) = unit.dep_aliases.get(name)
                     && dep != &source
@@ -93,6 +127,7 @@ impl Symbols {
                 {
                     return Err(conflict(&module.file, Span::default()));
                 }
+                order.push(path.clone());
                 pending.insert(
                     path,
                     Site {
@@ -103,7 +138,11 @@ impl Symbols {
                 );
             }
         }
-        while let Some(root) = pending.keys().next().cloned() {
+        let mut prefixes = BTreeMap::new();
+        for root in order {
+            if !pending.contains_key(&root) {
+                continue;
+            }
             let mut stack = vec![root.clone()];
             let mut active = BTreeSet::from([root]);
             while let Some(path) = stack.last() {
@@ -113,9 +152,14 @@ impl Symbols {
                     || format!("{}:{}..{}", site.unit.path.display(), span.start, span.end);
                 // A physical module may be publicly bound under its existing name.
                 let identity = path == &site.source && self.modules.contains_key(path);
-                let full = match self.expand_exports(&site.source, |p| {
-                    (!identity || p != path) && pending.contains_key(p)
-                }) {
+                let unresolved = |p: &str| (!identity || p != path) && pending.contains_key(p);
+                let expanded = if site.import.group.is_some() {
+                    self.expand_export_group(&site.source, &mut prefixes, unresolved)
+                        .map(Cow::Owned)
+                } else {
+                    self.expand_exports(&site.source, unresolved)
+                };
+                let full = match expanded {
                     Ok(full) => full,
                     Err(next) if active.insert(next.clone()) => {
                         stack.push(next);

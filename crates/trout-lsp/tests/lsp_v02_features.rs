@@ -454,3 +454,46 @@ fn diagnostics_use_the_source_and_range_of_the_defining_document() {
     assert!(diagnostics(1).1.is_empty());
     assert_eq!(diagnostics(2), diagnostics(0));
 }
+
+#[test]
+fn grouped_import_diagnostic_clears_after_fixing_the_member() {
+    let uri = file_uri(Path::new("/groups/main.tr"));
+    let malformed = "use std::bytes::codec::{signed16, bad as }";
+    let missing = "use std::bytes::codec::{signed16, bad as second}";
+    let fixed = missing.replace("bad", "signed16");
+    let change = |src: &str| {
+        frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{uri}"}},"contentChanges":[{{"text":"{src}"}}]}}}}"#
+        ))
+    };
+    let msgs = run_session(&[
+        frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","text":"{malformed}"}}}}}}"#
+        )),
+        change(missing),
+        change(&fixed),
+    ]);
+    let diagnostics: Vec<_> = msgs
+        .iter()
+        .filter_map(|m| {
+            let params = json_obj_get(m, "params")?;
+            let JsonVal::Array(d) = json_obj_get(params, "diagnostics")? else {
+                return None;
+            };
+            Some(d)
+        })
+        .collect();
+    assert_eq!(diagnostics.len(), 3);
+    for (i, src, token) in [(0, malformed, "}"), (1, missing, "bad as second")] {
+        let range = json_obj_get(&diagnostics[i][0], "range").unwrap();
+        let start = src.find(token).unwrap();
+        for (which, offset) in [("start", start), ("end", start + token.len())] {
+            assert_eq!(
+                json_obj_get(json_obj_get(range, which).unwrap(), "character").and_then(json_int),
+                Some(offset as i128),
+                "{diagnostics:?}"
+            );
+        }
+    }
+    assert!(diagnostics[2].is_empty(), "{diagnostics:?}");
+}
