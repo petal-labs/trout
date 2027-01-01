@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 
 from describe_bench import measure_command
-from namespace_bench import digest, write_sources
+from namespace_bench import concurrency, digest, write_sources
 from run import sha256_file
 
 
@@ -52,7 +52,12 @@ def sample(binary, root, sources, phase):
         raise ValueError(f"{phase}: unexpected diagnostics or verdicts {failures}")
     if phase == "retarget" and verdicts["caller"] != "refuted":
         raise ValueError("retargeted precondition must produce a counterexample")
+    hits = report["disk_proof_hits"]
+    # The public CLI exposes aggregate hits. All-hit and all-miss runs identify
+    # their complete recheck set; a mixed result cannot identify specific misses.
+    rechecked = [] if hits == len(verdicts) else sorted(verdicts) if hits == 0 else None
     return {
+        "rechecked_symbols": rechecked, "reports_without_a_disk_hit": len(verdicts) - hits,
         "wall_ms": result["wall_ms"], "maxrss_kib": result["maxrss_kib"],
         "vcs": report["total_obligations"], "verdicts": verdicts,
         "disk_hits": report["disk_proof_hits"], "disk_writes": report["disk_proof_writes"],
@@ -96,7 +101,9 @@ if __name__ == "__main__":
                  "sha256": sha256_file(b)} for k, b in binaries.items()}
     runs = capture(binaries, opts.modules, opts.pairs)
     with gzip.open(opts.out, "wt", encoding="utf-8") as output:
-        json.dump(dict(tools=tools, modules=opts.modules, pairs=opts.pairs, runs=runs), output)
+        affinity = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None
+        json.dump(dict(tools=tools, host=concurrency.host_info(), affinity=affinity,
+                       modules=opts.modules, pairs=opts.pairs, runs=runs), output)
     for layout in ("same-name", "unique"):
         for phase in ("cold", *EDITS):
             medians = [statistics.median(r["phases"][phase]["wall_ms"] for r in runs
