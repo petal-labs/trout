@@ -785,3 +785,25 @@ fn fixed_c_names_and_contract_wrapper_conflicts_report_both_declarations() {
         );
     }
 }
+
+#[test]
+fn loading_a_sibling_does_not_introduce_its_enum_constructors() {
+    let root = NativeScratch::create().unwrap();
+    write(&root, "side.tr", "pub enum Color { Crimson, Green }");
+    let entry = root.join("main.tr");
+    write(&root, "main.tr", "use side\nfn main() { let c = Crimson }");
+    let err = TroutDb::from_loose_files(&entry, &[])
+        .err()
+        .expect("missing import");
+    assert!(
+        err.to_string().contains("unresolved value `Crimson`"),
+        "{err}"
+    );
+    write(
+        &root,
+        "main.tr",
+        "use side::Color\nfn main() { let c = Color::Crimson }",
+    );
+    let db = TroutDb::from_loose_files(&entry, &[]).unwrap();
+    trout_mir::lower_to_mir("colors", &db.files(), &Default::default()).unwrap();
+}

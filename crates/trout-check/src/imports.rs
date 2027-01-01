@@ -358,7 +358,9 @@ impl Symbols {
                                 matches!(
                                     d.kind,
                                     Kind::Function | Kind::Constant | Kind::Ghost | Kind::Extern
-                                )
+                                ) || (d.kind == Kind::Variant
+                                    && builtin_variant_owner(&d.name).is_none()
+                                    && d.name != "PoolFull")
                             })
                         })
                         .map(|(name, _)| name.clone()),

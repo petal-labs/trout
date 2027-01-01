@@ -3530,9 +3530,7 @@ fn discover_poly_async_instantiations(
     for _ in 0..max_iters {
         let mut changed = false;
         for (qname, _, _, f, _) in all_impl_fns {
-            let caller_is_async = fn_has_direct_async(&f.sig)
-                || async_instantiated.contains(qname)
-                || async_instantiated.contains(&f.sig.name);
+            let caller_is_async = fn_has_direct_async(&f.sig) || async_instantiated.contains(qname);
             if !caller_is_async {
                 continue;
             }
@@ -3620,21 +3618,14 @@ fn expr_passes_async(
                     found = true;
                     return;
                 }
-                let cn = match &callee.kind {
-                    ExprKind::Ident(n) => Some(n.as_str()),
-                    ExprKind::Path(p) => Some(p.last_ident()),
-                    ExprKind::Bracket { target, .. } => match &target.kind {
-                        ExprKind::Ident(n) => Some(n.as_str()),
-                        ExprKind::Path(p) => Some(p.last_ident()),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                if let Some(c) = cn
-                    && (matches!(c, "clock_sleep" | "clock_sleep_ns")
+                if let Some(path) = crate::layout::callee_path(callee)
+                    && (matches!(path.as_ref(), "clock_sleep" | "clock_sleep_ns")
                         || fn_sigs.callee(callee).is_some_and(fn_has_direct_async)
-                        || async_instantiated.contains(c)
-                        || caller_poly_cbs.contains(c))
+                        || fn_sigs
+                            .names
+                            .key(&path)
+                            .is_some_and(|key| async_instantiated.contains(&key))
+                        || caller_poly_cbs.contains(path.as_ref()))
                 {
                     found = true;
                 }

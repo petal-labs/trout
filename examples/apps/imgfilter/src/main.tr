@@ -55,7 +55,7 @@ fn filter_file(mut p: @stack, input_path: Str, output_path: Str, mode: FilterMod
     }
     let img = match ppm::parse_ppm(mut p, raw) {
         Ok(v) => v,
-        Err(PpmPoolFull) => return Err(BudgetExceeded),
+        Err(PpmError::PpmPoolFull) => return Err(BudgetExceeded),
         Err(e) => return Err(DecodeError(e)),
     }
     let filtered = match filters::try_apply_filter(img.pixels, mode, mut p) {
@@ -69,7 +69,7 @@ fn filter_file(mut p: @stack, input_path: Str, output_path: Str, mode: FilterMod
     let out_img = Image { format: target_fmt, width: img.width, height: img.height, maxval: img.maxval, pixels: filtered }
     let encoded = match ppm::encode_ppm(mut p, out_img, target_fmt) {
         Ok(b) => b,
-        Err(PpmPoolFull) => return Err(BudgetExceeded),
+        Err(PpmError::PpmPoolFull) => return Err(BudgetExceeded),
         Err(e) => return Err(EncodeError(e)),
     }
     let written = match fs::write_file(mut p, output_path, encoded) {
@@ -108,11 +108,11 @@ fn print_usage() ! IO {
 
 fn parse_mode(name: Str, delta: i64) -> Option[FilterMode] {
     if text::eq_ignore_ascii_case(name, "invert") {
-        Some(Invert)
+        Some(FilterMode::Invert)
     } else if text::eq_ignore_ascii_case(name, "grayscale") {
-        Some(Grayscale)
+        Some(FilterMode::Grayscale)
     } else if text::eq_ignore_ascii_case(name, "brighten") {
-        Some(Brighten(delta))
+        Some(FilterMode::Brighten(delta))
     } else {
         None
     }
@@ -120,9 +120,9 @@ fn parse_mode(name: Str, delta: i64) -> Option[FilterMode] {
 
 fn parse_format(name: Str) -> Option[PpmFormat] {
     if text::eq_ignore_ascii_case(name, "p3") {
-        Some(P3)
+        Some(PpmFormat::P3)
     } else if text::eq_ignore_ascii_case(name, "p6") {
-        Some(P6)
+        Some(PpmFormat::P6)
     } else {
         None
     }
@@ -166,15 +166,15 @@ fn run_demo() -> i64 ! IO, FS, Mem {
             return 1
         },
     }
-    let inv_img = Image { format: P3, width: img.width, height: img.height, maxval: img.maxval, pixels: inverted }
-    let p3_bytes = match ppm::encode_ppm(mut p, inv_img, P3) {
+    let inv_img = Image { format: PpmFormat::P3, width: img.width, height: img.height, maxval: img.maxval, pixels: inverted }
+    let p3_bytes = match ppm::encode_ppm(mut p, inv_img, PpmFormat::P3) {
         Ok(b) => b.len,
         Err(_) => {
             let _ = io::eprintln("error: failed to encode P3 demo output")
             return 1
         },
     }
-    let p6_bytes = match ppm::encode_ppm(mut p, inv_img, P6) {
+    let p6_bytes = match ppm::encode_ppm(mut p, inv_img, PpmFormat::P6) {
         Ok(b) => b.len,
         Err(_) => {
             let _ = io::eprintln("error: failed to encode P6 demo output")
@@ -385,7 +385,7 @@ fn run_cli(args: cli::Args) -> i64 ! IO, FS, Mem {
     let _ = w.write_str("imgfilter: mode=")
     let _ = w.write_str(filters::filter_mode_name(mode))
     match mode {
-        Brighten(d) => {
+        FilterMode::Brighten(d) => {
             let _ = w.write_str("(")
             let _ = w.write_i64(d)
             let _ = w.write_str(")")
@@ -460,7 +460,7 @@ fn sim_fs_filter_round_trip() ! FS {
         Err(_) => false,
     })
     // 1. Read P3 -> invert -> write P6 in virtual FS.
-    let inv_report = match filter_file(mut p, "in.ppm", "inv.ppm", Invert, Some(P6)) {
+    let inv_report = match filter_file(mut p, "in.ppm", "inv.ppm", FilterMode::Invert, Some(PpmFormat::P6)) {
         Ok(r) => r,
         Err(_) => {
             assert(false)
@@ -495,7 +495,7 @@ fn sim_fs_filter_round_trip() ! FS {
     assert_eq(inv_img.pixels[4] as i64, 235)
     assert_eq(inv_img.pixels[5] as i64, 5)
     // 2. Read P6 -> brighten(+20) -> write P3 in virtual FS.
-    let bright_report = match filter_file(mut p, "inv.ppm", "bright.ppm", Brighten(20), Some(P3)) {
+    let bright_report = match filter_file(mut p, "inv.ppm", "bright.ppm", FilterMode::Brighten(20), Some(PpmFormat::P3)) {
         Ok(r) => r,
         Err(_) => {
             assert(false)
@@ -506,7 +506,7 @@ fn sim_fs_filter_round_trip() ! FS {
     assert_eq(bright_report.first_g, 255)
     assert_eq(bright_report.first_b, 175)
     // 3. Read P3 -> grayscale -> write P3 in virtual FS.
-    let gray_report = match filter_file(mut p, "in.ppm", "gray.ppm", Grayscale, None) {
+    let gray_report = match filter_file(mut p, "in.ppm", "gray.ppm", FilterMode::Grayscale, None) {
         Ok(r) => r,
         Err(_) => {
             assert(false)
@@ -519,7 +519,7 @@ fn sim_fs_filter_round_trip() ! FS {
     assert_eq(gray_report.first_b, 88)
     // 4. Undersized pool returns BudgetExceeded cleanly.
     pool tiny = StackPool::fixed(16)
-    assert(match filter_file(mut tiny, "in.ppm", "unused.ppm", Invert, None) {
+    assert(match filter_file(mut tiny, "in.ppm", "unused.ppm", FilterMode::Invert, None) {
         Err(BudgetExceeded) => true,
         _ => false,
     })

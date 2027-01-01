@@ -2,8 +2,10 @@
 """Compare #393's response fixture and control from MIR through linked artifacts."""
 import argparse
 import gzip
+import hashlib
 import json
 import os
+import platform
 import re
 import subprocess
 import tempfile
@@ -59,7 +61,7 @@ def inspect(cwd, env, binary, flags, entry, profile):
     return dict(sections=sections, exports=exports, stripped_bytes=size, calls=calls)
 
 
-def trial(directory, binary, probe, profile, flat, tools, first):
+def trial(directory, binary, probe, profile, flat, tools, first, check_reorder):
     files = namespaces.responses(("json", "html"), flat)
     for name, source in files.items():
         target = directory / name
@@ -91,6 +93,15 @@ def trial(directory, binary, probe, profile, flat, tools, first):
     out, row["runtime"] = measured(cmd, directory, env)
     if out != EXPECTED:
         raise ValueError(f"{profile}: output {out!r}")
+    if first and check_reorder and not flat:
+        for name, source in namespaces.responses(("html", "json"), flat).items():
+            (directory / name).write_text(source)
+        out, _ = measured([binary, "build", *flags, "--bin", "-o", "app", "--cache-dir",
+                           "objects", "--json", entry], directory, env)
+        row["reordered_cache_hit"] = json.loads(out)["object_cache_hit"]
+        output, _ = measured(cmd, directory, env)
+        if not row["reordered_cache_hit"] or output != EXPECTED:
+            raise ValueError(f"Reordered imports changed the artifact for {profile}: {out}")
     if first:
         row["artifact"] = inspect(directory, env, binary, flags, entry, profile)
     return row
@@ -100,12 +111,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("parent", "candidate", "mir-probe", "target-runtimes", "out"):
         parser.add_argument("--" + arg, required=True, type=Path)
+    parser.add_argument("--parent-mir-probe", type=Path)
     parser.add_argument("--pairs", type=int, default=30)
     parser.add_argument("--warmups", type=int, default=2)
     args = parser.parse_args()
     binaries = {side: getattr(args, side).resolve(strict=True) for side in ("parent", "candidate")}
     report = dict(versions={k: subprocess.check_output([v, "--version"], text=True).strip()
                             for k, v in binaries.items()}, pairs=args.pairs, warmups=args.warmups, cases={})
+    probes = {"parent": args.parent_mir_probe, "candidate": args.mir_probe}
+    archives = {"native": Path(os.environ["TROUT_RT_ARCHIVE"])}
+    archives.update({p: args.target_runtimes / p / "lib/libtrout_rt.a" for p in PROFILES[2:]})
+    files = {**binaries, **archives, **{k + "_mir": v for k, v in probes.items() if v}}
+    report["sha256"] = {k: run.sha256_file(v) for k, v in files.items()}
+    report["platform"] = platform.platform()
+    report["cpu_affinity"] = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None
+    report["fixtures_sha256"] = {name: {k: hashlib.sha256(v.encode()).hexdigest()
+                                       for k, v in namespaces.responses(("json", "html"), flat).items()}
+                                  for name, flat in (("control", True), ("collision", False))}
     for profile in PROFILES:
         for flat in (True, False):
             case = profile + ("/control" if flat else "/collision")
@@ -114,9 +136,9 @@ def main():
                 pair = {}
                 for side in (("parent", "candidate") if i % 2 == 0 else ("candidate", "parent")):
                     with tempfile.TemporaryDirectory() as tmp:
-                        probe = args.mir_probe.resolve() if side == "candidate" else None
+                        probe = probes[side].resolve() if probes[side] else None
                         pair[side] = trial(Path(tmp), binaries[side], probe, profile, flat,
-                                           args.target_runtimes.resolve(), i == 0)
+                                           args.target_runtimes.resolve(), i == 0, side == "candidate")
                 if i >= 0:
                     rows.append(pair)
             print(case, flush=True)

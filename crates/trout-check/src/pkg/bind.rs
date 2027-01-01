@@ -16,7 +16,8 @@ pub struct BoundUnit {
 }
 
 pub(crate) fn encode_segment(s: &str) -> String {
-    if s.contains("__")
+    if s.starts_with(|c: char| c.is_ascii_digit())
+        || s.contains("__")
         || s.starts_with('_')
         || s.ends_with('_')
         || s.chars().any(|c| !c.is_ascii_alphanumeric() && c != '_')
@@ -60,7 +61,7 @@ pub fn display_pkg_symbol(mangled: &str, fallback_pkg: Option<&str>) -> String {
 fn decode_segment(seg: &str) -> String {
     if let Some((len_s, hex)) = seg.split_once('x')
         && let Ok(expected_len) = len_s.parse::<usize>()
-        && hex.len() == expected_len * 2
+        && expected_len.checked_mul(2) == Some(hex.len())
         && hex.bytes().all(|b| b.is_ascii_hexdigit())
     {
         let mut bytes = Vec::with_capacity(expected_len);

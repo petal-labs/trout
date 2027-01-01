@@ -2615,7 +2615,7 @@ impl<'a> FnLowerer<'a> {
                     let rty = self.index.resolve_type(&cty, &self.subst)?;
                     return self.lower_expr(&cexpr, Some(&rty));
                 }
-                if path.segments.len() >= 2 {
+                if path.segments.len() == 2 {
                     let enum_name = &path.segments[path.segments.len() - 2].name;
                     let var_name = &path.segments[path.segments.len() - 1].name;
                     return self.construct_variant(enum_name, var_name, &[], expected);
@@ -5248,7 +5248,7 @@ impl<'a> FnLowerer<'a> {
                     return self.construct_variant(&ename, n, args, expected);
                 }
             }
-            ExprKind::Path(p) if p.segments.len() >= 2 => {
+            ExprKind::Path(p) if p.segments.len() == 2 => {
                 let ename = &p.segments[p.segments.len() - 2].name;
                 let vname = &p.segments[p.segments.len() - 1].name;
                 if ename == "Option" || ename == "Result" || self.index.enums.contains_key(ename) {
