@@ -467,17 +467,6 @@ impl WorkspaceIndex {
                     TopItemKind::Const(c) => {
                         idx.consts
                             .insert(c.name.clone(), (c.ty.clone(), c.value.clone()));
-                        if let Some(m) = &f.std_module {
-                            let bare = m.strip_prefix("std::").unwrap_or(m);
-                            idx.consts.insert(
-                                format!("{bare}::{}", c.name),
-                                (c.ty.clone(), c.value.clone()),
-                            );
-                            idx.consts.insert(
-                                format!("std::{bare}::{}", c.name),
-                                (c.ty.clone(), c.value.clone()),
-                            );
-                        }
                     }
                     TopItemKind::ExternBlock(ex) => {
                         for sig in &ex.fns {
@@ -503,8 +492,10 @@ impl WorkspaceIndex {
                                     idx.enums.insert(e.name.clone(), e.clone());
                                 }
                                 SpecMemberKind::Const(c) => {
-                                    idx.consts
-                                        .insert(c.name.clone(), (c.ty.clone(), c.value.clone()));
+                                    idx.consts.insert(
+                                        format!("{spec_name}::{}", c.name),
+                                        (c.ty.clone(), c.value.clone()),
+                                    );
                                 }
                                 SpecMemberKind::FnSig(sig)
                                     if sig
@@ -572,6 +563,12 @@ impl WorkspaceIndex {
                                 .insert(sname.clone());
                         }
                         for m in &imp.members {
+                            if let ImplMemberKind::Const(c) = &m.kind {
+                                idx.consts.insert(
+                                    trout_check::callable_keys::static_call_path(imp, &c.name),
+                                    (c.ty.clone(), c.value.clone()),
+                                );
+                            }
                             if trout_check::is_test_attrs(&m.attrs) && !tests.any() {
                                 continue;
                             }
@@ -1799,6 +1796,11 @@ impl<'a> FnLowerer<'a> {
                 .consts
                 .get(n)
                 .and_then(|(_, e)| self.eval_const_u64(e)),
+            ExprKind::Path(p) => self
+                .index
+                .consts
+                .get(p.owner_key().as_ref())
+                .and_then(|(_, e)| self.eval_const_u64(e)),
             ExprKind::Binary { op, lhs, rhs } => {
                 let l = self.eval_const_u64(lhs)?;
                 let r = self.eval_const_u64(rhs)?;
@@ -2449,7 +2451,7 @@ impl<'a> FnLowerer<'a> {
                 Err(err(format!("unknown identifier `{name}`")))
             }
             ExprKind::Path(path) => {
-                let disp = path.display_str();
+                let disp = path.owner_key().into_owned();
                 match disp.as_str() {
                     "i8::MIN" => {
                         return Ok(LoweredVal::Scalar {
@@ -2616,13 +2618,6 @@ impl<'a> FnLowerer<'a> {
                 if path.segments.len() >= 2 {
                     let enum_name = &path.segments[path.segments.len() - 2].name;
                     let var_name = &path.segments[path.segments.len() - 1].name;
-                    if self.index.enums.contains_key(enum_name) {
-                        return self.construct_variant(enum_name, var_name, &[], expected);
-                    }
-                    if let Some((cty, cexpr)) = self.index.consts.get(var_name).cloned() {
-                        let rty = self.index.resolve_type(&cty, &self.subst)?;
-                        return self.lower_expr(&cexpr, Some(&rty));
-                    }
                     return self.construct_variant(enum_name, var_name, &[], expected);
                 }
                 Err(err(format!("unsupported path `{disp}`")))
@@ -5898,7 +5893,7 @@ impl<'a> FnLowerer<'a> {
                 None
             }
             ExprKind::Path(p) => {
-                let disp = p.display_str();
+                let disp = p.owner_key().into_owned();
                 if let Some((cty, _)) = self.index.consts.get(&disp) {
                     return self.index.resolve_type(cty, &self.subst).ok();
                 }
@@ -5923,15 +5918,6 @@ impl<'a> FnLowerer<'a> {
                     if prim.is_some() {
                         return prim;
                     }
-                }
-                if p.segments.len() >= 2
-                    && !self
-                        .index
-                        .enums
-                        .contains_key(&p.segments[p.segments.len() - 2].name)
-                    && let Some((cty, _)) = self.index.consts.get(p.last_ident())
-                {
-                    return self.index.resolve_type(cty, &self.subst).ok();
                 }
                 None
             }

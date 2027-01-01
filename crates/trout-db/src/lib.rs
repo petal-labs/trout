@@ -1299,16 +1299,19 @@ mod tests {
                 }
             }
         "#;
-        let caller_src = r#"
+        let caller_src = r#"use svc
             pub fn parent_op(x: u64) -> u64 ! Async {
-                let r: u64 = child_op(x).await
+                let r: u64 = svc::net::svc::child_op(x).await
                 r
             }
         "#;
 
-        db.set_file("svc.spec.tr", spec_src).unwrap();
-        db.set_file("callee.tr", callee_v1).unwrap();
-        db.set_file("caller.tr", caller_src).unwrap();
+        db.set_files([
+            ("caller.tr".into(), caller_src.into()),
+            ("svc.spec.tr".into(), spec_src.into()),
+            ("svc.tr".into(), callee_v1.into()),
+        ])
+        .unwrap();
 
         // Initial proof & layout queries for parent_op
         let p1 = db.query_proof("parent_op", caller_src, &["net.svc".into()], || {
@@ -1329,7 +1332,7 @@ mod tests {
                 }
             }
         "#;
-        db.set_file("callee.tr", callee_v2).unwrap();
+        db.set_file("svc.tr", callee_v2).unwrap();
 
         // Caller proof MUST be a cache HIT (0 re-verifications!)
         let p2 = db.query_proof("parent_op", caller_src, &["net.svc".into()], || {
@@ -1379,9 +1382,10 @@ mod tests {
                 a + b
             }
         "#;
-        let caller_src = r#"
+        let caller_src = r#"use svc
+            use comb::retry_twice
             pub fn async_caller(x: u64) -> u64 ! Async {
-                let r: u64 = retry_twice[!Async](x, |v| child_op(v).await)
+                let r: u64 = retry_twice[!Async](x, |v| svc::net::svc::child_op(v).await)
                 r
             }
             pub fn sync_caller(x: u64) -> u64 {
@@ -1389,10 +1393,17 @@ mod tests {
             }
         "#;
 
-        db.set_file("svc.spec.tr", spec_src).unwrap();
-        db.set_file("callee.tr", callee_v1).unwrap();
-        db.set_file("comb.tr", comb_v1).unwrap();
-        db.set_file("caller.tr", caller_src).unwrap();
+        db.set_files([
+            ("caller.tr".into(), caller_src.into()),
+            ("svc.spec.tr".into(), spec_src.into()),
+            ("svc.tr".into(), callee_v1.into()),
+            ("comb.tr".into(), comb_v1.into()),
+        ])
+        .unwrap();
+        let comb_instance = format!(
+            "{}[!Async]",
+            trout_check::pkg::qualified_pkg_symbol("<loose>::comb", "retry_twice")
+        );
 
         let checked = db.check(CheckOptions {
             strict_verify: false,
@@ -1409,7 +1420,7 @@ mod tests {
             ProofStatus::proven("sha256:poly_initial", ProofTier::Tier0Builtin, "sha256:pk1")
         });
         assert!(p1.is_proven());
-        let comb_l1 = db.query_async_frame_layout("retry_twice[!Async]").unwrap();
+        let comb_l1 = db.query_async_frame_layout(&comb_instance).unwrap();
         let caller_l1 = db.query_async_frame_layout("async_caller").unwrap();
         assert!(caller_l1.total_size >= comb_l1.total_size);
 
@@ -1423,7 +1434,7 @@ mod tests {
                 }
             }
         "#;
-        db.set_file("callee.tr", callee_v2).unwrap();
+        db.set_file("svc.tr", callee_v2).unwrap();
 
         let p2 = db.query_proof("async_caller", caller_src, &["net.svc".into()], || {
             panic!(
@@ -1458,7 +1469,7 @@ mod tests {
         assert_eq!(p1, p3);
         assert_eq!(db.metrics.proof_cache_hits, 2);
 
-        let comb_l2 = db.query_async_frame_layout("retry_twice[!Async]").unwrap();
+        let comb_l2 = db.query_async_frame_layout(&comb_instance).unwrap();
         let caller_l3 = db.query_async_frame_layout("async_caller").unwrap();
         assert!(
             comb_l2.total_size > comb_l1.total_size,
@@ -1837,15 +1848,18 @@ mod tests {
                 }
             }
         "#;
-        let worker_src = r#"
+        let worker_src = r#"use svc
             pub fn parent_worker(x: i64) -> i64 ! Async {
-                let r: i64 = handle(x).await
+                let r: i64 = svc::work::svc::handle(x).await
                 r
             }
         "#;
-        db.set_file("svc.spec.tr", spec_src).unwrap();
-        db.set_file("impl.tr", impl_v1).unwrap();
-        db.set_file("worker.tr", worker_src).unwrap();
+        db.set_files([
+            ("worker.tr".into(), worker_src.into()),
+            ("svc.spec.tr".into(), spec_src.into()),
+            ("svc.tr".into(), impl_v1.into()),
+        ])
+        .unwrap();
 
         db.set_target(TargetProfile::LINUX_X64);
         let b64 = db.query_task_group_budget("parent_worker", 16).unwrap();
@@ -1871,7 +1885,7 @@ mod tests {
                 }
             }
         "#;
-        db.set_file("impl.tr", impl_v2).unwrap();
+        db.set_file("svc.tr", impl_v2).unwrap();
         let p2 = db.query_proof("parent_worker", worker_src, &["work.svc".into()], || {
             panic!("caller proof must remain valid when only callee child StackPool size changes");
         });

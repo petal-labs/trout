@@ -127,6 +127,7 @@ struct Module {
     dependency: bool,
     names: BTreeMap<String, Vec<Arc<DeclarationTarget>>>,
     spec_prefixes: BTreeSet<String>,
+    spec_constants: BTreeMap<String, BTreeSet<String>>,
     variants: BTreeSet<(String, String)>,
     /// Spec-owned records and enums, indexed by leaf within their declaring spec.
     nested_types: BTreeMap<String, BTreeSet<String>>,
@@ -208,6 +209,7 @@ impl Symbols {
                     dependency: u.is_dependency,
                     names: BTreeMap::new(),
                     spec_prefixes: BTreeSet::new(),
+                    spec_constants: BTreeMap::new(),
                     variants: BTreeSet::new(),
                     nested_types: BTreeMap::new(),
                 });
@@ -242,6 +244,13 @@ impl Symbols {
                         if let TopItemKind::Spec(spec) = &i.kind {
                             spec_name = spec.path.display_str().replace('.', "::");
                             for member in &spec.members {
+                                if let SpecMemberKind::Const(c) = &member.kind {
+                                    module
+                                        .spec_constants
+                                        .entry(spec_name.clone())
+                                        .or_default()
+                                        .insert(c.name.clone());
+                                }
                                 let leaf = match &member.kind {
                                     SpecMemberKind::Struct(s) => &s.name,
                                     SpecMemberKind::Enum(e) => &e.name,

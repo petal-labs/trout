@@ -723,6 +723,33 @@ fn build_definition(state: &LspState, uri: &str, pos: (usize, usize)) -> JsonVal
         }
     }
 
+    // The binder records the original definition before replacing a qualified path or alias.
+    let offset = crate::positions::lsp_pos_to_offset(src, pos.0, pos.1);
+    let local_path = trout_check::paths::path_from_uri(uri);
+    for path in local_path
+        .as_deref()
+        .into_iter()
+        .chain([std::path::Path::new(uri)])
+    {
+        if let Some((_, reference)) = state.db.resolutions().references(path).find(|(span, r)| {
+            span.start <= offset && offset < span.end && r.remaining_segments == 0
+        }) {
+            let dest = &reference.declaration.file;
+            let target_uri = if dest.is_absolute() {
+                trout_check::paths::file_uri(dest)
+            } else {
+                dest.display().to_string()
+            };
+            if let Some(source) = state.raw_docs.get(&target_uri) {
+                return make_location(
+                    &target_uri,
+                    reference.declaration.span,
+                    &EditorMap::new(&target_uri, source),
+                );
+            }
+        }
+    }
+
     // 2. Look up symbol across all files in the multi-file workspace
     let symbols = state.index_symbols();
     let best = symbols

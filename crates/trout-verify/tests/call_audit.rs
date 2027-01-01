@@ -43,9 +43,9 @@ fn static_call_spellings_preserve_the_contract() {
         "spec Budget { pub fn spend(left: i64) -> i64 req left >= 1 }
         impl Budget { pub fn spend(left: i64) -> i64 { left - 1 } }
         fn debit(n: i64) -> i64 req n > 0 { n - 1 }
-        fn bare() -> i64 { spend(0) }
-        fn qualified() -> i64 { debit(0) }
-        fn guarded(n: i64) -> i64 req n > 0 { spend(n) }",
+        fn bare() -> i64 { debit(0) }
+        fn qualified() -> i64 { Budget::spend(0) }
+        fn guarded(n: i64) -> i64 req n > 0 { Budget::spend(n) }",
     );
     refuted(&reports, "bare");
     refuted(&reports, "qualified");
@@ -66,7 +66,7 @@ fn function_arguments_check_the_value_passed_by_the_callback_invoker() {
         fn apply(f: fn(i64) -> i64, n: i64) -> i64 { f(n - 1) }
         fn forward(g: fn(i64) -> i64, n: i64) -> i64 { apply(g, n) }
         fn bad() -> i64 { apply(Budget::spend, 1) }
-        fn forwarded() -> i64 { forward(spend, 1) }
+        fn forwarded() -> i64 { forward(Budget::spend, 1) }
         fn ok() -> i64 { apply(Budget::spend, 2) }",
     );
     refuted(&reports, "bad");

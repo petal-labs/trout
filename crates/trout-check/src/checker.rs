@@ -8,8 +8,7 @@ pub use task_group::{TransferClass, group_connection_handle};
 pub use threads::thread_handle;
 
 use crate::layout::{
-    AsyncFrameLayout, StructLayoutInfo, compute_async_frame_layout,
-    compute_poly_async_frame_layout, compute_struct_layout,
+    AsyncFrameLayout, StructLayoutInfo, compute_async_frame_layout_inner, compute_struct_layout,
 };
 use crate::manifest::TroutManifest;
 use crate::pkg::{PackagePolicy, display_pkg_symbol};
@@ -487,7 +486,15 @@ pub fn check_workspace_with_policy(
                     for m in &imp.members {
                         if let ImplMemberKind::Fn(f) = &m.kind {
                             let is_ver = !(item_unverified || has_attr(&m.attrs, "unverified"));
-                            let qname = format!("{prefix}::{}", f.sig.name);
+                            let qname = if crate::callable_keys::has_receiver(&f.sig) {
+                                format!(
+                                    "{}::{}",
+                                    imp.receiver_key().unwrap_or_else(|| imp.path.owner_key()),
+                                    f.sig.name
+                                )
+                            } else {
+                                format!("{prefix}::{}", f.sig.name)
+                            };
                             // The trust audit (and so a release record) names the member by
                             // its report symbol, which keeps impls of one spec apart.
                             let symbol = crate::callable_keys::member_symbol(imp, &f.sig.name);
@@ -576,28 +583,52 @@ pub fn check_workspace_with_policy(
     // 1. Collect all concrete `! Async` / `[!E: Async]` functions and discover all `[!E]`
     //    effect-polymorphic combinators instantiated with `Async`.
     let poly_async_targets = discover_poly_async_instantiations(&all_impl_fns, &fn_sigs);
-    let mut short_frames: BTreeMap<String, AsyncFrameLayout> = BTreeMap::new();
-    let max_iters = (all_impl_fns.len() + 2).min(16);
+    let mut frames = BTreeMap::new();
+    let mut functions = Vec::new();
+    for (qname, _, _, f, file_idx) in &all_impl_fns {
+        let direct = fn_has_direct_async(&f.sig);
+        if !direct && !poly_async_targets.contains(qname) {
+            continue;
+        }
+        let mut targets = BTreeMap::new();
+        visit::block(&f.body, &mut |e| {
+            if let ExprKind::Call { callee, .. } = &e.kind {
+                let key = resolved_calls
+                    .get(&(*file_idx, e.span))
+                    .and_then(|r| r.method.as_ref()?.key.clone())
+                    .or_else(|| {
+                        crate::layout::callee_path(callee).and_then(|p| fn_sigs.names.key(&p))
+                    });
+                if let Some(key) = key {
+                    targets.insert(callee.span.start, key);
+                }
+            }
+        });
+        let key = if direct {
+            qname.clone()
+        } else {
+            format!("{qname}[!Async]")
+        };
+        functions.push((key, f, !direct, targets));
+    }
+    let max_iters = (functions.len() + 2).min(16);
     for _ in 0..max_iters {
         let mut changed = false;
-        for (qname, _, _, f, _) in &all_impl_fns {
-            if fn_has_direct_async(&f.sig) {
-                let layout = compute_async_frame_layout(f, &struct_layouts, &short_frames);
-                if short_frames.get(&f.sig.name) != Some(&layout) {
-                    short_frames.insert(f.sig.name.clone(), layout.clone());
+        for (symbol, f, poly, targets) in &functions {
+            if let Some(layout) = compute_async_frame_layout_inner(
+                f,
+                &struct_layouts,
+                &frames,
+                crate::TargetProfile::LINUX_X64,
+                *poly,
+                targets,
+            ) {
+                let key = symbol.replace('.', "::");
+                if frames.get(&key) != Some(&layout) {
+                    frames.insert(key, layout.clone());
                     changed = true;
                 }
-                async_frames.insert(qname.clone(), layout);
-            } else if poly_async_targets.contains(qname) || poly_async_targets.contains(&f.sig.name)
-            {
-                let layout = compute_poly_async_frame_layout(f, &struct_layouts, &short_frames);
-                let short_key = format!("{}[!Async]", f.sig.name);
-                let q_key = format!("{qname}[!Async]");
-                if short_frames.get(&short_key) != Some(&layout) {
-                    short_frames.insert(short_key, layout.clone());
-                    changed = true;
-                }
-                async_frames.insert(q_key, layout);
+                async_frames.insert(symbol.clone(), layout);
             }
         }
         if !changed {
@@ -3489,17 +3520,11 @@ fn discover_poly_async_instantiations(
     all_impl_fns: &[ImplFn<'_>],
     fn_sigs: &CallableSigs,
 ) -> BTreeSet<String> {
-    let poly_short_to_q: BTreeMap<String, Vec<String>> = {
-        let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (qname, _, _, f, _) in all_impl_fns {
-            if fn_is_async_polymorphic(&f.sig) {
-                map.entry(f.sig.name.clone())
-                    .or_default()
-                    .push(qname.clone());
-            }
-        }
-        map
-    };
+    let poly: BTreeMap<_, _> = all_impl_fns
+        .iter()
+        .filter(|(_, _, _, f, _)| fn_is_async_polymorphic(&f.sig))
+        .map(|(q, ..)| (q.replace('.', "::"), q.as_str()))
+        .collect();
     let mut async_instantiated: BTreeSet<String> = BTreeSet::new();
     let max_iters = (all_impl_fns.len() + 2).min(12);
     for _ in 0..max_iters {
@@ -3532,43 +3557,25 @@ fn discover_poly_async_instantiations(
                 let ExprKind::Call { callee, args } = &e.kind else {
                     return;
                 };
-                let (target_name, explicit_async) = match &callee.kind {
-                    ExprKind::Bracket { target, items } => {
-                        let ea = items
-                            .iter()
-                            .any(|it| matches!(it, BracketItem::Effect(ef) if ef.name == "Async"));
-                        let tn = match &target.kind {
-                            ExprKind::Ident(n) => Some(n.as_str()),
-                            ExprKind::Path(p) => Some(p.last_ident()),
-                            _ => None,
-                        };
-                        (tn, ea)
-                    }
-                    ExprKind::Ident(n) => (Some(n.as_str()), false),
-                    ExprKind::Path(p) => (Some(p.last_ident()), false),
-                    _ => (None, false),
-                };
-                let Some(tname) = target_name else {
+                let explicit_async = matches!(&callee.kind, ExprKind::Bracket { items, .. }
+                    if items.iter().any(|it| matches!(it, BracketItem::Effect(e) if e.name == "Async")));
+                let Some(target) =
+                    crate::layout::callee_path(callee).and_then(|p| fn_sigs.names.key(&p))
+                else {
                     return;
                 };
-                if !poly_short_to_q.contains_key(tname) {
-                    return;
-                }
-                let has_async_arg = explicit_async
-                    || args.iter().any(|a| {
-                        expr_passes_async(&a.expr, fn_sigs, &async_instantiated, &caller_poly_cbs)
-                    });
-                if has_async_arg {
-                    if async_instantiated.insert(tname.to_string()) {
-                        changed = true;
-                    }
-                    if let Some(qnames) = poly_short_to_q.get(tname) {
-                        for q in qnames {
-                            if async_instantiated.insert(q.clone()) {
-                                changed = true;
-                            }
-                        }
-                    }
+                if let Some(&symbol) = poly.get(&target)
+                    && (explicit_async
+                        || args.iter().any(|a| {
+                            expr_passes_async(
+                                &a.expr,
+                                fn_sigs,
+                                &async_instantiated,
+                                &caller_poly_cbs,
+                            )
+                        }))
+                {
+                    changed |= async_instantiated.insert(symbol.to_string());
                 }
             });
         }

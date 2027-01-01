@@ -86,6 +86,7 @@ pub fn check_definitions(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagno
         })
         .collect();
     let mut keys = Keys::default();
+    let mut constants = BTreeSet::new();
     for file in files {
         let pkg = file.package_id.as_deref();
         for item in &file.items {
@@ -102,6 +103,16 @@ pub fn check_definitions(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagno
                         }
                     }
                 }
+                TopItemKind::Spec(spec) => {
+                    for member in &spec.members {
+                        if let SpecMemberKind::Const(c) = &member.kind {
+                            let key = format!("{}::{}", spec.path.owner_key(), c.name);
+                            if !constants.insert(key.clone()) {
+                                diagnostics.push(duplicate(&key, pkg, member.span));
+                            }
+                        }
+                    }
+                }
                 TopItemKind::Impl(imp) => {
                     let ty = imp.receiver_key().unwrap_or_else(|| imp.path.owner_key());
                     let lowered_on = callable_keys::impl_struct(imp, |s| {
@@ -110,6 +121,12 @@ pub fn check_definitions(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagno
                             || callable_keys::is_builtin_receiver_type(s)
                     });
                     for m in &imp.members {
+                        if let ImplMemberKind::Const(c) = &m.kind {
+                            let key = callable_keys::static_call_path(imp, &c.name);
+                            if !constants.insert(key.clone()) {
+                                diagnostics.push(duplicate(&key, pkg, m.span));
+                            }
+                        }
                         let ImplMemberKind::Fn(d) = &m.kind else {
                             continue;
                         };

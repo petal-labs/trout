@@ -210,6 +210,7 @@ pub fn helper_add(a: i64, b: i64) -> i64 {
 }
 ";
     let main_src = "\
+use helper_add
 pub fn run_calc(x: i64) -> i64 {
     let acc = helper_add(x, 1)
     helper_add(acc, 2)
@@ -259,21 +260,21 @@ pub fn run_calc(x: i64) -> i64 {
         frame(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
     ]);
 
-    // References including declaration: 1 in lib.tr + 2 in main.tr = 3 (comment/string ignored!)
+    // References including declaration: 1 in lib.tr + one import and two calls in main.tr = 4 (comment/string ignored!)
     let JsonVal::Array(refs_all) = json_obj_get(response_by_id(&msgs, 2), "result").unwrap() else {
         panic!("expected array");
     };
-    assert_eq!(refs_all.len(), 3, "expected 3 references: {refs_all:?}");
+    assert_eq!(refs_all.len(), 4, "expected 4 references: {refs_all:?}");
 
-    // References excluding declaration: 2 call sites in main.tr
+    // References excluding declaration: one import and two calls in main.tr
     let JsonVal::Array(refs_no_decl) = json_obj_get(response_by_id(&msgs, 3), "result").unwrap()
     else {
         panic!("expected array");
     };
     assert_eq!(
         refs_no_decl.len(),
-        2,
-        "expected 2 non-decl references: {refs_no_decl:?}"
+        3,
+        "expected 3 non-decl references: {refs_no_decl:?}"
     );
 
     // prepareRename
@@ -287,7 +288,7 @@ pub fn run_calc(x: i64) -> i64 {
         Some(&JsonVal::Null)
     );
 
-    // Cross-file rename edits both lib.tr (1) and main.tr (2)
+    // Cross-file rename edits both lib.tr (1) and main.tr (3)
     let rename_ws = json_obj_get(response_by_id(&msgs, 6), "result").unwrap();
     let changes = json_obj_get(rename_ws, "changes").unwrap();
     let JsonVal::Array(lib_edits) = json_obj_get(changes, lib_uri).unwrap() else {
@@ -297,7 +298,7 @@ pub fn run_calc(x: i64) -> i64 {
         panic!("expected main edits");
     };
     assert_eq!(lib_edits.len(), 1);
-    assert_eq!(main_edits.len(), 2);
+    assert_eq!(main_edits.len(), 3);
 
     // Local rename `acc` -> `total` affects ONLY lib.tr (2 edits), NOT main.tr
     let local_ws = json_obj_get(response_by_id(&msgs, 7), "result").unwrap();

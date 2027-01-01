@@ -230,7 +230,8 @@ pub fn compute_type_layout_checked(
                     _ => TypeLayout { size: 8, align: 8 },
                 });
             }
-            let name = path.last_ident();
+            let key = path.owner_key();
+            let name = key.as_ref();
             if let Some(p) = primitive_layout_for_target(name, target) {
                 Some(p)
             } else if let Some(s) = known_structs.get(name) {
@@ -360,7 +361,14 @@ pub fn compute_async_frame_layout_for_target(
     target: crate::TargetProfile,
     poly_async: bool,
 ) -> Option<AsyncFrameLayout> {
-    compute_async_frame_layout_inner(fn_decl, known_structs, callee_frames, target, poly_async)
+    compute_async_frame_layout_inner(
+        fn_decl,
+        known_structs,
+        callee_frames,
+        target,
+        poly_async,
+        &BTreeMap::new(),
+    )
 }
 
 /// Computes the concrete `FutureFrame` layout for an effect-polymorphic `[!E]` function
@@ -453,6 +461,7 @@ fn eval_const_size_expr(expr: &Expr) -> Option<u64> {
 }
 
 struct FrameAcc<'a> {
+    targets: &'a BTreeMap<usize, String>,
     known_structs: &'a BTreeMap<String, StructLayoutInfo>,
     callee_frames: &'a BTreeMap<String, AsyncFrameLayout>,
     suspend_callbacks: &'a BTreeSet<String>,
@@ -483,12 +492,13 @@ impl FrameAcc<'_> {
     }
 }
 
-fn compute_async_frame_layout_inner(
+pub(crate) fn compute_async_frame_layout_inner(
     fn_decl: &FnDecl,
     known_structs: &BTreeMap<String, StructLayoutInfo>,
     callee_frames: &BTreeMap<String, AsyncFrameLayout>,
     target: crate::TargetProfile,
     poly_async: bool,
+    targets: &BTreeMap<usize, String>,
 ) -> Option<AsyncFrameLayout> {
     let suspend_callbacks = if poly_async {
         poly_async_callback_params(&fn_decl.sig)
@@ -497,6 +507,7 @@ fn compute_async_frame_layout_inner(
     };
     let mut acc = FrameAcc {
         known_structs,
+        targets,
         callee_frames,
         suspend_callbacks: &suspend_callbacks,
         target,
@@ -556,13 +567,11 @@ fn compute_async_frame_layout_inner(
 fn collect_block_await_locals(blk: &Block, acc: &mut FrameAcc<'_>) -> Option<()> {
     let has_await_after: Vec<bool> = (0..blk.stmts.len())
         .map(|i| {
-            blk.stmts[i..]
-                .iter()
-                .any(|st| stmt_may_suspend(st, acc.callee_frames, acc.suspend_callbacks))
-                || blk
-                    .tail
-                    .as_ref()
-                    .is_some_and(|e| expr_may_suspend(e, acc.callee_frames, acc.suspend_callbacks))
+            blk.stmts[i..].iter().any(|st| {
+                stmt_may_suspend(st, acc.callee_frames, acc.suspend_callbacks, acc.targets)
+            }) || blk.tail.as_ref().is_some_and(|e| {
+                expr_may_suspend(e, acc.callee_frames, acc.suspend_callbacks, acc.targets)
+            })
         })
         .collect();
 
@@ -650,15 +659,25 @@ fn collect_expr_nested_frames(expr: &Expr, acc: &mut FrameAcc<'_>) -> Option<()>
             }
         }
         ExprKind::Call { callee, args } => {
-            if let Some(cname) = callee_short_name(callee) {
+            if let Some(cname) = acc
+                .targets
+                .get(&callee.span.start)
+                .map(|s| s.as_str().into())
+                .or_else(|| callee_path(callee))
+            {
                 let poly_key = format!("{cname}[!Async]");
-                if let Some(cf) = acc.callee_frames.get(cname) {
+                if let Some(cf) = acc.callee_frames.get(cname.as_ref()) {
                     acc.child_pool_bytes = acc.child_pool_bytes.checked_add(cf.child_pool_bytes)?;
                     acc.add_slot(format!("subframe:{cname}"), cf.total_size, cf.align)?;
                 } else if let Some(cf) = acc.callee_frames.get(&poly_key)
                     && (call_has_explicit_async(callee)
                         || args.iter().any(|a| {
-                            expr_may_suspend(&a.expr, acc.callee_frames, acc.suspend_callbacks)
+                            expr_may_suspend(
+                                &a.expr,
+                                acc.callee_frames,
+                                acc.suspend_callbacks,
+                                acc.targets,
+                            )
                         }))
                 {
                     acc.child_pool_bytes = acc.child_pool_bytes.checked_add(cf.child_pool_bytes)?;
@@ -667,9 +686,9 @@ fn collect_expr_nested_frames(expr: &Expr, acc: &mut FrameAcc<'_>) -> Option<()>
             }
             for a in args {
                 // Passing a named `! Async` function as a callback embeds its FutureFrame too!
-                if let Some(arg_fn) = callee_short_name(&a.expr)
+                if let Some(arg_fn) = callee_path(&a.expr)
                     && !matches!(a.expr.kind, ExprKind::Call { .. })
-                    && let Some(cf) = acc.callee_frames.get(arg_fn)
+                    && let Some(cf) = acc.callee_frames.get(arg_fn.as_ref())
                 {
                     acc.child_pool_bytes = acc.child_pool_bytes.checked_add(cf.child_pool_bytes)?;
                     acc.add_slot(format!("subframe:{arg_fn}"), cf.total_size, cf.align)?;
@@ -682,12 +701,11 @@ fn collect_expr_nested_frames(expr: &Expr, acc: &mut FrameAcc<'_>) -> Option<()>
     Some(())
 }
 
-fn callee_short_name(expr: &Expr) -> Option<&str> {
+pub(crate) fn callee_path(expr: &Expr) -> Option<std::borrow::Cow<'_, str>> {
     match &expr.kind {
-        ExprKind::Ident(s) => Some(s.as_str()),
-        ExprKind::Field { name, .. } => Some(name.as_str()),
-        ExprKind::Path(p) => Some(p.last_ident()),
-        ExprKind::Bracket { target, .. } => callee_short_name(target),
+        ExprKind::Ident(s) => Some(s.as_str().into()),
+        ExprKind::Path(p) => Some(p.owner_key()),
+        ExprKind::Bracket { target, .. } => callee_path(target),
         _ => None,
     }
 }
@@ -710,12 +728,15 @@ fn stmt_may_suspend(
     st: &Stmt,
     callee_frames: &BTreeMap<String, AsyncFrameLayout>,
     suspend_callbacks: &BTreeSet<String>,
+    targets: &BTreeMap<usize, String>,
 ) -> bool {
     match &st.kind {
         StmtKind::Let { value, .. }
         | StmtKind::Pool { value, .. }
         | StmtKind::Assign { value, .. }
-        | StmtKind::Expr(value) => expr_may_suspend(value, callee_frames, suspend_callbacks),
+        | StmtKind::Expr(value) => {
+            expr_may_suspend(value, callee_frames, suspend_callbacks, targets)
+        }
     }
 }
 
@@ -723,6 +744,7 @@ fn expr_may_suspend(
     expr: &Expr,
     callee_frames: &BTreeMap<String, AsyncFrameLayout>,
     suspend_callbacks: &BTreeSet<String>,
+    targets: &BTreeMap<usize, String>,
 ) -> bool {
     match &expr.kind {
         ExprKind::Await(_) | ExprKind::AsyncScope { .. } => true,
@@ -732,64 +754,68 @@ fn expr_may_suspend(
         | ExprKind::Cast { expr: e, .. }
         | ExprKind::Field { target: e, .. }
         | ExprKind::Closure { body: e, .. } => {
-            expr_may_suspend(e, callee_frames, suspend_callbacks)
+            expr_may_suspend(e, callee_frames, suspend_callbacks, targets)
         }
-        ExprKind::Return(Some(e)) => expr_may_suspend(e, callee_frames, suspend_callbacks),
+        ExprKind::Return(Some(e)) => expr_may_suspend(e, callee_frames, suspend_callbacks, targets),
         ExprKind::Binary { lhs, rhs, .. } => {
-            expr_may_suspend(lhs, callee_frames, suspend_callbacks)
-                || expr_may_suspend(rhs, callee_frames, suspend_callbacks)
+            expr_may_suspend(lhs, callee_frames, suspend_callbacks, targets)
+                || expr_may_suspend(rhs, callee_frames, suspend_callbacks, targets)
         }
         ExprKind::Ident(name) => callee_frames.contains_key(name),
-        ExprKind::Path(p) => callee_frames.contains_key(p.last_ident()),
+        ExprKind::Path(p) => callee_frames.contains_key(p.owner_key().as_ref()),
         ExprKind::Call { callee, args } => {
             if call_has_explicit_async(callee) {
                 return true;
             }
-            if let Some(cname) = callee_short_name(callee)
-                && (suspend_callbacks.contains(cname) || callee_frames.contains_key(cname))
+            if let Some(cname) = targets
+                .get(&callee.span.start)
+                .map(|s| s.as_str().into())
+                .or_else(|| callee_path(callee))
+                && (suspend_callbacks.contains(cname.as_ref())
+                    || callee_frames.contains_key(cname.as_ref()))
             {
                 return true;
             }
-            expr_may_suspend(callee, callee_frames, suspend_callbacks)
+            expr_may_suspend(callee, callee_frames, suspend_callbacks, targets)
                 || args
                     .iter()
-                    .any(|a| expr_may_suspend(&a.expr, callee_frames, suspend_callbacks))
+                    .any(|a| expr_may_suspend(&a.expr, callee_frames, suspend_callbacks, targets))
         }
         ExprKind::Block(b) | ExprKind::For { body: b, .. } | ExprKind::While { body: b, .. } => {
             b.stmts
                 .iter()
-                .any(|s| stmt_may_suspend(s, callee_frames, suspend_callbacks))
+                .any(|s| stmt_may_suspend(s, callee_frames, suspend_callbacks, targets))
                 || b.tail
                     .as_ref()
-                    .is_some_and(|e| expr_may_suspend(e, callee_frames, suspend_callbacks))
+                    .is_some_and(|e| expr_may_suspend(e, callee_frames, suspend_callbacks, targets))
         }
         ExprKind::If {
             cond,
             then_branch,
             else_branch,
         } => {
-            expr_may_suspend(cond, callee_frames, suspend_callbacks)
+            expr_may_suspend(cond, callee_frames, suspend_callbacks, targets)
                 || then_branch
                     .stmts
                     .iter()
-                    .any(|s| stmt_may_suspend(s, callee_frames, suspend_callbacks))
+                    .any(|s| stmt_may_suspend(s, callee_frames, suspend_callbacks, targets))
                 || then_branch
                     .tail
                     .as_ref()
-                    .is_some_and(|e| expr_may_suspend(e, callee_frames, suspend_callbacks))
+                    .is_some_and(|e| expr_may_suspend(e, callee_frames, suspend_callbacks, targets))
                 || else_branch
                     .as_ref()
-                    .is_some_and(|e| expr_may_suspend(e, callee_frames, suspend_callbacks))
+                    .is_some_and(|e| expr_may_suspend(e, callee_frames, suspend_callbacks, targets))
         }
         ExprKind::Match { scrutinee, arms } => {
-            expr_may_suspend(scrutinee, callee_frames, suspend_callbacks)
+            expr_may_suspend(scrutinee, callee_frames, suspend_callbacks, targets)
                 || arms
                     .iter()
-                    .any(|a| expr_may_suspend(&a.body, callee_frames, suspend_callbacks))
+                    .any(|a| expr_may_suspend(&a.body, callee_frames, suspend_callbacks, targets))
         }
         ExprKind::Tuple(es) | ExprKind::ArrayLit(es) => es
             .iter()
-            .any(|e| expr_may_suspend(e, callee_frames, suspend_callbacks)),
+            .any(|e| expr_may_suspend(e, callee_frames, suspend_callbacks, targets)),
         _ => false,
     }
 }

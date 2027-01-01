@@ -25,6 +25,8 @@ import run
 ROOT = Path(__file__).resolve().parent.parent
 SEED = 391
 WORKFLOW_EXPORTS = ["trout_alpha_value", "trout_beta_value", "trout_main"]
+MODULE_PREFIX = "pkg__7x3c6c6f6f73653e__"
+MODULE_EXPORTS = sorted(["trout_main", *(f"trout_{MODULE_PREFIX}{m}__{m}_value" for m in ("alpha", "beta"))])
 TEST = """use std::time
 
 @test
@@ -43,7 +45,7 @@ fn observes_value() ! Clock, IO {
 """
 
 
-def workflow(edit=None):
+def workflow(edit=None, explicit=True):
     target = "beta" if edit == "import" else "alpha"
     value = 8 if edit == "body" else 7
     bound = 1 if edit == "contract" else 0
@@ -53,7 +55,7 @@ def workflow(edit=None):
         "alpha.tr": f"pub fn alpha_value() -> i64\n  ens ret >= {bound}\n{{\n    {value}\n}}\n",
         "beta.tr": "pub fn beta_value() -> i64 {\n    13\n}\n",
         "unrelated.tr": f"fn unused() -> i64 {{\n    {int(edit == 'unrelated')}\n}}\n",
-        "test.tr": TEST,
+        "test.tr": ("use selected\n\n" if explicit else "") + TEST,
     }
     return files, f"{13 if target == 'beta' else value}\n"
 
@@ -117,7 +119,7 @@ def expect(condition, message):
 
 
 def check_proof(result):
-    expect(result["verified"] and any(r["symbol"] == "alpha_value" and r["has_obligations"]
+    expect(result["verified"] and any(r["symbol"] in ("alpha_value", MODULE_PREFIX + "alpha__alpha_value") and r["has_obligations"]
                and r["status"] == "proven" for r in result["reports"]), "missing alpha_value proof")
 
 
@@ -161,8 +163,8 @@ def lifecycle(side, directory, backend):
                        cwd=directory, env=env, capture_output=True, check=True)
         symbols = {s.split()[-1].removeprefix("_") for s in command_version([nm, "-g", obj]).splitlines()
                    if len(s.split()) >= 3}
-        exports = sorted(symbols.intersection(WORKFLOW_EXPORTS))
-        expect(exports == WORKFLOW_EXPORTS, "missing object symbols")
+        exports = sorted(symbols.intersection(set(WORKFLOW_EXPORTS) | set(MODULE_EXPORTS)))
+        expect(exports in (WORKFLOW_EXPORTS, MODULE_EXPORTS), "missing object symbols")
     artifact = {"sections": run.elf_sections(app), "stripped_bytes": run.stripped_size(app, directory),
                 "exports": exports, "exports_from": "object" if nm else None}
 
@@ -182,7 +184,7 @@ def lifecycle(side, directory, backend):
         expect(abs(clock_elapsed - elapsed) < 5_000_000, "wall clock stepped during edit trial")
         expect(result["ok"] and result["passed"] == 1 and result["failed"] == 0, "edited test did not pass")
         test, = result["tests"]
-        expect(test["name"] == "observes_value" and test["status"] == "pass", "wrong edited test")
+        expect(test["name"] in ("observes_value", MODULE_PREFIX + "test__observes_value") and test["status"] == "pass", "wrong edited test")
         secs, nanos, actual = test["stdout"].splitlines()
         expect(actual + "\n" == answer, f"{name}: wrong edited output {actual}")
         first_ns = int(secs) * 10**9 + int(nanos) - edited_at
@@ -253,7 +255,7 @@ def compare(report):
         expect(len(trials) == meta["pairs"], f"{case}: incomplete pairs")
         series = {}
         if case == "workflow":
-            files, oracle = workflow()
+            files, oracle = workflow(explicit=meta.get("explicit_imports", False))
             hashes = [digest(files)] * 2
         else:
             modules, depth = map(int, case.split("/"))
@@ -282,9 +284,9 @@ def compare(report):
                     expect(sample_["loaded_units"] == modules + 1, "incomplete module load")
                 if case == "workflow":
                     exports = sample_["artifact"]["exports"]
-                    expect(exports is None or exports == WORKFLOW_EXPORTS, "incorrect program exports")
+                    expect(exports is None or exports in (WORKFLOW_EXPORTS, MODULE_EXPORTS), "incorrect program exports")
                     for edit in ("body", "import", "contract", "unrelated"):
-                        changed, answer = workflow(edit)
+                        changed, answer = workflow(edit, explicit=meta.get("explicit_imports", False))
                         expect(sample_["edits"][edit] == {"input_sha256": digest(changed), "output": answer},
                                f"{case}: incorrect {edit} trial")
             if case != "workflow":
@@ -358,7 +360,7 @@ def capture(args):
             cli, _, side = sides[name]
             side["loader"] = run.sha256_file(cli.parent / "examples" / ("namespace_load" + cli.suffix))
             side["loader_source"] = run.sha256_file(root / "crates/trout-db/examples/namespace_load.rs")
-    meta = dict(host=concurrency.host_info(), rss_source=run.rss_source(), profile=args.profile,
+    meta = dict(explicit_imports=True, host=concurrency.host_info(), rss_source=run.rss_source(), profile=args.profile,
                 backend=args.backend, pairs=args.pairs, warmups=args.warmups, aa=args.aa,
                 repeated=args.repeated, base_layout=args.base_layout, load_only=args.load_only, seed=SEED, rustc=command_version(["rustc", "-Vv"]),
                 cc=command_version([os.environ.get("TROUT_CC", "clang"), "--version"]),

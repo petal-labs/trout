@@ -159,12 +159,22 @@ impl Bind<'_> {
                 if let Some(t) = &mut d.for_type {
                     self.ty(t)?;
                 }
+                if let Some(constants) = self.symbols.modules[self.module]
+                    .spec_constants
+                    .get(&self.spec_scope)
+                {
+                    self.member_scope
+                        .extend(constants.iter().map(|name| (name.clone(), d.path.clone())));
+                }
                 for member in &d.members {
-                    if let ImplMemberKind::Fn(f) = &member.kind
-                        && !crate::callable_keys::has_receiver(&f.sig)
-                    {
-                        self.member_scope.insert(f.sig.name.clone(), d.path.clone());
-                    }
+                    let name = match &member.kind {
+                        ImplMemberKind::Fn(f) if !crate::callable_keys::has_receiver(&f.sig) => {
+                            &f.sig.name
+                        }
+                        ImplMemberKind::Const(c) => &c.name,
+                        _ => continue,
+                    };
+                    self.member_scope.insert(name.clone(), d.path.clone());
                 }
                 for m in &mut d.members {
                     match &mut m.kind {
@@ -225,7 +235,9 @@ impl Bind<'_> {
                             member.span.start
                         )));
                     }
-                    if space == Space::Value {
+                    if matches!(member.kind, SpecMemberKind::Const(_)) {
+                        self.member_scope.insert(name.clone(), d.path.clone());
+                    } else if space == Space::Value {
                         self.locals.insert(name.clone());
                     } else if matches!(member.kind, SpecMemberKind::TypeAlias(_)) {
                         self.type_params.insert(name.clone());
@@ -299,6 +311,7 @@ impl Bind<'_> {
                     })
                     .collect();
                 self.locals = locals;
+                self.member_scope.clear();
                 self.spec_scope.clear();
             }
             TopItemKind::ExternBlock(d) => {
