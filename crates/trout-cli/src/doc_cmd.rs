@@ -811,7 +811,7 @@ fn extract_module_items(
                     kind: "spec",
                     name: prefix.clone(),
                     qualified_name: prefix.clone(),
-                    signature: format!("spec {prefix}"),
+                    signature: format!("{}spec {prefix}", top.visibility.prefix()),
                     docs,
                     pools: Vec::new(),
                     effects: Vec::new(),
