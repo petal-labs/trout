@@ -147,6 +147,7 @@ impl Bind<'_> {
                 self.expr(&mut d.value)?;
             }
             TopItemKind::Impl(d) => {
+                let imports = self.scoped_imports.take();
                 self.generics(&mut d.generics)?;
                 let scope = d.path.owner_key().into_owned();
                 self.path(&mut d.path, Space::Type)?;
@@ -167,6 +168,7 @@ impl Bind<'_> {
                 if let Some(t) = &mut d.for_type {
                     self.ty(t)?;
                 }
+                self.scoped_imports = imports;
                 if let Some(constants) = self.symbols.modules[self.module]
                     .spec_constants
                     .get(&self.spec_scope)
@@ -182,6 +184,18 @@ impl Bind<'_> {
                         ImplMemberKind::Const(c) => &c.name,
                         _ => continue,
                     };
+                    if let Some(targets) = imports.and_then(|scope| scope.get(name))
+                        && let Some(t) = targets.iter().find(|t| {
+                            t.declaration
+                                .as_ref()
+                                .is_none_or(|d| d.kind.space() == Space::Value)
+                        })
+                    {
+                        return Err(error(format!(
+                            "impl import {name} at {}..{} conflicts with declaration at {}",
+                            t.use_span.start, t.use_span.end, member.span.start
+                        )));
+                    }
                     self.member_scope.insert(name.clone(), d.path.clone());
                 }
                 for m in &mut d.members {
@@ -193,14 +207,22 @@ impl Bind<'_> {
                             self.ty(&mut c.ty)?;
                             self.expr(&mut c.value)?;
                         }
-                        _ => {}
+                        ImplMemberKind::Import(i) => {
+                            let t = imports
+                                .and_then(|s| import_target(s, i))
+                                .expect("indexed impl import");
+                            if let Some(d) = &t.declaration {
+                                self.record(d, i.path.span, 0);
+                            }
+                            t.annotate(i);
+                        }
                     }
                 }
                 self.member_scope.clear();
                 self.spec_scope.clear();
             }
             TopItemKind::Spec(d) => {
-                let imports = self.spec_imports.take();
+                let imports = self.scoped_imports.take();
                 for bound in &mut d.bounds {
                     self.path(bound, Space::Type)?;
                 }
@@ -208,7 +230,7 @@ impl Bind<'_> {
                 let scope = d.path.owner_key().into_owned();
                 self.path(&mut d.path, Space::Type)?;
                 self.spec_scope = scope;
-                self.spec_imports = imports;
+                self.scoped_imports = imports;
                 let locals = self.locals.clone();
                 let mut declared = BTreeSet::new();
                 for member in &d.members {
@@ -228,7 +250,7 @@ impl Bind<'_> {
                         )));
                     }
                     if self
-                        .spec_imports
+                        .scoped_imports
                         .and_then(|s| s.get(name))
                         .is_some_and(|targets| {
                             targets.iter().any(|t| {
@@ -284,7 +306,7 @@ impl Bind<'_> {
                         }
                         SpecMemberKind::Import(i) => {
                             let t = self
-                                .spec_imports
+                                .scoped_imports
                                 .and_then(|s| import_target(s, i))
                                 .expect("indexed spec import");
                             if let Some(d) = &t.declaration {

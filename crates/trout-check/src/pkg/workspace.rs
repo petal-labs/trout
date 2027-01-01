@@ -1496,8 +1496,10 @@ fn spec_closure_for_files(
         let ast = parse_source(&src).map_err(|e| ManifestError {
             code: "E0101",
             message: format!(
-                "parse error in `{}` ({}): {}",
+                "parse error in {}:{}..{} ({}): {}",
                 path.display(),
+                e.span.start,
+                e.span.end,
                 e.code,
                 e.message
             ),

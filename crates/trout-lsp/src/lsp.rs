@@ -514,6 +514,15 @@ fn token_at_position(src: &str, line: usize, character: usize) -> Option<(String
     Some((word, prefix))
 }
 
+fn diagnostic_byte_range(text: &str) -> Option<Span> {
+    let (start, rest) = text.split_once("..")?;
+    let end = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+    Some(Span {
+        start: start.parse().ok()?,
+        end: end.parse().ok()?,
+    })
+}
+
 impl LspState {
     pub(crate) fn publish(&self, primary: &str, writer: &mut impl Write) -> Result<(), String> {
         let Some(first) = self.open.keys().next() else {
@@ -526,25 +535,45 @@ impl LspState {
         };
         let mut diagnostics: BTreeMap<&str, Vec<JsonVal>> = BTreeMap::new();
         if let Some(error) = &self.error {
+            let mut binding = None;
             for uri in self.open.keys() {
                 let text = &self.raw_docs[uri];
-                if let Err(err) = parse_source(text) {
-                    diagnostics.entry(uri).or_default().push(lsp_diag(
-                        "E0101",
-                        1,
-                        &err.message,
-                        err.span,
-                        &EditorMap::new(uri, text),
-                    ));
+                match parse_source(text) {
+                    Ok(ast) => {
+                        let path = self.binding_path(uri);
+                        // Manifest diagnostics carry file-local byte ranges. Match only
+                        // an actual import so a declaration in another buffer cannot win.
+                        for p in [path.to_string_lossy().as_ref(), uri.as_str()] {
+                            for (at, marker) in error.match_indices(&format!("{p}:")) {
+                                let tail = &error[at + marker.len()..];
+                                if let Some(span) = diagnostic_byte_range(tail)
+                                    && ast.module_imports().any(|i| i.span == span)
+                                    && binding.is_none_or(|(position, _, _)| at < position)
+                                {
+                                    binding = Some((at, uri.as_str(), span));
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        diagnostics.entry(uri).or_default().push(lsp_diag(
+                            "E0101",
+                            1,
+                            &err.message,
+                            err.span,
+                            &EditorMap::new(uri, text),
+                        ));
+                    }
                 }
             }
             if diagnostics.is_empty() {
-                diagnostics.entry(primary).or_default().push(lsp_diag(
+                let (_, uri, span) = binding.unwrap_or((0, primary, Span::default()));
+                diagnostics.entry(uri).or_default().push(lsp_diag(
                     "E0101",
                     1,
                     error,
-                    Span::default(),
-                    &EditorMap::new(primary, &self.raw_docs[primary]),
+                    span,
+                    &EditorMap::new(uri, &self.raw_docs[uri]),
                 ));
             }
         } else {

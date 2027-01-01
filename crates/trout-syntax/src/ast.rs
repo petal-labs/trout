@@ -34,17 +34,26 @@ pub enum LockRead {
 }
 
 impl SourceFile {
-    /// Module edges for discovery. Each spec's imports retain their own lexical scope.
+    /// Module edges for discovery, including imports local to specs and implementations.
     pub fn module_imports(&self) -> impl Iterator<Item = &Import> {
         self.imports.iter().chain(
             self.items
                 .iter()
-                .filter_map(|item| match &item.kind {
-                    TopItemKind::Spec(spec) => Some(spec),
-                    _ => None,
-                })
-                .flat_map(SpecDecl::imports),
+                .flat_map(|item| item.kind.scoped_imports()),
         )
+    }
+}
+
+impl TopItemKind {
+    pub fn scoped_imports(&self) -> impl Iterator<Item = &Import> {
+        let (spec, implementation) = match self {
+            Self::Spec(d) => (d.members.as_slice(), &[][..]),
+            Self::Impl(d) => (&[][..], d.members.as_slice()),
+            _ => (&[][..], &[][..]),
+        };
+        spec.iter()
+            .filter_map(|m| m.kind.as_import())
+            .chain(implementation.iter().filter_map(|m| m.kind.as_import()))
     }
 }
 

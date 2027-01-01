@@ -304,3 +304,61 @@ mod newline_tests {
 }
 
 pub mod visit;
+
+#[cfg(test)]
+mod grouped_import_tests {
+    use super::*;
+
+    #[test]
+    fn groups_preserve_spans_aliases_and_comments_across_formatting() {
+        let text = "// facade\npub use web::router::{Router, // rename\nRoute as // public spelling\nEndpoint, Handler, // end\n}";
+        let ast = parse_source(text).unwrap();
+        let member = &ast.imports[1];
+        let group = member.group.as_ref().unwrap();
+        assert_eq!(&text[group.span.start..group.span.end], &text[10..]);
+        assert_eq!(&text[member.path.span.start..member.path.span.end], "Route");
+        assert_eq!(member.path.owner_key(), "web::router::Route");
+        assert_eq!(member.alias.as_deref(), Some("Endpoint"));
+        assert_eq!(ast.imports.len(), 3);
+        let formatted = format_file(&ast);
+        for c in ["// facade", "// rename", "// public spelling", "// end"] {
+            assert_eq!(formatted.matches(c).count(), 1);
+        }
+        let reparsed = parse_source(&formatted).unwrap();
+        assert_eq!(format_file(&reparsed), formatted);
+        assert_eq!(
+            fmt::format_expanded_imports(&ast),
+            fmt::format_expanded_imports(&reparsed)
+        );
+        for (prefix, suffix) in [("", ""), ("spec A { ", " }"), ("impl A { ", " }")] {
+            let short = parse_source(&format!("{prefix}use a::{{x as y, z,}}{suffix}")).unwrap();
+            let singles =
+                parse_source(&format!("{prefix}use a::x as y\nuse a::z{suffix}")).unwrap();
+            assert_eq!(fmt::format_expanded_imports(&short), format_file(&singles));
+            assert!(format_file(&short).contains("use a::{x as y, z}"));
+            assert_eq!(short.module_imports().count(), 2);
+        }
+        let wide = format!("use owner::{{{}, last}}", "x".repeat(80));
+        let formatted = format_file(&parse_source(&wide).unwrap());
+        assert!(formatted.contains("\n    last,\n}"));
+        assert_eq!(format_file(&parse_source(&formatted).unwrap()), formatted);
+    }
+
+    #[test]
+    fn rejects_malformed_groups_at_the_offending_token() {
+        for (body, token) in [
+            ("{}", "}"),
+            ("{a,*}", "*"),
+            ("{a b}", "b"),
+            ("{a as }", "}"),
+            ("{a,,}", ","),
+            ("{a::{b}}", "::"),
+            ("{a} as z", "as"),
+            ("{a", "fn"),
+        ] {
+            let src = format!("use owner::{body}\nfn main() {{}}");
+            let err = parse_source(&src).unwrap_err();
+            assert_eq!(&src[err.span.start..err.span.end], token, "{src}");
+        }
+    }
+}

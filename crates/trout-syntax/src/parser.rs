@@ -194,14 +194,16 @@ impl<I: Iterator<Item = Token>> Parser<I> {
     fn parse_import(
         &mut self,
         out: &mut Vec<Import>,
-        comments: Vec<String>,
+        mut comments: Vec<String>,
     ) -> Result<(), ParseError> {
         let start = self.peek().span;
         let reexport = self.eat_kw(Keyword::Pub);
+        comments.extend(self.take_comments());
         self.expect_kw(Keyword::Use)?;
-        let prefix = self.parse_path_until_group(true)?;
-        if !self.eat(&TokenKind::ColonColon) {
-            let (alias, end) = self.import_alias(prefix.span)?;
+        comments.extend(self.take_comments());
+        let prefix = self.parse_path_until_group(Some(&mut comments))?;
+        if !self.at(&TokenKind::ColonColon) {
+            let (alias, end) = self.import_alias(prefix.span, &mut comments)?;
             out.push(Import {
                 group: None,
                 reexport,
@@ -212,12 +214,18 @@ impl<I: Iterator<Item = Token>> Parser<I> {
                 span: start.merge(end),
             });
         } else {
+            comments.extend(self.take_comments());
+            self.bump();
+            comments.extend(self.take_comments());
             self.expect(&TokenKind::LBrace, "`{`")?;
             let first = out.len();
             loop {
-                let member_comments = self.take_comments();
+                let mut member_comments = self.take_comments();
                 let (name, name_span) = self.function_name()?;
-                let (alias, end) = self.import_alias(name_span)?;
+                let (alias, end) = self.import_alias(name_span, &mut member_comments)?;
+                if self.at(&TokenKind::Comma) {
+                    member_comments.extend(self.take_comments());
+                }
                 let mut path = prefix.clone();
                 path.segments.push(PathSegment {
                     name,
@@ -256,8 +264,15 @@ impl<I: Iterator<Item = Token>> Parser<I> {
         Ok(())
     }
 
-    fn import_alias(&mut self, end: Span) -> Result<(Option<String>, Span), ParseError> {
-        if self.eat_kw(Keyword::As) {
+    fn import_alias(
+        &mut self,
+        end: Span,
+        comments: &mut Vec<String>,
+    ) -> Result<(Option<String>, Span), ParseError> {
+        if self.at_kw(Keyword::As) {
+            comments.extend(self.take_comments());
+            self.bump();
+            comments.extend(self.take_comments());
             let (name, span) = self.expect_ident()?;
             Ok((Some(name), span))
         } else {
@@ -266,10 +281,13 @@ impl<I: Iterator<Item = Token>> Parser<I> {
     }
 
     fn parse_path(&mut self) -> Result<Path, ParseError> {
-        self.parse_path_until_group(false)
+        self.parse_path_until_group(None)
     }
 
-    fn parse_path_until_group(&mut self, allow_group: bool) -> Result<Path, ParseError> {
+    fn parse_path_until_group(
+        &mut self,
+        mut import_comments: Option<&mut Vec<String>>,
+    ) -> Result<Path, ParseError> {
         let (first, first_span) = self.expect_ident()?;
         let mut segments = vec![PathSegment {
             name: first,
@@ -279,10 +297,16 @@ impl<I: Iterator<Item = Token>> Parser<I> {
 
         loop {
             if self.at(&TokenKind::ColonColon) {
-                if allow_group && self.peek_nth(1).kind == TokenKind::LBrace {
+                if import_comments.is_some() && self.peek_nth(1).kind == TokenKind::LBrace {
                     break;
                 }
+                if let Some(c) = &mut import_comments {
+                    c.extend(self.take_comments());
+                }
                 self.bump();
+                if let Some(c) = &mut import_comments {
+                    c.extend(self.take_comments());
+                }
                 let (name, seg_span) = self.function_name()?;
                 span = span.merge(seg_span);
                 segments.push(PathSegment {
@@ -292,7 +316,13 @@ impl<I: Iterator<Item = Token>> Parser<I> {
             } else if self.at(&TokenKind::Dot)
                 && matches!(self.peek_nth(1).kind, TokenKind::Ident(_))
             {
+                if let Some(c) = &mut import_comments {
+                    c.extend(self.take_comments());
+                }
                 self.bump();
+                if let Some(c) = &mut import_comments {
+                    c.extend(self.take_comments());
+                }
                 let (name, seg_span) = self.expect_ident()?;
                 span = span.merge(seg_span);
                 segments.push(PathSegment {
