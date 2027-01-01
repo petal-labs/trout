@@ -371,8 +371,18 @@ pub struct EnumDecl {
     pub variants: Vec<VariantDecl>,
 }
 
+pub fn builtin_variant_owner(variant: &str) -> Option<&'static str> {
+    match variant {
+        "Some" | "None" => Some("Option"),
+        "Ok" | "Err" => Some("Result"),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VariantDecl {
+    /// The binder resolved this constructor under a local enum shadowing a built-in enum.
+    pub shadows_builtin: bool,
     pub name: String,
     pub fields: Vec<TypeExpr>,
     pub span: Span,

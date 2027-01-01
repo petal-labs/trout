@@ -762,6 +762,7 @@ impl<I: Iterator<Item = Token>> Parser<I> {
             }
             self.eat(&TokenKind::Comma);
             variants.push(VariantDecl {
+                shadows_builtin: false,
                 name: vname,
                 fields,
                 span: start.merge(end),

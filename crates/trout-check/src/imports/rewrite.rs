@@ -122,6 +122,9 @@ impl Bind<'_> {
                 self.clauses(&mut d.invariants)?;
             }
             TopItemKind::Enum(d) => {
+                for variant in &mut d.variants {
+                    variant.shadows_builtin = builtin_variant_owner(&variant.name) == Some(&d.name);
+                }
                 self.local(&mut d.name, Space::Type);
                 self.generics(&mut d.generics)?;
                 for v in &mut d.variants {
@@ -351,6 +354,16 @@ impl Bind<'_> {
                     if let Some(decl) = self
                         .binding(n, Space::Value)
                         .and_then(|b| b.declaration.as_ref())
+                        .or_else(|| {
+                            let owner = builtin_variant_owner(n)?;
+                            let declarations = self.symbols.modules[self.module].names.get(n)?;
+                            let mut values = declarations
+                                .iter()
+                                .filter(|d| d.kind.space() == Space::Value);
+                            let first = values.next()?;
+                            (values.next().is_none() && first.enum_owner.as_deref() == Some(owner))
+                                .then_some(first)
+                        })
                         && let Some(path) = self.variant_path(decl, e.span)
                     {
                         self.record(decl, e.span, 0);
