@@ -210,7 +210,10 @@ fn starter_app_tjson_verifies_tests_runs_and_emits_valid_json() {
     );
 
     // Stdin streaming via std::io::read_line
-    let sample_bytes = fs::read(app_dir.join("sample/events.jsonl")).unwrap();
+    let mut sample_bytes = fs::read(app_dir.join("sample/events.jsonl")).unwrap();
+    // A line over the limit and a line that isn't text are both skipped.
+    sample_bytes.extend([b'x'; 5000]);
+    sample_bytes.extend(b"\n\xff\n");
     let mut child = Command::new(&bin)
         .current_dir(&app_dir)
         .arg("--stdin")
@@ -232,7 +235,13 @@ fn starter_app_tjson_verifies_tests_runs_and_emits_valid_json() {
         String::from_utf8_lossy(&stdin_out.stderr)
     );
     let s_json = parse_json(std::str::from_utf8(&stdin_out.stdout).unwrap()).unwrap();
-    assert_eq!(json_obj_get(&s_json, "matched").and_then(json_int), Some(7));
+    for (field, count) in [
+        ("matched", 7),
+        ("skipped_invalid", 3),
+        ("skipped_oversized", 2),
+    ] {
+        assert_eq!(json_obj_get(&s_json, field).and_then(json_int), Some(count));
+    }
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -443,5 +452,186 @@ fn demo_artifacts_generator_check_emits_expected_verdicts_and_traces() {
         "expected async.reclaim trace"
     );
 
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn release_app(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let app_dir = repo_root().join("examples/apps").join(name);
+    let tmp = fresh_temp_dir(name);
+    let bin = tmp
+        .join(name)
+        .with_extension(std::env::consts::EXE_EXTENSION);
+    let build = run_trout_in(
+        &app_dir,
+        &["build", "--bin", "--release", "-o", bin.to_str().unwrap()],
+    );
+    assert!(
+        build.status.success(),
+        "{name} release build failed:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    (app_dir, tmp, bin)
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace('\r', "")
+}
+
+#[test]
+fn starter_app_uuids_prints_distinct_ids_of_the_requested_kind() {
+    let app_dir = repo_root().join("examples/apps/uuids");
+    assert_eq!(
+        assert_starter_app_core_gates(&app_dir, "uuids", &[])
+            .trim()
+            .len(),
+        36
+    );
+    let run = run_trout_in(&app_dir, &["run", "--", "-k", "v7", "-u", "200"]);
+    assert!(run.status.success(), "{run:?}");
+    let out = text(&run.stdout);
+    let ids: std::collections::BTreeSet<_> = out.lines().collect();
+    assert_eq!(ids.len(), 200);
+    for id in ids {
+        assert!(
+            id.len() == 36 && &id[14..15] == "7" && id == id.to_uppercase(),
+            "{id}"
+        );
+    }
+    let bad = run_trout_in(&app_dir, &["run", "--", "0"]);
+    assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+}
+
+#[test]
+fn starter_app_todo_edits_a_list_in_order() {
+    let app_dir = repo_root().join("examples/apps/todo");
+    // There is no todo.json in the app's folder.
+    assert_eq!(
+        assert_starter_app_core_gates(&app_dir, "todo", &[]).replace('\r', ""),
+        "nothing to do\n"
+    );
+    let (_, tmp, bin) = release_app("todo");
+    let run = |args: &[&str]| {
+        let out = Command::new(&bin)
+            .current_dir(&tmp)
+            .args(args)
+            .output()
+            .unwrap();
+        (out.status.code().unwrap(), text(&out.stdout))
+    };
+    for item in ["one", "two", "thr\u{e9}e", "four"] {
+        assert_eq!(run(&["add", item]).0, 0);
+    }
+    assert_eq!(run(&["done", "2"]).0, 0);
+    assert_eq!(run(&["rm", "1"]).0, 0);
+    assert_eq!(
+        run(&["clear"]),
+        (0, "1. [ ] thr\u{e9}e\n2. [ ] four\n".into())
+    );
+    assert_eq!(run(&["rm", "3"]).0, 1);
+    assert_eq!(run(&["add", "\u{1b}[2J"]).0, 1);
+    assert_eq!(run(&["dance"]).0, 2);
+    let saved = fs::read_to_string(tmp.join("todo.json")).unwrap();
+    assert!(matches!(parse_json(&saved), Ok(JsonVal::Array(items)) if items.len() == 2));
+    fs::write(tmp.join("todo.json"), [0xff]).unwrap();
+    assert_eq!(run(&[]).0, 1);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn starter_app_logstat_skips_bad_lines_from_a_file_and_a_pipe() {
+    let app_dir = repo_root().join("examples/apps/logstat");
+    let run_stdout = assert_starter_app_core_gates(&app_dir, "logstat", &[]).replace('\r', "");
+    for part in ["requests  40\n", "skipped   3\n", "\ntop paths\n  /  15\n"] {
+        assert!(run_stdout.contains(part), "missing {part:?}:\n{run_stdout}");
+    }
+    let (_, tmp, bin) = release_app("logstat");
+    let mut child = Command::new(&bin)
+        .args(["-n", "1", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Far more input than any buffer, and more paths than the table holds.
+    let mut input = child.stdin.take().unwrap();
+    for i in 0..20_000 {
+        writeln!(input, "h - - [t] \"GET /p{} HTTP/1.1\" 200 10", i % 500).unwrap();
+    }
+    drop(input);
+    let out = child.wait_with_output().unwrap();
+    let out = text(&out.stdout);
+    for part in ["requests  20000\n", "  /p0  40\n", "  (other)  9760\n"] {
+        assert!(out.contains(part), "missing {part:?}:\n{out}");
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn starter_app_snake_plays_itself_without_a_terminal() {
+    let app_dir = repo_root().join("examples/apps/snake");
+    let out = assert_starter_app_core_gates(&app_dir, "snake", &[]).replace('\r', "");
+    assert_eq!(out.lines().count(), 15, "{out}");
+    assert!(out.contains('@') && out.contains("score: "), "{out}");
+}
+
+#[test]
+fn starter_app_snip_shares_links_between_connections() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::{TcpListener, TcpStream};
+
+    let app_dir = repo_root().join("examples/apps/snip");
+    let demo = assert_starter_app_core_gates(&app_dir, "snip", &[]);
+    assert!(demo.contains("visits: 2"), "{demo}");
+
+    let (_, tmp, bin) = release_app("snip");
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut server = Command::new(&bin)
+        .args(["--listen", &format!("127.0.0.1:{port}")])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    BufReader::new(server.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    let ask = |method: &str, target: &str, body: &str| {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(
+            stream,
+            "{method} {target} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        reply
+    };
+    let replies = [
+        ask("POST", "/", "https://example.com/a"),
+        ask("POST", "/", "https://example.com/b"),
+        ask("GET", "/0001", ""),
+        ask("GET", "/0001", ""),
+        ask("GET", "/0001/stats", ""),
+        ask("GET", "/0002", ""),
+    ];
+    let _ = server.kill();
+    let _ = server.wait();
+    assert!(ready.starts_with("listening on"), "{ready}");
+    for (reply, parts) in replies.iter().zip([
+        ["201", "/0000"],
+        ["201", "/0001"],
+        ["302", "https://example.com/b"],
+        ["302", "https://example.com/b"],
+        ["200", "visits: 2"],
+        ["404", "no such link"],
+    ]) {
+        assert!(
+            parts.iter().all(|p| reply.contains(p)),
+            "{parts:?}: {reply}"
+        );
+    }
     let _ = fs::remove_dir_all(&tmp);
 }

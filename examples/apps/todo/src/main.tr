@@ -1,0 +1,204 @@
+use store
+
+use std::cli
+
+use std::env
+
+use std::fmt
+
+use std::io
+
+enum Action @p {
+    List,
+    Add(Str),
+    Done(i64),
+    Remove(i64),
+    Clear,
+    Help,
+}
+
+struct Command @p {
+    path: Str,
+    action: Action,
+}
+
+/// The word at `index`, or "" past the end. `core::get` keeps the caller free of an index that
+/// the verifier can't model yet (https://github.com/petal-labs/trout/issues/415).
+fn word(words: Slice[Str], index: i64) -> Str {
+    match core::get(words, index) {
+        Some(s) => s,
+        None => "",
+    }
+}
+
+fn usage(message: Str) -> Result[Command, Str] {
+    Err(message)
+}
+
+fn parse_args(mut p: @stack, argv: Slice[Str]) -> Result[Command, Str] @p ! Alloc(p) {
+    let args = match cli::parse_known(mut p, argv, ["-h", "--help"], ["-f", "--file"]) {
+        Ok(a) => a,
+        Err(cli::MissingValue) => return usage("--file needs a path"),
+        Err(cli::UnknownFlag) => return usage("unknown option"),
+        Err(_) => return usage("too many arguments"),
+    }
+    let path = match cli::option_str(args, "f", "file") {
+        Some(s) => s,
+        None => "todo.json",
+    }
+    if cli::has_flag(args, "h", "help") {
+        return Ok(Command { path: path, action: Help })
+    }
+    let words = cli::positionals(args)
+    if words.len == 0 || words.len == 1 && word(words, 0).eq("list") {
+        return Ok(Command { path: path, action: List })
+    }
+    if words.len == 1 && word(words, 0).eq("clear") {
+        return Ok(Command { path: path, action: Clear })
+    }
+    if words.len != 2 {
+        return usage("expected: list, add TEXT, done N, rm N or clear")
+    }
+    if word(words, 0).eq("add") {
+        return Ok(Command { path: path, action: Add(word(words, 1)) })
+    }
+    let number = match fmt::parse_i64(word(words, 1)) {
+        Some(n) => n,
+        None => return usage("expected an item number"),
+    }
+    if word(words, 0).eq("done") {
+        Ok(Command { path: path, action: Done(number) })
+    } else if word(words, 0).eq("rm") {
+        Ok(Command { path: path, action: Remove(number) })
+    } else {
+        usage("expected: list, add TEXT, done N, rm N or clear")
+    }
+}
+
+fn print_list(list: store::List) -> bool ! IO {
+    if list.len() == 0 {
+        return io::stdout_text("nothing to do\n") > 0
+    }
+    pool p = StackPool::fixed(8192)
+    let mut out = match io::buffered_writer(mut p, 4096) {
+        Ok(w) => w,
+        Err(_) => return false,
+    }
+    for i in 0..list.len() {
+        pool line = StackPool::fixed(128)
+        let (mark, text) = match list.get(i) {
+            Some(item) => if item.done {
+                (". [x] ", item.text)
+            } else {
+                (". [ ] ", item.text)
+            },
+            None => return false,
+        }
+        let number = match fmt::format_i64(mut line, i + 1) {
+            Ok(s) => s,
+            Err(_) => return false,
+        }
+        let _ = out.write_str(number)
+        let _ = out.write_str(mark)
+        let _ = out.write_line(text)
+    }
+    out.flush()
+}
+
+fn help() -> Str {
+    "todo - a to-do list in a JSON file\n\nUsage: todo [-f FILE] [COMMAND]\n\n  list        show the items (the default)\n  add TEXT    add an item\n  done N      mark item N as done\n  rm N        remove item N\n  clear       remove the items that are done\n\n  -f, --file FILE   use FILE instead of todo.json\n  -h, --help        show this text\n"
+}
+
+fn fail(message: Str) -> i64 ! IO {
+    let _ = io::stderr_text("todo: ")
+    let _ = io::eprintln(message)
+    1
+}
+
+fn run(mut p: @stack, command: Command) -> i64 ! Alloc(p), FS, IO, Rand {
+    let mut list = match store::load(mut p, command.path) {
+        Ok(l) => l,
+        Err(e) => return fail(e.message()),
+    }
+    let changed = match command.action {
+        Help => false,
+        List => false,
+        Add(text) => match list.add(text) {
+            Ok(_) => true,
+            Err(e) => return fail(e.message()),
+        },
+        Done(n) => {
+            if !list.finish(n - 1) {
+                return fail("no such item")
+            }
+            true
+        },
+        Remove(n) => {
+            if !list.remove(n - 1) {
+                return fail("no such item")
+            }
+            true
+        },
+        Clear => list.clear_done() > 0,
+    }
+    if changed {
+        match store::save(command.path, list) {
+            Ok(_) => {
+            },
+            Err(e) => return fail(e.message()),
+        }
+    }
+    if print_list(list) {
+        0
+    } else {
+        fail("can't write the list")
+    }
+}
+
+pub fn main() -> i64 ! Env, FS, IO, Mem, Rand {
+    pool p = StackPool::virtual(4_194_304)
+    let argv = match env::args(mut p, 4096) {
+        Ok(a) => a,
+        Err(_) => return env::exit_code(fail("can't read the arguments")),
+    }
+    let command = match parse_args(mut p, argv) {
+        Ok(c) => c,
+        Err(message) => {
+            let _ = fail(message)
+            return env::exit_code(2)
+        },
+    }
+    let helping = match command.action {
+        Help => true,
+        _ => false,
+    }
+    if helping {
+        let _ = io::stdout_text(help())
+        return env::exit_code(0)
+    }
+    env::exit_code(run(mut p, command))
+}
+
+@test
+fn arguments() {
+    pool p = StackPool::fixed(8192)
+    assert(match parse_args(mut p, ["todo"]) {
+        Ok(c) => c.path.eq("todo.json"),
+        Err(_) => false,
+    })
+    assert(match parse_args(mut p, ["todo", "--file=work.json", "add", "call Ana"]) {
+        Ok(c) => c.path.eq("work.json") && match c.action {
+            Add(text) => text.eq("call Ana"),
+            _ => false,
+        },
+        Err(_) => false,
+    })
+    assert(match parse_args(mut p, ["todo", "done", "two"]) {
+        Ok(_) => false,
+        Err(m) => m.eq("expected an item number"),
+    })
+    assert(match parse_args(mut p, ["todo", "dance", "2"]) {
+        Ok(_) => false,
+        Err(_) => true,
+    })
+}

@@ -1,0 +1,239 @@
+use std::collections
+
+use std::fmt
+
+use std::str
+
+pub const MAX_PATHS: i64 = 256
+
+pub const CLASSES: i64 = 5
+
+pub struct Entry @p {
+    pub path: Str,
+    pub status: i64,
+    pub bytes: i64,
+}
+
+pub struct Stats @p {
+    pub requests: i64,
+    pub bytes: i64,
+    pub malformed: i64,
+    pub not_text: i64,
+    pub too_long: i64,
+    pub other_paths: i64,
+    classes: Slice[i64],
+    paths: collections::HashMap[Str, i64],
+    counts: Slice[i64],
+}
+
+/// The position of a status code's class: 0 for 1xx up to 4 for 5xx. Any number has one.
+pub fn class_of(status: i64) -> i64
+  ens ret >= 0
+  ens ret < CLASSES
+{
+    if status < 200 {
+        0
+    } else if status < 300 {
+        1
+    } else if status < 400 {
+        2
+    } else if status < 500 {
+        3
+    } else {
+        4
+    }
+}
+
+pub fn class_name(index: i64) -> Str {
+    if index == 0 {
+        "1xx"
+    } else if index == 1 {
+        "2xx"
+    } else if index == 2 {
+        "3xx"
+    } else if index == 3 {
+        "4xx"
+    } else {
+        "5xx"
+    }
+}
+
+/// Parses one line in Common Log Format:
+/// `HOST IDENT USER [TIME] "METHOD PATH VERSION" STATUS BYTES`.
+pub fn parse_line(line: Str) -> Option[Entry] {
+    let (_, rest) = str::split_once(line, " \"")?
+    let (request_line, tail) = str::split_once(rest, "\" ")?
+    let (_, target) = str::split_once(request_line, " ")?
+    // A query string would make every request look like a different page.
+    let (path, _) = match str::split_once(target, " ") {
+        Some((full, version)) => match str::split_once(full, "?") {
+            Some((base, _)) => (base, version),
+            None => (full, version),
+        },
+        None => (target, ""),
+    }
+    let (code, size) = match str::split_once(tail, " ") {
+        Some(parts) => parts,
+        None => (tail, "-"),
+    }
+    let status = fmt::parse_i64(code)?
+    if status < 100 || status > 599 {
+        return None
+    }
+    let bytes = if size.eq("-") {
+        0
+    } else {
+        fmt::parse_i64(size)?
+    }
+    if bytes < 0 {
+        return None
+    }
+    Some(Entry { path: path, status: status, bytes: bytes })
+}
+
+pub fn empty(mut p: @stack) -> Result[Stats, PoolFull] @p ! Alloc(p) {
+    let classes = p.try_alloc_slice[i64](CLASSES, 0)?
+    let paths = collections::hash_map[Str, i64](mut p, MAX_PATHS)?
+    let counts = p.try_alloc_slice[i64](MAX_PATHS, 0)?
+    Ok(Stats { requests: 0, bytes: 0, malformed: 0, not_text: 0, too_long: 0, other_paths: 0, classes: classes, paths: paths, counts: counts })
+}
+
+impl Stats {
+    /// Counts a request. `entry` belongs to one line, so a new path is copied to `keys`.
+    pub fn record(mut self, mut keys: @stack, entry: Entry) ! Alloc(keys) {
+        self.requests += 1
+        self.bytes = self.bytes +| entry.bytes
+        let class = class_of(entry.status)
+        let mut classes = self.classes
+        let _ = core::set(mut classes, class, self.class_count(class) + 1)
+        let index = match self.paths.get(entry.path) {
+            Some(i) => i,
+            None => match Str::from_lit(mut keys, entry.path) {
+                Ok(key) => {
+                    let next = self.paths.len()
+                    if !self.paths.insert(key, next) {
+                        self.other_paths += 1
+                        return
+                    }
+                    next
+                },
+                Err(_) => {
+                    self.other_paths += 1
+                    return
+                },
+            },
+        }
+        let mut counts = self.counts
+        let _ = core::set(mut counts, index, self.path_requests(index) + 1)
+    }
+
+    pub fn class_count(self, index: i64) -> i64 {
+        match core::get(self.classes, index) {
+            Some(n) => n,
+            None => 0,
+        }
+    }
+
+    fn path_requests(self, index: i64) -> i64 {
+        match core::get(self.counts, index) {
+            Some(n) => n,
+            None => 0,
+        }
+    }
+
+    pub fn path_count(self) -> i64 {
+        self.paths.len()
+    }
+
+    /// The most requested paths, most frequent first. Ties are in alphabetical order.
+    pub fn top(self, mut p: @stack, limit: i64) -> Result[Slice[(Str, i64)], PoolFull] @p ! Alloc(p) {
+        let mut best = p.try_alloc_slice[(Str, i64)](limit, ("", 0))?
+        for slot in 0..self.paths.capacity() {
+            let mut item = match self.paths.entry(slot) {
+                Some((path, index)) => (path, self.path_requests(index)),
+                None => continue,
+            }
+            for i in 0..best.len {
+                let (other, seen) = match core::get(best, i) {
+                    Some(pair) => pair,
+                    None => break,
+                }
+                let (mine, n) = item
+                if n > seen || n == seen && str::compare(mine, other) < 0 {
+                    let _ = core::set(mut best, i, item)
+                    item = (other, seen)
+                }
+            }
+        }
+        Ok(best)
+    }
+}
+
+@test
+fn lines() {
+    assert(match parse_line("h - - [t] \"GET /a?q=1 HTTP/1.1\" 200 12") {
+        Some(e) => e.path.eq("/a") && e.status == 200 && e.bytes == 12,
+        None => false,
+    })
+    assert(match parse_line("h - - [t] \"GET /b HTTP/1.1\" 304 -") {
+        Some(e) => e.path.eq("/b") && e.bytes == 0,
+        None => false,
+    })
+    for bad in 0..4 {
+        let line = if bad == 0 {
+            ""
+        } else if bad == 1 {
+            "h - - [t] \"GET\" 200 1"
+        } else if bad == 2 {
+            "h - - [t] \"GET / HTTP/1.1\" 999 1"
+        } else {
+            "h - - [t] \"GET / HTTP/1.1\" 200 -4"
+        }
+        assert(match parse_line(line) {
+            Some(_) => false,
+            None => true,
+        })
+    }
+}
+
+@test
+fn counting() {
+    pool p = StackPool::fixed(65536)
+    let mut stats = match empty(mut p) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    for i in 0..6 {
+        // The path is gone after each iteration. The table must hold its own copy.
+        pool line = StackPool::fixed(128)
+        let path = match fmt::concat_i64(mut line, "/p", i % 3) {
+            Ok(s) => s,
+            Err(_) => "",
+        }
+        stats.record(mut p, Entry { path: path, status: 200 + 100 * (i % 4), bytes: 10 })
+    }
+    stats.record(mut p, Entry { path: "/p2", status: 500, bytes: 1 })
+    assert_eq(stats.requests, 7)
+    assert_eq(stats.bytes, 61)
+    assert_eq(stats.class_count(1), 2)
+    assert_eq(stats.class_count(4), 2)
+    assert_eq(stats.path_count(), 3)
+    let top = match stats.top(mut p, 2) {
+        Ok(t) => t,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match core::get(top, 0) {
+        Some((path, n)) => path.eq("/p2") && n == 3,
+        None => false,
+    })
+    assert(match core::get(top, 1) {
+        Some((path, n)) => path.eq("/p0") && n == 2,
+        None => false,
+    })
+}

@@ -1,0 +1,246 @@
+use links
+
+use std::channel
+
+use std::cli
+
+use std::env
+
+use std::fmt
+
+use std::http
+
+use std::io
+
+use std::net
+
+use std::str
+
+/// The server copies its handler for each connection. The links live behind the slices in
+/// `table`, so they outlast the connection that added them.
+struct App @p {
+    table: links::Table,
+}
+
+fn not_found(mut p: @stack) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
+    http::response_text(mut p, http::status_not_found(), "no such link\n")
+}
+
+impl App {
+    /// `POST /` with an address as the body. Answers with the path of its short link.
+    fn shorten(self, mut p: @stack, message: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
+        let url = str::trim(message.body_str(mut p)?)
+        let index = match self.table.add(url) {
+            Ok(i) => i,
+            Err(links::BadUrl) => return http::response_text(mut p, http::status_bad_request(), "send an http or https address of at most 512 bytes\n"),
+            Err(links::TableFull) => return http::response_text(mut p, http::status_service_unavailable(), "no room for more links\n"),
+        }
+        let code = match links::encode(mut p, index) {
+            Ok(s) => s,
+            Err(_) => return Err(http::HttpPoolFull),
+        }
+        let body = match fmt::join(mut p, ["/", code, "\n"], "") {
+            Ok(s) => s,
+            Err(_) => return Err(http::HttpPoolFull),
+        }
+        http::response_text(mut p, http::status_created(), body)
+    }
+
+    /// `GET /CODE` redirects, and counts the visit.
+    fn follow(self, mut p: @stack, code: Str) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
+        let index = links::decode(code)
+        let url = match self.table.url(index) {
+            Some(b) => b,
+            None => return not_found(mut p),
+        }
+        let location = match Str::from_bytes(mut p, url) {
+            Ok(s) => s,
+            Err(_) => return Err(http::HttpPoolFull),
+        }
+        self.table.visit(index)
+        let mut response = http::response_text(mut p, http::status_found(), "")?
+        let mut headers = response.headers
+        let _ = headers.append("Location", location)?
+        response.headers = headers
+        Ok(response)
+    }
+
+    /// `GET /CODE/stats` says how often a link was followed.
+    fn stats(self, mut p: @stack, code: Str) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
+        let index = links::decode(code)
+        match self.table.url(index) {
+            Some(_) => {
+            },
+            None => return not_found(mut p),
+        }
+        let text = match fmt::concat_i64(mut p, "visits: ", self.table.visits(index)) {
+            Ok(s) => s,
+            Err(_) => return Err(http::HttpPoolFull),
+        }
+        http::response_text(mut p, http::status_ok(), text)
+    }
+}
+
+impl http::Handler for App {
+    pub fn handle(mut self, mut p: @stack, request_msg: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
+        let target = request_msg.target
+        if request_msg.method.eq(http::Post) && target.eq("/") {
+            return self.shorten(mut p, request_msg)
+        }
+        if !request_msg.method.eq(http::Get) {
+            return http::response_text(mut p, http::status_method_not_allowed(), "use GET or POST /\n")
+        }
+        if target.eq("/") {
+            return http::response_text(mut p, http::status_ok(), "snip: POST an address to / to shorten it\n")
+        }
+        let path = match str::strip_prefix(target, "/") {
+            Some(s) => s,
+            None => return not_found(mut p),
+        }
+        match str::strip_suffix(path, "/stats") {
+            Some(code) => self.stats(mut p, code),
+            None => self.follow(mut p, path),
+        }
+    }
+}
+
+fn say(label: Str, value: Str) ! IO {
+    let _ = io::stdout_text(label)
+    println(value)
+}
+
+/// Sends requests straight to the handler, for a run without a network.
+fn demo(table: links::Table) -> i64 ! IO {
+    let requests: Slice[(Str, Str)] = [("", "https://trout.sh/book"), ("", "ftp://example.com"), ("/0000", ""), ("/0000", ""), ("/0000/stats", ""), ("/0001", "")]
+    for i in 0..requests.len {
+        pool p = StackPool::fixed(32768)
+        let (target, body) = match core::get(requests, i) {
+            Some(pair) => pair,
+            None => break,
+        }
+        let response = match ask(mut p, App { table: table }, target, body) {
+            Ok(r) => r,
+            Err(_) => return 1,
+        }
+        if target.len == 0 {
+            say("POST / ", body)
+        } else {
+            say("GET ", target)
+        }
+        let text = match response.body_str(mut p) {
+            Ok(s) => str::trim_end(s),
+            Err(_) => return 1,
+        }
+        let _ = io::stdout_text("  ")
+        let _ = io::stdout_text(response.status.reason_phrase())
+        say(" ", match response.header("Location") {
+            Some(url) => url,
+            None => text,
+        })
+    }
+    0
+}
+
+/// One request and its response. An empty target posts `body` to `/`.
+fn ask(mut p: @stack, app: App, target: Str, body: Str) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
+    let mut handler = app
+    if target.len > 0 {
+        return handler.handle(mut p, http::request_new(mut p, http::Get, target)?)
+    }
+    let data = match Bytes::from_str(mut p, body) {
+        Ok(b) => b,
+        Err(_) => return Err(http::HttpPoolFull),
+    }
+    handler.handle(mut p, http::request_with_body(mut p, http::Post, "/", data)?)
+}
+
+fn serve(address: Str, table: links::Table) -> i64 ! Async, Clock, IO, Net {
+    pool p = StackPool::fixed(4096)
+    let stop = match channel::bounded[bool](mut p, 1) {
+        Ok(c) => c,
+        Err(_) => return 1,
+    }
+    let listener = match net::listen(mut p, address) {
+        Ok(l) => l,
+        Err(_) => {
+            let _ = io::eprintln("snip: can't listen on that address")
+            return 1
+        },
+    }
+    say("listening on ", address)
+    let server = http::server(http::default_server_config())
+    match server.serve_tcp[App](move listener, stop, App { table: table }).await {
+        Ok(_) => 0,
+        Err(_) => 1,
+    }
+}
+
+fn help() -> Str {
+    "snip - a URL shortener that keeps its links in memory\n\nUsage: snip [-l ADDRESS]\n\n  -l, --listen ADDRESS   serve on ADDRESS, such as 127.0.0.1:8080\n  -h, --help             show this text\n\nWithout an address, snip prints a short demonstration.\n"
+}
+
+pub fn main() -> i64 ! Async, Clock, Env, IO, Mem, Net {
+    pool p = StackPool::virtual(1_048_576)
+    let argv = match env::args(mut p, 256) {
+        Ok(a) => a,
+        Err(_) => return env::exit_code(2),
+    }
+    let args = match cli::parse_known(mut p, argv, ["-h", "--help"], ["-l", "--listen"]) {
+        Ok(a) => a,
+        Err(_) => {
+            let _ = io::eprintln("snip: unknown option or missing value (see --help)")
+            return env::exit_code(2)
+        },
+    }
+    if cli::has_flag(args, "h", "help") {
+        let _ = io::stdout_text(help())
+        return env::exit_code(0)
+    }
+    let table = match links::table(mut p) {
+        Ok(t) => t,
+        Err(_) => return env::exit_code(1),
+    }
+    match cli::option_str(args, "l", "listen") {
+        Some(address) => env::exit_code(serve(address, table).await),
+        None => env::exit_code(demo(table)),
+    }
+}
+
+fn status_of(r: Result[http::Response, http::HttpError]) -> i64 {
+    match r {
+        Ok(response) => response.status.as_u16() as i64,
+        Err(_) => 0,
+    }
+}
+
+@test
+fn a_link_outlives_its_request() ! Mem {
+    pool p = StackPool::virtual(1_048_576)
+    let table = match links::table(mut p) {
+        Ok(t) => t,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    for i in 0..3 {
+        // Every request gets a fresh handler and a fresh pool, as it does in the server.
+        pool request = StackPool::fixed(32768)
+        assert_eq(status_of(ask(mut request, App { table: table }, "", " https://trout.sh/a\n")), 201)
+    }
+    assert_eq(table.len(), 1)
+    for i in 0..2 {
+        pool request = StackPool::fixed(32768)
+        assert(match ask(mut request, App { table: table }, "/0000", "") {
+            Ok(r) => match r.header("Location") {
+                Some(url) => url.eq("https://trout.sh/a"),
+                None => false,
+            },
+            Err(_) => false,
+        })
+    }
+    assert_eq(table.visits(0), 2)
+    pool request = StackPool::fixed(32768)
+    assert_eq(status_of(ask(mut request, App { table: table }, "/0001", "")), 404)
+    assert_eq(status_of(ask(mut request, App { table: table }, "", "file:///etc/passwd")), 400)
+}

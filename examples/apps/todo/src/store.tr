@@ -1,0 +1,284 @@
+use std::collections
+
+use std::fs
+
+use std::json
+
+const MAX_ITEMS: i64 = 1000
+
+const MAX_TEXT: i64 = 500
+
+const FILE_BYTES: i64 = 1_048_576
+
+pub struct Item @p {
+    pub text: Str,
+    pub done: bool,
+}
+
+pub struct List @p {
+    items: collections::Vec[Item],
+}
+
+pub enum StoreError {
+    Unreadable,
+    NotText,
+    NotAList,
+    Full,
+    BadText,
+    LinkedFile,
+    Unwritable,
+}
+
+impl StoreError {
+    pub fn message(self) -> Str {
+        match self {
+            Unreadable => "can't read the file",
+            NotText => "the file isn't UTF-8 text",
+            NotAList => "the file isn't a to-do list",
+            Full => "the list is full",
+            BadText => "an item needs 1 to 500 bytes of text without control characters",
+            LinkedFile => "the file is a symbolic link; use the path it points to",
+            Unwritable => "can't save the file",
+        }
+    }
+}
+
+/// Zero-based position of the item a user calls `number`, or -1.
+pub fn position(number: i64, len: i64) -> i64
+  req len >= 0
+  ens ret >= -1
+  ens ret < len
+{
+    if number >= 1 && number <= len {
+        number - 1
+    } else {
+        -1
+    }
+}
+
+/// Control characters could move the cursor or hide text when the list is printed.
+pub fn is_plain(text: Str) -> bool {
+    for i in 0..text.len {
+        let c = core::octet(text, i)
+        if c < 32 || c == 127 {
+            return false
+        }
+    }
+    text.len > 0 && text.len <= MAX_TEXT
+}
+
+impl List {
+    pub fn len(self) -> i64 {
+        self.items.len()
+    }
+
+    pub fn get(self, index: i64) -> Option[Item] {
+        self.items.get(index)
+    }
+
+    pub fn add(mut self, text: Str) -> Result[bool, StoreError] {
+        if !is_plain(text) {
+            return Err(BadText)
+        }
+        if self.items.push(Item { text: text, done: false }) {
+            Ok(true)
+        } else {
+            Err(Full)
+        }
+    }
+
+    pub fn finish(mut self, index: i64) -> bool {
+        match self.items.get(index) {
+            Some(item) => self.items.set(index, Item { text: item.text, done: true }),
+            None => false,
+        }
+    }
+
+    pub fn remove(mut self, index: i64) -> bool {
+        match self.items.remove(index) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    pub fn clear_done(mut self) -> i64 {
+        self.items.retain(|item| !item.done)
+    }
+}
+
+pub fn empty(mut p: @stack) -> Result[List, StoreError] @p ! Alloc(p) {
+    match collections::vector[Item](mut p, MAX_ITEMS) {
+        Ok(items) => Ok(List { items: items }),
+        Err(_) => Err(Full),
+    }
+}
+
+fn read_item(mut p: @stack, v: json::Value) -> Result[Item, StoreError] @p ! Alloc(p) {
+    let text = match v.field("text") {
+        Some(t) => match t.as_str(mut p) {
+            Ok(Some(s)) => s,
+            _ => return Err(NotAList),
+        },
+        None => return Err(NotAList),
+    }
+    let done = match v.field("done") {
+        Some(d) => match d.as_bool() {
+            Some(b) => b,
+            None => return Err(NotAList),
+        },
+        None => false,
+    }
+    Ok(Item { text: text, done: done })
+}
+
+pub fn parse(mut p: @stack, text: Str) -> Result[List, StoreError] @p ! Alloc(p) {
+    let root = match json::parse(mut p, text) {
+        Ok(v) => v,
+        Err(_) => return Err(NotAList),
+    }
+    let mut list = empty(mut p)?
+    let mut cursor = match json::array_cursor(root) {
+        Some(c) => c,
+        None => return Err(NotAList),
+    }
+    while true {
+        let v = match json::next_element(mut cursor) {
+            Some(x) => x,
+            None => break,
+        }
+        let item = read_item(mut p, v)?
+        if !is_plain(item.text) {
+            return Err(BadText)
+        }
+        if !list.items.push(item) {
+            return Err(Full)
+        }
+    }
+    Ok(list)
+}
+
+/// A missing file is an empty list.
+pub fn load(mut p: @stack, path: Str) -> Result[List, StoreError] @p ! Alloc(p), FS {
+    match fs::read_to_str(mut p, path) {
+        Ok(text) => parse(mut p, text),
+        Err(fs::NotFound) => empty(mut p),
+        Err(fs::InvalidData) => Err(NotText),
+        Err(_) => Err(Unreadable),
+    }
+}
+
+fn write_items(mut w: json::JsonWriter, list: List) -> bool {
+    let mut ok = w.begin_array()
+    for i in 0..list.len() {
+        match list.get(i) {
+            Some(item) => {
+                ok = ok && w.begin_object() && w.key("text") && w.write_str(item.text) && w.key("done") && w.write_bool(item.done) && w.end_object()
+            },
+            None => {
+            },
+        }
+    }
+    ok && w.end_array()
+}
+
+pub fn render(mut p: @stack, list: List) -> Result[Str, StoreError] @p ! Alloc(p) {
+    let mut w = match json::writer_pretty(mut p, FILE_BYTES, 2) {
+        Ok(x) => x,
+        Err(_) => return Err(Full),
+    }
+    if !write_items(mut w, list) {
+        return Err(Full)
+    }
+    match w.finish(mut p) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(Full),
+    }
+}
+
+pub fn save(path: Str, list: List) -> Result[bool, StoreError] ! FS, Mem, Rand {
+    pool p = StackPool::virtual(4_194_304)
+    let text = render(mut p, list)?
+    let data = match Bytes::from_str(mut p, text) {
+        Ok(b) => b,
+        Err(_) => return Err(Full),
+    }
+    match fs::write_atomic(mut p, path, data) {
+        Ok(_) => Ok(true),
+        Err(fs::Unsupported) => Err(LinkedFile),
+        Err(_) => Err(Unwritable),
+    }
+}
+
+@test
+fn round_trip_and_order() ! Mem {
+    pool p = StackPool::virtual(4_194_304)
+    let mut list = match parse(mut p, "[ {\"text\":\"one\"}, {\"text\":\"two\",\"done\":true}, {\"text\":\"three\"} ]") {
+        Ok(l) => l,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match list.add("four \u{1F41F}") {
+        Ok(_) => true,
+        Err(_) => false,
+    })
+    assert(list.remove(0))
+    assert(!list.remove(3))
+    assert(list.finish(1))
+    assert_eq(list.clear_done(), 2)
+    let text = match render(mut p, list) {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+    let again = match parse(mut p, text) {
+        Ok(l) => l,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(again.len(), 1)
+    assert(match again.get(0) {
+        Some(item) => item.text.eq("four \u{1F41F}") && !item.done,
+        None => false,
+    })
+}
+
+@test
+fn hostile_text_is_refused() ! Mem {
+    pool p = StackPool::virtual(4_194_304)
+    assert(!is_plain(""))
+    assert(!is_plain("\u{1b}[2Jgone"))
+    assert(!is_plain("\x7f"))
+    assert(match parse(mut p, "[{\"text\":\"\\u001b[2J\"}]") {
+        Err(BadText) => true,
+        _ => false,
+    })
+    assert(match parse(mut p, "{\"text\":\"x\"}") {
+        Err(NotAList) => true,
+        _ => false,
+    })
+}
+
+@sim_test
+fn saving_and_loading() ! FS, Mem, Rand {
+    pool p = StackPool::virtual(4_194_304)
+    let mut list = match load(mut p, "list.json") {
+        Ok(l) => l,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(list.len(), 0)
+    let _ = list.add("write a test")
+    assert(match save("list.json", list) {
+        Ok(_) => true,
+        Err(_) => false,
+    })
+    assert(match load(mut p, "list.json") {
+        Ok(l) => l.len() == 1,
+        Err(_) => false,
+    })
+}
