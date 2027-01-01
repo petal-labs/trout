@@ -146,14 +146,17 @@ fn proof_bindings_follow_the_selected_declaration_across_edits() {
     ])
     .unwrap();
     let original = db.proof_bindings();
+    let graph_key = db.proof_graph_key("caller", "value()", &[]);
     assert_eq!(original.len(), 3);
     db.set_file("main.tr", caller("left", "longer_spelling"))
         .unwrap();
     assert_eq!(db.proof_bindings(), original);
+    assert_eq!(db.proof_graph_key("caller", "value()", &[]), graph_key);
     db.set_file("main.tr", caller("right", "longer_spelling"))
         .unwrap();
     let rebound = db.proof_bindings();
     assert_ne!(rebound["caller"], original["caller"]);
+    assert_ne!(db.proof_graph_key("caller", "value()", &[]), graph_key);
     for (symbol, key) in original {
         if symbol != "caller" {
             assert_eq!(rebound[&symbol], key);

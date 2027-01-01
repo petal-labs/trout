@@ -399,14 +399,28 @@ impl TroutDb {
         let files = self.files();
         let lock = compute_spec_lock(&files, &self.trust_modules, &self.policy);
         let mut h = Sha256::new();
-        h.update(b"trout-proof-graph-v3\0");
+        h.update(b"trout-proof-graph-v4\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
         h.update(self.policy.target_arith.as_bytes());
         h.update(b"\0");
         h.update(self.policy.canonical_str().as_bytes());
         h.update(b"\0");
-        h.update(fn_symbol.as_bytes());
+        for trusted in &lock.trust_modules {
+            h.update(b"trust\0");
+            h.update(trusted.as_bytes());
+            h.update(b"\0");
+        }
+        if let Some(binding) = self.proof_bindings().get(fn_symbol) {
+            h.update(b"declaration\0");
+            h.update(binding.as_bytes());
+        } else {
+            // A client can query a synthetic symbol. Keep it in a separate
+            // namespace and scope it to this complete workspace snapshot.
+            h.update(b"snapshot\0");
+            h.update(self.workspace_fingerprint().as_bytes());
+            h.update(fn_symbol.as_bytes());
+        }
         h.update(b"\0");
         h.update(own_body_canonical.as_bytes());
         h.update(b"\0");
@@ -418,13 +432,13 @@ impl TroutDb {
             h.update(name.as_bytes());
             h.update(hash.as_bytes());
         }
-        for cs in callee_specs {
-            if let Some(sh) = lock.spec_closures.get(cs) {
-                h.update(cs.as_bytes());
-                h.update(b"=");
-                h.update(sh.as_bytes());
-                h.update(b"\0");
+        for cs in callee_specs.iter().collect::<BTreeSet<_>>() {
+            h.update(cs.as_bytes());
+            h.update(b"\0");
+            if let Some(hash) = lock.spec_closures.get(cs) {
+                h.update(hash.as_bytes());
             }
+            h.update(b"\0");
         }
         format!("sha256:{}", h.finalize_hex())
     }
