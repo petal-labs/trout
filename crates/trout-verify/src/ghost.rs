@@ -36,21 +36,12 @@ fn parameters(sig: &FnSig) -> Option<Vec<&str>> {
     Some(params)
 }
 
-fn selected_helper<'a>(
-    sig: &FnSig,
+pub(super) fn selected_helper<'a>(
+    spec: &'a SpecDecl,
     name: &str,
     span: Span,
     files: &'a [SourceFile],
 ) -> Option<&'a FnDecl> {
-    let spec = files.iter().flat_map(|f| &f.items).find_map(|item| {
-        let TopItemKind::Spec(spec) = &item.kind else {
-            return None;
-        };
-        spec.members
-            .iter()
-            .any(|m| matches!(&m.kind, SpecMemberKind::FnSig(s) if std::ptr::eq(s, sig)))
-            .then_some(spec)
-    })?;
     // The opaque predicate in §10.5 must still be the primitive on both
     // sides of the equality. A user declaration requires normal call checks.
     if name == "hmac_eq"
@@ -224,7 +215,7 @@ pub(super) fn verify(
     if params != parameters(&decl.sig)? || params.contains(&alias.as_str()) {
         return None;
     }
-    let helper = selected_helper(sig, alias, callee.span, callees.files())?;
+    let helper = callees.ghost_helper(sig, alias, callee.span)?;
     let formal = parameters(&helper.sig)?;
     if formal.len() != args.len()
         || !helper.sig.contracts.is_empty()

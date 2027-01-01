@@ -240,7 +240,7 @@ class CliContracts(unittest.TestCase):
         self.assertTrue(verify()["verified"])
         (root / "approved.lock").write_bytes(baseline)
         self.assertEqual(lock(right, left), baseline)
-        self.assertTrue(verify(right, left)["verified"])
+        self.assertEqual(verify(right, left)["disk_proof_hits"], 1)
         select("left", "renamed")
         self.assertEqual(lock(left, right), baseline)
         right.write_text(f"{helper} {{ false }}\n")

@@ -133,6 +133,40 @@ impl<'a> Callees<'a> {
         self.files
     }
 
+    fn specs(&self) -> impl Iterator<Item = &'a SpecDecl> {
+        self.files
+            .iter()
+            .flat_map(|f| &f.items)
+            .filter_map(|i| match &i.kind {
+                TopItemKind::Spec(s) => Some(s),
+                _ => None,
+            })
+    }
+
+    pub(super) fn ghost_helper(&self, sig: &FnSig, name: &str, span: Span) -> Option<&'a FnDecl> {
+        // Inline contracts have no spec owner and cannot introduce spec imports.
+        let spec = self.specs().find(|s| {
+            s.members
+                .iter()
+                .any(|m| matches!(&m.kind, SpecMemberKind::FnSig(f) if std::ptr::eq(f, sig)))
+        })?;
+        let owner = spec.path.display_str();
+        self.read(
+            "ghost",
+            &format!("{owner} {name} {} {}", span.start, span.end),
+        );
+        self.resolve_ghost(&owner, name, span)
+    }
+
+    fn resolve_ghost(&self, owner: &str, name: &str, span: Span) -> Option<&'a FnDecl> {
+        let mut specs = self.specs().filter(|s| s.path.display_str() == owner);
+        let spec = specs.next()?;
+        if specs.next().is_some() {
+            return None;
+        }
+        ghost::selected_helper(spec, name, span, self.files)
+    }
+
     fn resolve(&self, name: &str) -> Option<&Callee<'a>> {
         use trout_check::callable_keys::Resolution;
         match self.names.resolve(name) {
@@ -208,6 +242,14 @@ impl<'a> Callees<'a> {
                     for f in self.methods.values().filter(|f| f.sig.name == name) {
                         callee(f);
                     }
+                }
+                "ghost" => {
+                    let fields: Vec<_> = name.split(' ').collect();
+                    let [owner, helper, start, end] = fields.as_slice() else {
+                        return None;
+                    };
+                    let span = Span::new(start.parse().ok()?, end.parse().ok()?);
+                    h.update(format!("{:?}", self.resolve_ghost(owner, helper, span)).as_bytes());
                 }
                 "record" => h.update(format!("{:?}", self.records.get(name)).as_bytes()),
                 "variant" => h.update(&[u8::from(self.unit_variants.contains(name))]),
