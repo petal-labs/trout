@@ -37,8 +37,8 @@ pub enum SubjectAltName {
 /// A pool-owned snapshot. Certificates are DER, leaf first, followed by the
 /// selected intermediates. Subject alternative names are from the leaf only.
 pub struct PeerIdentity @p {
-    certificates: Slice[Bytes],
-    subject_alt_names: Slice[SubjectAltName],
+    pub certificates: Slice[Bytes],
+    pub subject_alt_names: Slice[SubjectAltName],
 }
 
 pub enum TlsError {
