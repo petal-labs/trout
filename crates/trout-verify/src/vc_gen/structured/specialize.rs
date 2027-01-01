@@ -114,7 +114,7 @@ impl Engine<'_> {
                 let f = match &target.kind {
                     ExprKind::Field { target, name } => {
                         let key = format!("{}::{name}", self.operand_type(s, target)?);
-                        self.callees.methods.get(&key)?
+                        self.callees.method(&key)?
                     }
                     _ => self.callees.get(&s.call_name(target)?)?,
                 };

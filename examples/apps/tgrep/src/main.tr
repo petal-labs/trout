@@ -1,5 +1,7 @@
 use search
 
+use search::SearchConfig
+
 use std::cli
 
 use std::env

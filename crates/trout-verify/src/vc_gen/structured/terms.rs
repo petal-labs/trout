@@ -74,7 +74,7 @@ impl Engine<'_> {
     pub(super) fn has_method(&self, s: &State, recv: &Expr, name: &str) -> bool {
         expr_place_key(recv)
             .and_then(|r| s.types.get(&r))
-            .is_some_and(|ty| self.callees.methods.contains_key(&format!("{ty}::{name}")))
+            .is_some_and(|ty| self.callees.method(&format!("{ty}::{name}")).is_some())
     }
 
     pub(super) fn check_machine_range(
@@ -174,7 +174,7 @@ impl Engine<'_> {
             ExprKind::IntLit(n) => Some(LinExpr::from_i256(I256::parse_trout_int(n)?)),
             // A resolved unit constructor is a value with no arguments or call obligations.
             // Its representation is opaque to integer reasoning.
-            ExprKind::Path(p) if self.callees.unit_variants.contains(&p.display_str()) => {
+            ExprKind::Path(p) if self.callees.is_unit_variant(&p.display_str()) => {
                 Some(self.fresh())
             }
             ExprKind::Path(p) => Some(LinExpr::from_i256(int_const_path(p)?)),
@@ -557,7 +557,7 @@ impl Engine<'_> {
             _ => (self.known_function(s, target)?, None),
         };
         let f = if receiver.is_some() {
-            *self.callees.methods.get(&name)?
+            *self.callees.method(&name)?
         } else {
             *self.callees.get(&name)?
         };

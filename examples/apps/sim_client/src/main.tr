@@ -1,5 +1,7 @@
 use policy
 
+use policy::RetryBudget
+
 use std::bytes
 
 use std::clock

@@ -1479,7 +1479,7 @@ impl<'a> CallIndex<'a> {
     }
 
     fn add_variants(&mut self, e: &EnumDecl, std_file: bool) {
-        for v in &e.variants {
+        for v in e.variants.iter().filter(|v| !v.shadows_builtin) {
             let enums = self.variants.entry(v.name.clone()).or_default();
             if !enums.iter().any(|(n, _)| n == &e.name) {
                 enums.push((e.name.clone(), std_file));
@@ -1493,11 +1493,7 @@ impl<'a> CallIndex<'a> {
     /// In std code (`std_code`) user enums are not candidates, so a user enum never makes
     /// std ambiguous.
     fn variant_candidates(&self, variant: &str, std_code: bool) -> Vec<String> {
-        let builtin = match variant {
-            "Some" | "None" => Some("Option"),
-            "Ok" | "Err" => Some("Result"),
-            _ => None,
-        };
+        let builtin = builtin_variant_owner(variant);
         builtin
             .map(str::to_owned)
             .into_iter()
@@ -1630,8 +1626,15 @@ impl CallChecker<'_> {
 
     /// Settles the pending variant at `span` when `ty` names one of its candidate enums.
     fn settle_variant(&mut self, span: Span, ty: &ValueType) {
-        self.pending_variants
-            .retain(|p| p.span != span || !p.candidates.contains(&ty.name));
+        self.pending_variants.retain(|p| {
+            p.span != span
+                || !(p.candidates.contains(&ty.name)
+                    || self
+                        .index
+                        .enums
+                        .get(&ty.name)
+                        .is_some_and(|e| e.variants.iter().any(|v| v.name == p.name)))
+        });
     }
 
     /// The enum and variant a constructor call builds: the qualifier of `Enum::Variant(..)`,
@@ -1644,6 +1647,15 @@ impl CallChecker<'_> {
     ) -> Option<(String, String)> {
         match &callee.kind {
             ExprKind::Ident(n) => {
+                if let Some(ty) = expected
+                    && self
+                        .index
+                        .enums
+                        .get(&ty.name)
+                        .is_some_and(|e| e.variants.iter().any(|v| v.name == *n))
+                {
+                    return Some((ty.name.clone(), n.clone()));
+                }
                 if let Some(p) = self.pending_variants.iter().find(|p| p.span == span) {
                     let ty = expected.filter(|t| p.candidates.contains(&t.name))?;
                     return Some((ty.name.clone(), n.clone()));
@@ -3865,6 +3877,7 @@ fn build_surface_fn(prefix: &str, sig: &FnSig, is_verified: bool, is_ghost: bool
         })
         .collect();
     let mut dummy_file = SourceFile {
+        lock_reads: Default::default(),
         std_module: None,
         bundled_std: false,
         package_id: None,
@@ -3874,6 +3887,7 @@ fn build_surface_fn(prefix: &str, sig: &FnSig, is_verified: bool, is_ghost: bool
             attrs: Vec::new(),
             is_pub: true,
             kind: TopItemKind::Spec(SpecDecl {
+                resolved_ghosts: Vec::new(),
                 path: Path {
                     segments: vec![PathSegment {
                         name: "_".into(),
@@ -3905,6 +3919,7 @@ fn build_surface_fn(prefix: &str, sig: &FnSig, is_verified: bool, is_ghost: bool
     let mut contracts = Vec::new();
     for c in &sig.contracts {
         dummy_file.items[0].kind = TopItemKind::Spec(SpecDecl {
+            resolved_ghosts: Vec::new(),
             path: Path {
                 segments: vec![PathSegment {
                     name: "_".into(),

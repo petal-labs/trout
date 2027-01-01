@@ -269,7 +269,7 @@ impl ResolvedWorkspace {
                 &mut units,
             )?;
             for unit in &units {
-                for imp in &unit.ast.imports {
+                for imp in unit.ast.module_imports() {
                     if let Some(dep) = pkg.dep_aliases.get(&imp.path.segments[0].name)
                         && let Some((_, tail)) = crate::stdlib::import_path(imp).split_once("::")
                     {
@@ -1516,6 +1516,7 @@ fn spec_closure_for_files(
                 let mut stripped = item.clone();
                 strip_item_bodies(&mut stripped);
                 let sf = SourceFile {
+                    lock_reads: Default::default(),
                     std_module: None,
                     bundled_std: false,
                     package_id: None,

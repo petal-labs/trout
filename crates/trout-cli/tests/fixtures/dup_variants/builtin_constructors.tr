@@ -1,0 +1,8 @@
+pub fn builtin_value() -> i64 {
+    let r = Ok(9)
+    let o = Some(r)
+    match o {
+        Some(value) => match value { Ok(n) => n, Err(_) => 0 },
+        None => 0,
+    }
+}

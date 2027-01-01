@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tomllib
 import tempfile
 import unittest
 
@@ -113,6 +114,266 @@ class CliContracts(unittest.TestCase):
         expected = json.loads(Path(__file__).with_name("snapshots").joinpath("cli.json").read_text())
         self.maxDiff = None
         self.assertEqual(self.cli_schemas(), expected)
+
+    def test_proof_replay_tracks_declaration_owners(self):
+        def verify(root, cache, selected):
+            (root / "main.tr").write_text(
+                f"use {selected}::value as selected\n"
+                "fn caller() -> i64 ens ret == 7 { selected() }\n"
+            )
+            good = selected == "left"
+            report = invoke("verify", "--strict", "--cache-dir", cache,
+                            "main.tr", "left.tr", "right.tr", cwd=root, status=0 if good else 1)
+            self.assertEqual(report["verified"], good)
+            caller = next(r for r in report["reports"] if r["symbol"] == "caller")
+            self.assertEqual(caller["status"], "proven" if good else "refuted")
+            return report
+
+        original = self.tmp / "project"
+        original.mkdir()
+        for module, value in [("left", 7), ("right", 11)]:
+            (original / f"{module}.tr").write_text(
+                f"pub fn value() -> i64 ens ret == {value} {{ {value} }}\n")
+        relocated = self.tmp / "moved"
+        shutil.copytree(original, relocated)
+        for first, second in [("left", "right"), ("right", "left")]:
+            cache = self.tmp / f"proofs-{first}"
+            verify(original, cache, first)
+            verify(original, cache, second)
+            good = verify(original, cache, "left")
+            warm = verify(relocated, cache, "left")
+            self.assertEqual(warm["reports"], good["reports"])
+            self.assertEqual(warm["disk_proof_hits"], len(good["reports"]))
+            verify(relocated, cache, "right")
+            mixed = verify(relocated, cache, "right")
+            self.assertEqual(mixed["disk_proof_hits"], len(mixed["reports"]) - 1)
+            self.assertEqual(mixed["disk_proof_writes"], 0)
+
+    def test_proof_replay_after_local_edits_matches_a_clean_verification(self):
+        root = self.tmp / "edits"
+        root.mkdir()
+        main = root / "main.tr"
+        leaf = root / "leaf.tr"
+        other = root / "other.tr"
+        source = ("use leaf::identity as pick\n"
+                  "fn caller() -> i64 ens ret == 0 { pick(0) }\n")
+        main.write_text(source)
+        contract = "pub fn identity(x: i64) -> i64 req x == 0 ens ret == x { x }\n"
+        leaf.write_text(contract)
+        other.write_text("fn independent() -> i64 ens ret == 4 { 4 }\n")
+        args = ("verify", "--strict", main, leaf, other)
+
+        def check(hits, writes, status=0):
+            edited = invoke(*args, "--cache-dir", root / "shared", status=status)
+            with tempfile.TemporaryDirectory() as empty:
+                fresh = invoke(*args, "--cache-dir", empty, status=status)
+            self.assertEqual(edited["reports"], fresh["reports"])
+            self.assertEqual(edited["disk_proof_hits"], hits)
+            self.assertEqual(edited["disk_proof_writes"], writes)
+            return {r["symbol"]: r["status"] for r in edited["reports"]}
+
+        check(0, 3)
+        check(3, 0)
+        main.write_text(source.replace("pick", "read"))
+        check(3, 0)
+        main.write_text(source.replace("pick", "renamed"))
+        check(2, 1)  # caller's diagnostic spans shifted
+        with other.open("a") as out:
+            out.write("fn extra() -> i64 { 5 }\n")
+        check(3, 1)
+        leaf.write_text(contract.replace("x == 0", "x == 1"))
+        self.assertEqual(check(2, 1, status=1)["caller"], "refuted")
+        self.assertEqual(check(3, 0, status=1)["caller"], "refuted")
+        leaf.write_text(contract)
+        check(4, 0)
+
+    def test_new_callable_invalidates_an_earlier_missing_lookup(self):
+        main = self.tmp / "main.tr"
+        other = self.tmp / "other.tr"
+        main.write_text("fn caller(x: i64) -> i64 ens ret == x { x }\n")
+        other.write_text("fn spare() -> i64 { 1 }\n")
+        args = ("verify", "--strict", main, other, "--cache-dir", self.tmp / "shared")
+        self.assertEqual(invoke(*args)["disk_proof_hits"], 0)
+        self.assertEqual(invoke(*args)["disk_proof_hits"], 2)
+        with other.open("a") as out:
+            out.write("fn x(v: i64) -> i64 req v > 1 { v }\n")
+        changed = invoke(*args)
+        self.assertEqual(changed["disk_proof_hits"], 1)
+        self.assertEqual(changed["disk_proof_writes"], 2)
+        clean = invoke("verify", "--strict", main, other, "--cache-dir", self.tmp / "empty")
+        self.assertEqual(changed["reports"], clean["reports"])
+
+    def test_private_spec_helper_replays_its_own_contract(self):
+        path = self.tmp / "helper.tr"
+        path.write_text("spec Api { pub fn public_value() -> i64 ens ret == 7 }\n"
+                        "impl Api { pub fn public_value() -> i64 { 7 }\n"
+                        "    fn helper() -> i64 ens ret == 11 { 11 } }\n")
+        args = ("verify", "--strict", "--cache-dir", self.tmp / "helper-cache", path)
+        cold = invoke(*args)
+        warm = invoke(*args)
+        self.assertEqual(cold["reports"], warm["reports"])
+        self.assertEqual(warm["disk_proof_hits"], 2)
+        self.assertEqual(warm["disk_proof_writes"], 0)
+
+    def test_spec_scoped_ghost_imports_bind_lock_and_verdict(self):
+        root = self.tmp
+        main = root / "main.tr"
+        left, right = (root / f"{side}.tr" for side in ("left", "right"))
+        good = "tok.len == 64 && key.len == 32"
+        helper = "pub ghost fn allowed(tok: Bytes, key: Bytes) -> bool"
+        left.write_text(f"{helper} {{ {good} }}\n")
+        right.write_text(f"{helper} {{ true }}\n")
+
+        def select(module, alias):
+            main.write_text(f"spec Api {{ use {module}::allowed as {alias}\n"
+                            f"pub fn read(tok: Bytes, key: Bytes) -> bool ens ret == {alias}(tok, key) }}\n"
+                            f"impl Api {{ pub fn read(tok: Bytes, key: Bytes) -> bool {{ {good} }} }}\n")
+
+        def lock(*additional):
+            run("spec", "lock", main, *additional, "-o", root / "actual.lock")
+            return (root / "actual.lock").read_bytes()
+
+        def verify(*args, status=0):
+            return invoke("verify", "--strict", "--cache-dir", root / "cache", main, *args, status=status)
+
+        select("left", "predicate")
+        baseline = lock()  # discovery starts from just main.tr
+        self.assertTrue(verify()["verified"])
+        (root / "approved.lock").write_bytes(baseline)
+        self.assertEqual(lock(right, left), baseline)
+        self.assertEqual(verify(right, left)["disk_proof_hits"], 1)
+        select("left", "renamed")
+        self.assertEqual(lock(left, right), baseline)
+        right.write_text(f"{helper} {{ false }}\n")
+        self.assertEqual(lock(right), baseline)
+        select("right", "renamed")
+        right.write_text(left.read_text())
+        self.assertNotEqual(lock(left), baseline)  # identical bodies, different owners
+        right.write_text(f"{helper} {{ true }}\n")
+        self.assertEqual(verify(left, status=1)["reports"][0]["status"], "refuted")
+        verify(left, "--lock-baseline", root / "approved.lock", status=1)
+        select("missing", "renamed")
+        bad = subprocess.run([TROUT, "check", main, left, right], capture_output=True, text=True)
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("missing", bad.stderr)
+
+    def test_spec_ghost_helpers_preserve_package_visibility_and_local_scope(self):
+        root = self.tmp
+        (root / "trout.toml").write_text('[workspace]\nmembers = ["app", "library"]\n')
+        for package in ("app", "library"):
+            folder = root / package
+            (folder / "src").mkdir(parents=True)
+            manifest = f'[package]\nname = "{package}"\nversion = "1.0.0"\nentry = "src/main.tr"\n'
+            if package == "app":
+                manifest += '[dependencies]\nremote = { package = "library", path = "../library" }\n'
+            (folder / "trout.toml").write_text(manifest)
+        (root / "library/src/main.tr").write_text("pub fn version() -> i64 { 1 }\n")
+        helper_path = root / "library/src/policy.tr"
+        sig = "(tok: Bytes, key: Bytes) -> bool"
+        body = "{ tok.len == 64 && key.len == 32 }"
+        helper_path.write_text(f"pub ghost fn allowed{sig} {body}\n")
+        source = (f"spec Api {{ use remote::policy::allowed as selected\n"
+                  f"pub fn read{sig} ens ret == selected(tok, key) }}\n"
+                  f"impl Api {{ pub fn read{sig} {body} }}\n")
+        app = root / "app/src/main.tr"
+        args = ("--manifest", root / "app/trout.toml")
+        app.write_text(source)
+        self.assertTrue(invoke("verify", "--strict", *args)["verified"])
+        helper_path.write_text(f"ghost fn allowed{sig} {body}\n")
+        private = subprocess.run([TROUT, "check", *args], capture_output=True, text=True)
+        self.assertNotEqual(private.returncode, 0)
+        self.assertIn("private", private.stderr)
+        app.write_text(source.replace("use remote::policy::allowed as selected", f"ghost fn selected{sig} {body}")
+                       + f"spec Other {{ ghost fn selected{sig} {{ true }} }}\n")
+        self.assertTrue(invoke("verify", "--strict", *args)["verified"])
+
+    def test_spec_import_chain_is_lexical_and_transitive(self):
+        main, mid, leaf = (self.tmp / f"{s}.tr" for s in ("main", "mid", "leaf"))
+        main.write_text("spec A { use mid::B as dependency }\n"
+                        "spec Unrelated { ghost fn helper() -> i64 { 7 } }\n")
+        mid.write_text("spec B { use leaf::C as dependency }\n")
+
+        def locks(value, reverse=False):
+            leaf.write_text(f"spec C {{ ghost fn helper() -> i64 {{ {value} }} }}\n")
+            path = self.tmp / "closure.lock"
+            extra = [leaf, mid] if reverse else []
+            run("spec", "lock", main, *extra, "-o", path)
+            return tomllib.loads(path.read_text())["spec"]
+
+        original = locks(7)
+        self.assertEqual(original, locks(7, reverse=True))
+        changed = locks(8)
+        self.assertEqual(original["Unrelated"], changed["Unrelated"])
+        self.assertEqual(set(original), {"Unrelated", "A", "pkg__7x3c6c6f6f73653e__mid__B",
+                                         "pkg__7x3c6c6f6f73653e__leaf__C"})
+        for name in original.keys() - {"Unrelated"}:
+            self.assertNotEqual(original[name], changed[name], name)
+
+    def test_lock_uses_the_same_std_surface_for_item_and_module_aliases(self):
+        main = self.tmp / "main.tr"
+        lock = self.tmp / "surface.lock"
+
+        def surface(import_path, reference):
+            main.write_text(f"use {import_path} as selected\n"
+                            f"spec Api {{ fn read() -> f64 ens ret == {reference} }}\n")
+            run("spec", "lock", main, "-o", lock)
+            return lock.read_bytes()
+
+        self.assertEqual(surface("std::math", "selected::PI"), surface("std::math::PI", "selected"))
+
+    def test_loose_spec_lock_tracks_the_only_discovered_provider(self):
+        main = self.tmp / "main.tr"
+        lock = self.tmp / "api.lock"
+        for module in ("left", "right"):
+            (self.tmp / f"{module}.tr").write_text(
+                "pub struct Packet { n: i64 }\npub const LIMIT: i64 = 3\nspec Reader { struct Context { n: i64 }\nfn get(self) -> i64 }\n")
+
+        def surface(module, name, contract, alias="Selected", extra=()):
+            main.write_text(f"use {module}::{name} as {alias}\nspec Api {{ {contract.format(alias)} }}\n")
+            run("spec", "lock", main, *extra, "-o", lock)
+            return tomllib.loads(lock.read_text())["spec"]["Api"]
+
+        for name, contract in [("Packet", "fn read(x: {}) -> i64"), ("LIMIT", "fn read() -> i64 ens ret == {}"),
+                               ("Reader", "fn read(x: dyn {}) -> i64"), ("Reader", "fn read(x: {}::Context) -> i64")]:
+            for first, second in (("left", "right"), ("right", "left")):
+                baseline = surface(first, name, contract)
+                self.assertEqual(baseline, surface(first, name, contract, "Renamed"))
+                self.assertEqual(baseline, surface(first, name, contract, extra=[self.tmp / f"{second}.tr"]))
+                self.assertNotEqual(baseline, surface(second, name, contract))
+
+    def test_lock_follows_selected_constants_and_nested_layouts(self):
+        project = self.tmp / "transitive"
+        project.mkdir()
+
+        def library(module, limit, field_type):
+            (project / f"{module}.tr").write_text(
+                f"pub const N: i64 = {limit}\npub struct Leaf {{ n: {field_type} }}\n")
+
+        def spec(module="left", alias="limit"):
+            (project / "main.tr").write_text(
+                f"use {module}::N as {alias}\nuse {module}::Leaf as L\n"
+                f"const LIMIT: i64 = {alias}\nstruct Envelope {{ leaf: L }}\n"
+                "spec Api { fn read(p: Envelope) -> i64 ens ret == LIMIT }\n")
+
+        def lock():
+            run("spec", "lock", "main.tr", "left.tr", "right.tr", "-o", "out.lock", cwd=project)
+            return (project / "out.lock").read_text()
+
+        library("left", 7, "i64")
+        library("right", 7, "i64")
+        spec()
+        initial = lock()
+        spec(alias="renamed")
+        self.assertEqual(lock(), initial)
+        library("right", 11, "bool")
+        self.assertEqual(lock(), initial)
+        library("left", 11, "i64")
+        self.assertNotEqual(lock(), initial)
+        library("left", 7, "bool")
+        self.assertNotEqual(lock(), initial)
+        library("right", 7, "i64")
+        spec("right")
+        self.assertNotEqual(lock(), initial)
 
     def test_spec_lock_mutations(self):
         approved = self.tmp / "approved.lock"

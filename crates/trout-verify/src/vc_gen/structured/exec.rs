@@ -108,16 +108,13 @@ fn matches_callee(
     let (target, _) = super::specialize::call_target(callee);
     match &target.kind {
         ExprKind::Field { name, target } => {
-            callees
-                .methods
-                .values()
-                .any(|f| f.sig.name == *name && check(f))
+            callees.methods_named(name).any(&check)
                 || direct_call_name(target)
-                    .and_then(|base| callees.direct.get(&format!("{base}::{name}")))
+                    .and_then(|base| callees.direct(&format!("{base}::{name}")))
                     .is_some_and(&check)
         }
         _ => direct_call_name(target)
-            .and_then(|name| callees.get(&name).or_else(|| callees.methods.get(&name)))
+            .and_then(|name| callees.get(&name).or_else(|| callees.method(&name)))
             .is_some_and(check),
     }
 }
@@ -192,7 +189,7 @@ fn value_parameters<'a>(decl: &'a FnDecl, callees: &Callees<'_>) -> BTreeSet<&'a
                         !decl.sig.generics.iter().any(|g| g.name == ty)
                             && (trout_syntax::is_primitive_type(ty)
                                 || trout_check::callable_keys::is_builtin_receiver_type(ty)
-                                || callees.records.contains_key(ty))
+                                || callees.record(ty).is_some())
                     }
                     TypeKind::Tuple(_) | TypeKind::Array { .. } => true,
                     _ => false,

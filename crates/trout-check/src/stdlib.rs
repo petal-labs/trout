@@ -149,7 +149,7 @@ impl Library {
             path: &Path,
             ast: &SourceFile,
         ) -> Result<(), ManifestError> {
-            for import in &ast.imports {
+            for import in ast.module_imports() {
                 let name = import_path(import);
                 if name.starts_with("std::") {
                     requests.push_back((name, path.to_owned(), import.span));
@@ -226,9 +226,22 @@ pub(crate) fn fmt_member(p: &trout_syntax::ast::Path) -> Option<&'static str> {
     }
 }
 pub fn needs_link(ast: &SourceFile) -> bool {
-    ast.imports
-        .iter()
+    ast.module_imports()
         .any(|i| import_path(i).starts_with("std::"))
+        || ast.items.iter().any(|item| match &item.kind {
+            TopItemKind::Struct(d) => crate::imports::builtin_type(&d.name),
+            TopItemKind::Enum(d) => crate::imports::builtin_type(&d.name),
+            TopItemKind::TypeAlias(d) => crate::imports::builtin_type(&d.name),
+            TopItemKind::Spec(d) => {
+                crate::imports::builtin_type(&d.path.owner_key())
+                    || d.members.iter().any(|m| match &m.kind {
+                        SpecMemberKind::Struct(d) => crate::imports::builtin_type(&d.name),
+                        SpecMemberKind::Enum(d) => crate::imports::builtin_type(&d.name),
+                        _ => false,
+                    })
+            }
+            _ => false,
+        })
         || needs_fmt(ast)
 }
 fn needs_fmt(ast: &SourceFile) -> bool {
@@ -257,6 +270,7 @@ fn prelude(ast: &mut SourceFile) {
     }
     let span = trout_syntax::span::Span { start: 0, end: 0 };
     ast.imports.push(Import {
+        resolved: None,
         comments: vec![],
         alias: None,
         span,

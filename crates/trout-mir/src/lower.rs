@@ -384,15 +384,15 @@ impl WorkspaceIndex {
         expected: Option<&ResolvedTy>,
         std_code: bool,
     ) -> Result<Option<String>, LowerError> {
-        let builtin = match variant {
-            "Some" | "None" => Some("Option"),
-            "Ok" | "Err" => Some("Result"),
-            _ => None,
-        };
+        let builtin = builtin_variant_owner(variant);
         let declared = self.variant_to_enum.get(variant).map(Vec::as_slice);
         let declared = declared.unwrap_or_default();
         if let Some(ResolvedTy::Enum { name, .. }) = expected
-            && (builtin == Some(name.as_str()) || declared.iter().any(|(e, _)| e == name))
+            && (builtin == Some(name.as_str())
+                || self
+                    .enums
+                    .get(name)
+                    .is_some_and(|e| e.variants.iter().any(|v| v.name == variant)))
         {
             return Ok(Some(name.clone()));
         }
@@ -448,7 +448,7 @@ impl WorkspaceIndex {
                         idx.structs.insert(s.name.clone(), s.clone());
                     }
                     TopItemKind::Enum(e) => {
-                        for v in &e.variants {
+                        for v in e.variants.iter().filter(|v| !v.shadows_builtin) {
                             idx.add_variant(&v.name, &e.name, f.std_module.is_some());
                         }
                         idx.enums.insert(e.name.clone(), e.clone());
@@ -4596,6 +4596,55 @@ impl<'a> FnLowerer<'a> {
             type_args = vec![ResolvedTy::Int(IntKind::I64), ResolvedTy::Int(IntKind::I64)];
         }
 
+        let mut values = Vec::new();
+        if type_args.is_empty()
+            && let Some(decl) = self
+                .index
+                .enums
+                .get(enum_name)
+                .filter(|d| !d.generics.is_empty())
+                .cloned()
+        {
+            let variant = decl
+                .variants
+                .iter()
+                .find(|v| v.name == variant_name)
+                .ok_or_else(|| err(format!("unknown variant `{enum_name}::{variant_name}`")))?;
+            if variant.fields.len() != args.len() {
+                return Err(err(format!(
+                    "wrong payload arity for `{enum_name}::{variant_name}`"
+                )));
+            }
+            let mut bindings = BTreeMap::new();
+            for (formal, arg) in variant.fields.iter().zip(args) {
+                let hint = self.index.resolve_type(formal, &bindings).ok();
+                let mut value = self.lower_with_variant_head(&arg.expr, hint.as_ref(), formal)?;
+                if let LoweredVal::StrConst(text) = &value {
+                    value = self.materialize_str_const(text)?;
+                }
+                infer_type_arguments(
+                    formal,
+                    &value.ty(),
+                    &decl.generics,
+                    &mut bindings,
+                    ResolvedTy::type_arguments,
+                )
+                .map_err(err)?;
+                values.push(self.snapshot(value)?);
+            }
+            for generic in decl.generics.iter().filter(|g| !g.is_effect) {
+                let ty = bindings
+                    .remove(&generic.name)
+                    .or_else(|| {
+                        // A payload such as Ok(T) leaves the opposite arm's type unconstrained.
+                        variant
+                            .shadows_builtin
+                            .then_some(ResolvedTy::Int(IntKind::I64))
+                    })
+                    .ok_or_else(|| err(cannot_infer(&generic.name)))?;
+                type_args.push(ty);
+            }
+        }
         let variants = self.index.enum_variants(enum_name, &type_args)?;
         let (tag, _, field_tys) = variants
             .into_iter()
@@ -4614,8 +4663,12 @@ impl<'a> FnLowerer<'a> {
             bounds_proven: true,
         });
         let mut off = 1u64;
+        let mut values = values.into_iter();
         for (a, fty) in args.iter().zip(field_tys.iter()) {
-            let av = self.lower_expr(&a.expr, Some(fty))?;
+            let av = match values.next() {
+                Some(value) => value,
+                None => self.lower_expr(&a.expr, Some(fty))?,
+            };
             self.store_val_into_words(&av, &ptr, off)?;
             off += self.index.word_count(fty)?;
         }

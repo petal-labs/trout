@@ -14,7 +14,7 @@ pub struct ProofCacheKeyInput<'a> {
 
 pub fn compute_proof_cache_key(input: &ProofCacheKeyInput<'_>) -> String {
     let mut h = Sha256::new();
-    h.update(b"trout-vc-cache-v2\0");
+    h.update(b"trout-vc-cache-v4\0");
     h.update(KERNEL_VERSION.as_bytes());
     h.update(b"\0");
     h.update(input.target_arith_profile.as_bytes());

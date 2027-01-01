@@ -1,4 +1,4 @@
-use ledger
+use ledger::Account
 
 use math
 
@@ -18,8 +18,8 @@ fn main() -> i64 ! IO, Mem {
         Ok(v) => v,
         Err(cur) => -cur,
     }
-    let clamped = clamp[i64](rem, 0, 100)
-    let g = gcd(48, 18)
+    let clamped = math::clamp[i64](rem, 0, 100)
+    let g = math::gcd(48, 18)
     pool p = StackPool::virtual(256)
     let items: Slice[i64] = [3, 5, 7]
     let sum_doubled = match double_slice(items, mut p) {

@@ -136,6 +136,21 @@ fn receiver_and_value_arguments_specialize_on_all_backends() {
 }
 
 #[test]
+fn user_box_keeps_its_generic_layout_in_mir() {
+    let src = r#"
+        enum Msg { Ping }
+        struct Box[T] { items: i64, last: Option[T] }
+        fn bump[T](b: Box[T]) -> i64 { b.items + 1 }
+        fn make() -> Box[Msg] { Box { items: 41, last: Some(Ping) } }
+        fn main() -> i64 { let b: Box[Msg] = make()
+            bump(b) }
+    "#;
+    let ast = parse_source(src).unwrap();
+    let mir = lower_to_mir("box", &[ast], &BTreeMap::new()).unwrap();
+    assert_eq!(run_mir_main(&mir, 1000).unwrap().ret_i64, 42);
+}
+
+#[test]
 fn ambiguous_and_conflicting_arguments_are_diagnosed_at_the_call() {
     for (decl, call, message) in [
         (

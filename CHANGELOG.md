@@ -11,6 +11,16 @@
 
 ### Changes
 
+- A user-defined `Box[T]` now keeps its fields through generic calls, construction and returns. Other modules can still use the built-in pool box. Cached verification reports rebuild once after this change. (#223)
+
+- Imports inside a spec now discover modules and bind names within that spec. Ghost proofs and spec locks follow the selected helper across aliases and same-named providers. File-level standard-library item imports now pin the same module surface as module imports. Review updated locks for specs using these imports or ghost helpers.
+
+- Persisted verification reports and certificate keys now include the original declaration owner and resolved import references. Identical checkouts can share disk proofs after relocation. Unrelated edits now preserve reports whose declaration, diagnostic locations, and verifier lookups still match. The first verification after upgrading rebuilds entries from earlier versions.
+
+- Spec locks distinguish identical constants, type layouts and named specs from different imported modules, even when loose-file discovery loads only one provider. Refer to sibling types and constants through their module or an explicit item import. Review regenerated locks for projects with these imports.
+
+- Spec locks now follow constants used by other constants and the field types of nested records and enums. Projects using these dependencies must review and approve the updated closure hashes.
+
 - Method and static lookup now uses the full type or spec path. Two qualified specs such as `left.Reader` and `right.Reader` retain separate method tables during dynamic dispatch.
 
 - Loose-file commands such as `trout check main.tr` now load imported sibling modules and their paired specifications automatically. Missing imports report the importing file and source span.

@@ -1040,7 +1040,12 @@ fn dispatch_tool(name: &str, args: Option<&JsonVal>) -> Result<JsonVal, String> 
             let mut matches = Vec::new();
             for (file_path, src, ast) in db.parsed_entries() {
                 let map = SourceFileMap::new(file_path, src);
-                for item in &ast.items {
+                // Source names answer editor queries. Linked names also occur in
+                // compiler reports. Both identify the same declaration span.
+                let source =
+                    parse_source(src).map_err(|e| format!("{file_path}: {}", e.message))?;
+                let mut locations = std::collections::HashSet::new();
+                for item in source.items.iter().chain(&ast.items) {
                     let found: Vec<(String, &'static str, trout_syntax::Span)> = match &item.kind {
                         TopItemKind::Fn(d) if d.sig.name == query => {
                             vec![(d.sig.name.clone(), "fn", d.sig.span)]
@@ -1085,6 +1090,9 @@ fn dispatch_tool(name: &str, args: Option<&JsonVal>) -> Result<JsonVal, String> 
                         _ => Vec::new(),
                     };
                     for (sym_name, kind, sp) in found {
+                        if !locations.insert(sp) {
+                            continue;
+                        }
                         let lc = map.line_col(sp.start);
                         let mut o = BTreeMap::new();
                         o.insert("symbol".into(), JsonVal::Str(sym_name));

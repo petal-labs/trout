@@ -41,13 +41,10 @@ use trout_llvm::{
 };
 use trout_mir::{MirType, lower_to_mir, lower_to_mir_with_selected_tests};
 use trout_runtime::run_canonical_planner_sim;
-use trout_syntax::{
-    ast::{ImplMemberKind, TopItemKind},
-    format_file, parse_source,
-};
+use trout_syntax::{ast::TopItemKind, format_file, parse_source};
 use trout_verify::{
     PackageProofCounts, VerificationReport, VerificationSummary, package_proof_counts,
-    trust_exempt_symbols, verify_workspace,
+    trust_exempt_symbols, verify_workspace_with_bindings,
 };
 
 fn main() -> ExitCode {
@@ -491,133 +488,62 @@ fn cmd_check(args: &[String]) -> ExitCode {
     }
 }
 
-/// Caches the verdict of every report whose obligations are all proven, together with those
-/// obligations (`trout_verify::cache`). A key shared by a report that may not be cached is
-/// never answered from the cache.
-fn store_proven_reports(db: &mut TroutDb, reports: &[VerificationReport], ws_fp: &str) {
-    let encoded: Vec<Option<String>> = reports
-        .iter()
-        .map(|r| {
-            r.overall
-                .is_proven()
-                .then(|| trout_verify::cache::encode_obligations(&r.obligations))
-                .flatten()
-        })
-        .collect();
-    let mut cacheable: BTreeMap<(&str, &str), bool> = BTreeMap::new();
-    for (r, enc) in reports.iter().zip(&encoded) {
-        *cacheable
-            .entry((r.symbol.as_str(), r.spec_closure_hash.as_str()))
-            .or_insert(true) &= enc.is_some();
-    }
-    for (r, enc) in reports.iter().zip(&encoded) {
-        if let Some(obligations) = enc
-            && cacheable[&(r.symbol.as_str(), r.spec_closure_hash.as_str())]
-        {
-            db.store_cached_verified_symbol(
-                &r.symbol,
-                &r.spec_closure_hash,
-                ws_fp,
-                &r.overall,
-                obligations,
-            );
-        }
-    }
-}
-
-/// Answers every symbol from the proof cache, or `None` if any symbol misses.
-fn cached_reports(
-    db: &mut TroutDb,
-    files: &[trout_syntax::ast::SourceFile],
-    ws_fp: &str,
-) -> Option<Vec<VerificationReport>> {
-    let lock = compute_spec_lock(files, &db.trust_modules, &db.policy);
-    let mut expected_syms: Vec<(String, String, String)> = Vec::new();
-    for f in files {
-        let package = f.package_id.clone().unwrap_or_default();
-        for item in &f.items {
-            if trout_check::verifier_skips(&item.attrs) {
-                continue;
-            }
-            match &item.kind {
-                TopItemKind::Fn(decl) => {
-                    expected_syms.push((
-                        decl.sig.name.clone(),
-                        lock.manifest_hash.clone(),
-                        package.clone(),
-                    ));
-                }
-                TopItemKind::Impl(imp) => {
-                    let sp = imp.path.display_str();
-                    let sh = lock
-                        .spec_closures
-                        .get(&sp)
-                        .cloned()
-                        .unwrap_or_else(|| lock.manifest_hash.clone());
-                    for m in &imp.members {
-                        if trout_check::verifier_skips(&m.attrs) {
-                            continue;
-                        }
-                        if let ImplMemberKind::Fn(decl) = &m.kind {
-                            expected_syms.push((
-                                trout_check::callable_keys::member_symbol(imp, &decl.sig.name),
-                                sh.clone(),
-                                package.clone(),
-                            ));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    // A spec gap is never proven, so never cached: with one, the cache cannot answer (a
-    // gap's symbol may also name a cached implementation of the same spec elsewhere, so it
-    // is not looked up).
-    let gaps = trout_verify::spec_gaps(files);
-    // Two expected symbols under one key could be answered by one cached proof: never
-    // answer from the cache then.
-    let distinct: BTreeSet<(&str, &str)> = expected_syms
-        .iter()
-        .map(|(sym, shash, _)| (sym.as_str(), shash.as_str()))
-        .collect();
-    if expected_syms.is_empty() || !gaps.is_empty() || distinct.len() != expected_syms.len() {
-        return None;
-    }
-    let mut reports = Vec::with_capacity(expected_syms.len());
-    for (sym, shash, package) in expected_syms {
-        let (status, obligations) = db.load_cached_verified_symbol(&sym, &shash, ws_fp)?;
-        reports.push(VerificationReport {
-            symbol: sym,
-            spec_closure_hash: shash,
-            obligations: trout_verify::cache::decode_obligations(&obligations)?,
-            overall: status,
-            spec_gap: None,
-            package,
-        });
-    }
-    Some(reports)
-}
-
-/// Verifies the workspace, answering from the proof disk cache when every symbol hits. On a
-/// miss the whole workspace is verified and every cacheable report is stored.
+/// Replay each authenticated local result only after the verifier has selected
+/// its declaration and contract. Check missing functions and all spec gaps.
 pub(crate) fn verify_with_cache(
     files: &[trout_syntax::SourceFile],
     db: &mut TroutDb,
 ) -> Vec<VerificationReport> {
-    let fp = db
-        .disk_cache_dir()
-        .is_some()
-        .then(|| db.workspace_fingerprint());
-    if let Some(fp) = &fp
-        && let Some(reports) = cached_reports(db, files, fp)
-    {
-        return reports;
+    let owners = db.proof_bindings();
+    if db.disk_cache_dir().is_none() {
+        return verify_workspace_with_bindings(files, &db.trust_modules, &db.policy, &owners);
     }
-    let reports = verify_workspace(files, &db.trust_modules, &db.policy);
-    if let Some(fp) = &fp {
-        store_proven_reports(db, &reports, fp);
-    }
+    let fp = db.workspace_fingerprint();
+    let trace_rechecks = std::env::var_os("TROUT_TRACE_PROOF_RECHECKS").is_some();
+    let mut reports = trout_verify::verify_reports(
+        files,
+        &db.trust_modules.clone(),
+        &db.policy.clone(),
+        &owners,
+        |input| {
+            let Some(owner) = owners.get(input.symbol) else {
+                if trace_rechecks {
+                    eprintln!("proof-recheck\t{}", input.symbol);
+                }
+                return Some(input.verify());
+            };
+            let key = input.declaration_hash();
+            if let Some((overall, obligations)) =
+                db.replay_cached_verified_symbol(owner, input.closure, &key, |text| {
+                    input.replay(text, &fp)
+                })
+            {
+                return Some(VerificationReport {
+                    symbol: input.symbol.into(),
+                    spec_closure_hash: input.closure.into(),
+                    package: input.package.into(),
+                    spec_gap: None,
+                    obligations,
+                    overall,
+                });
+            }
+            if trace_rechecks {
+                eprintln!("proof-recheck\t{}", input.symbol);
+            }
+            let (report, payload) = input.verify_for_cache(&fp);
+            if let Some(payload) = payload {
+                db.store_cached_verified_symbol(
+                    owner,
+                    input.closure,
+                    &key,
+                    &report.overall,
+                    &payload,
+                );
+            }
+            Some(report)
+        },
+    );
+    trout_verify::sort_reports(&mut reports);
     reports
 }
 
@@ -2588,7 +2514,8 @@ fn cmd_bench(args: &[String]) -> ExitCode {
         }
     };
     let files = db.files();
-    let reports = verify_workspace(&files, &db.trust_modules, &db.policy);
+    let reports =
+        verify_workspace_with_bindings(&files, &db.trust_modules, &db.policy, &db.proof_bindings());
     let proven = mir_proven_map(&reports);
     let mir = match lower_to_mir("trout_bench", &files, &proven) {
         Ok(m) => m,
@@ -2916,7 +2843,12 @@ fn cmd_query(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         "proof" => {
-            let reports = verify_workspace(&files, &db.trust_modules, &db.policy);
+            let reports = verify_workspace_with_bindings(
+                &files,
+                &db.trust_modules,
+                &db.policy,
+                &db.proof_bindings(),
+            );
             if json {
                 let arr: Vec<JsonVal> = reports.iter().map(report_to_json).collect();
                 println!("{}", JsonVal::Array(arr).to_pretty_string());

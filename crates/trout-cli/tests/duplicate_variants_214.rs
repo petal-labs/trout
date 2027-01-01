@@ -91,5 +91,5 @@ fn user_closure_in_std_higher_order_function_sees_user_variants() {
 /// `Ok`, `Err`, `Some` and `None` are not ambiguous with the built-ins of the same name.
 #[test]
 fn user_enums_named_result_and_option_run() {
-    assert_eq!(build_and_run(&["user_builtin_names.tr"]), "4\n3\n5\n3\n");
+    assert_eq!(build_and_run(&["user_builtin_names.tr"]), "4\n3\n9\n5\n3\n");
 }

@@ -136,6 +136,24 @@ fn strip_implementation(item: &mut TopItem) {
     }
 }
 
+fn standard_import<'a, T>(
+    import: &Import,
+    modules: &'a BTreeMap<String, T>,
+) -> Option<(&'a String, &'a T)> {
+    if import.path.segments.first()?.name != "std" {
+        return None;
+    }
+    if let Some(binding) = &import.resolved {
+        return modules.get_key_value(&binding.module);
+    }
+    // Synthetic prelude imports and raw parser trees have no resolver metadata.
+    let path = crate::stdlib::import_path(import);
+    modules.get_key_value(&path).or_else(|| {
+        let (parent, _) = path.rsplit_once("::")?;
+        modules.get_key_value(parent)
+    })
+}
+
 fn standard_closures(files: &[SourceFile], policy: &str) -> BTreeMap<String, String> {
     let standard: BTreeMap<_, _> = files
         .iter()
@@ -154,7 +172,10 @@ fn standard_closures(files: &[SourceFile], policy: &str) -> BTreeMap<String, Str
                 continue;
             }
             if let Some(f) = standard.get(&n) {
-                queue.extend(f.imports.iter().map(crate::stdlib::import_path));
+                queue.extend(
+                    f.module_imports()
+                        .filter_map(|i| standard_import(i, &standard).map(|(n, _)| n.clone())),
+                );
             }
         }
         for n in refs {
@@ -181,43 +202,24 @@ pub fn compute_spec_lock(
     policy: &VerifierPolicy,
 ) -> SpecLockManifest {
     // Index all ghost functions, consts, structs, enums, and specs across the workspace
-    let mut ghost_fns: BTreeMap<String, String> = BTreeMap::new();
-    let mut consts: BTreeMap<String, String> = BTreeMap::new();
-    let mut types: BTreeMap<String, String> = BTreeMap::new();
+    let mut definitions = BTreeMap::<LockRead, Vec<_>>::new();
     let mut specs = BTreeMap::new();
 
     for f in files {
         for item in &f.items {
-            match &item.kind {
-                TopItemKind::GhostFn(g) => {
-                    ghost_fns.insert(g.sig.name.clone(), canonical_top_item(item));
-                }
-                TopItemKind::Const(c) => {
-                    consts.insert(c.name.clone(), canonical_top_item(item));
-                }
-                TopItemKind::Struct(s) => {
-                    types.insert(s.name.clone(), canonical_top_item(item));
-                }
-                TopItemKind::Enum(e) => {
-                    types.insert(e.name.clone(), canonical_top_item(item));
-                }
+            let (key, kind) = match &item.kind {
+                TopItemKind::GhostFn(g) => (LockRead::Value(g.sig.name.clone()), "ghost"),
+                TopItemKind::Const(c) => (LockRead::Value(c.name.clone()), "const"),
+                TopItemKind::Struct(s) => (LockRead::Type(s.name.clone()), "type"),
+                TopItemKind::Enum(e) => (LockRead::Type(e.name.clone()), "type"),
+                TopItemKind::TypeAlias(a) => (LockRead::Type(a.name.clone()), "type"),
                 TopItemKind::Spec(sp) => {
-                    specs.insert(sp.path.display_str(), (sp, &item.attrs, &f.imports));
-                    for m in &sp.members {
-                        if let SpecMemberKind::GhostFn(g) = &m.kind {
-                            let pseudo = TopItem {
-                                comments: Vec::new(),
-                                attrs: m.attrs.clone(),
-                                is_pub: m.is_pub,
-                                kind: TopItemKind::GhostFn(g.clone()),
-                                span: m.span,
-                            };
-                            ghost_fns.insert(g.sig.name.clone(), canonical_top_item(&pseudo));
-                        }
-                    }
+                    specs.insert(sp.path.display_str(), (sp, item, f));
+                    continue;
                 }
-                _ => {}
-            }
+                _ => continue,
+            };
+            definitions.entry(key).or_default().push((kind, f, item));
         }
     }
 
@@ -227,45 +229,85 @@ pub fn compute_spec_lock(
     sorted_trust.dedup();
 
     let mut spec_closures = standard_closures(files, &policy_str);
-    for (spec_name, (sp, attrs, imports)) in specs {
-        let mut referenced_idents = BTreeSet::new();
-        collect_spec_idents(sp, &mut referenced_idents);
-
-        // Compute transitive closure over referenced ghost fns, consts, and structs/enums
+    let spec_names: BTreeMap<_, _> = specs
+        .iter()
+        .map(|(name, (sp, _, _))| (sp.path.owner_key().into_owned(), name.clone()))
+        .collect();
+    let mut spec_edges = BTreeMap::<String, BTreeSet<String>>::new();
+    for (spec_name, (sp, item, file)) in specs {
+        // The spec text already covers its own declarations. External definitions
+        // are looked up by linked name. Never index another spec's private members.
         let mut closure_items: BTreeMap<String, String> = BTreeMap::new();
-        let mut queue: Vec<String> = referenced_idents.into_iter().collect();
-        let mut visited: BTreeSet<String> = BTreeSet::new();
-
-        while let Some(sym) = queue.pop() {
-            if !visited.insert(sym.clone()) {
-                continue;
-            }
-            if let Some(body) = ghost_fns.get(&sym) {
-                closure_items.insert(format!("ghost:{sym}"), body.clone());
-                for token in extract_word_tokens(body) {
-                    if !visited.contains(&token) {
-                        queue.push(token);
-                    }
-                }
-            }
-            if let Some(body) = consts.get(&sym) {
-                closure_items.insert(format!("const:{sym}"), body.clone());
-            }
-            if let Some(body) = types.get(&sym) {
-                closure_items.insert(format!("type:{sym}"), body.clone());
+        let mut normalized = sp.clone();
+        for member in &mut normalized.members {
+            if let SpecMemberKind::Import(i) = &mut member.kind
+                && let Some(binding) = &i.resolved
+            {
+                // Keep member attributes and visibility in the spec syntax.
+                // Encode whether the path ended at a module or a declaration.
+                i.alias = None;
+                i.path.segments = std::iter::once(if binding.member.is_some() {
+                    "item"
+                } else {
+                    "module"
+                })
+                .chain(binding.module.split("::"))
+                .chain(binding.member.as_deref())
+                .enumerate()
+                .map(|(n, name)| PathSegment {
+                    name: name.to_owned(),
+                    sep: if n == 0 {
+                        PathSep::None
+                    } else {
+                        PathSep::ColonColon
+                    },
+                })
+                .collect();
             }
         }
-
-        // The spec's attributes are part of its closure: an attribute that changes how the
-        // spec is treated changes its hash.
-        let spec_pseudo = TopItem {
+        let spec_norm = canonical_top_item(&TopItem {
+            // The v1 lock format serializes named specs as public surfaces.
             comments: Vec::new(),
-            attrs: attrs.clone(),
+            attrs: item.attrs.clone(),
             is_pub: true,
-            kind: TopItemKind::Spec(sp.clone()),
+            kind: TopItemKind::Spec(normalized),
             span: sp.path.span,
-        };
-        let spec_norm = canonical_top_item(&spec_pseudo);
+        });
+        let mut queue = Vec::new();
+        let mut visited = BTreeSet::new();
+        append_lock_reads(file, item, &mut queue);
+        while let Some(read) = queue.pop() {
+            if !visited.insert(read.clone()) {
+                continue;
+            }
+            if let LockRead::Type(name) = &read
+                && let Some(target) = spec_names.get(name)
+                && target != &spec_name
+            {
+                spec_edges
+                    .entry(spec_name.clone())
+                    .or_default()
+                    .insert(target.clone());
+            }
+            if let Some(candidates) = definitions.get(&read) {
+                let (LockRead::Type(name) | LockRead::Value(name)) = read;
+                for (kind, owner, decl) in candidates {
+                    let body = canonical_top_item(decl);
+                    let key = if candidates.len() == 1 {
+                        format!("{kind}:{name}")
+                    } else {
+                        // Unlinked syntax may contain several candidates. Cover
+                        // them all deterministically until the binder selects one.
+                        format!(
+                            "{kind}:{name}:{}",
+                            trout_core::sha256_prefixed(body.as_bytes())
+                        )
+                    };
+                    closure_items.insert(key, body);
+                    append_lock_reads(owner, decl, &mut queue);
+                }
+            }
+        }
 
         let mut h = Sha256::new();
         h.update(b"trout-spec-closure-v1\0");
@@ -273,10 +315,8 @@ pub fn compute_spec_lock(
         h.update(b"\0");
         h.update(spec_norm.as_bytes());
         h.update(b"\0");
-        for module in imports.iter().map(crate::stdlib::import_path) {
-            if module.starts_with("std::")
-                && let Some(hash) = spec_closures.get(&module)
-            {
+        for import in file.imports.iter().chain(sp.imports()) {
+            if let Some((module, hash)) = standard_import(import, &spec_closures) {
                 closure_items.insert(format!("import:{module}"), hash.clone());
             }
         }
@@ -288,6 +328,31 @@ pub fn compute_spec_lock(
         }
         spec_closures.insert(spec_name.clone(), format!("sha256:{}", h.finalize_hex()));
     }
+
+    // Pin each reachable spec's own hash once. A diamond or a cycle has the
+    // same closure in either traversal order.
+    let mut transitive = BTreeMap::new();
+    for (name, edges) in &spec_edges {
+        let mut seen = BTreeSet::from([name]);
+        let mut pending: Vec<_> = edges.iter().collect();
+        while let Some(dep) = pending.pop() {
+            if seen.insert(dep)
+                && let Some(next) = spec_edges.get(dep)
+            {
+                pending.extend(next);
+            }
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"trout-linked-spec-closure-v1\0");
+        for dep in seen {
+            hash.update(dep.as_bytes());
+            hash.update(b"\0");
+            hash.update(spec_closures[dep].as_bytes());
+            hash.update(b"\0");
+        }
+        transitive.insert(name.clone(), format!("sha256:{}", hash.finalize_hex()));
+    }
+    spec_closures.extend(transitive);
 
     let mut root = Sha256::new();
     root.update(b"trout-lock-manifest-v1\0");
@@ -380,6 +445,7 @@ fn canonical_top_item(item: &TopItem) -> String {
         span: item.span,
     };
     let sf = SourceFile {
+        lock_reads: Default::default(),
         std_module: None,
         bundled_std: false,
         package_id: None,
@@ -390,18 +456,104 @@ fn canonical_top_item(item: &TopItem) -> String {
     format_file(&sf)
 }
 
-fn collect_spec_idents(sp: &SpecDecl, out: &mut BTreeSet<String>) {
-    let pseudo = TopItem {
-        comments: Vec::new(),
-        attrs: Vec::new(),
-        is_pub: true,
-        kind: TopItemKind::Spec(sp.clone()),
-        span: sp.path.span,
-    };
-    let text = canonical_top_item(&pseudo);
-    for tok in extract_word_tokens(&text) {
-        out.insert(tok);
+/// Linked inputs carry the reads observed in the declaration's lexical scope.
+fn append_lock_reads(file: &SourceFile, item: &TopItem, queue: &mut Vec<LockRead>) {
+    if let Some(reads) = file.lock_reads.get(&item.span.start) {
+        queue.extend_from_slice(reads);
+        return;
     }
+    // The public syntax-only API has no module identities. Conservatively
+    // include candidates at either namespace for its legacy, unlinked inputs.
+    let mut names = Vec::new();
+    match item.kind {
+        TopItemKind::Spec(_) | TopItemKind::GhostFn(_) => {
+            names = extract_word_tokens(&canonical_top_item(item));
+        }
+        _ => referenced_by_layout_or_const(item, &mut names),
+    }
+    for name in names {
+        queue.push(LockRead::Type(name.clone()));
+        queue.push(LockRead::Value(name));
+    }
+}
+
+/// The binder has already selected the declaration for imported names. Follow
+/// those complete names through field types, invariants, and initializers.
+fn referenced_by_layout_or_const(item: &TopItem, out: &mut Vec<String>) {
+    match &item.kind {
+        TopItemKind::Const(c) => {
+            type_refs(&c.ty, &[], out);
+            expr_refs(&c.value, &[], out);
+        }
+        TopItemKind::Struct(s) => {
+            for f in &s.fields {
+                type_refs(&f.ty, &s.generics, out);
+            }
+            for inv in &s.invariants {
+                expr_refs(&inv.expr, &s.generics, out);
+            }
+        }
+        TopItemKind::Enum(e) => {
+            for ty in e.variants.iter().flat_map(|v| &v.fields) {
+                type_refs(ty, &e.generics, out);
+            }
+        }
+        TopItemKind::TypeAlias(a) => {
+            if let Some(ty) = &a.target {
+                type_refs(ty, &a.generics, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn type_refs(ty: &TypeExpr, generics: &[GenericParam], out: &mut Vec<String>) {
+    match &ty.kind {
+        TypeKind::Named { path, args, .. } => {
+            let name = path.owner_key();
+            if !generics.iter().any(|g| g.name == name) {
+                out.push(name.into_owned());
+            }
+            for arg in args {
+                if let TypeArg::Type(ty) = arg {
+                    type_refs(ty, generics, out);
+                }
+            }
+        }
+        TypeKind::Array { elem, len } => {
+            type_refs(elem, generics, out);
+            expr_refs(len, generics, out);
+        }
+        TypeKind::Tuple(ts) => {
+            for ty in ts {
+                type_refs(ty, generics, out);
+            }
+        }
+        TypeKind::Fn { params, ret, .. } => {
+            for ty in params.iter().chain(ret.as_deref()) {
+                type_refs(ty, generics, out);
+            }
+        }
+        TypeKind::Dyn(path) => out.push(path.owner_key().into_owned()),
+    }
+}
+
+fn expr_refs(expr: &Expr, generics: &[GenericParam], out: &mut Vec<String>) {
+    trout_syntax::visit::expr(expr, &mut |e| match &e.kind {
+        ExprKind::Ident(name) => out.push(name.clone()),
+        ExprKind::Path(path) | ExprKind::StructLit { path, .. } => {
+            out.push(path.owner_key().into_owned())
+        }
+        ExprKind::Cast { ty, .. } => type_refs(ty, generics, out),
+        ExprKind::Bracket { items, .. } => {
+            for item in items {
+                if let BracketItem::Type(ty) = item {
+                    type_refs(ty, generics, out);
+                }
+            }
+        }
+        _ => {}
+    });
 }
 
 fn extract_word_tokens(s: &str) -> Vec<String> {

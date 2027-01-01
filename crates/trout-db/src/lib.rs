@@ -70,6 +70,15 @@ enum IndexSource {
     Project(Box<dyn IndexResult<IndexContext>>),
 }
 
+impl IndexSource {
+    fn context(&self) -> Result<std::borrow::Cow<'_, IndexContext>, &str> {
+        match self {
+            Self::Loose(entry) => Ok(std::borrow::Cow::Owned(IndexContext::loose(entry))),
+            Self::Project(ctx) => ctx.result().map(std::borrow::Cow::Borrowed),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ParsedSource {
     text: String,
@@ -237,8 +246,7 @@ impl TroutDb {
         self.resolutions = proj.resolutions;
     }
 
-    /// Original declaration identities for this snapshot. Existing checking, lowering and
-    /// cache keys continue to use their current representations until the resolver cutover.
+    /// Original declaration identities for this linked snapshot.
     pub fn declaration_index(&self) -> Result<&DeclarationIndex, &str> {
         self.declaration_index
             .get_or_init(|| {
@@ -247,16 +255,89 @@ impl TroutDb {
                     .into_iter()
                     .map(|(p, src, ast)| (Path::new(p), src, ast));
                 Box::new(match &self.index_source {
-                    Some(IndexSource::Loose(entry)) => IndexContext::loose(entry)
-                        .index_with_resolutions(units, Some(&self.resolutions)),
-                    Some(IndexSource::Project(context)) => context
-                        .result()
+                    Some(source) => source
+                        .context()
                         .map_err(str::to_owned)
                         .and_then(|ctx| ctx.index_with_resolutions(units, Some(&self.resolutions))),
                     None => Ok(DeclarationIndex::default()),
                 })
             })
             .result()
+    }
+
+    /// Report symbols are linkage names. Join them to original declarations by
+    /// their definition locations while the linked and parsed spans still agree.
+    /// Fingerprint the definition ID and the selected declarations in its signature
+    /// and body. A missing or ambiguous identity is ineligible for disk reuse.
+    pub fn proof_bindings(&self) -> BTreeMap<String, String> {
+        use trout_check::identity::Kind;
+        use trout_syntax::ast::{ImplMemberKind, TopItemKind};
+
+        let Some(context) = self.index_source.as_ref().and_then(|s| s.context().ok()) else {
+            return BTreeMap::new();
+        };
+        let Ok(index) = self.declaration_index() else {
+            return BTreeMap::new();
+        };
+        let ids: BTreeMap<_, _> = index
+            .declarations()
+            .iter()
+            .filter(|d| d.id.kind == Kind::Function && !d.ambiguous)
+            .filter_map(|d| {
+                let loc = d.definition.as_ref()?;
+                Some(((loc.file.as_ref(), loc.span.start, loc.span.end), d))
+            })
+            .collect();
+        let mut owners = BTreeMap::new();
+        for (path, file) in &self.parsed {
+            let mut add = |symbol: String, span: trout_syntax::Span| {
+                let owner = ids
+                    .get(&(Path::new(path), span.start, span.end))
+                    .and_then(|decl| {
+                        let mut h = Sha256::new();
+                        h.update(b"trout-proof-bindings-v1\0");
+                        h.update(&decl.id.encode());
+                        for location in [&decl.signature, &decl.definition] {
+                            h.update(&[u8::from(location.is_some())]);
+                            if let Some(loc) = location {
+                                for r in self.resolutions.references_in(&loc.file, loc.span) {
+                                    h.update(&r.declaration.declaration_id(&context)?.encode());
+                                }
+                            }
+                        }
+                        Some(format!("sha256:{}", h.finalize_hex()))
+                    });
+                owners
+                    .entry(symbol)
+                    .and_modify(|o| *o = None)
+                    .or_insert(owner);
+            };
+            for item in &file.ast.items {
+                if trout_check::verifier_skips(&item.attrs) {
+                    continue;
+                }
+                match &item.kind {
+                    TopItemKind::Fn(f) => add(f.sig.name.clone(), item.span),
+                    TopItemKind::Impl(imp) => {
+                        for member in &imp.members {
+                            if let ImplMemberKind::Fn(f) = &member.kind
+                                && !trout_check::verifier_skips(&member.attrs)
+                            {
+                                add(
+                                    trout_check::callable_keys::member_symbol(imp, &f.sig.name),
+                                    member.span,
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        owners
+            .into_iter()
+            .filter_map(|(s, id)| Some((s, id?)))
+            .collect()
     }
 
     /// Original import owners selected when this snapshot was linked.
@@ -318,14 +399,28 @@ impl TroutDb {
         let files = self.files();
         let lock = compute_spec_lock(&files, &self.trust_modules, &self.policy);
         let mut h = Sha256::new();
-        h.update(b"trout-proof-graph-v3\0");
+        h.update(b"trout-proof-graph-v4\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
         h.update(self.policy.target_arith.as_bytes());
         h.update(b"\0");
         h.update(self.policy.canonical_str().as_bytes());
         h.update(b"\0");
-        h.update(fn_symbol.as_bytes());
+        for trusted in &lock.trust_modules {
+            h.update(b"trust\0");
+            h.update(trusted.as_bytes());
+            h.update(b"\0");
+        }
+        if let Some(binding) = self.proof_bindings().get(fn_symbol) {
+            h.update(b"declaration\0");
+            h.update(binding.as_bytes());
+        } else {
+            // A client can query a synthetic symbol. Keep it in a separate
+            // namespace and scope it to this complete workspace snapshot.
+            h.update(b"snapshot\0");
+            h.update(self.workspace_fingerprint().as_bytes());
+            h.update(fn_symbol.as_bytes());
+        }
         h.update(b"\0");
         h.update(own_body_canonical.as_bytes());
         h.update(b"\0");
@@ -337,13 +432,13 @@ impl TroutDb {
             h.update(name.as_bytes());
             h.update(hash.as_bytes());
         }
-        for cs in callee_specs {
-            if let Some(sh) = lock.spec_closures.get(cs) {
-                h.update(cs.as_bytes());
-                h.update(b"=");
-                h.update(sh.as_bytes());
-                h.update(b"\0");
+        for cs in callee_specs.iter().collect::<BTreeSet<_>>() {
+            h.update(cs.as_bytes());
+            h.update(b"\0");
+            if let Some(hash) = lock.spec_closures.get(cs) {
+                h.update(hash.as_bytes());
             }
+            h.update(b"\0");
         }
         format!("sha256:{}", h.finalize_hex())
     }
@@ -461,7 +556,7 @@ impl TroutDb {
     /// suitable for workspace-level verification or build artifact caching.
     pub fn workspace_fingerprint(&self) -> String {
         let mut h = Sha256::new();
-        h.update(b"trout-workspace-v3\0");
+        h.update(b"trout-workspace-v4\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
         h.update(self.policy.canonical_str().as_bytes());
@@ -478,11 +573,28 @@ impl TroutDb {
                 h.update(b"\0");
             }
         }
+        let module_ids: BTreeMap<_, _> = self
+            .declaration_index()
+            .ok()
+            .into_iter()
+            .flat_map(|i| i.modules())
+            .flat_map(|(id, paths)| paths.iter().map(move |p| (p.as_ref(), id)))
+            .collect();
         for (path, file) in &self.parsed {
             let src_hash = file
                 .content_hash
                 .get_or_init(|| sha256_prefixed(file.text.as_bytes()));
-            h.update(path.as_bytes());
+            if let Some(id) = module_ids.get(Path::new(path)) {
+                h.update(b"module\0");
+                h.update(&id.encode());
+                h.update(&[
+                    u8::from(path.ends_with(".spec.tr")),
+                    u8::from(file.ast.bundled_std),
+                ]);
+            } else {
+                h.update(b"path\0");
+                h.update(path.as_bytes());
+            }
             h.update(b"=");
             h.update(src_hash.as_bytes());
             if let Some(owner) = self.resolutions.module(Path::new(path)) {
@@ -502,18 +614,33 @@ impl TroutDb {
         spec_closure_hash: &str,
         workspace_fp: &str,
     ) -> Option<(ProofStatus, String)> {
-        let key = self.symbol_disk_key(symbol, spec_closure_hash, workspace_fp);
-        if let Some(cached) = self.proof_cache.get(&key) {
+        self.replay_cached_verified_symbol(symbol, spec_closure_hash, workspace_fp, |text| {
+            Some(text.to_owned())
+        })
+    }
+
+    /// Count a hit only after the caller has validated the recorded dependency
+    /// reads and decoded the obligations for the current verification.
+    pub fn replay_cached_verified_symbol<T>(
+        &mut self,
+        symbol: &str,
+        spec_closure_hash: &str,
+        input_hash: &str,
+        replay: impl FnOnce(&str) -> Option<T>,
+    ) -> Option<(ProofStatus, T)> {
+        let key = self.symbol_disk_key(symbol, spec_closure_hash, input_hash);
+        if let Some((status, text)) = self.proof_cache.get(&key) {
+            let value = replay(text)?;
             self.metrics.proof_cache_hits += 1;
-            return Some(cached.clone());
+            return Some((status.clone(), value));
         }
-        if let Some(entry) = self.load_disk_proof(&key) {
-            self.metrics.proof_cache_hits += 1;
-            self.metrics.disk_proof_hits += 1;
-            self.proof_cache.insert(key, entry.clone());
-            return Some(entry);
-        }
-        None
+        let entry = self.load_disk_proof(&key)?;
+        let value = replay(&entry.1)?;
+        let status = entry.0.clone();
+        self.proof_cache.insert(key, entry);
+        self.metrics.proof_cache_hits += 1;
+        self.metrics.disk_proof_hits += 1;
+        Some((status, value))
     }
 
     /// Persists a verified `ProofStatus::Proven` verdict for `(symbol, spec_closure_hash,
@@ -554,7 +681,14 @@ impl TroutDb {
         // v9: Tier 1 is gone, so an entry's obligations carry no evidence column and only
         // Tier 0 verdicts are stored. v10 binds the policy directly, even if
         // a caller supplies a workspace fingerprint from a different target.
-        h.update(b"trout-sym-proof-v10\0");
+        // v11 binds CLI verdicts to the encoded declaration ID in the resolved snapshot.
+        // v14 distinguishes nominal type declarations from intrinsic pool and value types.
+        h.update(b"trout-sym-proof-v14\0");
+        for trusted in &self.trust_modules {
+            h.update(trusted.as_bytes());
+            h.update(b"\0");
+        }
+        h.update(b"\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
         h.update(self.policy.canonical_str().as_bytes());
@@ -1042,14 +1176,13 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// The proof cache key is versioned `trout-sym-proof-v10`: verdicts under older keys
-    /// (see `symbol_disk_key`) are never reused.
     #[test]
-    fn symbol_disk_key_is_versioned_v10() {
+    fn symbol_disk_key_binds_v14_and_trust_modules() {
         let mut h = Sha256::new();
-        h.update(b"trout-sym-proof-v10\0");
+        h.update(b"trout-sym-proof-v14\0trusted\0\0");
         h.update(KERNEL_VERSION.as_bytes());
-        let db = TroutDb::new();
+        let mut db = TroutDb::new();
+        db.trust_modules = vec!["trusted".into()];
         h.update(b"\0");
         h.update(db.policy.canonical_str().as_bytes());
         h.update(b"\0sym\0spec\0ws");

@@ -15,6 +15,73 @@ fn manifest(name: &str) -> String {
 }
 
 #[test]
+fn nominal_types_and_pool_boxes_coexist_across_modules() {
+    let root = NativeScratch::create().unwrap();
+    write(
+        &root,
+        "records.tr",
+        r#"
+        pub struct Box[T] { items: i64, last: Option[T] }
+        pub fn make() -> Box[i64] { Box { items: 41, last: Some(5) } }
+        pub fn bump[T](b: Box[T]) -> i64 { b.items + 1 }
+        pub enum Slice { One(i64) }
+        pub fn unwrap(s: Slice) -> i64 { match s { One(n) => n } }
+    "#,
+    );
+    write(
+        &root,
+        "main.tr",
+        r#"
+        use records::Box as Record
+        use records::Slice as Choice
+        use records as r
+        spec Counter { fn value(self) -> i64 }
+        struct Number { n: i64 }
+        impl Counter for Number { fn value(self) -> i64 { self.n } }
+        fn boxed(mut p: @stack) -> Result[Box[dyn Counter] @p, PoolFull] ! Alloc(p) {
+            p.try_alloc_box[dyn Counter](Number { n: 7 })
+        }
+        fn identity[T](x: T) -> T { x }
+        fn main() ! IO {
+            let b: Record[i64] = r::make()
+            println(r::bump(b))
+            pool p = StackPool::fixed(256)
+            let c = match boxed(mut p) { Ok(x) => x, Err(_) => return }
+            println(c.value())
+            println(r::unwrap(identity[Choice](Choice::One(3))))
+        }
+    "#,
+    );
+    for args in [
+        vec!["check"],
+        vec!["run", "--backend", "cranelift"],
+        vec!["run", "--release"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_trout"))
+            .current_dir(&*root)
+            .env("TROUT_CACHE_DIR", root.join("cache"))
+            .args(&args)
+            .arg("main.tr")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if args[0] == "run" {
+            assert_eq!(
+                String::from_utf8(out.stdout)
+                    .unwrap()
+                    .lines()
+                    .collect::<Vec<_>>(),
+                ["42", "7", "3"]
+            );
+        }
+    }
+}
+
+#[test]
 fn direct_and_dependency_imports_share_definition_ids_and_runtime_values() {
     let root = NativeScratch::create().unwrap();
     write(

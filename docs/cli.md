@@ -22,6 +22,10 @@ Project commands look for `trout.toml` in the current directory and its parents.
 
 With a loose source file, `trout check main.tr` follows its imports. For example, `use view` loads `view.tr` or `view/mod.tr` under the entry file’s directory. Nested imports use that same directory as their base. Extra source arguments seed the same search. `run`, `test`, `build`, and `verify` use the same discovery rules.
 
+A `use` inside a `spec` follows the same discovery rules and introduces its alias only inside that spec. For example, `use rules::allowed as predicate` inside a spec loads the sibling `rules` module. The spec lock covers the selected declaration and its transitive dependencies. Renaming the alias keeps the lock stable. Selecting an identically defined helper from a different module changes it.
+
+A spec lock includes the original module of imported constants, records, enums and named specs. This applies when `main.tr` discovers only the selected provider. A named spec in a sibling module has an owner-qualified key in the lock. Review the changes against the approved lock before updating the baseline.
+
 ## Check code and contracts
 
 | Command | What it does |
@@ -175,7 +179,7 @@ See the [manifest example](book/src/packages-and-workspaces.md) and [registry pr
 ## Inspect a project
 
 - `trout doc --format html -o target/doc` generates API documentation. Use `--format markdown` for Markdown.
-- `trout query surface --json` lists public signatures and contracts. Other queries include `proof`, `effects`, `layout` and `trust-audit`.
+- `trout query surface --json` lists public signatures and contracts. Layout queries and the `trout_layout` MCP tool use owner-qualified keys for sibling module types, so records with the same source name have distinct entries. Other queries include `proof`, `effects`, `layout` and `trust-audit`.
 - `trout lsp` and `trout mcp` start the [editor and coding agent servers](book/src/editor-and-agents.md) over standard input and output.
 
 ## Inspect the compiler offline (`trout describe`)
