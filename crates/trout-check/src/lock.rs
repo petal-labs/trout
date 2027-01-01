@@ -257,8 +257,12 @@ pub fn compute_spec_lock(
             }
         }
         let spec_norm = canonical_top_item(&TopItem {
+            // The v1 lock format serializes named specs as public surfaces.
+            comments: Vec::new(),
+            attrs: item.attrs.clone(),
+            is_pub: true,
             kind: TopItemKind::Spec(normalized),
-            ..(*item).clone()
+            span: sp.path.span,
         });
         let mut queue = Vec::new();
         let mut visited = BTreeSet::new();
