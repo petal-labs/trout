@@ -531,102 +531,47 @@ fn store_proven_reports(
     }
 }
 
-/// Answers every symbol from the proof cache, or `None` if any symbol misses.
-fn cached_reports(
-    db: &mut TroutDb,
-    files: &[trout_syntax::ast::SourceFile],
-    ws_fp: &str,
-    owners: &BTreeMap<String, String>,
-) -> Option<Vec<VerificationReport>> {
-    let lock = compute_spec_lock(files, &db.trust_modules, &db.policy);
-    let mut expected_syms: Vec<(String, String, String)> = Vec::new();
-    for f in files {
-        let package = f.package_id.clone().unwrap_or_default();
-        for item in &f.items {
-            if trout_check::verifier_skips(&item.attrs) {
-                continue;
-            }
-            match &item.kind {
-                TopItemKind::Fn(decl) => {
-                    expected_syms.push((
-                        decl.sig.name.clone(),
-                        lock.manifest_hash.clone(),
-                        package.clone(),
-                    ));
-                }
-                TopItemKind::Impl(imp) => {
-                    let sp = imp.path.display_str();
-                    let sh = lock
-                        .spec_closures
-                        .get(&sp)
-                        .cloned()
-                        .unwrap_or_else(|| lock.manifest_hash.clone());
-                    for m in &imp.members {
-                        if trout_check::verifier_skips(&m.attrs) {
-                            continue;
-                        }
-                        if let ImplMemberKind::Fn(decl) = &m.kind {
-                            expected_syms.push((
-                                trout_check::callable_keys::member_symbol(imp, &decl.sig.name),
-                                sh.clone(),
-                                package.clone(),
-                            ));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    // A spec gap is never proven, so never cached: with one, the cache cannot answer (a
-    // gap's symbol may also name a cached implementation of the same spec elsewhere, so it
-    // is not looked up).
-    let gaps = trout_verify::spec_gaps(files);
-    // Two expected symbols under one key could be answered by one cached proof: never
-    // answer from the cache then.
-    let distinct: BTreeSet<(&str, &str)> = expected_syms
-        .iter()
-        .map(|(sym, shash, _)| (sym.as_str(), shash.as_str()))
-        .collect();
-    if expected_syms.is_empty() || !gaps.is_empty() || distinct.len() != expected_syms.len() {
-        return None;
-    }
-    let mut reports = Vec::with_capacity(expected_syms.len());
-    for (sym, shash, package) in expected_syms {
-        let (status, obligations) =
-            db.load_cached_verified_symbol(owners.get(&sym)?, &shash, ws_fp)?;
-        reports.push(VerificationReport {
-            symbol: sym,
-            spec_closure_hash: shash,
-            obligations: trout_verify::cache::decode_obligations(&obligations)?,
-            overall: status,
-            spec_gap: None,
-            package,
-        });
-    }
-    Some(reports)
-}
-
-/// Verifies the workspace, answering from the proof disk cache when every symbol hits. On a
-/// miss the whole workspace is verified and every cacheable report is stored.
+/// Replay each authenticated local result only after the verifier has selected
+/// its declaration and contract. Check missing functions and all spec gaps.
 pub(crate) fn verify_with_cache(
     files: &[trout_syntax::SourceFile],
     db: &mut TroutDb,
 ) -> Vec<VerificationReport> {
     let owners = db.proof_bindings();
-    let fp = db
-        .disk_cache_dir()
-        .is_some()
-        .then(|| db.workspace_fingerprint());
-    if let Some(fp) = &fp
-        && let Some(reports) = cached_reports(db, files, fp, &owners)
-    {
-        return reports;
+    if db.disk_cache_dir().is_none() {
+        return verify_workspace_with_bindings(files, &db.trust_modules, &db.policy, &owners);
     }
-    let reports = verify_workspace_with_bindings(files, &db.trust_modules, &db.policy, &owners);
-    if let Some(fp) = &fp {
-        store_proven_reports(db, &reports, fp, &owners);
-    }
+    let fp = db.workspace_fingerprint();
+    let mut cached = Vec::new();
+    let mut reports = trout_verify::verify_selected(
+        files,
+        &db.trust_modules.clone(),
+        &db.policy.clone(),
+        &owners,
+        |symbol, closure, package| {
+            let hit = owners
+                .get(symbol)
+                .and_then(|owner| db.load_cached_verified_symbol(owner, closure, &fp))
+                .and_then(|(status, text)| {
+                    Some((status, trout_verify::cache::decode_obligations(&text)?))
+                });
+            let Some((overall, obligations)) = hit else {
+                return true;
+            };
+            cached.push(VerificationReport {
+                symbol: symbol.into(),
+                spec_closure_hash: closure.into(),
+                package: package.into(),
+                spec_gap: None,
+                obligations,
+                overall,
+            });
+            false
+        },
+    );
+    store_proven_reports(db, &reports, &fp, &owners);
+    reports.extend(cached);
+    trout_verify::sort_reports(&mut reports);
     reports
 }
 

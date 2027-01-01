@@ -144,6 +144,21 @@ class CliContracts(unittest.TestCase):
             self.assertEqual(warm["reports"], good["reports"])
             self.assertEqual(warm["disk_proof_hits"], len(good["reports"]))
             verify(relocated, cache, "right")
+            mixed = verify(relocated, cache, "right")
+            self.assertEqual(mixed["disk_proof_hits"], len(mixed["reports"]) - 1)
+            self.assertEqual(mixed["disk_proof_writes"], 0)
+
+    def test_private_spec_helper_replays_its_own_contract(self):
+        path = self.tmp / "helper.tr"
+        path.write_text("spec Api { pub fn public_value() -> i64 ens ret == 7 }\n"
+                        "impl Api { pub fn public_value() -> i64 { 7 }\n"
+                        "    fn helper() -> i64 ens ret == 11 { 11 } }\n")
+        args = ("verify", "--strict", "--cache-dir", self.tmp / "helper-cache", path)
+        cold = invoke(*args)
+        warm = invoke(*args)
+        self.assertEqual(cold["reports"], warm["reports"])
+        self.assertEqual(warm["disk_proof_hits"], 2)
+        self.assertEqual(warm["disk_proof_writes"], 0)
 
     def test_lock_follows_selected_constants_and_nested_layouts(self):
         project = self.tmp / "transitive"

@@ -403,7 +403,9 @@ pub fn verify_workspace(
     trust_modules: &[String],
     policy: &VerifierPolicy,
 ) -> Vec<VerificationReport> {
-    verify_workspace_with_bindings(files, trust_modules, policy, &BTreeMap::new())
+    verify_selected(files, trust_modules, policy, &BTreeMap::new(), |_, _, _| {
+        true
+    })
 }
 
 /// Verify a resolved snapshot with the resolved declaration fingerprints for
@@ -413,6 +415,27 @@ pub fn verify_workspace_with_bindings(
     trust_modules: &[String],
     policy: &VerifierPolicy,
     owners: &BTreeMap<String, String>,
+) -> Vec<VerificationReport> {
+    let mut reports = verify_selected(files, trust_modules, policy, owners, |_, _, _| true);
+    sort_reports(&mut reports);
+    reports
+}
+
+/// Stable order for CLI reports assembled from fresh checks and disk hits.
+pub fn sort_reports(reports: &mut [VerificationReport]) {
+    reports.sort_by(|a, b| {
+        (&a.package, &a.symbol, &a.spec_gap).cmp(&(&b.package, &b.symbol, &b.spec_gap))
+    });
+}
+
+/// Verify the selected function bodies. The selector sees the exact contract
+/// closure and package chosen by the verifier. Spec gaps are always returned.
+pub fn verify_selected(
+    files: &[SourceFile],
+    trust_modules: &[String],
+    policy: &VerifierPolicy,
+    owners: &BTreeMap<String, String>,
+    mut include: impl FnMut(&str, &str, &str) -> bool,
 ) -> Vec<VerificationReport> {
     let lock = compute_spec_lock(files, trust_modules, policy);
 
@@ -448,6 +471,9 @@ pub fn verify_workspace_with_bindings(
             }
             match &item.kind {
                 TopItemKind::Fn(decl) => {
+                    if !include(&decl.sig.name, &lock.manifest_hash, package) {
+                        continue;
+                    }
                     let eff_policy = effective_policy(&item.attrs, policy);
                     let rep = verify_fn(
                         &decl.sig.name,
@@ -502,6 +528,9 @@ pub fn verify_workspace_with_bindings(
                                 ),
                                 None => (&decl.sig, &lock.manifest_hash),
                             };
+                            if !include(&qname, shash, package) {
+                                continue;
+                            }
                             let rep =
                                 verify_fn(&qname, sig, decl, shash, &contracts, files, &eff_policy);
                             reports.push(VerificationReport {
