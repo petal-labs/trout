@@ -1,11 +1,11 @@
 use std::slice
 
 pub spec Hash {
-    fn hash(self) -> u64
+    pub fn hash(self) -> u64
 }
 
 pub spec Eq {
-    fn eq(self, other: Self) -> bool
+    pub fn eq(self, other: Self) -> bool
 }
 
 fn hash_le_bytes(bits: u64, count: i64) -> u64 {

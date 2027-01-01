@@ -131,7 +131,7 @@ module.exports = grammar({
       $.extern_block,
     ),
 
-    visibility: _ => 'pub',
+    visibility: _ => seq('pub', optional(seq('(', 'package', ')'))),
 
     spec_declaration: $ => seq(
       repeat($.attribute),

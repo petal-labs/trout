@@ -150,6 +150,14 @@ impl Bind<'_> {
                 self.generics(&mut d.generics)?;
                 let scope = d.path.owner_key().into_owned();
                 self.path(&mut d.path, Space::Type)?;
+                // A local dotted spec owns its methods even when no path suffix remains.
+                if let Some(owner) = self.symbols.modules[self.module]
+                    .names
+                    .get(&scope)
+                    .and_then(|ds| ds.iter().find(|d| d.kind == Kind::Spec))
+                {
+                    self.record(owner, d.path.span, 0);
+                }
                 self.spec_scope = scope;
                 for a in &mut d.path_args {
                     if let TypeArg::Type(t) = a {

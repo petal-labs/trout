@@ -237,7 +237,7 @@ mod tests {
         run_mcp(&mut reader, &mut out).unwrap();
         let out_str = String::from_utf8(out).unwrap();
 
-        assert!(out_str.contains("double_slice"));
+        assert!(!out_str.contains("double_slice"), "private helper appeared in the public surface: {out_str}");
         assert!(out_str.contains("Account::credit"));
         assert!(out_str.contains("ledger.tr"));
     }

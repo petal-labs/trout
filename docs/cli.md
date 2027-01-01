@@ -179,7 +179,7 @@ See the [manifest example](book/src/packages-and-workspaces.md) and [registry pr
 ## Inspect a project
 
 - `trout doc --format html -o target/doc` generates API documentation. Use `--format markdown` for Markdown.
-- `trout query surface --json` lists public signatures and contracts. Layout queries and the `trout_layout` MCP tool use owner-qualified keys for sibling module types, so records with the same source name have distinct entries. Other queries include `proof`, `effects`, `layout` and `trust-audit`.
+- `trout query surface --json` lists public signatures and contracts. The default documentation view also shows the public API. Use `trout doc --include-private` to include module-private and package-only declarations and fields. Layout queries and the `trout_layout` MCP tool use owner-qualified keys for sibling module types, so records with the same source name have distinct entries. Other queries include `proof`, `effects`, `layout` and `trust-audit`.
 - `trout lsp` and `trout mcp` start the [editor and coding agent servers](book/src/editor-and-agents.md) over standard input and output.
 
 ## Inspect the compiler offline (`trout describe`)

@@ -142,7 +142,7 @@ fn keyword_metadata(kw: Keyword) -> (&'static str, &'static str, &'static str) {
         ),
         Keyword::Pub => (
             "declarations",
-            "Export a declaration from its module.",
+            "Make a declaration public. Use pub(package) for access within its package.",
             "declarations",
         ),
         Keyword::Use => (

@@ -296,10 +296,10 @@ class CliContracts(unittest.TestCase):
         main, mid, leaf = (self.tmp / f"{s}.tr" for s in ("main", "mid", "leaf"))
         main.write_text("spec A { use mid::B as dependency }\n"
                         "spec Unrelated { ghost fn helper() -> i64 { 7 } }\n")
-        mid.write_text("spec B { use leaf::C as dependency }\n")
+        mid.write_text("pub(package) spec B { use leaf::C as dependency }\n")
 
         def locks(value, reverse=False):
-            leaf.write_text(f"spec C {{ ghost fn helper() -> i64 {{ {value} }} }}\n")
+            leaf.write_text(f"pub(package) spec C {{ ghost fn helper() -> i64 {{ {value} }} }}\n")
             path = self.tmp / "closure.lock"
             extra = [leaf, mid] if reverse else []
             run("spec", "lock", main, *extra, "-o", path)
@@ -331,7 +331,7 @@ class CliContracts(unittest.TestCase):
         lock = self.tmp / "api.lock"
         for module in ("left", "right"):
             (self.tmp / f"{module}.tr").write_text(
-                "pub struct Packet { n: i64 }\npub const LIMIT: i64 = 3\nspec Reader { struct Context { n: i64 }\nfn get(self) -> i64 }\n")
+                "pub struct Packet { n: i64 }\npub const LIMIT: i64 = 3\npub(package) spec Reader { pub(package) struct Context { n: i64 }\nfn get(self) -> i64 }\n")
 
         def surface(module, name, contract, alias="Selected", extra=()):
             main.write_text(f"use {module}::{name} as {alias}\nspec Api {{ {contract.format(alias)} }}\n")

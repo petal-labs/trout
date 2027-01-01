@@ -28,7 +28,7 @@ spec Scorer[T]: Clone {
     const LIMIT: i64 = 100
     pub fn score(self, x: T) -> i64
     @unverified
-    pub fn fast_score(mut self, move item: T) -> i64 ! IO
+    pub(package) fn fast_score(mut self, move item: T) -> i64 ! IO
 }
 
 impl Scorer for LinearScorer {

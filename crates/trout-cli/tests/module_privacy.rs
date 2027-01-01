@@ -165,3 +165,69 @@ fn package_visibility_round_trips_and_rejects_unknown_scope() {
     assert_eq!(format_file(&parse_source(&formatted).unwrap()), formatted);
     assert!(parse_source("pub(workspace) fn bad() {}").is_err());
 }
+
+#[test]
+fn typed_contracts_ghosts_and_aliases_observe_member_visibility() {
+    let dir = NativeScratch::create().unwrap();
+    write(
+        &dir,
+        "api.tr",
+        "pub struct R { secret: i64 }\npub type Record = R\npub fn new() -> R { R { secret: 2 } }",
+    );
+    for decl in [
+        "pub fn exposed() -> api::R ens ret.secret == 2 { api::new() }",
+        "ghost fn read(r: api::R) -> i64 { r.secret }",
+        "fn read(r: api::Record) -> i64 { r.secret }",
+        "const X: i64 = api::new().secret",
+        "pub spec S { pub fn read(r: api::R) -> i64 ens ret == r.secret }",
+    ] {
+        write(&dir, "main.tr", &format!("use api\n{decl}"));
+        assert!(invoke(&dir, &["query", "surface", "--json", "main.tr"], false).contains("secret"));
+    }
+    for source in [
+        "pub spec Api { struct Hidden { v: i64 } pub fn leak(x: Hidden) }",
+        "pub spec Api { ghost fn ok(v: i64) -> bool {v == 1} pub fn leak() -> i64 ens ok(ret) }",
+        "pub struct Record { secret: i64, inv self.secret >= 0 }",
+    ] {
+        write(&dir, "main.tr", source);
+        assert!(invoke(&dir, &["check", "main.tr"], false).contains("inaccessible"));
+    }
+    write(
+        &dir,
+        "main.tr",
+        "pub struct R { pub shown: i64, secret: i64 }\npub(package) fn internal() {}",
+    );
+    let doc = invoke(&dir, &["doc", "--no-verify", "main.tr"], true);
+    assert!(doc.contains("shown") && !doc.contains("secret") && !doc.contains("internal"));
+    let doc = invoke(
+        &dir,
+        &[
+            "doc",
+            "--no-verify",
+            "--include-private",
+            "main.tr",
+        ],
+        true,
+    );
+    assert!(doc.contains("secret") && doc.contains("internal"));
+}
+
+#[test]
+fn changing_a_ghost_accessor_invalidates_its_consumers_proof() {
+    let dir = NativeScratch::create().unwrap();
+    write(&dir, "main.tr", "use api\nfn main() {}");
+    let source = "pub struct R { x: i64, y: i64 }\npub ghost fn project(r: R) -> i64 { r.x }\npub fn read(r: R) -> i64 ens ret == project(r) { r.x }";
+    write(&dir, "api.tr", source);
+    let args = [
+        "verify",
+        "--strict",
+        "--json",
+        "--cache-dir",
+        "proofs",
+        "main.tr",
+    ];
+    invoke(&dir, &args, true);
+    invoke(&dir, &args, true);
+    write(&dir, "api.tr", &source.replacen("{ r.x }", "{ r.y }", 1));
+    assert!(invoke(&dir, &args, false).contains("\"verified\": false"));
+}

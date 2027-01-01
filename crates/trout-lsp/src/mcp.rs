@@ -881,6 +881,9 @@ fn dispatch_tool(name: &str, args: Option<&JsonVal>) -> Result<JsonVal, String> 
             let checked = db.check(CheckOptions {
                 strict_verify: false,
             });
+            if let Some(error) = checked.diagnostics.iter().find(|d| d.code == "E0150") {
+                return Err(error.message.clone());
+            }
             Ok(JsonVal::Array(
                 checked
                     .surface
