@@ -121,6 +121,15 @@ impl ResolutionMap {
     pub fn reference(&self, file: &Path, span: Span) -> Option<&Reference> {
         self.references.get(file)?.get(&(span.start, span.end))
     }
+    /// Resolved source path covering an editor cursor, using the ordered span index.
+    pub fn reference_at(&self, file: &Path, offset: usize) -> Option<(Span, &Reference)> {
+        let (&(start, end), reference) = self
+            .references
+            .get(file)?
+            .range(..=(offset, usize::MAX))
+            .next_back()?;
+        (offset < end).then_some((Span { start, end }, reference))
+    }
     /// Bindings within an original declaration, in source order. Offsets find
     /// the uses, but are not themselves part of persistent declaration keys.
     pub fn references_in(&self, file: &Path, span: Span) -> impl Iterator<Item = &Reference> {

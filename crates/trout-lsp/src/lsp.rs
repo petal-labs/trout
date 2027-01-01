@@ -835,6 +835,28 @@ fn build_definition(state: &LspState, uri: &str, pos: (usize, usize)) -> JsonVal
     let offset = crate::positions::lsp_pos_to_offset(src, pos.0, pos.1);
     let path = state.binding_path(uri);
     let resolutions = state.db.resolutions();
+    // A resolved use in an implementation file already points to its definition.
+    // Do not rebuild a workspace-wide occurrence index just to follow one leaf.
+    if let Some((span, binding)) = resolutions.reference_at(&path, offset)
+        && binding.remaining_segments == 0
+        && src
+            .get(offset..span.end)
+            .is_some_and(|rest| !rest.contains("::"))
+        && !binding
+            .declaration
+            .file
+            .to_string_lossy()
+            .ends_with(".spec.tr")
+    {
+        let dest = state.document_key(&binding.declaration.file);
+        if let Some(text) = state.raw_docs.get(&dest) {
+            return make_location(
+                &dest,
+                binding.declaration.span,
+                &EditorMap::new(&dest, text),
+            );
+        }
+    }
     if let Ok(ns) = state.db.namespace()
         && let Some(n) = ns.at(&path, offset).and_then(|o| o.symbol)
     {

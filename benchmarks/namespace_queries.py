@@ -48,6 +48,10 @@ def capture(cli, root, files, candidate):
             definition = request("definition", pos)
             data["cold"] = dict(wall_ms=(perf_counter_ns() - start) / 1e6, **resources(child.pid))
             assert definition["uri"] == (root / "m0.tr").as_uri(), definition
+            # Include the first reverse lookup so "index" measures a fully usable
+            # navigation index even when the first definition uses a direct binding.
+            assert len(request("references", dict(pos, context={"includeDeclaration": True}))) == 2
+            data["index"] = dict(wall_ms=(perf_counter_ns() - start) / 1e6, **resources(child.pid))
             for method, params in (("completion", pos), ("definition", pos),
                                    ("references", dict(pos, context={"includeDeclaration": True})),
                                    ("rename", dict(pos, newName="replacement"))):
