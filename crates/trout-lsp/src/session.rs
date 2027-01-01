@@ -140,6 +140,62 @@ impl LspState {
         self.relink(None);
     }
 
+    /// Resolve a dangling qualifier against the current buffers without publishing
+    /// speculative declarations, proof badges, or diagnostics into the editor.
+    pub(crate) fn completion_overlay(&self, uri: &str, pos: (usize, usize)) -> Option<TroutDb> {
+        let src = self.raw_docs.get(uri)?;
+        let end = crate::positions::lsp_pos_to_offset(src, pos.0, pos.1);
+        let before = src.get(..end)?.strip_suffix("::")?;
+        let start = before
+            .rfind(|c: char| !c.is_alphanumeric() && c != '_' && c != ':')
+            .map_or(0, |i| i + before[i..].chars().next().unwrap().len_utf8());
+        let mut text = src.clone();
+        if before[..start].trim_end().ends_with("use") {
+            text.replace_range(end - 2..end, "");
+        } else {
+            text.replace_range(start..end, "0");
+        }
+        let mut db = TroutDb::new();
+        if let Some(manifest) = &self.manifest {
+            let overlays = self
+                .open
+                .keys()
+                .filter_map(|key| {
+                    let path = path_from_uri(key)?;
+                    Some((
+                        path.canonicalize().unwrap_or(path),
+                        if key == uri {
+                            text.as_str()
+                        } else {
+                            self.raw_docs.get(key)?.as_str()
+                        },
+                    ))
+                })
+                .collect();
+            db.set_resolved_project(
+                trout_check::manifest::resolve_project_with_sources(
+                    manifest,
+                    &Default::default(),
+                    &overlays,
+                )
+                .ok()?,
+            );
+        } else {
+            db.set_files(self.raw_docs.iter().map(|(key, src)| {
+                (
+                    key.clone(),
+                    if key == uri {
+                        text.clone()
+                    } else {
+                        src.clone()
+                    },
+                )
+            }))
+            .ok()?;
+        }
+        Some(db)
+    }
+
     fn relink(&mut self, changed: Option<&str>) {
         self.error = if let Some(manifest) = &self.manifest {
             let sources = self

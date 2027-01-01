@@ -5,7 +5,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
 };
-use trout_syntax::{ast::*, parse_source};
+use trout_syntax::{ast::*, documents::parse_document};
 
 pub use crate::imports::{FileImports, ImportMap, ImportTarget, ResolutionMap};
 use crate::pkg::bind::BoundUnit;
@@ -132,7 +132,7 @@ impl Library {
                     .1
                     .to_owned()
             };
-            let mut ast = parse_source(&source).map_err(|e| {
+            let mut ast = parse_document(&path, &source).map_err(|e| {
                 error(format!(
                     "{}:{}..{}: {}",
                     path.display(),
@@ -548,7 +548,7 @@ mod tests {
         let s = Scratch::new("link");
         let text = bundled("hash.tr");
         let p = s.write("x/std/hash.tr", text);
-        let ast = parse_source(text).expect("bundled hash.tr parses");
+        let ast = trout_syntax::parse_source(text).expect("bundled hash.tr parses");
         let units = link(vec![(p, text.to_string(), ast)]).expect("links");
         assert_eq!(units[0].2.std_module.as_deref(), Some("std::hash"));
         assert!(units[0].2.bundled_std);

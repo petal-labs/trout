@@ -47,7 +47,7 @@ fn tool_payload(msgs: &[JsonVal], id: i128) -> JsonVal {
 }
 
 #[test]
-fn mcp_exposes_all_12_tools_and_executes_in_process_tools() {
+fn mcp_exposes_all_13_tools_and_executes_in_process_tools() {
     let root = repo_root();
     let project_manifest = root.join("examples/project_demo/trout.toml");
     let prefix_spec = root.join("examples/prefix_sums/prefix.spec.tr");
@@ -107,12 +107,12 @@ fn mcp_exposes_all_12_tools_and_executes_in_process_tools() {
 
     let msgs = call_mcp_lines(&requests);
 
-    // 1. Verify exact 12 MCP tools listed
+    // 1. Verify the complete MCP catalog
     let list_res = json_obj_get(&msgs[1], "result").unwrap();
     let JsonVal::Array(tools) = json_obj_get(list_res, "tools").unwrap() else {
         panic!("expected tools array");
     };
-    assert_eq!(tools.len(), 12, "expected exactly 12 MCP tools");
+    assert_eq!(tools.len(), 13, "expected exactly 13 MCP tools");
     let names: BTreeSet<&str> = tools
         .iter()
         .filter_map(|t| json_obj_get(t, "name").and_then(json_str))
@@ -123,6 +123,7 @@ fn mcp_exposes_all_12_tools_and_executes_in_process_tools() {
         "trout_effects",
         "trout_layout",
         "trout_trust_audit",
+        "trout_namespace",
         "trout_definition",
         "trout_check",
         "trout_test",

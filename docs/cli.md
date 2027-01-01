@@ -30,6 +30,27 @@ A `use` inside a `spec` follows the same discovery rules and introduces its alia
 
 A spec lock includes the original module of imported constants, records, enums and named specs. This applies when `main.tr` discovers only the selected provider. A named spec in a sibling module has an owner-qualified key in the lock. Review the changes against the approved lock before updating the baseline.
 
+### Querying resolved namespaces
+
+For a package named `web`, these queries operate on its manifest and the modules reachable from its entry file.
+
+```sh
+trout query modules --manifest trout.toml --json
+trout query modules --module web --manifest trout.toml --json
+trout query surface --module web::router --manifest trout.toml --json
+trout query declaration --symbol web::router::Client --manifest trout.toml --json
+trout query references --symbol web::router::Client --manifest trout.toml --json
+trout query implementations --symbol web::Service --manifest trout.toml --json
+```
+
+Start with `modules` to list package roots. Pass a returned path to `--module` to list its immediate children, including public module aliases. A loose project has the root `<loose>` (quote it in a shell). Filtered surface lists public declarations directly in the requested module. The unfiltered surface retains its existing function-signature array.
+
+The namespace JSON envelope contains `schema_version: 1` and an ordered `results` array. Declaration records include the selected public path, canonical owner and path, package name/version/source/locator, kind, visibility, definition, signature, effects and contract references. File ranges are half-open UTF-8 byte offsets. The lowercase hexadecimal `declaration_id` encodes the versioned Trout declaration identity. Two public names for the same declaration share this key. Tools can join records across aliases or use the same encoding in attribute metadata. Reference and implementation queries return the declaration and an ordered list of locations.
+
+Unknown modules, absent declarations and private declarations give an empty public result with exit status 0. An invalid selector (`Q0401`) or an ambiguous name (`Q0402`) produces a diagnostic on stderr and exits 1. Qualify names such as `Client` when several modules declare them. Use `trout describe diagnostics Q0402` for offline help.
+
+The MCP tool `trout_namespace` accepts `query`, `module` or `symbol`, and the usual `manifest` or `files` argument. Its payload matches CLI namespace JSON. `trout_surface` also accepts `module`. In the editor, definition follows the selected declaration, references include uses through aliases, and renaming an explicit local alias edits that binding and its uses. Renaming the declaration preserves explicit alias spellings. The LSP request `trout/namespaceStats` reports cumulative project syntax parses as `parsed_units`.
+
 ## Check code and contracts
 
 | Command | What it does |

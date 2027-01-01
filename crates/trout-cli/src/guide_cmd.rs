@@ -322,7 +322,7 @@ From examples/apps/sim_client, replay the network tests using virtual sockets.
     GuideTopic {
         name: "agents",
         title: "Coding Agents, Machine-Readable JSON, LSP, and MCP",
-        summary: "--json everywhere, trout query, 12-tool trout mcp server, trout lsp, and SKILL.md.",
+        summary: "--json everywhere, trout query, trout mcp server, trout lsp, and SKILL.md.",
         content: "\
 # Building & Auditing Trout with Coding Agents
 
@@ -338,10 +338,10 @@ Pass `--json` to `check`, `verify`, `test`, `run`, `build`, `sim`, `bench`,
   trout query layout --json        # struct sizes/alignments and async FutureFrame sizes
   trout query trust-audit --json   # FFI, @unverified, [trust], and transitive taint
 
-## 2. 12-Tool Agent MCP Server (`trout mcp`) & LSP (`trout lsp`)
-- `trout mcp` serves 12 stdio JSON-RPC 2.0 tools:
+## 2. Agent MCP Server (`trout mcp`) & LSP (`trout lsp`)
+- `trout mcp` serves 13 stdio JSON-RPC 2.0 tools:
     Introspection: trout_surface, trout_verify, trout_effects, trout_layout,
-                   trout_trust_audit, trout_definition
+                   trout_trust_audit, trout_definition, trout_namespace
     Edit-Verify:   trout_check, trout_test, trout_run, trout_sim,
                    trout_fmt, trout_spec_lock
 - `trout lsp` provides multi-file diagnostics, semantic tokens, inlay hints

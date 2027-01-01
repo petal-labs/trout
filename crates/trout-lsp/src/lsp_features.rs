@@ -1258,126 +1258,44 @@ fn collect_identifier_occurrences(
     uri: &str,
     name: &str,
     cursor_span: Span,
+    rename: bool,
 ) -> Vec<(String, Span)> {
-    // A linked name can differ from its source spelling. Collect declaration and use
-    // tokens from the same binding so a sibling with the same leaf is never renamed.
-    let resolutions = state.db.resolutions();
-    let mut bound = BTreeMap::new();
-    let mut definitions = BTreeMap::new();
-    for (doc_uri, src) in &state.raw_docs {
-        let path = state.binding_path(doc_uri);
-        for (span, reference) in resolutions.references(&path) {
-            let decl = &reference.declaration;
-            if decl.name != name || reference.remaining_segments != 0 {
-                continue;
-            }
-            // The binder spans the whole path. Select only its final source token.
-            if let Some(start) = span.end.checked_sub(name.len())
-                && start >= span.start
-                && src.get(start..span.end) == Some(name)
-                && (start == span.start
-                    || src[..start].trim_end().ends_with("::")
-                    || src[..start].trim_end().ends_with('.'))
-            {
-                bound.insert((doc_uri.clone(), start, span.end), decl);
-            }
-            definitions.insert((&decl.file, decl.span.start), decl);
-        }
-        if let Some(imports) = resolutions.imports().get(&path) {
-            for binding in imports.values().flatten() {
-                let Some(decl) = binding.declaration.as_ref().filter(|d| d.name == name) else {
-                    continue;
-                };
-                definitions.insert((&decl.file, decl.span.start), decl);
-                let span = binding.use_span;
-                if let Some(fragment) = src.get(span.start..span.end)
-                    && let Ok(tokens) = lex(fragment)
-                    && let Some(token) = tokens
-                        .into_iter()
-                        .take_while(|t| !matches!(t.kind, TokenKind::Kw(Keyword::As)))
-                        .filter(|t| matches!(&t.kind, TokenKind::Ident(n) if n == name))
-                        .last()
-                {
-                    bound.insert(
-                        (
-                            doc_uri.clone(),
-                            span.start + token.span.start,
-                            span.start + token.span.end,
-                        ),
-                        decl,
-                    );
+    let path = state.binding_path(uri);
+    let namespace = state.db.namespace().ok();
+    if let Some(ns) = namespace
+        && let Some(target) = ns.at(&path, cursor_span.start)
+    {
+        return ns
+            .occurrences()
+            .filter(|(_, occ)| {
+                if rename || target.symbol.is_none() {
+                    occ.spelling == target.spelling
+                } else {
+                    occ.symbol == target.symbol
                 }
-            }
-        }
-    }
-    for decl in definitions.into_values() {
-        let dest = if decl.file.is_absolute() {
-            trout_check::paths::file_uri(&decl.file)
-        } else {
-            decl.file.display().to_string()
-        };
-        if let Some(fragment) = state
-            .raw_docs
-            .get(&dest)
-            .and_then(|s| s.get(decl.span.start..decl.span.end))
-            && let Ok(tokens) = lex(fragment)
-            && let Some(token) = tokens
-                .into_iter()
-                .find(|t| matches!(&t.kind, TokenKind::Ident(n) if n == name))
-        {
-            bound.insert(
-                (
-                    dest,
-                    decl.span.start + token.span.start,
-                    decl.span.start + token.span.end,
-                ),
-                decl,
-            );
-        }
-    }
-    if let Some(&target) = bound.get(&(uri.to_owned(), cursor_span.start, cursor_span.end)) {
-        return bound
-            .iter()
-            .filter(|(_, decl)| std::sync::Arc::ptr_eq(decl, target))
-            .map(|((uri, start, end), _)| (uri.clone(), Span::new(*start, *end)))
+            })
+            .map(|(p, o)| (state.document_key(p), o.span))
             .collect();
     }
-    let symbols = state.index_symbols();
-    let is_workspace_symbol = symbols
-        .iter()
-        .any(|s| s.name == name || s.qualified_name == name);
-
-    let mut hits = Vec::new();
-    if !is_workspace_symbol {
-        // Local variable/parameter: restrict to enclosing function in `uri` when possible
-        if let Some(src) = state.raw_docs.get(uri) {
-            let scope = enclosing_fn_span(src, cursor_span.start);
-            if let Ok(tokens) = lex(src) {
-                for tok in tokens {
-                    if let TokenKind::Ident(n) = tok.kind
-                        && n == name
-                        && scope.is_none_or(|s| tok.span.start >= s.start && tok.span.end <= s.end)
-                    {
-                        hits.push((uri.to_string(), tok.span));
-                    }
-                }
-            }
-        }
-        return hits;
-    }
-
-    for (doc_uri, src) in &state.raw_docs {
-        if let Ok(tokens) = lex(src) {
-            for tok in tokens {
-                if let TokenKind::Ident(n) = tok.kind
-                    && n == name
-                {
-                    hits.push((doc_uri.clone(), tok.span));
-                }
-            }
-        }
-    }
-    hits
+    // Only use lexical matching inside a local function. A missing namespace
+    // binding must never turn an edit into a workspace-wide spelling search.
+    let Some(src) = state.raw_docs.get(uri) else {
+        return vec![];
+    };
+    let Some(scope) = enclosing_fn_span(src, cursor_span.start) else {
+        return vec![];
+    };
+    let Ok(tokens) = lex(src) else { return vec![] };
+    tokens
+        .into_iter()
+        .filter(|t| {
+            scope.start <= t.span.start
+                && t.span.end <= scope.end
+                && matches!(&t.kind, TokenKind::Ident(n) if n == name)
+                && namespace.is_none_or(|ns| ns.at(&path, t.span.start).is_none())
+        })
+        .map(|t| (uri.to_owned(), t.span))
+        .collect()
 }
 
 fn is_declaration_token(src: &str, span: Span, name: &str) -> bool {
@@ -1432,11 +1350,21 @@ pub fn build_references(
         .and_then(json_bool)
         .unwrap_or(true);
 
-    let hits = collect_identifier_occurrences(state, uri, &word, cursor_span);
+    let hits = collect_identifier_occurrences(state, uri, &word, cursor_span, false);
     let mut locs = Vec::new();
     for (doc_uri, sp) in hits {
         if let Some(doc_src) = state.raw_docs.get(&doc_uri) {
-            if !include_decl && is_declaration_token(doc_src, sp, &word) {
+            if !include_decl
+                && state
+                    .db
+                    .namespace()
+                    .ok()
+                    .and_then(|ns| ns.at(&state.binding_path(&doc_uri), sp.start))
+                    .map_or_else(
+                        || is_declaration_token(doc_src, sp, &word),
+                        |o| o.definition,
+                    )
+            {
                 continue;
             }
             let map = EditorMap::new(&doc_uri, doc_src);
@@ -1490,7 +1418,7 @@ pub fn build_rename(
         return Err("no renameable identifier at cursor position".into());
     };
 
-    let hits = collect_identifier_occurrences(state, uri, &old_name, cursor_span);
+    let hits = collect_identifier_occurrences(state, uri, &old_name, cursor_span, true);
     let mut by_uri: BTreeMap<String, Vec<JsonVal>> = BTreeMap::new();
     for (doc_uri, sp) in hits {
         if let Some(doc_src) = state.raw_docs.get(&doc_uri) {

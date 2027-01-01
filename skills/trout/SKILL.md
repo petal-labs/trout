@@ -16,6 +16,7 @@ When `trout mcp` is connected, query semantic structure directly instead of grep
 | Tool | Purpose |
 | --- | --- |
 | `trout_surface` | Token-minimal public signatures, contracts, pools, and effects across a `manifest` or `files` |
+| `trout_namespace` | List child modules and public declarations, or look up references and implementations by qualified symbol. Results include canonical declaration IDs and source spans. |
 | `trout_definition` | Exact `file`, `line`, and `column` for any symbol or `Type::method` |
 | `trout_effects` | Explicit effect map per symbol |
 | `trout_layout` | Struct byte sizes/alignments and `! Async` `FutureFrame` sizes |

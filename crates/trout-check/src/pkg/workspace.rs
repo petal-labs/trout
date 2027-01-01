@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use trout_core::Sha256;
 use trout_syntax::ast::{ImplMemberKind, SourceFile, TopItem, TopItemKind};
-use trout_syntax::parse_source;
+use trout_syntax::documents::parse_document;
 
 #[derive(Clone)]
 pub struct ResolveOptions {
@@ -1493,7 +1493,7 @@ fn spec_closure_for_files(
             code: "E0150",
             message: format!("failed reading `{}`: {e}", path.display()),
         })?;
-        let ast = parse_source(&src).map_err(|e| ManifestError {
+        let ast = parse_document(path, &src).map_err(|e| ManifestError {
             code: "E0101",
             message: format!(
                 "parse error in {}:{}..{} ({}): {}",

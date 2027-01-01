@@ -118,7 +118,7 @@ const fn simple_diag(
 }
 
 /// Non-registry active diagnostics (67 entries); combined with the 22 `ErrorKind::ALL`
-/// registry diagnostics (`E0500`–`E0521`) to form all 89 audited active codes.
+/// registry diagnostics (`E0500`–`E0521`) to form all 91 audited active codes.
 const CORE_DIAGNOSTICS: &[DiagnosticEntry] = &[
     // --- Lexer (E0001-E0003) ---
     simple_diag(
@@ -343,6 +343,32 @@ const CORE_DIAGNOSTICS: &[DiagnosticEntry] = &[
             "Entry point or imported module file could not be resolved.",
         )],
         &["E0148", "E0151", "E0164"],
+    ),
+    simple_diag(
+        "Q0401",
+        "query",
+        "select",
+        "Invalid namespace query selector.",
+        "The module or declaration selector is malformed or the filter does not apply to this query.",
+        "Use a nonempty path with identifiers separated by :: and the documented filter.",
+        &[single_error_variant(
+            "invalid_selector",
+            "Invalid selector or query argument.",
+        )],
+        &["Q0402"],
+    ),
+    simple_diag(
+        "Q0402",
+        "query",
+        "select",
+        "Ambiguous declaration selector.",
+        "More than one visible declaration matches the requested name.",
+        "Choose a qualified public path from the diagnostic.",
+        &[single_error_variant(
+            "ambiguous_selector",
+            "Several declaration identities match.",
+        )],
+        &["Q0401"],
     ),
     simple_diag(
         "E0151",
@@ -1647,7 +1673,7 @@ mod tests {
     #[test]
     fn all_active_diagnostics_are_unique_cross_linked_and_exclude_retired_codes() {
         let all = all_diagnostics();
-        assert_eq!(all.len(), 89);
+        assert_eq!(all.len(), 91);
 
         let codes: BTreeSet<&str> = all.iter().map(|d| d.code).collect();
         assert_eq!(codes.len(), all.len(), "duplicate diagnostic code");

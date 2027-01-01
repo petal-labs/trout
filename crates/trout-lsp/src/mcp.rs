@@ -1,6 +1,6 @@
 //! Agent Semantic Introspection & Edit-Verify-Test MCP Server (`trout mcp`) over stdio JSON-RPC 2.0.
 //!
-//! Exposes 12 first-class Model Context Protocol tools backed by `trout-db`, `trout-check`,
+//! Exposes 13 first-class Model Context Protocol tools backed by `trout-db`, `trout-check`,
 //! `trout-verify`, `trout-runtime`, and the `trout` native toolchain:
 //!
 //! Introspection tools (6):
@@ -36,7 +36,6 @@ use trout_core::JsonVal;
 use trout_db::TroutDb;
 use trout_kernel::ProofStatus;
 use trout_runtime::run_canonical_planner_sim;
-use trout_syntax::ast::*;
 use trout_syntax::{SourceFileMap, format_file, parse_source};
 use trout_verify::{VerificationSummary, verify_workspace};
 
@@ -240,10 +239,15 @@ fn make_tool(
 
 fn list_all_tools() -> Vec<JsonVal> {
     // 1. trout_surface
+    let mut surface_props = workspace_input_props();
+    surface_props.insert(
+        "module".into(),
+        prop_str("Optional exact file-module path for a versioned namespace surface."),
+    );
     let surface = make_tool(
         "trout_surface",
         "Return token-minimal public signatures, contracts, pools, and effects for Trout files or a trout.toml workspace.",
-        workspace_input_props(),
+        surface_props,
         &[],
     );
 
@@ -406,8 +410,25 @@ fn list_all_tools() -> Vec<JsonVal> {
         &[],
     );
 
+    let mut namespace_props = workspace_input_props();
+    namespace_props.insert(
+        "query".into(),
+        prop_str("modules, surface, declaration, references or implementations"),
+    );
+    namespace_props.insert("module".into(), prop_str("Exact parent or surface module"));
+    namespace_props.insert(
+        "symbol".into(),
+        prop_str("Qualified declaration or public alias"),
+    );
+    let namespace = make_tool(
+        "trout_namespace",
+        "Query the resolved project namespace with stable declaration IDs and source ranges.",
+        namespace_props,
+        &["query"],
+    );
     vec![
         surface,
+        namespace,
         verify,
         effects,
         layout,
@@ -846,6 +867,19 @@ fn dispatch_tool(name: &str, args: Option<&JsonVal>) -> Result<JsonVal, String> 
 
     let mut db = load_db_from_args(args)?;
 
+    let field = |key| -> Result<Option<&str>, String> {
+        args.and_then(|a| json_obj_get(a, key))
+            .map(|v| json_str(v).ok_or_else(|| format!("Q0401: {key} must be a string")))
+            .transpose()
+    };
+    if name == "trout_namespace" || (name == "trout_surface" && field("module")?.is_some()) {
+        let op = if name == "trout_surface" {
+            "surface"
+        } else {
+            field("query")?.ok_or("Q0401: missing query")?
+        };
+        return db.query_namespace(op, field("module")?, field("symbol")?);
+    }
     match name {
         "trout_check" => {
             let strict = args
@@ -1040,71 +1074,36 @@ fn dispatch_tool(name: &str, args: Option<&JsonVal>) -> Result<JsonVal, String> 
                 .and_then(|a| json_obj_get(a, "symbol"))
                 .and_then(json_str)
                 .ok_or_else(|| "missing required `symbol` string argument".to_string())?;
+            let ns = db.namespace()?;
+            let from = db
+                .root_entries()
+                .into_iter()
+                .find_map(|(path, _, _)| db.resolutions().module(Path::new(path)))
+                .and_then(|m| m.split("::").next());
             let mut matches = Vec::new();
-            for (file_path, src, ast) in db.parsed_entries() {
-                let map = SourceFileMap::new(file_path, src);
-                // Source names answer editor queries. Linked names also occur in
-                // compiler reports. Both identify the same declaration span.
-                let source =
-                    parse_source(src).map_err(|e| format!("{file_path}: {}", e.message))?;
-                let mut locations = std::collections::HashSet::new();
-                for item in source.items.iter().chain(&ast.items) {
-                    let found: Vec<(String, &'static str, trout_syntax::Span)> = match &item.kind {
-                        TopItemKind::Fn(d) if d.sig.name == query => {
-                            vec![(d.sig.name.clone(), "fn", d.sig.span)]
+            if let Some(n) = ns.select_visible(query, from)? {
+                let s = &ns.symbols[n];
+                let loc = s.location();
+                if let Some((file, src, _)) = db
+                    .parsed_entries()
+                    .into_iter()
+                    .find(|(p, _, _)| Path::new(p) == loc.file.as_ref())
+                {
+                    let pos = SourceFileMap::new(file, src).line_col(loc.span.start);
+                    let kind = match s.id.kind {
+                        trout_check::identity::Kind::Function if !s.id.name.owner.is_empty() => {
+                            "method".into()
                         }
-                        TopItemKind::Struct(s) if s.name == query => {
-                            vec![(s.name.clone(), "struct", item.span)]
-                        }
-                        TopItemKind::Enum(e) if e.name == query => {
-                            vec![(e.name.clone(), "enum", item.span)]
-                        }
-                        TopItemKind::Spec(sp) => {
-                            let sname = sp.path.display_str();
-                            let mut v = Vec::new();
-                            if sname == query {
-                                v.push((sname.clone(), "spec", item.span));
-                            }
-                            for m in &sp.members {
-                                if let SpecMemberKind::FnSig(sig) = &m.kind {
-                                    let qn = format!("{sname}::{}", sig.name);
-                                    if sig.name == query || qn == query {
-                                        v.push((qn, "spec_fn", sig.span));
-                                    }
-                                }
-                            }
-                            v
-                        }
-                        TopItemKind::Impl(imp) => {
-                            let pname = imp.path.display_str();
-                            imp.members
-                                .iter()
-                                .filter_map(|m| {
-                                    if let ImplMemberKind::Fn(d) = &m.kind {
-                                        let qn = format!("{pname}::{}", d.sig.name);
-                                        if d.sig.name == query || qn == query {
-                                            return Some((qn, "method", d.sig.span));
-                                        }
-                                    }
-                                    None
-                                })
-                                .collect()
-                        }
-                        _ => Vec::new(),
+                        trout_check::identity::Kind::Function => "fn".into(),
+                        kind => format!("{kind:?}").to_lowercase(),
                     };
-                    for (sym_name, kind, sp) in found {
-                        if !locations.insert(sp) {
-                            continue;
-                        }
-                        let lc = map.line_col(sp.start);
-                        let mut o = BTreeMap::new();
-                        o.insert("symbol".into(), JsonVal::Str(sym_name));
-                        o.insert("kind".into(), JsonVal::Str(kind.into()));
-                        o.insert("file".into(), JsonVal::Str(file_path.to_string()));
-                        o.insert("line".into(), JsonVal::Int(lc.line as i128));
-                        o.insert("column".into(), JsonVal::Int(lc.col as i128));
-                        matches.push(JsonVal::Object(o));
-                    }
+                    matches.push(JsonVal::Object(BTreeMap::from([
+                        ("symbol".into(), JsonVal::Str(query.into())),
+                        ("kind".into(), JsonVal::Str(kind)),
+                        ("file".into(), JsonVal::Str(file.into())),
+                        ("line".into(), JsonVal::Int(pos.line as i128)),
+                        ("column".into(), JsonVal::Int(pos.col as i128)),
+                    ])));
                 }
             }
             Ok(JsonVal::Array(matches))
