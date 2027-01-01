@@ -182,8 +182,8 @@ pub fn compute_spec_lock(
 ) -> SpecLockManifest {
     // Index all ghost functions, consts, structs, enums, and specs across the workspace
     let mut ghost_fns: BTreeMap<String, String> = BTreeMap::new();
-    let mut consts: BTreeMap<String, String> = BTreeMap::new();
-    let mut types: BTreeMap<String, String> = BTreeMap::new();
+    let mut consts = BTreeMap::new();
+    let mut types = BTreeMap::new();
     let mut specs = BTreeMap::new();
 
     for f in files {
@@ -193,13 +193,16 @@ pub fn compute_spec_lock(
                     ghost_fns.insert(g.sig.name.clone(), canonical_top_item(item));
                 }
                 TopItemKind::Const(c) => {
-                    consts.insert(c.name.clone(), canonical_top_item(item));
+                    consts.insert(c.name.clone(), item);
                 }
                 TopItemKind::Struct(s) => {
-                    types.insert(s.name.clone(), canonical_top_item(item));
+                    types.insert(s.name.clone(), item);
                 }
                 TopItemKind::Enum(e) => {
-                    types.insert(e.name.clone(), canonical_top_item(item));
+                    types.insert(e.name.clone(), item);
+                }
+                TopItemKind::TypeAlias(a) => {
+                    types.insert(a.name.clone(), item);
                 }
                 TopItemKind::Spec(sp) => {
                     specs.insert(sp.path.display_str(), (sp, &item.attrs, &f.imports));
@@ -248,11 +251,11 @@ pub fn compute_spec_lock(
                     }
                 }
             }
-            if let Some(body) = consts.get(&sym) {
-                closure_items.insert(format!("const:{sym}"), body.clone());
-            }
-            if let Some(body) = types.get(&sym) {
-                closure_items.insert(format!("type:{sym}"), body.clone());
+            for (kind, item) in [("const", consts.get(&sym)), ("type", types.get(&sym))] {
+                if let Some(item) = item {
+                    closure_items.insert(format!("{kind}:{sym}"), canonical_top_item(item));
+                    referenced_by_layout_or_const(item, &mut queue);
+                }
             }
         }
 
@@ -388,6 +391,85 @@ fn canonical_top_item(item: &TopItem) -> String {
         trailing_comments: Vec::new(),
     };
     format_file(&sf)
+}
+
+/// The binder has already selected the declaration for imported names. Follow
+/// those complete names through field types, invariants, and initializers.
+fn referenced_by_layout_or_const(item: &TopItem, out: &mut Vec<String>) {
+    match &item.kind {
+        TopItemKind::Const(c) => {
+            type_refs(&c.ty, &[], out);
+            expr_refs(&c.value, &[], out);
+        }
+        TopItemKind::Struct(s) => {
+            for f in &s.fields {
+                type_refs(&f.ty, &s.generics, out);
+            }
+            for inv in &s.invariants {
+                expr_refs(&inv.expr, &s.generics, out);
+            }
+        }
+        TopItemKind::Enum(e) => {
+            for ty in e.variants.iter().flat_map(|v| &v.fields) {
+                type_refs(ty, &e.generics, out);
+            }
+        }
+        TopItemKind::TypeAlias(a) => {
+            if let Some(ty) = &a.target {
+                type_refs(ty, &a.generics, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn type_refs(ty: &TypeExpr, generics: &[GenericParam], out: &mut Vec<String>) {
+    match &ty.kind {
+        TypeKind::Named { path, args, .. } => {
+            let name = path.owner_key();
+            if !generics.iter().any(|g| g.name == name) {
+                out.push(name.into_owned());
+            }
+            for arg in args {
+                if let TypeArg::Type(ty) = arg {
+                    type_refs(ty, generics, out);
+                }
+            }
+        }
+        TypeKind::Array { elem, len } => {
+            type_refs(elem, generics, out);
+            expr_refs(len, generics, out);
+        }
+        TypeKind::Tuple(ts) => {
+            for ty in ts {
+                type_refs(ty, generics, out);
+            }
+        }
+        TypeKind::Fn { params, ret, .. } => {
+            for ty in params.iter().chain(ret.as_deref()) {
+                type_refs(ty, generics, out);
+            }
+        }
+        TypeKind::Dyn(path) => out.push(path.owner_key().into_owned()),
+    }
+}
+
+fn expr_refs(expr: &Expr, generics: &[GenericParam], out: &mut Vec<String>) {
+    trout_syntax::visit::expr(expr, &mut |e| match &e.kind {
+        ExprKind::Ident(name) => out.push(name.clone()),
+        ExprKind::Path(path) | ExprKind::StructLit { path, .. } => {
+            out.push(path.owner_key().into_owned())
+        }
+        ExprKind::Cast { ty, .. } => type_refs(ty, generics, out),
+        ExprKind::Bracket { items, .. } => {
+            for item in items {
+                if let BracketItem::Type(ty) = item {
+                    type_refs(ty, generics, out);
+                }
+            }
+        }
+        _ => {}
+    });
 }
 
 fn collect_spec_idents(sp: &SpecDecl, out: &mut BTreeSet<String>) {

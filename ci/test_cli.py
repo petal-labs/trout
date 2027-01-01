@@ -145,6 +145,40 @@ class CliContracts(unittest.TestCase):
             self.assertEqual(warm["disk_proof_hits"], len(good["reports"]))
             verify(relocated, cache, "right")
 
+    def test_lock_follows_selected_constants_and_nested_layouts(self):
+        project = self.tmp / "transitive"
+        project.mkdir()
+
+        def library(module, limit, field_type):
+            (project / f"{module}.tr").write_text(
+                f"pub const N: i64 = {limit}\npub struct Leaf {{ n: {field_type} }}\n")
+
+        def spec(module="left", alias="limit"):
+            (project / "main.tr").write_text(
+                f"use {module}::N as {alias}\nuse {module}::Leaf as L\n"
+                f"const LIMIT: i64 = {alias}\nstruct Envelope {{ leaf: L }}\n"
+                "spec Api { fn read(p: Envelope) -> i64 ens ret == LIMIT }\n")
+
+        def lock():
+            run("spec", "lock", "main.tr", "left.tr", "right.tr", "-o", "out.lock", cwd=project)
+            return (project / "out.lock").read_text()
+
+        library("left", 7, "i64")
+        library("right", 7, "i64")
+        spec()
+        initial = lock()
+        spec(alias="renamed")
+        self.assertEqual(lock(), initial)
+        library("right", 11, "bool")
+        self.assertEqual(lock(), initial)
+        library("left", 11, "i64")
+        self.assertNotEqual(lock(), initial)
+        library("left", 7, "bool")
+        self.assertNotEqual(lock(), initial)
+        library("right", 7, "i64")
+        spec("right")
+        self.assertNotEqual(lock(), initial)
+
     def test_spec_lock_mutations(self):
         approved = self.tmp / "approved.lock"
         run("spec", "lock", SPEC, IMPL, "-o", approved)
