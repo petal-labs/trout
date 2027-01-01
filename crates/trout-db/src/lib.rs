@@ -1286,7 +1286,7 @@ mod tests {
     fn async_callee_body_edit_rebuilds_caller_layout_without_invalidating_caller_proof() {
         let mut db = TroutDb::new();
         let spec_src = r#"
-            spec net.svc {
+            pub(package) spec net.svc {
                 pub fn child_op(x: u64) -> u64 ! Async
                   ens ret >= x
             }
@@ -1362,7 +1362,7 @@ mod tests {
     fn poly_async_combinator_edit_rebuilds_layout_without_invalidating_proof() {
         let mut db = TroutDb::new();
         let spec_src = r#"
-            spec net.svc {
+            pub(package) spec net.svc {
                 pub fn child_op(x: u64) -> u64 ! Async
                   ens ret >= x
             }
@@ -1834,7 +1834,7 @@ mod tests {
     fn task_group_budget_query_tracks_target_and_child_pool_invalidation() {
         let mut db = TroutDb::new();
         let spec_src = r#"
-            spec work.svc {
+            pub(package) spec work.svc {
                 pub fn handle(x: i64) -> i64 ! Async
                   ens ret >= x
             }
