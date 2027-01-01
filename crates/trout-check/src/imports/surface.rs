@@ -3,11 +3,27 @@
 use super::*;
 
 impl Bind<'_> {
-    pub(super) fn check_surface(&self, item: &TopItem) -> Result<(), ManifestError> {
+    pub(super) fn check_surface(&self, item: &mut TopItem) -> Result<(), ManifestError> {
         let refs = self.references.borrow();
         let check = |visibility: Visibility, span: Span| -> Result<(), ManifestError> {
             if visibility == Visibility::Module {
                 return Ok(());
+            }
+            for (&(start, end), m) in self
+                .local_member_reads
+                .borrow()
+                .range((span.start, 0)..=(span.end, usize::MAX))
+            {
+                if end <= span.end && m.visibility < visibility {
+                    return Err(error(format!(
+                        "{}API exposes inaccessible {} at {start}..{end}; defined at {}:{}..{}",
+                        visibility.prefix(),
+                        m.name,
+                        m.file.display(),
+                        m.span.start,
+                        m.span.end
+                    )));
+                }
             }
             for (&(start, end), r) in refs.range((span.start, 0)..=(span.end, usize::MAX)) {
                 if let Some(m) = &r.member
@@ -51,7 +67,7 @@ impl Bind<'_> {
             Ok(())
         };
         let vis = item.visibility;
-        match &item.kind {
+        match &mut item.kind {
             TopItemKind::Fn(f) | TopItemKind::GhostFn(f) => check(vis, f.sig.span)?,
             TopItemKind::Struct(s) => record(vis, s)?,
             TopItemKind::Enum(_) | TopItemKind::TypeAlias(_) => check(vis, item.span)?,
@@ -90,8 +106,9 @@ impl Bind<'_> {
                         cap = cap.min(r.declaration.visibility);
                     }
                 }
-                for m in &i.members {
-                    let vis = cap.min(m.visibility);
+                for m in &mut i.members {
+                    m.visibility = cap.min(m.visibility);
+                    let vis = m.visibility;
                     match &m.kind {
                         ImplMemberKind::Fn(f) | ImplMemberKind::GhostFn(f) => {
                             check(vis, f.sig.span)?

@@ -145,6 +145,16 @@ pub(crate) fn cmd_doc(args: &[String]) -> ExitCode {
         }
     };
 
+    if let Some(error) = db
+        .check(trout_check::CheckOptions::default())
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "E0150")
+    {
+        eprintln!("error: {}", error.message);
+        return ExitCode::FAILURE;
+    }
+
     let reports: Vec<VerificationReport> = if skip_verify {
         Vec::new()
     } else {

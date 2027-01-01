@@ -25,7 +25,7 @@ def main_function(lines):
     return f"fn main() -> i64 ! IO {{\n{body}\n    0\n}}\n"
 
 
-def response_module(kind, flat):
+def response_module(kind, flat, public_fields):
     client = kind.title() + "Client" if flat else "Client"
     encode = kind + "_encode" if flat else "encode"
     if kind == "json":
@@ -35,6 +35,8 @@ def response_module(kind, flat):
         fields = "padding: i64,\n    value: i64,"
         literal = "padding: 2, value: 9"
         read = "self.padding + self.value"
+    if public_fields:
+        fields = fields.replace("value:", "pub value:").replace("padding:", "pub padding:")
     return f"""pub fn {encode}(x: i64) -> i64
   req x == 41
   ens ret == {answer}
@@ -60,7 +62,7 @@ impl {client} {{
 """
 
 
-def responses(order, flat, prefix=""):
+def responses(order, flat, prefix="", public_fields=True):
     lines = []
     for kind in ("json", "html"):
         encode = kind + "_encode" if flat else kind + "::encode"
@@ -70,15 +72,15 @@ def responses(order, flat, prefix=""):
         lines += [f"let {kind}_client = {client}::new()", f"println({kind}_client.read())"]
     entry = main_function(lines)
     if flat:
-        return {"main.tr": "\n".join(response_module(k, True) for k in order) + "\n" + entry}
+        return {"main.tr": "\n".join(response_module(k, True, public_fields) for k in order) + "\n" + entry}
     imports = "".join(f"use {prefix}response::{k} as {k}\n" for k in order)
     return {
         "src/main.tr": imports + "\n" + entry,
-        **{f"src/response/{k}.tr": response_module(k, False) for k in order},
+        **{f"src/response/{k}.tr": response_module(k, False, public_fields) for k in order},
     }
 
 
-def corpus():
+def corpus(public_fields=True):
     """Yield (name, lane, source tree, ordered CLI inputs, expected stdout or diagnostic)."""
     output = {"stdout": "42\n43\n7\n11\n"}
     def resolved(package):
@@ -89,14 +91,14 @@ def corpus():
     for order in (("json", "html"), ("html", "json")):
         suffix = "-".join(order)
         proofs = ["json_encode", "html_encode", "JsonClient::read", "HtmlClient::read"]
-        yield "flat-" + suffix, "control", responses(order, True), ["main.tr"], {**output, "proven": proofs}
-        files = responses(order, False)
+        yield "flat-" + suffix, "control", responses(order, True, public_fields=public_fields), ["main.tr"], {**output, "proven": proofs}
+        files = responses(order, False, public_fields=public_fields)
         files["trout.toml"] = manifest("responses")
         yield "app-" + suffix, "conformance", files, ["trout.toml"], resolved("responses")
         # Swap the actual input files too, independently of filesystem iteration order.
         inputs = ["src/main.tr", *(f"src/response/{k}.tr" for k in order)]
         yield "loose-" + suffix, "conformance", files, inputs, resolved("7x3c6c6f6f73653e")
-        consumer = responses(order, False, prefix="web::")
+        consumer = responses(order, False, prefix="web::", public_fields=public_fields)
         consumer_entry = consumer.pop("src/main.tr")
         workspace = {
             "trout.toml": '[workspace]\nmembers = ["apps/demo", "libs/web"]\n',

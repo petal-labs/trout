@@ -126,6 +126,7 @@ impl ResolutionMap {
 }
 #[derive(Debug)]
 struct SpecItem {
+    space: Space,
     name: String,
     visibility: Visibility,
     file: Arc<Path>,
@@ -264,6 +265,12 @@ impl Symbols {
                                         .insert(
                                             name.into(),
                                             Arc::new(SpecItem {
+                                                space: match member.kind {
+                                                    SpecMemberKind::Struct(_)
+                                                    | SpecMemberKind::Enum(_)
+                                                    | SpecMemberKind::TypeAlias(_) => Space::Type,
+                                                    _ => Space::Value,
+                                                },
                                                 name: format!("{spec_name}::{name}"),
                                                 visibility: member.visibility.min(i.visibility),
                                                 file: file.clone(),
@@ -712,6 +719,7 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
             dependencies: &u.dep_aliases,
             member_scope: BTreeMap::new(),
             spec_scope: String::new(),
+            local_member_reads: Default::default(),
             spec_imports: None,
             unbound_values: Default::default(),
             lock_reads: Default::default(),
@@ -836,6 +844,7 @@ fn struct_aliases(
             dependencies: &u.dep_aliases,
             member_scope: BTreeMap::new(),
             spec_scope: String::new(),
+            local_member_reads: Default::default(),
             spec_imports: None,
             unbound_values: Default::default(),
             lock_reads: Default::default(),
@@ -893,6 +902,7 @@ struct Bind<'a> {
     module: &'a str,
     member_scope: BTreeMap<String, trout_syntax::ast::Path>,
     spec_scope: String,
+    local_member_reads: RefCell<BTreeMap<(usize, usize), Arc<SpecItem>>>,
     locals: BTreeSet<String>,
     type_params: BTreeSet<String>,
     imports: &'a FileImports,
@@ -976,6 +986,22 @@ impl Bind<'_> {
             });
         }
     }
+    fn local_spec_member(&self, name: &str, space: Space, span: Span) -> bool {
+        if self.spec_scope.is_empty() {
+            return false;
+        }
+        let member = self.symbols.modules[self.module]
+            .spec_items
+            .get(&self.spec_scope)
+            .and_then(|members| members.get(name))
+            .filter(|member| member.space == space);
+        if let Some(member) = member {
+            self.local_member_reads
+                .borrow_mut()
+                .insert((span.start, span.end), member.clone());
+        }
+        member.is_some()
+    }
     fn path(&self, p: &mut trout_syntax::ast::Path, space: Space) -> Result<(), ManifestError> {
         self.resolve_path(p, space)?;
         if let Some(head) = p.segments.first_mut()
@@ -1001,6 +1027,7 @@ impl Bind<'_> {
             return Ok(());
         }
         let module = &self.symbols.modules[self.module];
+        let local_member = self.local_spec_member(&first.name, space, p.span);
         if (space == Space::Type || p.segments.len() > 1)
             && let Some(owners) = module.nested_types.get(&first.name)
         {
@@ -1018,6 +1045,9 @@ impl Bind<'_> {
             }
         }
         if p.segments.len() == 1 {
+            if local_member {
+                return Ok(());
+            }
             if space == Space::Type && self.foreign_type(&first.name) {
                 return Err(error(format!(
                     "unresolved type `{}` in {} at {}..{}; import it from its declaring module",

@@ -1202,7 +1202,7 @@ fn cmd_verify(args: &[String]) -> ExitCode {
     let reports = if checked
         .diagnostics
         .iter()
-        .any(|d| matches!(d.code, "E0216" | "E0319"))
+        .any(|d| matches!(d.code, "E0150" | "E0216" | "E0319"))
     {
         Vec::new()
     } else {
@@ -2817,6 +2817,10 @@ fn cmd_query(args: &[String]) -> ExitCode {
 
     match sub {
         "surface" => {
+            if let Some(error) = checked.diagnostics.iter().find(|d| d.code == "E0150") {
+                eprintln!("error: {}", error.message);
+                return ExitCode::FAILURE;
+            }
             if json {
                 let arr: Vec<JsonVal> = checked
                     .surface

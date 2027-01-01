@@ -15,10 +15,22 @@ type Members<'a> = BTreeMap<String, BTreeMap<String, Access<'a>>>;
 pub(super) struct Privacy<'a> {
     files: Vec<Option<&'a ModuleSource>>,
     fields: Members<'a>,
+    aliases: BTreeMap<&'a str, &'a str>,
     associated: Members<'a>,
 }
 
 impl<'a> Privacy<'a> {
+    pub(super) fn concrete<'b>(&'b self, mut name: &'b str) -> &'b str {
+        // Bound the walk for erroneous cyclic aliases.
+        for _ in 0..self.aliases.len() {
+            let Some(target) = self.aliases.get(name) else {
+                break;
+            };
+            name = target;
+        }
+        name
+    }
+
     pub(super) fn new(files: &'a [SourceFile]) -> Self {
         let mut index = Self {
             files: files.iter().map(|f| f.origin.as_ref()).collect(),
@@ -42,6 +54,15 @@ impl<'a> Privacy<'a> {
             for item in &file.items {
                 match &item.kind {
                     TopItemKind::Struct(s) => fields(s),
+                    TopItemKind::TypeAlias(a) => {
+                        if let Some(TypeExpr {
+                            kind: TypeKind::Named { path, .. },
+                            ..
+                        }) = &a.target
+                        {
+                            index.aliases.insert(&a.name, path.last_ident());
+                        }
+                    }
                     TopItemKind::Spec(s) => {
                         for m in &s.members {
                             if let SpecMemberKind::Struct(s) = &m.kind {
@@ -111,29 +132,38 @@ impl CallChecker<'_> {
         let Some(from) = index.files[self.file_idx] else {
             return;
         };
-        let Some(access) = table.get(owner).and_then(|t| t.get(member)) else {
-            return;
-        };
-        if !access
-            .visibility
-            .accessible_from(&access.source.module, &from.module)
-            || access.visibility < self.contract_visibility
-        {
-            self.diagnostics.push(CheckDiagnostic {
-                code: "E0150",
-                severity: "error",
-                symbol: self.symbol.into(),
-                span,
-                message: format!(
-                    "inaccessible member {owner}::{member} at {}:{}..{}; defined at {}:{}..{}",
-                    from.file.display(),
-                    span.start,
-                    span.end,
-                    access.source.file.display(),
-                    access.span.start,
-                    access.span.end
-                ),
-            });
+        let owner = index.concrete(owner.strip_prefix("dyn ").unwrap_or(owner));
+        let bounds = self
+            .generics
+            .iter()
+            .filter(|g| g.name == owner)
+            .flat_map(|g| &g.bounds)
+            .map(|p| p.owner_key());
+        for owner in std::iter::once(std::borrow::Cow::Borrowed(owner)).chain(bounds) {
+            let Some(access) = table.get(owner.as_ref()).and_then(|t| t.get(member)) else {
+                continue;
+            };
+            if !access
+                .visibility
+                .accessible_from(&access.source.module, &from.module)
+                || access.visibility < self.contract_visibility
+            {
+                self.diagnostics.push(CheckDiagnostic {
+                    code: "E0150",
+                    severity: "error",
+                    symbol: self.symbol.into(),
+                    span,
+                    message: format!(
+                        "inaccessible member {owner}::{member} at {}:{}..{}; defined at {}:{}..{}",
+                        from.file.display(),
+                        span.start,
+                        span.end,
+                        access.source.file.display(),
+                        access.span.start,
+                        access.span.end
+                    ),
+                });
+            }
         }
     }
 }

@@ -1,9 +1,9 @@
 // Phase 7 Showcase: Zero-GC pool-backed Str/Bytes/fmt, Arena/Slice/SlotPool,
 // scoped `dyn Spec` & `Box[dyn Spec] @p`, plus native `@test` and `@sim_test`.
-spec Scorer {
-    fn score(self, x: i64) -> i64
+pub spec Scorer {
+    pub fn score(self, x: i64) -> i64
 
-    fn bump(mut self, delta: i64) -> i64
+    pub fn bump(mut self, delta: i64) -> i64
 }
 
 pub struct LinearScorer {

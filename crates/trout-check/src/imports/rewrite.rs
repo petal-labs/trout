@@ -237,10 +237,6 @@ impl Bind<'_> {
                     }
                     if matches!(member.kind, SpecMemberKind::Const(_)) {
                         self.member_scope.insert(name.clone(), d.path.clone());
-                    } else if space == Space::Value {
-                        self.locals.insert(name.clone());
-                    } else if matches!(member.kind, SpecMemberKind::TypeAlias(_)) {
-                        self.type_params.insert(name.clone());
                     }
                 }
                 for m in &mut d.members {
@@ -376,6 +372,7 @@ impl Bind<'_> {
                     return Err(error("standard symbols must be accessed through an import"));
                 }
                 if !self.locals.contains(n) {
+                    let spec_member = self.local_spec_member(n, Space::Value, e.span);
                     if let Some(owner) = self.member_scope.get(n) {
                         let mut path = owner.clone();
                         path.span = e.span;
@@ -384,6 +381,9 @@ impl Bind<'_> {
                             sep: PathSep::ColonColon,
                         });
                         e.kind = ExprKind::Path(path);
+                        return Ok(());
+                    }
+                    if spec_member {
                         return Ok(());
                     }
                     if let Some(decl) = self

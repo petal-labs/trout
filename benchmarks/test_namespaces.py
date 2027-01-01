@@ -34,7 +34,7 @@ class NamespaceCorpusTests(unittest.TestCase):
         baseline = Path(__file__).parent / "baselines" / "issue-393-linux-x86_64-controls.json"
         cases = json.loads(baseline.read_text())["cases"]
         with tempfile.TemporaryDirectory() as tmp:
-            index = ns.generate(Path(tmp), ns.corpus())
+            index = ns.generate(Path(tmp), ns.corpus(public_fields=False))
         for name, captured in cases.items():
             with self.subTest(case=name):
                 self.assertEqual(index[name], {k: v for k, v in captured.items() if k != "results"})

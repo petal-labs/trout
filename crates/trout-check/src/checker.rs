@@ -641,6 +641,10 @@ pub fn check_workspace_with_policy(
         }
     }
 
+    if diagnostics.iter().any(|d| d.code == "E0150") {
+        surface.clear();
+    }
+
     CheckOutput {
         diagnostics,
         surface,
@@ -2031,7 +2035,10 @@ impl CallChecker<'_> {
             ExprKind::Match { arms, .. } => arms.iter().find_map(|a| known(&a.body)),
             ExprKind::Field { target, name } => {
                 let parent = known(target)?;
-                let decl = self.index.structs.get(&parent.name)?;
+                let decl = self
+                    .index
+                    .structs
+                    .get(self.index.privacy.concrete(&parent.name))?;
                 let field = decl.fields.iter().find(|f| &f.name == name)?;
                 let bindings = decl
                     .generics
@@ -2909,80 +2916,148 @@ fn resolve_calls<'a>(
     use visit::VisitMut;
     let index = CallIndex::new(files);
     let mut resolved_calls = HashMap::new();
-    if index.functions.is_empty() && index.statics.is_empty() {
-        return (Cow::Borrowed(files), resolved_calls);
-    }
     let mut checked = files.to_vec();
-    let mut check =
-        |file_idx: usize, f: &mut FnDecl, receiver: Option<&TypeExpr>, visibility: Visibility| {
-            let mut locals = BTreeMap::new();
-            for p in &f.sig.params {
-                let binding = match p {
-                    Param::Named {
-                        name,
-                        ty: ParamType::Type(t),
-                        ..
-                    } => Some((name.as_str(), t)),
-                    Param::Receiver { .. } => receiver.map(|t| ("self", t)),
-                    _ => None,
-                };
-                if let Some((n, t)) = binding {
-                    locals.insert(n.to_string(), ValueType::from_ast(t, &BTreeMap::new()));
-                } else if let Param::Named { name, .. } = p {
-                    locals.insert(name.clone(), None);
-                }
-            }
-            let ret = f
-                .sig
-                .ret_type
-                .as_ref()
-                .and_then(|t| match (&t.kind, receiver) {
-                    (TypeKind::Named { path, args, .. }, Some(recv))
-                        if args.is_empty() && path.last_ident() == "Self" =>
-                    {
-                        ValueType::from_ast(recv, &BTreeMap::new())
-                    }
-                    _ => ValueType::from_ast(t, &BTreeMap::new()),
-                });
-            let mut checker = CallChecker {
-                contract_visibility: visibility,
-                member_callees: Default::default(),
-                generics: &f.sig.generics,
-                thread_library: files[file_idx].bundled_std
-                    && files[file_idx].std_module.as_deref() == Some("std::thread"),
-                index: &index,
-                file_idx,
-                symbol: &f.sig.name,
-                locals,
-                types: Default::default(),
-                unit_calls: Default::default(),
-                std_code: files[file_idx].std_module.is_some(),
-                ret,
-                pending_variants: Vec::new(),
-                resolved_calls: &mut resolved_calls,
-                diagnostics,
-                scope_var: None,
+    let mut check = |file_idx: usize,
+                     sig: &mut FnSig,
+                     body: Option<&mut Block>,
+                     receiver: Option<&TypeExpr>,
+                     visibility: Visibility,
+                     proof_only: bool| {
+        let mut locals = BTreeMap::new();
+        for p in &sig.params {
+            let binding = match p {
+                Param::Named {
+                    name,
+                    ty: ParamType::Type(t),
+                    ..
+                } => Some((name.as_str(), t)),
+                Param::Receiver { .. } => receiver.map(|t| ("self", t)),
+                _ => None,
             };
-            for c in &mut f.sig.contracts {
-                checker.expr(&mut c.expr);
+            if let Some((n, t)) = binding {
+                locals.insert(n.to_string(), ValueType::from_ast(t, &BTreeMap::new()));
+            } else if let Param::Named { name, .. } = p {
+                locals.insert(name.clone(), None);
             }
-            checker.contract_visibility = Visibility::Module;
-            checker.block(&mut f.body);
-            if let (Some(ret), Some(tail)) = (checker.ret.clone(), &f.body.tail) {
+        }
+        let ret = sig
+            .ret_type
+            .as_ref()
+            .and_then(|t| match (&t.kind, receiver) {
+                (TypeKind::Named { path, args, .. }, Some(recv))
+                    if args.is_empty() && path.last_ident() == "Self" =>
+                {
+                    ValueType::from_ast(recv, &BTreeMap::new())
+                }
+                _ => ValueType::from_ast(t, &BTreeMap::new()),
+            });
+        let previous_diagnostics = diagnostics.len();
+        let mut checker = CallChecker {
+            contract_visibility: visibility,
+            member_callees: Default::default(),
+            generics: &sig.generics,
+            thread_library: files[file_idx].bundled_std
+                && files[file_idx].std_module.as_deref() == Some("std::thread"),
+            index: &index,
+            file_idx,
+            symbol: &sig.name,
+            locals,
+            types: Default::default(),
+            unit_calls: Default::default(),
+            std_code: files[file_idx].std_module.is_some(),
+            ret,
+            pending_variants: Vec::new(),
+            resolved_calls: &mut resolved_calls,
+            diagnostics,
+            scope_var: None,
+        };
+        let ret_binding = checker.locals.insert("ret".into(), checker.ret.clone());
+        for c in &mut sig.contracts {
+            checker.expr(&mut c.expr);
+        }
+        if let Some(value) = ret_binding {
+            checker.locals.insert("ret".into(), value);
+        } else {
+            checker.locals.remove("ret");
+        }
+        checker.contract_visibility = Visibility::Module;
+        if let Some(body) = body {
+            checker.block(body);
+            if let (Some(ret), Some(tail)) = (checker.ret.clone(), &body.tail) {
                 checker.expect(tail, &ret);
             }
-            checker.report_ambiguous_variants();
-        };
+        }
+        checker.report_ambiguous_variants();
+        if proof_only {
+            // Ghost expressions have their own type and effect rules.
+            let extra = diagnostics.split_off(previous_diagnostics);
+            diagnostics.extend(extra.into_iter().filter(|d| d.code == "E0150"));
+        }
+    };
     for (file_idx, file) in checked.iter_mut().enumerate() {
         for item in &mut file.items {
+            let ghost = matches!(item.kind, TopItemKind::GhostFn(_));
             match &mut item.kind {
-                TopItemKind::Fn(f) => check(file_idx, f, None, item.visibility),
+                TopItemKind::Fn(f) | TopItemKind::GhostFn(f) => check(
+                    file_idx,
+                    &mut f.sig,
+                    Some(&mut f.body),
+                    None,
+                    item.visibility,
+                    ghost,
+                ),
                 TopItemKind::Impl(i) => {
                     let receiver = i.receiver_type();
                     for m in &mut i.members {
-                        if let ImplMemberKind::Fn(f) = &mut m.kind {
-                            check(file_idx, f, Some(&receiver), m.visibility);
+                        let ghost = matches!(m.kind, ImplMemberKind::GhostFn(_));
+                        if let ImplMemberKind::Fn(f) | ImplMemberKind::GhostFn(f) = &mut m.kind {
+                            check(
+                                file_idx,
+                                &mut f.sig,
+                                Some(&mut f.body),
+                                Some(&receiver),
+                                m.visibility,
+                                ghost,
+                            );
                         }
+                    }
+                }
+                TopItemKind::Spec(s) => {
+                    let receiver = TypeExpr {
+                        span: s.path.span,
+                        kind: TypeKind::Named {
+                            path: s.path.clone(),
+                            args: Vec::new(),
+                            member: None,
+                            region: None,
+                        },
+                    };
+                    for m in &mut s.members {
+                        let vis = item.visibility.min(m.visibility);
+                        match &mut m.kind {
+                            SpecMemberKind::FnSig(sig) => {
+                                check(file_idx, sig, None, Some(&receiver), vis, true)
+                            }
+                            SpecMemberKind::GhostFn(f) => check(
+                                file_idx,
+                                &mut f.sig,
+                                Some(&mut f.body),
+                                Some(&receiver),
+                                vis,
+                                true,
+                            ),
+                            _ => {}
+                        }
+                    }
+                }
+                TopItemKind::ExternBlock(b) => {
+                    for sig in &mut b.fns {
+                        let vis = b
+                            .visibility
+                            .get(&sig.span.start)
+                            .copied()
+                            .unwrap_or(item.visibility);
+                        check(file_idx, sig, None, None, vis, true);
                     }
                 }
                 _ => {}
