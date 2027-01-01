@@ -1516,6 +1516,7 @@ fn spec_closure_for_files(
                 let mut stripped = item.clone();
                 strip_item_bodies(&mut stripped);
                 let sf = SourceFile {
+                    unbound_values: None,
                     lock_reads: Default::default(),
                     std_module: None,
                     bundled_std: false,

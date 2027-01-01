@@ -28,7 +28,7 @@ fn strict_verification_and_native_runs_enforce_nested_call_preconditions() {
     check_spend_calls(
         "spec Budget { pub fn spend(left: i64) -> i64 req left >= 1 }
         impl Budget { pub fn spend(left: i64) -> i64 { left - 1 } }
-        fn main() -> i64 ! IO { println(spend(0))\n 0 }",
+        fn main() -> i64 ! IO { println(Budget::spend(0))\n 0 }",
     );
     check_spend_calls(
         "fn spend(left: i64) -> i64 req left >= 1 { left - 1 }

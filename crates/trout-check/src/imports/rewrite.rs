@@ -378,13 +378,15 @@ impl Bind<'_> {
                         .binding(n, Space::Value)
                         .and_then(|b| b.declaration.as_ref())
                         .or_else(|| {
-                            let owner = builtin_variant_owner(n)?;
+                            let builtin = builtin_variant_owner(n);
                             let declarations = self.symbols.modules[self.module].names.get(n)?;
                             let mut values = declarations
                                 .iter()
                                 .filter(|d| d.kind.space() == Space::Value);
                             let first = values.next()?;
-                            (values.next().is_none() && first.enum_owner.as_deref() == Some(owner))
+                            (values.next().is_none()
+                                && first.enum_owner.is_some()
+                                && (builtin.is_none() || first.enum_owner.as_deref() == builtin))
                                 .then_some(first)
                         })
                         && let Some(path) = self.variant_path(decl, e.span)
@@ -393,17 +395,19 @@ impl Bind<'_> {
                         e.kind = ExprKind::Path(path);
                         return Ok(());
                     }
-                    if self.symbols.project_values.contains(n)
-                        && self.binding(n, Space::Value).is_none()
+                    if self.binding(n, Space::Value).is_none()
                         && !self.symbols.modules[self.module]
                             .names
                             .get(n)
                             .is_some_and(|ds| ds.iter().any(|d| d.kind.space() == Space::Value))
                     {
-                        return Err(error(format!(
-                            "unresolved value `{n}` in {} at {}..{}; import it from its declaring module",
-                            self.module, e.span.start, e.span.end
-                        )));
+                        self.unbound_values.insert(e.span.start);
+                        if self.symbols.project_values.contains(n) {
+                            return Err(error(format!(
+                                "unresolved value `{n}` in {} at {}..{}; import it from its declaring module",
+                                self.module, e.span.start, e.span.end
+                            )));
+                        }
                     }
                     self.reference(n, Space::Value, e.span);
                     if let Some(target) = self.symbols.struct_aliases.get(n) {

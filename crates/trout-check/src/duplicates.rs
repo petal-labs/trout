@@ -86,8 +86,6 @@ pub fn check_definitions(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagno
         })
         .collect();
     let mut keys = Keys::default();
-    // Names of receiverless impl functions.
-    let mut statics: BTreeSet<String> = BTreeSet::new();
     for file in files {
         let pkg = file.package_id.as_deref();
         for item in &file.items {
@@ -126,7 +124,6 @@ pub fn check_definitions(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagno
                             if !keys.statics.insert(path.clone()) {
                                 diagnostics.push(duplicate(&path, pkg, d.sig.span));
                             }
-                            statics.insert(name.clone());
                             continue;
                         }
                         let member = format!("{ty}::{name}");
@@ -143,15 +140,13 @@ pub fn check_definitions(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagno
             }
         }
     }
-    // A call by a bare name or by a path lowering does not know resolves to an extern of
-    // that name first, so an extern may share its name with no function at all.
+    // A free function and an extern cannot occupy the same module value slot.
     for file in files {
         let pkg = file.package_id.as_deref();
         for item in &file.items {
             if let TopItemKind::ExternBlock(ex) = &item.kind {
                 for sig in &ex.fns {
-                    let named = keys.lowered.contains(&sig.name) || statics.contains(&sig.name);
-                    if named {
+                    if keys.lowered.contains(&sig.name) {
                         diagnostics.push(duplicate(&sig.name, pkg, sig.span));
                     }
                 }
@@ -164,9 +159,8 @@ pub fn check_definitions(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagno
 /// finds ambiguous: a bare name several receiverless callables share and no top-level
 /// function owns, or a path that names none, or several, of its name's candidates.
 /// Lowering would refuse it and the verifier would give it no contract, so it is refused
-/// here rather than checked against some definition. An identifier is refused even when
-/// it could be a local of that name: telling the two apart needs scopes, and failing
-/// closed only asks for a rename.
+/// here rather than checked against some definition. The binder identifies lexical references so local
+/// parameters and variables can safely shadow an associated function.
 fn ambiguous_references(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>) {
     let names = callable_keys::CallableNames::index(files);
     for file in files {
@@ -174,7 +168,15 @@ fn ambiguous_references(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnos
         crate::declaration_exprs::walk(file, |_| false, true, &mut |owner, target| {
             let reference = match &target.kind {
                 // An identifier with `::` is a generic method call the checker rewrote.
-                ExprKind::Ident(n) if !n.contains("::") => n.clone(),
+                ExprKind::Ident(n)
+                    if !n.contains("::")
+                        && file
+                            .unbound_values
+                            .as_ref()
+                            .is_none_or(|spans| spans.contains(&target.span.start)) =>
+                {
+                    n.clone()
+                }
                 ExprKind::Path(p) => p.owner_key().into_owned(),
                 _ => return,
             };

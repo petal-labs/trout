@@ -3867,6 +3867,7 @@ fn build_surface_fn(prefix: &str, sig: &FnSig, is_verified: bool, is_ghost: bool
         })
         .collect();
     let mut dummy_file = SourceFile {
+        unbound_values: None,
         lock_reads: Default::default(),
         std_module: None,
         bundled_std: false,

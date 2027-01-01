@@ -1530,6 +1530,8 @@ fn cmd_build(args: &[String]) -> ExitCode {
     }
     let proven = mir_proven_map(&reports);
 
+    let phase_trace = std::env::var_os("TROUT_TRACE_CODEGEN_PHASES").is_some();
+    let lower_start = Instant::now();
     let mir = match lower_project(&db, "trout_module", &files, &proven, None) {
         Ok(m) => m,
         Err(e) => {
@@ -1538,6 +1540,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
         }
     };
 
+    let lowering = lower_start.elapsed();
     let mut main_ret = MirType::Unit;
     if build_bin && !target.is_freestanding_wasm() {
         let Some(main) = mir.functions.iter().find(|f| f.export_name == "trout_main") else {
@@ -1637,6 +1640,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
         }
     };
 
+    let codegen = compile_start.elapsed();
     if emit_ir {
         if emitted_ir.is_empty() && backend == "llvm" {
             emitted_ir = emit_llvm_ir_for_target(&mir, target);
@@ -1656,6 +1660,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     if target == TargetProfile::WINDOWS_X64 && !build_bin && !emit_ir && out_path.is_none() {
         out_path = Some(PathBuf::from("a").with_extension(target.object_extension));
     }
+    let link_start = Instant::now();
     let (artifact_kind, final_path_str, final_size) = if build_bin {
         let bin_out = out_path.unwrap_or_else(|| {
             if target.executable_extension.is_empty() {
@@ -1693,6 +1698,14 @@ fn cmd_build(args: &[String]) -> ExitCode {
         ("object", String::new(), obj_bytes.len())
     };
     let compile_us = compile_start.elapsed().as_micros() as i128;
+    if phase_trace {
+        eprintln!(
+            "codegen-phases lowering_us={} object_us={} link_or_write_us={}",
+            lowering.as_micros(),
+            codegen.as_micros(),
+            link_start.elapsed().as_micros()
+        );
+    }
 
     if json {
         let mut obj = BTreeMap::new();

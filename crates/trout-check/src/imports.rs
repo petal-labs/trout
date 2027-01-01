@@ -135,6 +135,7 @@ struct Module {
 struct Symbols {
     modules: BTreeMap<String, Module>,
     project_values: BTreeSet<String>,
+    project_types: BTreeSet<String>,
     shared_type_names: BTreeSet<String>,
     fractional_clock_types: BTreeSet<String>,
     struct_aliases: BTreeMap<String, String>,
@@ -186,25 +187,6 @@ pub(crate) fn builtin_type(name: &str) -> bool {
 fn reserved(name: &str) -> bool {
     name.starts_with("std__") || name.starts_with("pkg__")
 }
-fn link_conflict(
-    symbol: &str,
-    first: &DeclarationTarget,
-    second: &DeclarationTarget,
-) -> ManifestError {
-    ManifestError {
-        code: "E0319",
-        message: format!(
-            "duplicate external symbol `{symbol}` at {}:{}..{} and {}:{}..{}",
-            first.file.display(),
-            first.span.start,
-            first.span.end,
-            second.file.display(),
-            second.span.start,
-            second.span.end
-        ),
-    }
-}
-
 fn package(module: &str) -> &str {
     module.split("::").next().unwrap_or(module)
 }
@@ -355,19 +337,15 @@ impl Symbols {
                 }
             }
         }
-        let mut externs = BTreeMap::new();
         for (owner, module) in &result.modules {
-            for decl in module
-                .names
-                .values()
-                .flatten()
-                .filter(|d| d.kind == Kind::Extern)
-            {
-                if let Some(first) = externs.insert(decl.name.as_str(), decl) {
-                    return Err(link_conflict(&decl.name, first, decl));
-                }
-            }
             if package(owner) != "std" {
+                result.project_types.extend(
+                    module
+                        .names
+                        .iter()
+                        .filter(|(_, ds)| ds.iter().any(|d| d.kind.space() == Space::Type))
+                        .map(|(n, _)| n.clone()),
+                );
                 result.project_values.extend(
                     module
                         .names
@@ -382,28 +360,6 @@ impl Symbols {
                         })
                         .map(|(name, _)| name.clone()),
                 );
-            }
-        }
-        if !externs.is_empty() {
-            for (owner, module) in &result.modules {
-                for decl in module
-                    .names
-                    .values()
-                    .flatten()
-                    .filter(|d| d.kind == Kind::Function)
-                {
-                    let symbol =
-                        format!("trout_{}", result.linked(owner, &decl.name, Space::Value));
-                    if let Some(first) = externs.get(symbol.as_str()) {
-                        return Err(link_conflict(&symbol, first, decl));
-                    }
-                    if let Some(first) = symbol
-                        .strip_prefix("trout_ffi_")
-                        .and_then(|n| externs.get(n))
-                    {
-                        return Err(link_conflict(&symbol, first, decl));
-                    }
-                }
             }
         }
         Ok(result)
@@ -723,6 +679,7 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
             member_scope: BTreeMap::new(),
             spec_scope: String::new(),
             spec_imports: None,
+            unbound_values: Default::default(),
             lock_reads: Default::default(),
             references: Default::default(),
         };
@@ -746,6 +703,7 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
                     .insert(item.span.start, reads.into_iter().collect());
             }
         }
+        u.ast.unbound_values = Some(binder.unbound_values);
         let references = binder.references.into_inner();
         if !references.is_empty() {
             map.references.insert(u.path.clone(), references);
@@ -754,7 +712,70 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
             map.imports.insert(u.path.clone(), imports);
         }
     }
+    check_external_symbols(units)?;
     Ok(map)
+}
+
+/// C imports and their contract wrappers use fixed spellings in the object file.
+fn check_external_symbols(units: &[BoundUnit]) -> Result<(), ManifestError> {
+    let mut fixed = BTreeMap::new();
+    let conflict =
+        |symbol: &str, (first, a): (&Path, Span), (second, b): (&Path, Span)| ManifestError {
+            code: "E0319",
+            message: format!(
+                "duplicate external symbol `{symbol}` at {}:{}..{} and {}:{}..{}",
+                first.display(),
+                a.start,
+                a.end,
+                second.display(),
+                b.start,
+                b.end
+            ),
+        };
+    for unit in units {
+        for item in &unit.ast.items {
+            if let TopItemKind::ExternBlock(block) = &item.kind {
+                for sig in &block.fns {
+                    let c = block.link_names.get(&sig.name).unwrap_or(&sig.name);
+                    let loc = (unit.path.as_path(), sig.span);
+                    for symbol in [c.clone(), format!("trout_ffi_{c}")] {
+                        if let Some(first) = fixed.insert(symbol.clone(), loc) {
+                            return Err(conflict(&symbol, first, loc));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if fixed.is_empty() {
+        return Ok(());
+    }
+    let names = crate::callable_keys::CallableNames::index(units.iter().map(|u| &u.ast));
+    for unit in units {
+        let check = |linkage: &str, span| {
+            let symbol = format!("trout_{linkage}");
+            match fixed.get(&symbol) {
+                Some(&first) => Err(conflict(&symbol, first, (unit.path.as_path(), span))),
+                None => Ok(()),
+            }
+        };
+        for item in &unit.ast.items {
+            match &item.kind {
+                TopItemKind::Fn(f) => check(&f.sig.name, f.sig.span)?,
+                TopItemKind::Impl(imp) => {
+                    for m in &imp.members {
+                        if let ImplMemberKind::Fn(f) = &m.kind
+                            && !crate::callable_keys::has_receiver(&f.sig)
+                        {
+                            check(&names.static_member_linkage(imp, &f.sig.name), f.sig.span)?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 // Resolve transparent aliases to concrete standard structs in their defining
 // module. All later phases then see the original type, including its inherent
@@ -779,6 +800,7 @@ fn struct_aliases(
             member_scope: BTreeMap::new(),
             spec_scope: String::new(),
             spec_imports: None,
+            unbound_values: Default::default(),
             lock_reads: Default::default(),
             references: Default::default(),
             locals: BTreeSet::new(),
@@ -838,6 +860,7 @@ struct Bind<'a> {
     type_params: BTreeSet<String>,
     imports: &'a FileImports,
     spec_imports: Option<&'a FileImports>,
+    unbound_values: BTreeSet<usize>,
     lock_reads: RefCell<Option<BTreeSet<LockRead>>>,
     dependencies: &'a BTreeMap<String, String>,
     references: RefCell<BTreeMap<(usize, usize), Reference>>,
@@ -897,8 +920,9 @@ impl Bind<'_> {
                 .names
                 .get(name)
                 .and_then(|ds| {
-                    ds.iter()
-                        .find(|d| d.kind == Kind::Ghost && d.kind.space() == space)
+                    let mut matches = ds.iter().filter(|d| d.kind.space() == space);
+                    let first = matches.next()?;
+                    matches.next().is_none().then_some(first)
                 })
             {
                 self.record(d, span, 0);
@@ -969,6 +993,12 @@ impl Bind<'_> {
             }
         }
         if p.segments.len() == 1 {
+            if space == Space::Type && self.foreign_type(&first.name) {
+                return Err(error(format!(
+                    "unresolved type `{}` in {} at {}..{}; import it from its declaring module",
+                    first.name, self.module, p.span.start, p.span.end
+                )));
+            }
             self.reference(&mut p.segments[0].name, space, p.span);
             return Ok(());
         }
@@ -1009,7 +1039,9 @@ impl Bind<'_> {
             }
         }
         let Some((owner, next)) = found else {
-            if space == Space::Type && p.segments.iter().any(|s| s.sep == PathSep::ColonColon) {
+            if self.foreign_type(head)
+                || (space == Space::Type && p.segments.iter().any(|s| s.sep == PathSep::ColonColon))
+            {
                 return Err(error(format!(
                     "unresolved type qualifier in {} at {}..{}",
                     p.display_str(),
@@ -1035,6 +1067,16 @@ impl Bind<'_> {
         }
         let name = names[next].to_owned();
         self.member_path(p, &owner, &name, next + 1, space)
+    }
+
+    fn foreign_type(&self, name: &str) -> bool {
+        self.symbols.project_types.contains(name)
+            && !builtin_type(name)
+            && self.binding(name, Space::Type).is_none()
+            && !self.symbols.modules[self.module]
+                .names
+                .get(name)
+                .is_some_and(|decls| decls.iter().any(|d| d.kind.space() == Space::Type))
     }
 
     fn spec_prefix(&self, owner: &str, segments: &[&str]) -> Option<(String, usize)> {

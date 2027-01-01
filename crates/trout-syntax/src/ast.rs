@@ -4,6 +4,8 @@ use crate::span::Span;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceFile {
+    /// Identifiers with no lexical value binding, for diagnostics on unqualified statics.
+    pub unbound_values: Option<std::collections::BTreeSet<usize>>,
     /// External names read by lockable declarations during binding, indexed by item start.
     pub lock_reads: std::collections::BTreeMap<usize, Vec<LockRead>>,
     /// Set by the toolchain module resolver after parsing.

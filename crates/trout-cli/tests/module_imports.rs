@@ -653,3 +653,108 @@ fn main() ! IO { println(echo[i64](7))
         );
     }
 }
+
+#[test]
+fn module_entry_and_retargeted_calls_keep_their_owners_in_mir_and_cached_objects() {
+    let root = NativeScratch::create().unwrap();
+    for (name, n) in [("left", 7), ("right", 11)] {
+        write(
+            &root,
+            &format!("{name}.tr"),
+            &format!("pub fn main() -> i64 {{ {n} }}"),
+        );
+    }
+    for (name, expected, hit) in [("left", 7, false), ("left", 7, true), ("right", 11, false)] {
+        write(
+            &root,
+            "main.tr",
+            &format!("use {name}::main as selected\nfn main() ! IO {{ println(selected()) }}"),
+        );
+        let db = TroutDb::from_loose_files(&root.join("main.tr"), &[]).unwrap();
+        let defs = db.codegen_bindings().unwrap();
+        let selected = defs["main"]
+            .reads
+            .iter()
+            .find(|r| r.name.name == "main")
+            .unwrap();
+        let mut mir = trout_mir::lower_to_mir("entry", &db.files(), &Default::default()).unwrap();
+        mir.bind_origins(defs.clone());
+        assert!(
+            mir.origins
+                .iter()
+                .any(|(export, def)| export != "trout_main" && def.id == *selected)
+        );
+        assert_eq!(
+            trout_mir::interp::run_mir_main(&mir, 1000).unwrap().stdout,
+            [expected.to_string()]
+        );
+        let build = Command::new(env!("CARGO_BIN_EXE_trout"))
+            .current_dir(&*root)
+            .args([
+                "build",
+                "--bin",
+                "--json",
+                "--cache-dir",
+                "cache",
+                "-o",
+                "program",
+                "main.tr",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&build.stdout)
+                .contains(&format!("\"object_cache_hit\": {hit}"))
+        );
+        let run = Command::new(root.join("program")).output().unwrap();
+        assert!(run.status.success());
+        assert_eq!(
+            String::from_utf8(run.stdout).unwrap().trim(),
+            expected.to_string()
+        );
+    }
+    write(
+        &root,
+        "main.tr",
+        "use left\nfn helper() -> i64 { left::main() }",
+    );
+    let run = Command::new(env!("CARGO_BIN_EXE_trout"))
+        .current_dir(&*root)
+        .args(["build", "--bin", "main.tr"])
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("entry point"));
+}
+
+#[test]
+fn fixed_c_names_and_contract_wrapper_conflicts_report_both_declarations() {
+    let root = NativeScratch::create().unwrap();
+    write(
+        &root,
+        "abi.tr",
+        "trusted extern \"C\" { fn helper(n: i64) -> i64 ! FFI }",
+    );
+    for name in ["helper", "trout_ffi_helper"] {
+        write(
+            &root,
+            "main.tr",
+            &format!("use abi\ntrusted extern \"C\" {{ fn {name}(x: i64) -> i64 ! FFI }}"),
+        );
+        let error = TroutDb::from_loose_files(&root.join("main.tr"), &[])
+            .err()
+            .unwrap();
+        let message = error.to_string();
+        assert!(
+            message.contains("duplicate external symbol")
+                && message.contains("main.tr:")
+                && message.contains("abi.tr:"),
+            "{message}"
+        );
+    }
+}

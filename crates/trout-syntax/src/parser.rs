@@ -175,6 +175,7 @@ impl<I: Iterator<Item = Token>> Parser<I> {
         }
         let trailing_comments = self.take_comments();
         Ok(SourceFile {
+            unbound_values: None,
             lock_reads: Default::default(),
             std_module: None,
             bundled_std: false,
