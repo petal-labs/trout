@@ -319,6 +319,27 @@ class CliContracts(unittest.TestCase):
 
         self.assertEqual(surface("std::math", "selected::PI"), surface("std::math::PI", "selected"))
 
+    def test_loose_spec_lock_tracks_the_only_discovered_provider(self):
+        main = self.tmp / "main.tr"
+        lock = self.tmp / "api.lock"
+        for module in ("left", "right"):
+            (self.tmp / f"{module}.tr").write_text(
+                "pub struct Packet { n: i64 }\npub const LIMIT: i64 = 3\n")
+
+        def surface(module, kind, alias="Selected", extra=()):
+            name, contract = (("Packet", f"fn read(x: {alias}) -> i64") if kind == "type"
+                              else ("LIMIT", f"fn read() -> i64 ens ret == {alias}"))
+            main.write_text(f"use {module}::{name} as {alias}\nspec Api {{ {contract} }}\n")
+            run("spec", "lock", main, *extra, "-o", lock)
+            return lock.read_bytes()
+
+        for kind in ("type", "value"):
+            for first, second in (("left", "right"), ("right", "left")):
+                baseline = surface(first, kind)
+                self.assertEqual(baseline, surface(first, kind, "Renamed"))
+                self.assertEqual(baseline, surface(first, kind, extra=[self.tmp / f"{second}.tr"]))
+                self.assertNotEqual(baseline, surface(second, kind))
+
     def test_lock_follows_selected_constants_and_nested_layouts(self):
         project = self.tmp / "transitive"
         project.mkdir()

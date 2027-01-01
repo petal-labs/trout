@@ -375,8 +375,15 @@ impl Symbols {
             || (space == Space::Value
                 && declarations.is_some_and(|ds| ds.iter().any(|d| d.kind == Kind::Ghost)))
             || (module.contains("::")
-                && self.shared_names.contains(name)
-                && declarations.is_some_and(|ds| ds.iter().any(|d| d.kind != Kind::Variant)))
+                && declarations.is_some_and(|ds| {
+                    ds.iter().any(|d| {
+                        d.kind.space() == space
+                            && (matches!(
+                                d.kind,
+                                Kind::Struct | Kind::Enum | Kind::Alias | Kind::Constant
+                            ) || (d.kind != Kind::Variant && self.shared_names.contains(name)))
+                    })
+                }))
         {
             crate::pkg::qualified_pkg_symbol(module, name)
         } else {

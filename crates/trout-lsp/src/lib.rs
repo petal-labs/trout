@@ -136,10 +136,10 @@ mod tests {
         let main_uri = trout_check::paths::file_uri(&main_path);
 
         // In examples/project_demo/src/main.tr:
-        // Line 0:  `use ledger`
+        // Line 0:  `use ledger::Account`
         // Line 14: `    let mut acct = Account { balance: 100, tx_count: 0 }`
         // Line 15: `    let _c = acct.credit(40)`
-        // Line 20: `    let clamped = clamp[i64](rem, 0, 100)`
+        // Line 20: `    let clamped = math::clamp[i64](rem, 0, 100)`
         let input = [
             frame(&format!(
                 r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}"}}}}"#
@@ -147,15 +147,15 @@ mod tests {
             frame(&format!(
                 r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{main_uri}","languageId":"trout","version":1,"text":"{main_escaped}"}}}}}}"#
             )),
-            // Go-to-definition on `clamp` (line 20, col 20) -> must jump to src/math.tr!
+            // Go-to-definition on `clamp` (line 20, col 26) -> must jump to src/math.tr!
             frame(&format!(
-                r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/definition","params":{{"textDocument":{{"uri":"{main_uri}"}},"position":{{"line":20,"character":20}}}}}}"#
+                r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/definition","params":{{"textDocument":{{"uri":"{main_uri}"}},"position":{{"line":20,"character":26}}}}}}"#
             )),
             // Go-to-definition on `credit` (line 15, col 20) -> must jump to src/ledger.tr!
             frame(&format!(
                 r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{{"textDocument":{{"uri":"{main_uri}"}},"position":{{"line":15,"character":20}}}}}}"#
             )),
-            // Go-to-definition on `use ledger` (line 0, col 6) -> must jump to src/ledger.tr!
+            // Go-to-definition on `use ledger::Account` (line 0, col 6) -> must jump to src/ledger.tr!
             frame(&format!(
                 r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/definition","params":{{"textDocument":{{"uri":"{main_uri}"}},"position":{{"line":0,"character":6}}}}}}"#
             )),
