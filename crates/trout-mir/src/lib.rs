@@ -678,9 +678,11 @@ fn lower_to_mir_internal(
         }
     }
 
-    let (general_fns, extern_fns) =
+    let (general_fns, mut extern_fns) =
         lower::lower_general_functions(files, proven_symbols, &specialized_exports, tests)?;
     functions.extend(general_fns);
+    functions.sort_by(|a, b| a.export_name.cmp(&b.export_name));
+    extern_fns.sort_by(|a, b| a.name.cmp(&b.name));
 
     Ok(MirModule {
         origins: Default::default(),

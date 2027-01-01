@@ -154,7 +154,11 @@ fn run_lir_moving_avg(files: &[trout_syntax::SourceFile]) -> String {
         let mut p = StackPoolRuntime::new(*cap);
         let xs = Val::Slice(data.iter().copied().map(Val::Float).collect());
         let res = exec
-            .call_fn("moving_avg", vec![xs, Val::Int(*w)], Some(&mut p))
+            .call_fn(
+                "math::stats::moving_avg",
+                vec![xs, Val::Int(*w)],
+                Some(&mut p),
+            )
             .unwrap();
         match res {
             Val::Result(Ok(boxed)) => {

@@ -202,7 +202,11 @@ fn run_lir_reference_cases(files: &[trout_syntax::SourceFile]) -> String {
     // Case 1: empty
     let mut p1 = StackPoolRuntime::new(layout_of_slice("i64", 0).unwrap());
     let Val::Slice(s1) = exec
-        .call_fn("prefix_sums", vec![Val::Slice(vec![])], Some(&mut p1))
+        .call_fn(
+            "math::prefix::prefix_sums",
+            vec![Val::Slice(vec![])],
+            Some(&mut p1),
+        )
         .unwrap()
     else {
         panic!();
@@ -213,7 +217,7 @@ fn run_lir_reference_cases(files: &[trout_syntax::SourceFile]) -> String {
     let mut p2 = StackPoolRuntime::new(layout_of_slice("i64", 1).unwrap());
     let Val::Slice(s2) = exec
         .call_fn(
-            "prefix_sums",
+            "math::prefix::prefix_sums",
             vec![Val::Slice(vec![Val::Int(42)])],
             Some(&mut p2),
         )
@@ -227,7 +231,11 @@ fn run_lir_reference_cases(files: &[trout_syntax::SourceFile]) -> String {
     let xs4 = Val::Slice(vec![Val::Int(10), Val::Int(20), Val::Int(-5), Val::Int(7)]);
     let mut p3 = StackPoolRuntime::new(layout_of_slice("i64", 4).unwrap());
     let Val::Result(Ok(b3)) = exec
-        .call_fn("try_prefix_sums", vec![xs4.clone()], Some(&mut p3))
+        .call_fn(
+            "math::prefix::try_prefix_sums",
+            vec![xs4.clone()],
+            Some(&mut p3),
+        )
         .unwrap()
     else {
         panic!();
@@ -238,7 +246,7 @@ fn run_lir_reference_cases(files: &[trout_syntax::SourceFile]) -> String {
     // Case 4: short4 (1 byte short)
     let mut p4 = StackPoolRuntime::new(layout_of_slice("i64", 4).unwrap() - 1);
     let Val::Result(Err(_)) = exec
-        .call_fn("try_prefix_sums", vec![xs4], Some(&mut p4))
+        .call_fn("math::prefix::try_prefix_sums", vec![xs4], Some(&mut p4))
         .unwrap()
     else {
         panic!();
@@ -251,7 +259,11 @@ fn run_lir_reference_cases(files: &[trout_syntax::SourceFile]) -> String {
         .collect();
     let mut p5 = StackPoolRuntime::new(layout_of_slice("i64", 2000).unwrap());
     let Val::Result(Ok(b5)) = exec
-        .call_fn("try_prefix_sums", vec![Val::Slice(xs2000)], Some(&mut p5))
+        .call_fn(
+            "math::prefix::try_prefix_sums",
+            vec![Val::Slice(xs2000)],
+            Some(&mut p5),
+        )
         .unwrap()
     else {
         panic!();

@@ -135,7 +135,7 @@ fn retry_rpc_client(mut p: @stack, addr: Str, payload: Str, timeout_ms: i64, max
     if payload.len < 0 || payload.len > 57 {
         return Err(net::Failed)
     }
-    let req_len = bounded_frame_len(5 + payload.len, 2, 64)
+    let req_len = policy::bounded_frame_len(5 + payload.len, 2, 64)
     if req_len == 0 {
         return Err(net::Failed)
     }
@@ -184,7 +184,7 @@ fn run_rpc_with_listener(mut p: @stack, mut listener: net::TcpListener, payload:
 }
 
 pub fn run_framed_rpc(payload: Str, inject_fault: bool, timeout_ms: i64) -> Result[RpcResult, net::NetError] ! Async, Clock, Net {
-    let clamped_timeout = clamp_timeout_ms(timeout_ms, 5, 5_000)
+    let clamped_timeout = policy::clamp_timeout_ms(timeout_ms, 5, 5_000)
     pool p = StackPool::fixed(4096)
     let mut listener = net::listen(mut p, "127.0.0.1:0")?
     let res = run_rpc_with_listener(mut p, mut listener, payload, inject_fault, clamped_timeout).await
@@ -241,17 +241,17 @@ fn run_cancelled_scope(mut p: @stack, mut udp_rx: net::UdpSocket) -> Result[(i64
 
 @test
 fn unit_retry_budget_and_frame_bounds() {
-    assert_eq(clamp_timeout_ms(0, 5, 5_000), 5)
-    assert_eq(clamp_timeout_ms(250, 5, 5_000), 250)
-    assert_eq(clamp_timeout_ms(90_000, 5, 5_000), 5_000)
-    assert_eq(next_backoff_ms(10, 40), 20)
-    assert_eq(next_backoff_ms(25, 40), 40)
-    assert_eq(remaining_attempts(0, 3), 3)
-    assert_eq(remaining_attempts(2, 3), 1)
-    assert_eq(remaining_attempts(5, 3), 0)
-    assert_eq(bounded_frame_len(11, 2, 64), 13)
-    assert_eq(bounded_frame_len(62, 2, 64), 64)
-    assert_eq(bounded_frame_len(63, 2, 64), 0)
+    assert_eq(policy::clamp_timeout_ms(0, 5, 5_000), 5)
+    assert_eq(policy::clamp_timeout_ms(250, 5, 5_000), 250)
+    assert_eq(policy::clamp_timeout_ms(90_000, 5, 5_000), 5_000)
+    assert_eq(policy::next_backoff_ms(10, 40), 20)
+    assert_eq(policy::next_backoff_ms(25, 40), 40)
+    assert_eq(policy::remaining_attempts(0, 3), 3)
+    assert_eq(policy::remaining_attempts(2, 3), 1)
+    assert_eq(policy::remaining_attempts(5, 3), 0)
+    assert_eq(policy::bounded_frame_len(11, 2, 64), 13)
+    assert_eq(policy::bounded_frame_len(62, 2, 64), 64)
+    assert_eq(policy::bounded_frame_len(63, 2, 64), 0)
     let mut b = RetryBudget { attempts: 0, max_attempts: 4, backoff_ms: 10, max_backoff_ms: 35 }
     assert(b.can_retry())
     assert_eq(b.record_failure(), 10)
@@ -259,7 +259,7 @@ fn unit_retry_budget_and_frame_bounds() {
     assert_eq(b.record_failure(), 35)
     assert_eq(b.record_failure(), 35)
     assert(!b.can_retry())
-    assert_eq(remaining_attempts(b.attempts, b.max_attempts), 0)
+    assert_eq(policy::remaining_attempts(b.attempts, b.max_attempts), 0)
 }
 
 @sim_test
@@ -313,7 +313,7 @@ fn sim_structured_cancellation_and_reclaim() ! Async, Clock, Net {
 @sim_test
 fn sim_seeded_policy_properties() ! Async, Clock, Rand {
     let backoff_prop = match testing::check_i64(64, 1, 40, |cur| {
-        let next = next_backoff_ms(cur, 40)
+        let next = policy::next_backoff_ms(cur, 40)
         next >= cur && next <= 40
     }) {
         Ok(r) => r,
@@ -324,7 +324,7 @@ fn sim_seeded_policy_properties() ! Async, Clock, Rand {
     }
     assert(backoff_prop.passed && backoff_prop.cases_run == 64)
     let frame_prop = match testing::check_pair_i64(64, 0, 128, 1, 8, |payload, delim| {
-        let len = bounded_frame_len(payload, delim, 64)
+        let len = policy::bounded_frame_len(payload, delim, 64)
         len >= 0 && len <= 64
     }) {
         Ok(r) => r,
@@ -336,7 +336,7 @@ fn sim_seeded_policy_properties() ! Async, Clock, Rand {
     assert(frame_prop.passed && frame_prop.cases_run == 64)
     // Deterministic shrinking locates the exact 62-byte payload cutoff for a 64-byte CRLF frame.
     let threshold = match testing::check_i64(128, 0, 120, |payload| {
-        bounded_frame_len(payload, 2, 64) > 0
+        policy::bounded_frame_len(payload, 2, 64) > 0
     }) {
         Ok(r) => r,
         Err(_) => {

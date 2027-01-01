@@ -167,7 +167,9 @@ impl<'a> ExecContext<'a> {
                             if let ImplMemberKind::Fn(decl) | ImplMemberKind::GhostFn(decl) =
                                 &m.kind
                             {
-                                fns.insert(decl.sig.name.clone(), decl);
+                                let symbol =
+                                    trout_check::callable_keys::member_symbol(imp, &decl.sig.name);
+                                fns.insert(symbol.replace('.', "::"), decl);
                             }
                         }
                     }
@@ -699,7 +701,12 @@ impl<'a> ExecContext<'a> {
                 }
 
                 // Direct function / constructor calls: `Ok(...)`, `Err(...)`, user functions
-                if let ExprKind::Ident(fn_name) = &callee.kind {
+                let symbol = match &callee.kind {
+                    ExprKind::Ident(n) => Some(std::borrow::Cow::Borrowed(n.as_str())),
+                    ExprKind::Path(p) => Some(p.owner_key()),
+                    _ => None,
+                };
+                if let Some(fn_name) = symbol.as_deref() {
                     if fn_name == "Ok" {
                         let v = match self.eval_expr(&args[0].expr, env, pool_name, pool)? {
                             Flow::Val(v) => v,
@@ -1281,7 +1288,11 @@ mod tests {
         // 1. Empty slice
         let mut p_empty = StackPoolRuntime::new(layout_of_slice("i64", 0).unwrap());
         let res_empty = exec
-            .call_fn("prefix_sums", vec![Val::Slice(vec![])], Some(&mut p_empty))
+            .call_fn(
+                "math::prefix::prefix_sums",
+                vec![Val::Slice(vec![])],
+                Some(&mut p_empty),
+            )
             .unwrap();
         assert_eq!(res_empty, Val::Slice(vec![]));
         assert_eq!(p_empty.remaining(), 0);
@@ -1291,7 +1302,11 @@ mod tests {
         let needed = layout_of_slice("i64", 4).unwrap();
         let mut p_exact = StackPoolRuntime::new(needed);
         let res_ok = exec
-            .call_fn("try_prefix_sums", vec![input.clone()], Some(&mut p_exact))
+            .call_fn(
+                "math::prefix::try_prefix_sums",
+                vec![input.clone()],
+                Some(&mut p_exact),
+            )
             .unwrap();
         assert_eq!(
             res_ok,
@@ -1307,7 +1322,11 @@ mod tests {
         // 3. Pool 1 byte short -> returns Err(PoolFull) with cursor completely unchanged!
         let mut p_short = StackPoolRuntime::new(needed - 1);
         let res_err = exec
-            .call_fn("try_prefix_sums", vec![input], Some(&mut p_short))
+            .call_fn(
+                "math::prefix::try_prefix_sums",
+                vec![input],
+                Some(&mut p_short),
+            )
             .unwrap();
         assert_eq!(res_err, Val::Result(Err(Box::new(Val::PoolFull))));
         assert_eq!(p_short.remaining(), needed - 1);

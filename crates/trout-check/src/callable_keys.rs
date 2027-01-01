@@ -361,7 +361,8 @@ mod tests {
         let n = names(
             "spec pol {\n    fn f() -> i64\n}\n\nstruct S {\n    v: i64,\n}\n\nimpl pol for S {\n    fn f() -> i64 {\n        1\n    }\n}\n",
         );
-        for r in ["f", "pol::f", "S::f"] {
+        assert_eq!(n.resolve("f"), Resolution::Ambiguous);
+        for r in ["pol::f", "S::f"] {
             assert_eq!(n.resolve(r), Resolution::Path("pol::f"), "{r}");
         }
         assert_eq!(n.resolve("x::f"), Resolution::Ambiguous);

@@ -458,7 +458,7 @@ fn loose_entry_discovers_transitive_siblings_and_explicit_seeds_once() {
 #[test]
 fn loose_inputs_load_paired_specs_from_either_spelling() {
     let root = NativeScratch::create().unwrap();
-    write(&root, "main.tr", "fn main() -> i64 { marker() }");
+    write(&root, "main.tr", "fn main() -> i64 { 42 }");
     write(
         &root,
         "main.spec.tr",

@@ -175,7 +175,7 @@ fn ambiguous_references(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnos
             let reference = match &target.kind {
                 // An identifier with `::` is a generic method call the checker rewrote.
                 ExprKind::Ident(n) if !n.contains("::") => n.clone(),
-                ExprKind::Path(p) => p.display_str(),
+                ExprKind::Path(p) => p.owner_key().into_owned(),
                 _ => return,
             };
             let ambiguous = names.resolve(&reference) == callable_keys::Resolution::Ambiguous;

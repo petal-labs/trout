@@ -1571,7 +1571,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let mut mir_fp = sha256_prefixed(format!("{mir:?}").as_bytes());
+    let mut mir_fp = object_fingerprint(&mir);
     if target == TargetProfile::WINDOWS_X64 && db.disk_cache_dir().is_some() {
         // The database already keys by triple, backend and LTO mode. Invalidate
         // COFF/bitcode when the code generator changes, including a replaced Clang.
@@ -2933,6 +2933,33 @@ fn cmd_query(args: &[String]) -> ExitCode {
 
 /// The proven map handed to MIR lowering: a function is `true` only when nothing in it is
 /// left to a runtime check, so code generation never assumes a runtime-checked index is safe.
+/// Persist the selected declaration and instance independently of the source spelling.
+fn object_fingerprint(mir: &trout_mir::MirModule) -> String {
+    let mut hash = trout_core::Sha256::new();
+    fn frame(hash: &mut trout_core::Sha256, bytes: &[u8]) {
+        hash.update(&(bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
+    hash.update(b"trout-mir-object-v1\0");
+    frame(&mut hash, mir.name.as_bytes());
+    hash.update(&mir.pool_slice_overhead.to_le_bytes());
+    hash.update(&(mir.functions.len() as u64).to_le_bytes());
+    for function in &mir.functions {
+        frame(&mut hash, format!("{function:?}").as_bytes());
+        if let Some(origin) = mir.origins.get(&function.export_name) {
+            frame(&mut hash, &origin.id.encode());
+            hash.update(&(origin.reads.len() as u64).to_le_bytes());
+            for read in &origin.reads {
+                frame(&mut hash, &read.encode());
+            }
+        } else {
+            frame(&mut hash, &[]);
+        }
+    }
+    frame(&mut hash, format!("{:?}", mir.extern_fns).as_bytes());
+    format!("sha256:{}", hash.finalize_hex())
+}
+
 fn lower_project(
     db: &TroutDb,
     name: &str,

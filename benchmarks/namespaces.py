@@ -81,16 +81,21 @@ def responses(order, flat, prefix=""):
 def corpus():
     """Yield (name, lane, source tree, ordered CLI inputs, expected stdout or diagnostic)."""
     output = {"stdout": "42\n43\n7\n11\n"}
+    def resolved(package):
+        proofs = sorted(f"pkg__{package}__response__{kind}__{member}"
+                        for kind in ("html", "json") for member in ("encode", "Client::read"))
+        return {**output, "proven": proofs}
+
     for order in (("json", "html"), ("html", "json")):
         suffix = "-".join(order)
         proofs = ["json_encode", "html_encode", "JsonClient::read", "HtmlClient::read"]
         yield "flat-" + suffix, "control", responses(order, True), ["main.tr"], {**output, "proven": proofs}
         files = responses(order, False)
         files["trout.toml"] = manifest("responses")
-        yield "app-" + suffix, "conformance", files, ["trout.toml"], output
+        yield "app-" + suffix, "conformance", files, ["trout.toml"], resolved("responses")
         # Swap the actual input files too, independently of filesystem iteration order.
         inputs = ["src/main.tr", *(f"src/response/{k}.tr" for k in order)]
-        yield "loose-" + suffix, "conformance", files, inputs, output
+        yield "loose-" + suffix, "conformance", files, inputs, resolved("7x3c6c6f6f73653e")
         consumer = responses(order, False, prefix="web::")
         consumer_entry = consumer.pop("src/main.tr")
         workspace = {
@@ -101,7 +106,7 @@ def corpus():
             "libs/web/src/main.tr": "// Package root. Exported declarations live in response/.\n",
             **{"libs/web/" + path: source for path, source in consumer.items()},
         }
-        yield "workspace-" + suffix, "conformance", workspace, ["apps/demo/trout.toml"], output
+        yield "workspace-" + suffix, "conformance", workspace, ["apps/demo/trout.toml"], resolved("web")
 
     free = "fn encode(x: i64) -> i64 {\n    x\n}\n\n"
     for qualifier, lane in [("", "control"), ("jsno::", "conformance")]:
