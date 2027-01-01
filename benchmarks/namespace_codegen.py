@@ -107,6 +107,18 @@ def trial(directory, binary, probe, profile, flat, tools, first, check_reorder):
     return row
 
 
+def toolchain_inputs():
+    std = Path(os.environ["TROUT_STD_PATH"])
+    std_files = {str(p.relative_to(std)): run.sha256_file(p) for p in sorted(std.rglob("*.tr"))}
+    if not std_files:
+        raise ValueError(f"No standard library modules in {std}")
+    return {
+        "std_sha256": hashlib.sha256(json.dumps(std_files, sort_keys=True).encode()).hexdigest(),
+        "tools": {tool: subprocess.check_output([tool, "--version"], text=True).splitlines()[0]
+                  for tool in ("rustc", "clang", "node")},
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("parent", "candidate", "mir-probe", "target-runtimes", "out"):
@@ -123,6 +135,7 @@ def main():
     archives.update({p: args.target_runtimes / p / "lib/libtrout_rt.a" for p in PROFILES[2:]})
     files = {**binaries, **archives, **{k + "_mir": v for k, v in probes.items() if v}}
     report["sha256"] = {k: run.sha256_file(v) for k, v in files.items()}
+    report.update(toolchain_inputs())
     report["platform"] = platform.platform()
     report["cpu_affinity"] = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None
     report["fixtures_sha256"] = {name: {k: hashlib.sha256(v.encode()).hexdigest()
