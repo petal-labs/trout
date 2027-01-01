@@ -193,34 +193,24 @@ pub fn compute_spec_lock(
     policy: &VerifierPolicy,
 ) -> SpecLockManifest {
     // Index all ghost functions, consts, structs, enums, and specs across the workspace
-    let mut ghost_fns = BTreeMap::new();
-    let mut consts = BTreeMap::new();
-    let mut types = BTreeMap::new();
+    let mut definitions = BTreeMap::<LockRead, Vec<_>>::new();
     let mut specs = BTreeMap::new();
 
     for f in files {
         for item in &f.items {
-            match &item.kind {
-                TopItemKind::GhostFn(g) => {
-                    ghost_fns.insert(g.sig.name.clone(), (f, item));
-                }
-                TopItemKind::Const(c) => {
-                    consts.insert(c.name.clone(), (f, item));
-                }
-                TopItemKind::Struct(s) => {
-                    types.insert(s.name.clone(), (f, item));
-                }
-                TopItemKind::Enum(e) => {
-                    types.insert(e.name.clone(), (f, item));
-                }
-                TopItemKind::TypeAlias(a) => {
-                    types.insert(a.name.clone(), (f, item));
-                }
+            let (key, kind) = match &item.kind {
+                TopItemKind::GhostFn(g) => (LockRead::Value(g.sig.name.clone()), "ghost"),
+                TopItemKind::Const(c) => (LockRead::Value(c.name.clone()), "const"),
+                TopItemKind::Struct(s) => (LockRead::Type(s.name.clone()), "type"),
+                TopItemKind::Enum(e) => (LockRead::Type(e.name.clone()), "type"),
+                TopItemKind::TypeAlias(a) => (LockRead::Type(a.name.clone()), "type"),
                 TopItemKind::Spec(sp) => {
                     specs.insert(sp.path.display_str(), (sp, item, f));
+                    continue;
                 }
-                _ => {}
-            }
+                _ => continue,
+            };
+            definitions.entry(key).or_default().push((kind, f, item));
         }
     }
 
@@ -240,19 +230,32 @@ pub fn compute_spec_lock(
         // are looked up by linked name. Never index another spec's private members.
         let mut closure_items: BTreeMap<String, String> = BTreeMap::new();
         let mut normalized = sp.clone();
-        normalized.members.retain(|m| {
-            if let SpecMemberKind::Import(i) = &m.kind
+        for member in &mut normalized.members {
+            if let SpecMemberKind::Import(i) = &mut member.kind
                 && let Some(binding) = &i.resolved
             {
-                let key = match &binding.member {
-                    Some(member) => format!("item:{}::{member}", binding.module),
-                    None => format!("module:{}", binding.module),
-                };
-                closure_items.insert(key, String::new());
-                return false;
+                // Keep member attributes and visibility in the spec syntax.
+                // Encode whether the path ended at a module or a declaration.
+                i.alias = None;
+                i.path.segments = std::iter::once(if binding.member.is_some() {
+                    "item"
+                } else {
+                    "module"
+                })
+                .chain(binding.module.split("::"))
+                .chain(binding.member.as_deref())
+                .enumerate()
+                .map(|(n, name)| PathSegment {
+                    name: name.to_owned(),
+                    sep: if n == 0 {
+                        PathSep::None
+                    } else {
+                        PathSep::ColonColon
+                    },
+                })
+                .collect();
             }
-            true
-        });
+        }
         let spec_norm = canonical_top_item(&TopItem {
             kind: TopItemKind::Spec(normalized),
             ..(*item).clone()
@@ -273,16 +276,23 @@ pub fn compute_spec_lock(
                     .or_default()
                     .insert(target.clone());
             }
-            let selected = match &read {
-                LockRead::Type(n) => types.get(n).map(|d| ("type", n, d)),
-                LockRead::Value(n) => ghost_fns
-                    .get(n)
-                    .map(|d| ("ghost", n, d))
-                    .or_else(|| consts.get(n).map(|d| ("const", n, d))),
-            };
-            if let Some((kind, name, (owner, decl))) = selected {
-                closure_items.insert(format!("{kind}:{name}"), canonical_top_item(decl));
-                append_lock_reads(owner, decl, &mut queue);
+            if let Some(candidates) = definitions.get(&read) {
+                let (LockRead::Type(name) | LockRead::Value(name)) = read;
+                for (kind, owner, decl) in candidates {
+                    let body = canonical_top_item(decl);
+                    let key = if candidates.len() == 1 {
+                        format!("{kind}:{name}")
+                    } else {
+                        // Unlinked syntax may contain several candidates. Cover
+                        // them all deterministically until the binder selects one.
+                        format!(
+                            "{kind}:{name}:{}",
+                            trout_core::sha256_prefixed(body.as_bytes())
+                        )
+                    };
+                    closure_items.insert(key, body);
+                    append_lock_reads(owner, decl, &mut queue);
+                }
             }
         }
 

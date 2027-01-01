@@ -22,6 +22,8 @@ Project commands look for `trout.toml` in the current directory and its parents.
 
 With a loose source file, `trout check main.tr` follows its imports. For example, `use view` loads `view.tr` or `view/mod.tr` under the entry file’s directory. Nested imports use that same directory as their base. Extra source arguments seed the same search. `run`, `test`, `build`, and `verify` use the same discovery rules.
 
+A `use` inside a `spec` follows the same discovery rules and introduces its alias only inside that spec. For example, `use rules::allowed as predicate` inside a spec loads the sibling `rules` module. The spec lock covers the selected declaration and its transitive dependencies. Renaming the alias keeps the lock stable. Selecting an identically defined helper from a different module changes it.
+
 ## Check code and contracts
 
 | Command | What it does |

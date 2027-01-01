@@ -108,6 +108,17 @@ fn ghost_rewrite_needs_a_unique_definition_and_identical_pure_terms() {
 }
 
 #[test]
+fn unlinked_syntax_cannot_lend_a_ghost_definition_to_a_qualified_import() {
+    let files: Vec<_> = [AUTH, POLICY, HELPER]
+        .into_iter()
+        .map(|src| parse_source(src).unwrap())
+        .collect();
+    let reports = verify_workspace(&files, &[], &VerifierPolicy::default());
+    assert_eq!(reports.len(), 1);
+    assert!(!reports[0].overall.is_proven());
+}
+
+#[test]
 fn changed_helper_refuted_without_evaluating_the_opaque_predicate() {
     let tampered = include_str!("../../../examples/mutants/auth_helpers_tampered.tr");
     let r = verify(&[AUTH, POLICY, tampered], 500_000);

@@ -44,17 +44,22 @@ pub(super) fn selected_helper<'a>(
 ) -> Option<&'a FnDecl> {
     // The opaque predicate in §10.5 must still be the primitive on both
     // sides of the equality. A user declaration requires normal call checks.
-    if name == "hmac_eq"
+    let opaque_name = |name: &str| {
+        name == "hmac_eq"
+            || ((name.starts_with("pkg__") || name.starts_with("std__"))
+                && name.ends_with("__hmac_eq"))
+    };
+    if opaque_name(name)
         || files.iter().any(|f| {
             f.imports
                 .iter()
                 .any(|i| i.alias.as_deref().unwrap_or(i.path.last_ident()) == "hmac_eq")
                 || f.items.iter().any(|i| match &i.kind {
-                    TopItemKind::Fn(f) | TopItemKind::GhostFn(f) => f.sig.name == "hmac_eq",
-                    TopItemKind::ExternBlock(b) => b.fns.iter().any(|f| f.name == "hmac_eq"),
+                    TopItemKind::Fn(f) | TopItemKind::GhostFn(f) => opaque_name(&f.sig.name),
+                    TopItemKind::ExternBlock(b) => b.fns.iter().any(|f| opaque_name(&f.name)),
                     TopItemKind::Spec(s) => s.members.iter().any(|m| match &m.kind {
-                        SpecMemberKind::FnSig(s) => s.name == "hmac_eq",
-                        SpecMemberKind::GhostFn(f) => f.sig.name == "hmac_eq",
+                        SpecMemberKind::FnSig(s) => opaque_name(&s.name),
+                        SpecMemberKind::GhostFn(f) => opaque_name(&f.sig.name),
                         SpecMemberKind::Import(i) => {
                             i.alias.as_deref().unwrap_or(i.path.last_ident()) == "hmac_eq"
                         }
@@ -62,7 +67,7 @@ pub(super) fn selected_helper<'a>(
                     }),
                     TopItemKind::Impl(i) => i.members.iter().any(|m| match &m.kind {
                         ImplMemberKind::Fn(f) | ImplMemberKind::GhostFn(f) => {
-                            f.sig.name == "hmac_eq"
+                            opaque_name(&f.sig.name)
                         }
                         ImplMemberKind::Import(i) => {
                             i.alias.as_deref().unwrap_or(i.path.last_ident()) == "hmac_eq"
@@ -88,7 +93,7 @@ pub(super) fn selected_helper<'a>(
                 _ => None,
             });
         let (item, f) = definitions.next()?;
-        (definitions.next().is_none() && item.is_pub && item.attrs.is_empty()).then_some(f)
+        (definitions.next().is_none() && item.attrs.is_empty()).then_some(f)
     } else {
         let mut local = spec.members.iter().filter_map(|m| match &m.kind {
             SpecMemberKind::GhostFn(f) if f.sig.name == name => Some((m, f)),
@@ -97,6 +102,10 @@ pub(super) fn selected_helper<'a>(
         let (member, f) = local.next()?;
         (local.next().is_none()
             && member.attrs.is_empty()
+            && !spec.members.iter().any(|m| {
+                matches!(&m.kind, SpecMemberKind::FnSig(s) if s.name == name)
+                    || matches!(&m.kind, SpecMemberKind::Const(c) if c.name == name)
+            })
             && !spec
                 .imports()
                 .any(|i| i.alias.as_deref().unwrap_or(i.path.last_ident()) == name))

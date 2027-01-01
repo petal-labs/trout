@@ -257,6 +257,36 @@ class CliContracts(unittest.TestCase):
         self.assertEqual(bad.returncode, 1)
         self.assertIn("missing", bad.stderr)
 
+    def test_spec_ghost_helpers_preserve_package_visibility_and_local_scope(self):
+        root = self.tmp
+        (root / "trout.toml").write_text('[workspace]\nmembers = ["app", "library"]\n')
+        for package in ("app", "library"):
+            folder = root / package
+            (folder / "src").mkdir(parents=True)
+            manifest = f'[package]\nname = "{package}"\nversion = "1.0.0"\nentry = "src/main.tr"\n'
+            if package == "app":
+                manifest += '[dependencies]\nremote = { package = "library", path = "../library" }\n'
+            (folder / "trout.toml").write_text(manifest)
+        (root / "library/src/main.tr").write_text("pub fn version() -> i64 { 1 }\n")
+        helper_path = root / "library/src/policy.tr"
+        sig = "(tok: Bytes, key: Bytes) -> bool"
+        body = "{ tok.len == 64 && key.len == 32 }"
+        helper_path.write_text(f"pub ghost fn allowed{sig} {body}\n")
+        source = (f"spec Api {{ use remote::policy::allowed as selected\n"
+                  f"pub fn read{sig} ens ret == selected(tok, key) }}\n"
+                  f"impl Api {{ pub fn read{sig} {body} }}\n")
+        app = root / "app/src/main.tr"
+        args = ("--manifest", root / "app/trout.toml")
+        app.write_text(source)
+        self.assertTrue(invoke("verify", "--strict", *args)["verified"])
+        helper_path.write_text(f"ghost fn allowed{sig} {body}\n")
+        private = subprocess.run([TROUT, "check", *args], capture_output=True, text=True)
+        self.assertNotEqual(private.returncode, 0)
+        self.assertIn("private", private.stderr)
+        app.write_text(source.replace("use remote::policy::allowed as selected", f"ghost fn selected{sig} {body}")
+                       + f"spec Other {{ ghost fn selected{sig} {{ true }} }}\n")
+        self.assertTrue(invoke("verify", "--strict", *args)["verified"])
+
     def test_spec_import_chain_is_lexical_and_transitive(self):
         main, mid, leaf = (self.tmp / f"{s}.tr" for s in ("main", "mid", "leaf"))
         main.write_text("spec A { use mid::B as dependency }\n"

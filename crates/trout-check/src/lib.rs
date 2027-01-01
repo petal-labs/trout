@@ -130,6 +130,15 @@ mod tests {
             &["ffi.evil".to_string()],
             &policy,
         );
+        // Syntax-only clients lack module owners. Both definitions must be
+        // represented regardless of the order in which those clients load files.
+        let ambiguous = |helpers: [&str; 2]| {
+            let files = [spec_src, helpers[0], helpers[1]].map(|src| parse_source(src).unwrap());
+            compute_spec_lock(&files, &[], &policy)
+        };
+        let both = ambiguous([helper_ok, helper_tampered]);
+        assert_eq!(both, ambiguous([helper_tampered, helper_ok]));
+        assert_ne!(both.spec_closures, baseline.spec_closures);
         let violations = verify_against_baseline(&tampered, &baseline, Some(&tampered));
         assert!(violations.iter().any(|v| v.code == "L0101"));
         assert!(violations.iter().any(|v| v.code == "L0102"));

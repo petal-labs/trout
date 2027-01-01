@@ -178,6 +178,7 @@ impl Bind<'_> {
                 self.spec_scope = scope;
                 self.spec_imports = imports;
                 let locals = self.locals.clone();
+                let mut declared = BTreeSet::new();
                 for member in &d.members {
                     let (name, space) = match &member.kind {
                         SpecMemberKind::FnSig(f) => (&f.name, Space::Value),
@@ -188,6 +189,12 @@ impl Bind<'_> {
                         SpecMemberKind::Struct(s) => (&s.name, Space::Type),
                         SpecMemberKind::Import(_) => continue,
                     };
+                    if reserved(name) || !declared.insert((space, name)) {
+                        return Err(error(format!(
+                            "reserved or duplicate spec member {name} at {}",
+                            member.span.start
+                        )));
+                    }
                     if self
                         .spec_imports
                         .and_then(|s| s.get(name))
