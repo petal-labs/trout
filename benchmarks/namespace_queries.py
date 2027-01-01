@@ -127,7 +127,17 @@ def run(args):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
-    for flag in ("base", "candidate", "output"):
-        ap.add_argument("--" + flag, type=Path, required=True)
+    ap.add_argument("--candidate", type=Path, required=True)
+    ap.add_argument("--base", type=Path)
+    ap.add_argument("--output", type=Path)
+    ap.add_argument("--smoke", action="store_true", help="Validate the candidate once on 100 modules")
     ap.add_argument("--rounds", type=int, default=30)
-    run(ap.parse_args())
+    args = ap.parse_args()
+    if args.smoke:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            capture(args.candidate.resolve(), root, fixture(root, 100), True)
+    elif args.base is None or args.output is None or args.rounds < 1:
+        ap.error("paired measurements require --base, --output and a positive round count")
+    else:
+        run(args)
