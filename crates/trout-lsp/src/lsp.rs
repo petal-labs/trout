@@ -59,6 +59,22 @@ pub(crate) struct LspState {
 }
 
 impl LspState {
+    /// Manifest bindings use canonical filesystem paths (including verbatim Windows
+    /// paths). Loose editor buffers can instead be keyed by the original URI.
+    pub(crate) fn binding_path(&self, uri: &str) -> std::path::PathBuf {
+        let resolutions = self.db.resolutions();
+        let uri_path = std::path::Path::new(uri);
+        if resolutions.module(uri_path).is_some() {
+            return uri_path.to_owned();
+        }
+        let path = trout_check::paths::path_from_uri(uri).unwrap_or_else(|| uri_path.to_owned());
+        if resolutions.module(&path).is_some() {
+            path
+        } else {
+            path.canonicalize().unwrap_or(path)
+        }
+    }
+
     pub(crate) fn index_symbols(&self) -> Vec<IndexedSymbol> {
         let mut out = Vec::new();
         for (file, src, ast) in self.db.parsed_entries() {
@@ -725,36 +741,32 @@ fn build_definition(state: &LspState, uri: &str, pos: (usize, usize)) -> JsonVal
 
     // The binder records the original definition before replacing a qualified path or alias.
     let offset = crate::positions::lsp_pos_to_offset(src, pos.0, pos.1);
-    let local_path = trout_check::paths::path_from_uri(uri);
-    for path in local_path
-        .as_deref()
-        .into_iter()
-        .chain([std::path::Path::new(uri)])
-    {
-        if let Some((_, reference)) = state.db.resolutions().references(path).find(|(span, r)| {
+    let path = state.binding_path(uri);
+    if let Some((_, reference)) =
+        state.db.resolutions().references(&path).find(|(span, r)| {
             span.start <= offset && offset < span.end && r.remaining_segments == 0
-        }) {
-            let dest = &reference.declaration.file;
-            let target_uri = if dest.is_absolute() {
-                trout_check::paths::file_uri(dest)
-            } else {
-                dest.display().to_string()
-            };
-            if let Some(source) = state.raw_docs.get(&target_uri) {
-                let declaration = reference.declaration.span;
-                let span = state
-                    .db
-                    .parsed_entries()
-                    .into_iter()
-                    .find(|(file, _, _)| std::path::Path::new(file) == dest.as_ref())
-                    .and_then(|(_, _, ast)| ast.items.iter().find(|item| item.span == declaration))
-                    .map(|item| match &item.kind {
-                        TopItemKind::Fn(f) | TopItemKind::GhostFn(f) => f.sig.span,
-                        _ => declaration,
-                    })
-                    .unwrap_or(declaration);
-                return make_location(&target_uri, span, &EditorMap::new(&target_uri, source));
-            }
+        })
+    {
+        let dest = &reference.declaration.file;
+        let target_uri = if dest.is_absolute() {
+            trout_check::paths::file_uri(dest)
+        } else {
+            dest.display().to_string()
+        };
+        if let Some(source) = state.raw_docs.get(&target_uri) {
+            let declaration = reference.declaration.span;
+            let span = state
+                .db
+                .parsed_entries()
+                .into_iter()
+                .find(|(file, _, _)| std::path::Path::new(file) == dest.as_ref())
+                .and_then(|(_, _, ast)| ast.items.iter().find(|item| item.span == declaration))
+                .map(|item| match &item.kind {
+                    TopItemKind::Fn(f) | TopItemKind::GhostFn(f) => f.sig.span,
+                    _ => declaration,
+                })
+                .unwrap_or(declaration);
+            return make_location(&target_uri, span, &EditorMap::new(&target_uri, source));
         }
     }
 

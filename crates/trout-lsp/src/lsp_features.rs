@@ -1262,13 +1262,10 @@ fn collect_identifier_occurrences(
     // A linked name can differ from its source spelling. Collect declaration and use
     // tokens from the same binding so a sibling with the same leaf is never renamed.
     let resolutions = state.db.resolutions();
-    let source_path = |uri: &str| {
-        trout_check::paths::path_from_uri(uri).unwrap_or_else(|| std::path::PathBuf::from(uri))
-    };
     let mut bound = BTreeMap::new();
     let mut definitions = BTreeMap::new();
     for (doc_uri, src) in &state.raw_docs {
-        let path = source_path(doc_uri);
+        let path = state.binding_path(doc_uri);
         for (span, reference) in resolutions.references(&path) {
             let decl = &reference.declaration;
             if decl.name != name || reference.remaining_segments != 0 {
