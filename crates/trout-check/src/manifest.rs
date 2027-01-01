@@ -1517,20 +1517,19 @@ impl<'a> ModuleLoader<'a> {
                 )));
             }
             name = format!("{source}{}", &name[end..]);
-            if let Some((head, tail)) = name.split_once("::") {
-                if let Some(dep) = self
+            if let Some((head, tail)) = name.split_once("::")
+                && let Some(dep) = self
                     .aliases
                     .get(head)
                     .map(String::as_str)
                     .or((head == "std").then_some("std"))
-                {
-                    self.forwarded
-                        .entry(dep.to_owned())
-                        .or_default()
-                        .entry(tail.to_owned())
-                        .or_insert_with(|| (from.to_owned(), span));
-                    return Ok(());
-                }
+            {
+                self.forwarded
+                    .entry(dep.to_owned())
+                    .or_default()
+                    .entry(tail.to_owned())
+                    .or_insert_with(|| (from.to_owned(), span));
+                return Ok(());
             }
         }
     }

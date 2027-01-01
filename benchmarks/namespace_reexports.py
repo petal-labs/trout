@@ -5,6 +5,7 @@ import gzip
 import itertools
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -48,7 +49,7 @@ def fixture(root, case, public):
         selected = "pick"
     (lib / "main.tr").write_text(api)
     imported = selected if public else "owner::f0"
-    (app / "main.tr").write_text(f"use web::{imported} as call\nfn main() -> i64 {{ call() }}\n")
+    (app / "main.tr").write_text(f"use web::{imported} as call\nfn main() -> i64 ens ret >= 0 {{ call() }}\n")
     return app / "trout.toml"
 
 
@@ -84,6 +85,50 @@ def artifacts(cli, root, wasm_rt):
                               disassembly_hash=bench.digest(calls), build=measures,
                               cache_hit=json.loads(output)["object_cache_hit"])
     return result
+
+
+def remapping(sides, rounds):
+    # Restore the seed at the same path: native cache authentication is tied to its directory.
+    commands = {}
+    for side, (cli, root, manifest) in sides.items():
+        if side == "repeat":
+            continue
+        env = dict(os.environ, TROUT_CACHE_DIR=str(root / "cache"))
+        build = [cli, "build", "--release", "--lto=off", "--bin", "-o", root / "native",
+                 "--cache-dir", root / "objects", "--json", "--manifest", manifest]
+        verify = [cli, "verify", "--strict", "--cache-dir", root / "proofs", "--json", "--manifest", manifest]
+        for cmd, cache in ((build, "objects"), (verify, "proofs")):
+            bench.sample(cmd, root, env)
+            shutil.copytree(root / cache, root / ("seed-" + cache))
+        binding = root / ("web/left.tr" if side == "facade" else "app/main.tr")
+        commands[side] = (root, env, build, verify, binding, binding.read_text())
+    rows = []
+    orders = list(itertools.permutations(commands))
+    for i in range(-2, rounds):
+        row = {}
+        for side in orders[i % len(orders)]:
+            root, env, build, verify, binding, original = commands[side]
+            for cache in ("objects", "proofs"):
+                shutil.rmtree(root / cache)
+                shutil.copytree(root / ("seed-" + cache), root / cache)
+            row[side] = {}
+            for label, expected in (("unchanged", 1), ("retargeted", 2)):
+                binding.write_text(original if expected == 1 else original.replace("owner::f0", "owner::f1"))
+                output, metrics = bench.sample(build, root, env)
+                hit = json.loads(output)["object_cache_hit"]
+                status = subprocess.run([root / "native"], cwd=root, check=False).returncode
+                bench.expect(status == expected and hit == (label == "unchanged"), f"stale result {status}, hit {hit}")
+                output, proof_metrics = bench.sample(verify, root, env)
+                proof = json.loads(output)
+                hits, count = proof["disk_proof_hits"], len(proof["reports"])
+                bench.expect(proof["verified"] and (hits == count) == (expected == 1),
+                             f"{side}/{label}: unexpected proof replay {hits}/{count}")
+                row[side][label] = dict(build=metrics, verify=proof_metrics, cache_hit=hit,
+                                        result=status, disk_proof_hits=hits, reports=count)
+            binding.write_text(original)
+        if i >= 0:
+            rows.append(row)
+    return rows
 
 
 def run(args):
@@ -153,19 +198,7 @@ def run(args):
                     for key in ("proofs", "obligations", "reports"):
                         bench.expect(data["artifacts"][side][key] == data["artifacts"]["parent"][key],
                                      f"changed proof {key}")
-                cli, root, manifest = sides["facade"]
-                env = dict(os.environ, TROUT_CACHE_DIR=str(root / "cache"))
-                call = [cli, "build", "--release", "--lto=off", "--cache-dir", root / "objects",
-                        "--manifest", manifest, "--bin", "-o", root / "native", "--json"]
-                data["remap"] = {}
-                for label, expected in (("unchanged", 1), ("retargeted", 2)):
-                    if label == "retargeted":
-                        (root / "web/left.tr").write_text("pub use owner::f1 as pick\n")
-                    output, metrics = bench.sample(call, root, env)
-                    hit = json.loads(output)["object_cache_hit"]
-                    status = subprocess.run([root / "native"], cwd=root, check=False).returncode
-                    bench.expect(status == expected and hit == (label == "unchanged"), f"stale result {status}, hit {hit}")
-                    data["remap"][label] = dict(metrics, cache_hit=hit, result=status)
+                data["remap"] = remapping(sides, args.rounds)
             with gzip.open(args.output, "wt") as output:
                 json.dump(report, output, separators=(",", ":"))
 
