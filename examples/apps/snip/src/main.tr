@@ -181,7 +181,7 @@ fn help() -> Str {
 
 pub fn main() -> i64 ! Async, Clock, Env, IO, Mem, Net {
     pool p = StackPool::virtual(1_048_576)
-    let argv = match env::args(mut p, 256) {
+    let argv = match env::args(mut p, 4096) {
         Ok(a) => a,
         Err(_) => return env::exit_code(2),
     }

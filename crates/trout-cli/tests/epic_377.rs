@@ -387,7 +387,7 @@ use std::io
 
 fn main() -> i64 ! Env, IO {
     pool p = StackPool::fixed(8192)
-    match env::args(mut p, 64) {
+    match env::args(mut p, 4096) {
         Ok(args) => {
             for i in 1..args.len {
                 match core::get(args, i) {

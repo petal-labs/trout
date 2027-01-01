@@ -121,7 +121,7 @@ fn help() -> Str {
 
 pub fn main() -> i64 ! Clock, Env, IO, Rand {
     pool p = StackPool::fixed(16384)
-    let argv = match env::args(mut p, 256) {
+    let argv = match env::args(mut p, 4096) {
         Ok(a) => a,
         Err(_) => {
             let _ = io::eprintln("uuids: can't read the arguments")
