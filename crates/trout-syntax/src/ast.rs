@@ -4,6 +4,8 @@ use crate::span::Span;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceFile {
+    /// External names read by lockable declarations during binding, indexed by item start.
+    pub lock_reads: std::collections::BTreeMap<usize, Vec<LockRead>>,
     /// Set by the toolchain module resolver after parsing.
     pub std_module: Option<String>,
     /// The resolver matched this module against the compiler-bundled source bytes.
@@ -13,6 +15,36 @@ pub struct SourceFile {
     pub imports: Vec<Import>,
     pub items: Vec<TopItem>,
     pub trailing_comments: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LockRead {
+    Type(String),
+    Value(String),
+}
+
+impl SourceFile {
+    /// Module edges for discovery. Each spec's imports retain their own lexical scope.
+    pub fn module_imports(&self) -> impl Iterator<Item = &Import> {
+        self.imports.iter().chain(
+            self.items
+                .iter()
+                .filter_map(|item| match &item.kind {
+                    TopItemKind::Spec(spec) => Some(spec),
+                    _ => None,
+                })
+                .flat_map(SpecDecl::imports),
+        )
+    }
+}
+
+impl SpecDecl {
+    pub fn imports(&self) -> impl Iterator<Item = &Import> {
+        self.members.iter().filter_map(|m| match &m.kind {
+            SpecMemberKind::Import(i) => Some(i),
+            _ => None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,7 +102,15 @@ impl Path {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSpecImport {
+    pub module: String,
+    /// Original declaration name, or None for a module import.
+    pub member: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Import {
+    pub resolved: Option<Box<ResolvedSpecImport>>,
     pub comments: Vec<String>,
     pub path: Path,
     pub alias: Option<String>,
@@ -108,6 +148,8 @@ pub enum TopItemKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecDecl {
+    /// Ghost references selected by the module binder, keyed by original source span.
+    pub resolved_ghosts: Vec<(Span, String)>,
     pub path: Path,
     pub generics: Vec<GenericParam>,
     pub bounds: Vec<Path>,

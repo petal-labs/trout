@@ -36,92 +36,81 @@ fn parameters(sig: &FnSig) -> Option<Vec<&str>> {
     Some(params)
 }
 
-fn imported<'a>(sig: &FnSig, alias: &str, files: &'a [SourceFile]) -> Option<&'a FnDecl> {
-    let mut specs = files.iter().flat_map(|file| {
-        file.items.iter().filter_map(move |item| {
-            let TopItemKind::Spec(sp) = &item.kind else {
-                return None;
-            };
-            sp.members
+fn selected_helper<'a>(
+    sig: &FnSig,
+    name: &str,
+    span: Span,
+    files: &'a [SourceFile],
+) -> Option<&'a FnDecl> {
+    let spec = files.iter().flat_map(|f| &f.items).find_map(|item| {
+        let TopItemKind::Spec(spec) = &item.kind else {
+            return None;
+        };
+        spec.members
+            .iter()
+            .any(|m| matches!(&m.kind, SpecMemberKind::FnSig(s) if std::ptr::eq(s, sig)))
+            .then_some(spec)
+    })?;
+    // The opaque predicate in §10.5 must still be the primitive on both
+    // sides of the equality. A user declaration requires normal call checks.
+    if name == "hmac_eq"
+        || files.iter().any(|f| {
+            f.imports
                 .iter()
-                .any(|m| matches!(&m.kind, SpecMemberKind::FnSig(s) if std::ptr::eq(s, sig)))
-                .then_some((file, sp))
+                .any(|i| i.alias.as_deref().unwrap_or(i.path.last_ident()) == "hmac_eq")
+                || f.items.iter().any(|i| match &i.kind {
+                    TopItemKind::Fn(f) | TopItemKind::GhostFn(f) => f.sig.name == "hmac_eq",
+                    TopItemKind::ExternBlock(b) => b.fns.iter().any(|f| f.name == "hmac_eq"),
+                    TopItemKind::Spec(s) => s.members.iter().any(|m| match &m.kind {
+                        SpecMemberKind::FnSig(s) => s.name == "hmac_eq",
+                        SpecMemberKind::GhostFn(f) => f.sig.name == "hmac_eq",
+                        SpecMemberKind::Import(i) => {
+                            i.alias.as_deref().unwrap_or(i.path.last_ident()) == "hmac_eq"
+                        }
+                        _ => false,
+                    }),
+                    TopItemKind::Impl(i) => i.members.iter().any(|m| match &m.kind {
+                        ImplMemberKind::Fn(f) | ImplMemberKind::GhostFn(f) => {
+                            f.sig.name == "hmac_eq"
+                        }
+                        ImplMemberKind::Import(i) => {
+                            i.alias.as_deref().unwrap_or(i.path.last_ident()) == "hmac_eq"
+                        }
+                        _ => false,
+                    }),
+                    _ => false,
+                })
         })
-    });
-    let (owner, spec) = specs.next()?;
-    let mut imports = spec.members.iter().filter_map(|m| match &m.kind {
-        SpecMemberKind::Import(i) if i.alias.as_deref().unwrap_or(i.path.last_ident()) == alias => {
-            Some(i.path.last_ident())
-        }
-        _ => None,
-    });
-    let name = imports.next()?;
-    if imports.next().is_some() || name == "hmac_eq" || alias == "hmac_eq" {
+    {
         return None;
     }
-
-    // The lock resolves external ghost helpers by leaf name. Require a unique
-    // public binding in this package. §10.5 uses hmac_eq as an opaque pure
-    // predicate on Bytes. A user declaration must go through normal call checks.
-    let conflicts = |n: &str| n == name || n == alias || n == "hmac_eq";
-    let mut helper = None;
-    for file in files {
-        if file
-            .imports
+    if spec
+        .resolved_ghosts
+        .iter()
+        .any(|(at, target)| *at == span && target == name)
+    {
+        let mut definitions = files
             .iter()
-            .any(|i| conflicts(i.alias.as_deref().unwrap_or(i.path.last_ident())))
-        {
-            return None;
-        }
-        for item in &file.items {
-            match &item.kind {
-                TopItemKind::GhostFn(f) if f.sig.name == name => {
-                    if file.package_id != owner.package_id
-                        || !item.is_pub
-                        || !item.attrs.is_empty()
-                        || helper.is_some()
-                    {
-                        return None;
-                    }
-                    helper = Some(f);
-                }
-                TopItemKind::Fn(f) | TopItemKind::GhostFn(f) if conflicts(&f.sig.name) => {
-                    return None;
-                }
-                TopItemKind::ExternBlock(b) if b.fns.iter().any(|f| conflicts(&f.name)) => {
-                    return None;
-                }
-                TopItemKind::Spec(s) => {
-                    for m in &s.members {
-                        match &m.kind {
-                            SpecMemberKind::FnSig(s) if conflicts(&s.name) => return None,
-                            SpecMemberKind::GhostFn(f) if conflicts(&f.sig.name) => return None,
-                            _ => {}
-                        }
-                    }
-                }
-                TopItemKind::Impl(i) => {
-                    for m in &i.members {
-                        match &m.kind {
-                            ImplMemberKind::Fn(f) | ImplMemberKind::GhostFn(f)
-                                if conflicts(&f.sig.name) =>
-                            {
-                                return None;
-                            }
-                            ImplMemberKind::Import(i)
-                                if conflicts(i.alias.as_deref().unwrap_or(i.path.last_ident())) =>
-                            {
-                                return None;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+            .flat_map(|f| &f.items)
+            .filter_map(|i| match &i.kind {
+                TopItemKind::GhostFn(f) if f.sig.name == name => Some((i, f)),
+                _ => None,
+            });
+        let (item, f) = definitions.next()?;
+        (definitions.next().is_none() && item.is_pub && item.attrs.is_empty()).then_some(f)
+    } else {
+        let mut local = spec.members.iter().filter_map(|m| match &m.kind {
+            SpecMemberKind::GhostFn(f) if f.sig.name == name => Some((m, f)),
+            _ => None,
+        });
+        let (member, f) = local.next()?;
+        (local.next().is_none()
+            && member.attrs.is_empty()
+            && !spec
+                .imports()
+                .any(|i| i.alias.as_deref().unwrap_or(i.path.last_ident()) == name))
+        .then_some(f)
     }
-    helper
 }
 
 type Bindings<'a> = BTreeMap<&'a str, usize>;
@@ -235,7 +224,7 @@ pub(super) fn verify(
     if params != parameters(&decl.sig)? || params.contains(&alias.as_str()) {
         return None;
     }
-    let helper = imported(sig, alias, callees.files())?;
+    let helper = selected_helper(sig, alias, callee.span, callees.files())?;
     let formal = parameters(&helper.sig)?;
     if formal.len() != args.len()
         || !helper.sig.contracts.is_empty()

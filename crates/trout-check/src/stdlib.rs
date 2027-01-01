@@ -149,7 +149,7 @@ impl Library {
             path: &Path,
             ast: &SourceFile,
         ) -> Result<(), ManifestError> {
-            for import in &ast.imports {
+            for import in ast.module_imports() {
                 let name = import_path(import);
                 if name.starts_with("std::") {
                     requests.push_back((name, path.to_owned(), import.span));
@@ -226,8 +226,7 @@ pub(crate) fn fmt_member(p: &trout_syntax::ast::Path) -> Option<&'static str> {
     }
 }
 pub fn needs_link(ast: &SourceFile) -> bool {
-    ast.imports
-        .iter()
+    ast.module_imports()
         .any(|i| import_path(i).starts_with("std::"))
         || needs_fmt(ast)
 }
@@ -257,6 +256,7 @@ fn prelude(ast: &mut SourceFile) {
     }
     let span = trout_syntax::span::Span { start: 0, end: 0 };
     ast.imports.push(Import {
+        resolved: None,
         comments: vec![],
         alias: None,
         span,

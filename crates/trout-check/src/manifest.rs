@@ -1438,7 +1438,7 @@ impl<'a> ModuleLoader<'a> {
         if !path.starts_with(self.base) {
             return Err(crate::paths::invalid(path));
         }
-        let imports = self.read(path)?.imports.clone();
+        let imports: Vec<_> = self.read(path)?.module_imports().cloned().collect();
         self.visiting.push(path.to_owned());
         if !path.to_string_lossy().ends_with(".spec.tr") {
             let spec = path.with_extension("spec.tr");

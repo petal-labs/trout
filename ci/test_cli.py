@@ -214,6 +214,48 @@ class CliContracts(unittest.TestCase):
         self.assertEqual(warm["disk_proof_hits"], 2)
         self.assertEqual(warm["disk_proof_writes"], 0)
 
+    def test_spec_scoped_ghost_imports_bind_lock_and_verdict(self):
+        root = self.tmp
+        main = root / "main.tr"
+        left, right = (root / f"{side}.tr" for side in ("left", "right"))
+        good = "tok.len == 64 && key.len == 32"
+        helper = "pub ghost fn allowed(tok: Bytes, key: Bytes) -> bool"
+        left.write_text(f"{helper} {{ {good} }}\n")
+        right.write_text(f"{helper} {{ true }}\n")
+
+        def select(module, alias):
+            main.write_text(f"spec Api {{ use {module}::allowed as {alias}\n"
+                            f"pub fn read(tok: Bytes, key: Bytes) -> bool ens ret == {alias}(tok, key) }}\n"
+                            f"impl Api {{ pub fn read(tok: Bytes, key: Bytes) -> bool {{ {good} }} }}\n")
+
+        def lock(*additional):
+            run("spec", "lock", main, *additional, "-o", root / "actual.lock")
+            return (root / "actual.lock").read_bytes()
+
+        def verify(*args, status=0):
+            return invoke("verify", "--strict", "--cache-dir", root / "cache", main, *args, status=status)
+
+        select("left", "predicate")
+        baseline = lock()  # discovery starts from just main.tr
+        self.assertTrue(verify()["verified"])
+        (root / "approved.lock").write_bytes(baseline)
+        self.assertEqual(lock(right, left), baseline)
+        self.assertTrue(verify(right, left)["verified"])
+        select("left", "renamed")
+        self.assertEqual(lock(left, right), baseline)
+        right.write_text(f"{helper} {{ false }}\n")
+        self.assertEqual(lock(right), baseline)
+        select("right", "renamed")
+        right.write_text(left.read_text())
+        self.assertNotEqual(lock(left), baseline)  # identical bodies, different owners
+        right.write_text(f"{helper} {{ true }}\n")
+        self.assertEqual(verify(left, status=1)["reports"][0]["status"], "refuted")
+        verify(left, "--lock-baseline", root / "approved.lock", status=1)
+        select("missing", "renamed")
+        bad = subprocess.run([TROUT, "check", main, left, right], capture_output=True, text=True)
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("missing", bad.stderr)
+
     def test_lock_follows_selected_constants_and_nested_layouts(self):
         project = self.tmp / "transitive"
         project.mkdir()

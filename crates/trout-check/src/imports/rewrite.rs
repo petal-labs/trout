@@ -168,6 +168,7 @@ impl Bind<'_> {
                 }
             }
             TopItemKind::Spec(d) => {
+                let imports = self.spec_imports.take();
                 for bound in &mut d.bounds {
                     self.path(bound, Space::Type)?;
                 }
@@ -175,6 +176,40 @@ impl Bind<'_> {
                 let scope = d.path.owner_key().into_owned();
                 self.path(&mut d.path, Space::Type)?;
                 self.spec_scope = scope;
+                self.spec_imports = imports;
+                let locals = self.locals.clone();
+                for member in &d.members {
+                    let (name, space) = match &member.kind {
+                        SpecMemberKind::FnSig(f) => (&f.name, Space::Value),
+                        SpecMemberKind::GhostFn(f) => (&f.sig.name, Space::Value),
+                        SpecMemberKind::Const(c) => (&c.name, Space::Value),
+                        SpecMemberKind::TypeAlias(a) => (&a.name, Space::Type),
+                        SpecMemberKind::Enum(e) => (&e.name, Space::Type),
+                        SpecMemberKind::Struct(s) => (&s.name, Space::Type),
+                        SpecMemberKind::Import(_) => continue,
+                    };
+                    if self
+                        .spec_imports
+                        .and_then(|s| s.get(name))
+                        .is_some_and(|targets| {
+                            targets.iter().any(|t| {
+                                t.declaration
+                                    .as_ref()
+                                    .is_none_or(|d| d.kind.space() == space)
+                            })
+                        })
+                    {
+                        return Err(error(format!(
+                            "spec import conflicts with declaration {name} at {}",
+                            member.span.start
+                        )));
+                    }
+                    if space == Space::Value {
+                        self.locals.insert(name.clone());
+                    } else if matches!(member.kind, SpecMemberKind::TypeAlias(_)) {
+                        self.type_params.insert(name.clone());
+                    }
+                }
                 for m in &mut d.members {
                     match &mut m.kind {
                         SpecMemberKind::Const(c) => {
@@ -214,13 +249,41 @@ impl Bind<'_> {
                             }
                             self.type_params = params;
                         }
+                        SpecMemberKind::Import(i) => {
+                            let alias = i.alias.as_deref().unwrap_or(i.path.last_ident());
+                            let t = self
+                                .spec_imports
+                                .and_then(|s| s.get(alias))
+                                .and_then(|ts| ts.iter().find(|t| t.use_span == i.span))
+                                .expect("indexed spec import");
+                            if let Some(d) = &t.declaration {
+                                self.record(d, i.path.span, 0);
+                            }
+                            i.resolved = Some(Box::new(ResolvedSpecImport {
+                                module: t.module.clone(),
+                                member: t.declaration.as_ref().map(|d| d.name.clone()),
+                            }));
+                        }
                         SpecMemberKind::FnSig(s) => self.scoped_sig(s, None)?,
                         SpecMemberKind::GhostFn(f) => {
                             self.function(f)?;
                         }
-                        _ => {}
                     }
                 }
+                d.resolved_ghosts = self
+                    .references
+                    .borrow()
+                    .range((i.span.start, 0)..=(i.span.end, usize::MAX))
+                    .filter(|(_, r)| r.declaration.kind == Kind::Ghost && r.remaining_segments == 0)
+                    .map(|(&(start, end), r)| {
+                        (
+                            Span { start, end },
+                            self.symbols
+                                .linked(&r.declaration.module, &r.declaration.name),
+                        )
+                    })
+                    .collect();
+                self.locals = locals;
                 self.spec_scope.clear();
             }
             TopItemKind::ExternBlock(d) => {

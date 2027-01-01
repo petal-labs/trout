@@ -175,6 +175,7 @@ impl<I: Iterator<Item = Token>> Parser<I> {
         }
         let trailing_comments = self.take_comments();
         Ok(SourceFile {
+            lock_reads: Default::default(),
             std_module: None,
             bundled_std: false,
             package_id: None,
@@ -198,6 +199,7 @@ impl<I: Iterator<Item = Token>> Parser<I> {
         };
         self.eat(&TokenKind::Semi);
         Ok(Import {
+            resolved: None,
             comments,
             path,
             alias,
@@ -376,6 +378,7 @@ impl<I: Iterator<Item = Token>> Parser<I> {
         }
         self.expect(&TokenKind::RBrace, "`}`")?;
         Ok(SpecDecl {
+            resolved_ghosts: Vec::new(),
             path,
             generics,
             bounds,

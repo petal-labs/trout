@@ -3865,6 +3865,7 @@ fn build_surface_fn(prefix: &str, sig: &FnSig, is_verified: bool, is_ghost: bool
         })
         .collect();
     let mut dummy_file = SourceFile {
+        lock_reads: Default::default(),
         std_module: None,
         bundled_std: false,
         package_id: None,
@@ -3874,6 +3875,7 @@ fn build_surface_fn(prefix: &str, sig: &FnSig, is_verified: bool, is_ghost: bool
             attrs: Vec::new(),
             is_pub: true,
             kind: TopItemKind::Spec(SpecDecl {
+                resolved_ghosts: Vec::new(),
                 path: Path {
                     segments: vec![PathSegment {
                         name: "_".into(),
@@ -3905,6 +3907,7 @@ fn build_surface_fn(prefix: &str, sig: &FnSig, is_verified: bool, is_ghost: bool
     let mut contracts = Vec::new();
     for c in &sig.contracts {
         dummy_file.items[0].kind = TopItemKind::Spec(SpecDecl {
+            resolved_ghosts: Vec::new(),
             path: Path {
                 segments: vec![PathSegment {
                     name: "_".into(),

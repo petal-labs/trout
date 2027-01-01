@@ -11,6 +11,8 @@
 
 ### Changes
 
+- Imports inside a spec now discover modules and bind names within that spec. Ghost proofs and spec locks follow the selected helper across aliases and same-named providers. Review updated locks for specs with local imports or ghost helpers.
+
 - Persisted verification reports and certificate keys now include the original declaration owner and resolved import references. Identical checkouts can share disk proofs after relocation. Unrelated edits now preserve reports whose declaration, diagnostic locations, and verifier lookups still match. The first verification after upgrading rebuilds entries from earlier versions.
 
 - Spec locks now follow constants used by other constants and the field types of nested records and enums. Projects using these dependencies must review and approve the updated closure hashes.

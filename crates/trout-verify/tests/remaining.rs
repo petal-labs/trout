@@ -10,8 +10,38 @@ const HELPER: &str = include_str!("../../../examples/spec_lock_tamper/auth_helpe
 const STATS: &str = include_str!("../../../examples/moving_avg/stats.tr");
 const BOUNDS: &str = include_str!("../../../examples/moving_avg/stats.spec.tr");
 
+fn auth_inputs(
+    sources: &[&str],
+) -> Result<Vec<trout_syntax::SourceFile>, trout_check::manifest::ManifestError> {
+    use trout_syntax::ast::TopItemKind;
+    let units = sources
+        .iter()
+        .map(|text| {
+            let ast = parse_source(text).unwrap();
+            let path = match ast.items[0].kind {
+                TopItemKind::Spec(_) => "auth.spec.tr",
+                TopItemKind::Impl(_) => "auth.tr",
+                TopItemKind::GhostFn(_) => "auth_helpers.tr",
+                _ => "extra.tr",
+            };
+            (std::path::PathBuf::from(path), text.to_string(), ast)
+        })
+        .collect();
+    Ok(
+        trout_check::stdlib::link_local(units, std::path::Path::new("auth.tr"), "<loose>")?
+            .0
+            .into_iter()
+            .map(|(_, _, ast)| ast)
+            .collect(),
+    )
+}
+
 fn verify(sources: &[&str], limit: u64) -> VerificationReport {
-    let files: Vec<_> = sources.iter().map(|s| parse_source(s).unwrap()).collect();
+    let files = if sources.iter().any(|s| s.contains("spec auth.policy")) {
+        auth_inputs(sources).unwrap()
+    } else {
+        sources.iter().map(|s| parse_source(s).unwrap()).collect()
+    };
     let reports = verify_workspace(
         &files,
         &[],
@@ -65,9 +95,9 @@ fn ghost_rewrite_needs_a_unique_definition_and_identical_pure_terms() {
     let swapped = HELPER.replace("hmac_eq(tok, key)", "hmac_eq(key, tok)");
     let shadow = "fn hmac_eq(a: Bytes, b: Bytes) -> bool req a.len > 64 { true }";
     let extra = POLICY.replace("ens ret ==", "ens false ens ret ==");
+    assert!(auth_inputs(&[AUTH, POLICY]).is_err());
+    assert!(auth_inputs(&[AUTH, POLICY, HELPER, HELPER]).is_err());
     for sources in [
-        vec![AUTH, POLICY],
-        vec![AUTH, POLICY, HELPER, HELPER],
         vec![AUTH, POLICY, &swapped],
         vec![AUTH, POLICY, HELPER, shadow],
         vec![AUTH, &extra, HELPER],

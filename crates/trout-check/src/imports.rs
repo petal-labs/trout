@@ -334,6 +334,9 @@ impl Symbols {
         } else if package(module) == "std" {
             qualified(module, name)
         } else if m.dependency
+            || m.names
+                .get(name)
+                .is_some_and(|ds| ds.iter().any(|d| d.kind == Kind::Ghost))
             || (module.contains("::")
                 && self.shared_names.contains(name)
                 && m.names
@@ -388,10 +391,15 @@ impl Symbols {
         })
     }
 
-    fn imports(&self, unit: &BoundUnit) -> Result<FileImports, ManifestError> {
+    fn imports<'a>(
+        &self,
+        unit: &BoundUnit,
+        imports: impl Iterator<Item = &'a Import>,
+        file_scope: bool,
+    ) -> Result<FileImports, ManifestError> {
         let mut bindings: FileImports = BTreeMap::new();
         let pkg = package(&unit.module_key);
-        for i in &unit.ast.imports {
+        for i in imports {
             if i.span.end == 0 {
                 continue;
             }
@@ -473,10 +481,11 @@ impl Symbols {
                     at()
                 )));
             }
-            if let Some(d) = self.modules[&unit.module_key]
-                .names
-                .get(alias)
-                .and_then(|ds| ds.iter().find(|d| overlaps(Some(d.kind))))
+            if file_scope
+                && let Some(d) = self.modules[&unit.module_key]
+                    .names
+                    .get(alias)
+                    .and_then(|ds| ds.iter().find(|d| overlaps(Some(d.kind))))
             {
                 return Err(error(format!(
                     "import alias {alias} at {} conflicts with {}:{}",
@@ -497,10 +506,17 @@ impl Symbols {
 }
 
 /// Detect cycles in the selected graph, including explicit loose inputs and toolchain files.
-fn check_cycles(units: &[BoundUnit], scopes: &[FileImports]) -> Result<(), ManifestError> {
+fn check_cycles(
+    units: &[BoundUnit],
+    scopes: &[FileImports],
+    spec_scopes: &[BTreeMap<usize, FileImports>],
+) -> Result<(), ManifestError> {
     let mut edges = BTreeMap::<&str, Vec<(&str, &Path, Span)>>::new();
-    for (u, scope) in units.iter().zip(scopes) {
-        for target in scope.values().flatten() {
+    for ((u, scope), specs) in units.iter().zip(scopes).zip(spec_scopes) {
+        for target in std::iter::once(scope)
+            .chain(specs.values())
+            .flat_map(|s| s.values().flatten())
+        {
             if target.module == u.module_key && target.declaration.is_some() {
                 continue;
             }
@@ -559,12 +575,32 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
     let mut symbols = Symbols::collect(units)?;
     let scopes = units
         .iter()
-        .map(|u| symbols.imports(u))
+        .map(|u| symbols.imports(u, u.ast.imports.iter(), true))
         .collect::<Result<Vec<_>, _>>()?;
-    check_cycles(units, &scopes)?;
+    let spec_scopes = units
+        .iter()
+        .map(|u| {
+            let mut scopes = BTreeMap::new();
+            for item in &u.ast.items {
+                if let TopItemKind::Spec(spec) = &item.kind
+                    && spec.imports().next().is_some()
+                {
+                    scopes.insert(item.span.start, symbols.imports(u, spec.imports(), false)?);
+                }
+            }
+            Ok(scopes)
+        })
+        .collect::<Result<Vec<_>, ManifestError>>()?;
+    check_cycles(units, &scopes, &spec_scopes)?;
     symbols.struct_aliases = struct_aliases(units, &scopes, &symbols)?;
+    let has_specs = units.iter().any(|u| {
+        u.ast
+            .items
+            .iter()
+            .any(|i| matches!(i.kind, TopItemKind::Spec(_)))
+    });
     let mut map = ResolutionMap::default();
-    for (u, imports) in units.iter_mut().zip(scopes) {
+    for ((u, imports), spec_scopes) in units.iter_mut().zip(scopes).zip(spec_scopes) {
         map.modules.insert(u.path.clone(), u.module_key.clone());
         if !u.dep_aliases.is_empty() {
             map.dependencies
@@ -579,10 +615,29 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
             type_params: BTreeSet::new(),
             dependencies: &u.dep_aliases,
             spec_scope: String::new(),
+            spec_imports: None,
+            lock_reads: Default::default(),
             references: Default::default(),
         };
         for item in &mut u.ast.items {
+            binder.spec_imports = spec_scopes.get(&item.span.start);
+            let track = has_specs
+                && matches!(
+                    item.kind,
+                    TopItemKind::Spec(_)
+                        | TopItemKind::GhostFn(_)
+                        | TopItemKind::Const(_)
+                        | TopItemKind::TypeAlias(_)
+                        | TopItemKind::Struct(_)
+                        | TopItemKind::Enum(_)
+                );
+            *binder.lock_reads.get_mut() = track.then(BTreeSet::new);
             binder.item(item)?;
+            if let Some(reads) = binder.lock_reads.take() {
+                u.ast
+                    .lock_reads
+                    .insert(item.span.start, reads.into_iter().collect());
+            }
         }
         let references = binder.references.into_inner();
         if !references.is_empty() {
@@ -615,6 +670,8 @@ fn struct_aliases(
             symbols,
             dependencies: &u.dep_aliases,
             spec_scope: String::new(),
+            spec_imports: None,
+            lock_reads: Default::default(),
             references: Default::default(),
             locals: BTreeSet::new(),
             type_params: BTreeSet::new(),
@@ -671,6 +728,8 @@ struct Bind<'a> {
     locals: BTreeSet<String>,
     type_params: BTreeSet<String>,
     imports: &'a FileImports,
+    spec_imports: Option<&'a FileImports>,
+    lock_reads: RefCell<Option<BTreeSet<LockRead>>>,
     dependencies: &'a BTreeMap<String, String>,
     references: RefCell<BTreeMap<(usize, usize), Reference>>,
     symbols: &'a Symbols,
@@ -703,11 +762,16 @@ impl Bind<'_> {
         }
     }
     fn binding(&self, name: &str, space: Space) -> Option<&ImportTarget> {
-        self.imports.get(name)?.iter().find(|b| {
-            b.declaration
-                .as_ref()
-                .is_none_or(|d| d.kind.space() == space)
-        })
+        self.spec_imports
+            .into_iter()
+            .chain([self.imports])
+            .filter_map(|s| s.get(name))
+            .flatten()
+            .find(|b| {
+                b.declaration
+                    .as_ref()
+                    .is_none_or(|d| d.kind.space() == space)
+            })
     }
     fn reference(&self, name: &mut String, space: Space, span: Span) {
         if let Some(binding) = self.binding(name, space)
@@ -716,7 +780,26 @@ impl Bind<'_> {
             self.record(member, span, 0);
             *name = self.symbols.linked(&binding.module, &member.name);
         } else {
+            if let Some(d) = self.symbols.modules[self.module]
+                .names
+                .get(name)
+                .and_then(|ds| {
+                    ds.iter()
+                        .find(|d| d.kind == Kind::Ghost && d.kind.space() == space)
+                })
+            {
+                self.record(d, span, 0);
+            }
             self.local(name);
+        }
+        self.read_lock_name(space, name);
+    }
+    fn read_lock_name(&self, space: Space, symbol: &str) {
+        if let Some(reads) = self.lock_reads.borrow_mut().as_mut() {
+            reads.insert(match space {
+                Space::Type => LockRead::Type(symbol.to_owned()),
+                Space::Value => LockRead::Value(symbol.to_owned()),
+            });
         }
     }
     fn path(&self, p: &mut trout_syntax::ast::Path, space: Space) -> Result<(), ManifestError> {
@@ -818,7 +901,12 @@ impl Bind<'_> {
             return Ok(());
         };
         if head == "std"
-            && !self.imports.values().flatten().any(|b| b.module == owner)
+            && !self
+                .spec_imports
+                .into_iter()
+                .chain([self.imports])
+                .flat_map(|s| s.values().flatten())
+                .any(|b| b.module == owner)
             && owner != self.module
         {
             return Err(error(format!("missing use {owner}")));
@@ -842,6 +930,12 @@ impl Bind<'_> {
     }
 
     fn record(&self, declaration: &Arc<DeclarationTarget>, span: Span, remaining_segments: usize) {
+        if self.lock_reads.borrow().is_some() {
+            self.read_lock_name(
+                declaration.kind.space(),
+                &self.symbols.linked(&declaration.module, &declaration.name),
+            );
+        }
         self.references.borrow_mut().insert(
             (span.start, span.end),
             Reference {

@@ -181,7 +181,7 @@ pub fn compute_spec_lock(
     policy: &VerifierPolicy,
 ) -> SpecLockManifest {
     // Index all ghost functions, consts, structs, enums, and specs across the workspace
-    let mut ghost_fns: BTreeMap<String, String> = BTreeMap::new();
+    let mut ghost_fns = BTreeMap::new();
     let mut consts = BTreeMap::new();
     let mut types = BTreeMap::new();
     let mut specs = BTreeMap::new();
@@ -190,34 +190,22 @@ pub fn compute_spec_lock(
         for item in &f.items {
             match &item.kind {
                 TopItemKind::GhostFn(g) => {
-                    ghost_fns.insert(g.sig.name.clone(), canonical_top_item(item));
+                    ghost_fns.insert(g.sig.name.clone(), (f, item));
                 }
                 TopItemKind::Const(c) => {
-                    consts.insert(c.name.clone(), item);
+                    consts.insert(c.name.clone(), (f, item));
                 }
                 TopItemKind::Struct(s) => {
-                    types.insert(s.name.clone(), item);
+                    types.insert(s.name.clone(), (f, item));
                 }
                 TopItemKind::Enum(e) => {
-                    types.insert(e.name.clone(), item);
+                    types.insert(e.name.clone(), (f, item));
                 }
                 TopItemKind::TypeAlias(a) => {
-                    types.insert(a.name.clone(), item);
+                    types.insert(a.name.clone(), (f, item));
                 }
                 TopItemKind::Spec(sp) => {
-                    specs.insert(sp.path.display_str(), (sp, &item.attrs, &f.imports));
-                    for m in &sp.members {
-                        if let SpecMemberKind::GhostFn(g) = &m.kind {
-                            let pseudo = TopItem {
-                                comments: Vec::new(),
-                                attrs: m.attrs.clone(),
-                                is_pub: m.is_pub,
-                                kind: TopItemKind::GhostFn(g.clone()),
-                                span: m.span,
-                            };
-                            ghost_fns.insert(g.sig.name.clone(), canonical_top_item(&pseudo));
-                        }
-                    }
+                    specs.insert(sp.path.display_str(), (sp, item, f));
                 }
                 _ => {}
             }
@@ -230,45 +218,47 @@ pub fn compute_spec_lock(
     sorted_trust.dedup();
 
     let mut spec_closures = standard_closures(files, &policy_str);
-    for (spec_name, (sp, attrs, imports)) in specs {
-        let mut referenced_idents = BTreeSet::new();
-        collect_spec_idents(sp, &mut referenced_idents);
-
-        // Compute transitive closure over referenced ghost fns, consts, and structs/enums
+    for (spec_name, (sp, item, file)) in specs {
+        // The spec text already covers its own declarations. External definitions
+        // are looked up by linked name. Never index another spec's private members.
         let mut closure_items: BTreeMap<String, String> = BTreeMap::new();
-        let mut queue: Vec<String> = referenced_idents.into_iter().collect();
-        let mut visited: BTreeSet<String> = BTreeSet::new();
-
-        while let Some(sym) = queue.pop() {
-            if !visited.insert(sym.clone()) {
+        let mut normalized = sp.clone();
+        normalized.members.retain(|m| {
+            if let SpecMemberKind::Import(i) = &m.kind
+                && let Some(binding) = &i.resolved
+            {
+                let key = match &binding.member {
+                    Some(member) => format!("item:{}::{member}", binding.module),
+                    None => format!("module:{}", binding.module),
+                };
+                closure_items.insert(key, String::new());
+                return false;
+            }
+            true
+        });
+        let spec_norm = canonical_top_item(&TopItem {
+            kind: TopItemKind::Spec(normalized),
+            ..(*item).clone()
+        });
+        let mut queue = Vec::new();
+        let mut visited = BTreeSet::new();
+        append_lock_reads(file, item, &mut queue);
+        while let Some(read) = queue.pop() {
+            if !visited.insert(read.clone()) {
                 continue;
             }
-            if let Some(body) = ghost_fns.get(&sym) {
-                closure_items.insert(format!("ghost:{sym}"), body.clone());
-                for token in extract_word_tokens(body) {
-                    if !visited.contains(&token) {
-                        queue.push(token);
-                    }
-                }
-            }
-            for (kind, item) in [("const", consts.get(&sym)), ("type", types.get(&sym))] {
-                if let Some(item) = item {
-                    closure_items.insert(format!("{kind}:{sym}"), canonical_top_item(item));
-                    referenced_by_layout_or_const(item, &mut queue);
-                }
+            let selected = match &read {
+                LockRead::Type(n) => types.get(n).map(|d| ("type", n, d)),
+                LockRead::Value(n) => ghost_fns
+                    .get(n)
+                    .map(|d| ("ghost", n, d))
+                    .or_else(|| consts.get(n).map(|d| ("const", n, d))),
+            };
+            if let Some((kind, name, (owner, decl))) = selected {
+                closure_items.insert(format!("{kind}:{name}"), canonical_top_item(decl));
+                append_lock_reads(owner, decl, &mut queue);
             }
         }
-
-        // The spec's attributes are part of its closure: an attribute that changes how the
-        // spec is treated changes its hash.
-        let spec_pseudo = TopItem {
-            comments: Vec::new(),
-            attrs: attrs.clone(),
-            is_pub: true,
-            kind: TopItemKind::Spec(sp.clone()),
-            span: sp.path.span,
-        };
-        let spec_norm = canonical_top_item(&spec_pseudo);
 
         let mut h = Sha256::new();
         h.update(b"trout-spec-closure-v1\0");
@@ -276,7 +266,10 @@ pub fn compute_spec_lock(
         h.update(b"\0");
         h.update(spec_norm.as_bytes());
         h.update(b"\0");
-        for module in imports.iter().map(crate::stdlib::import_path) {
+        for module in file.imports.iter().map(crate::stdlib::import_path).chain(
+            sp.imports()
+                .filter_map(|i| i.resolved.as_ref().map(|b| b.module.clone())),
+        ) {
             if module.starts_with("std::")
                 && let Some(hash) = spec_closures.get(&module)
             {
@@ -383,6 +376,7 @@ fn canonical_top_item(item: &TopItem) -> String {
         span: item.span,
     };
     let sf = SourceFile {
+        lock_reads: Default::default(),
         std_module: None,
         bundled_std: false,
         package_id: None,
@@ -391,6 +385,27 @@ fn canonical_top_item(item: &TopItem) -> String {
         trailing_comments: Vec::new(),
     };
     format_file(&sf)
+}
+
+/// Linked inputs carry the reads observed in the declaration's lexical scope.
+fn append_lock_reads(file: &SourceFile, item: &TopItem, queue: &mut Vec<LockRead>) {
+    if let Some(reads) = file.lock_reads.get(&item.span.start) {
+        queue.extend_from_slice(reads);
+        return;
+    }
+    // The public syntax-only API has no module identities. Conservatively
+    // include candidates at either namespace for its legacy, unlinked inputs.
+    let mut names = Vec::new();
+    match item.kind {
+        TopItemKind::Spec(_) | TopItemKind::GhostFn(_) => {
+            names = extract_word_tokens(&canonical_top_item(item));
+        }
+        _ => referenced_by_layout_or_const(item, &mut names),
+    }
+    for name in names {
+        queue.push(LockRead::Type(name.clone()));
+        queue.push(LockRead::Value(name));
+    }
 }
 
 /// The binder has already selected the declaration for imported names. Follow
@@ -470,20 +485,6 @@ fn expr_refs(expr: &Expr, generics: &[GenericParam], out: &mut Vec<String>) {
         }
         _ => {}
     });
-}
-
-fn collect_spec_idents(sp: &SpecDecl, out: &mut BTreeSet<String>) {
-    let pseudo = TopItem {
-        comments: Vec::new(),
-        attrs: Vec::new(),
-        is_pub: true,
-        kind: TopItemKind::Spec(sp.clone()),
-        span: sp.path.span,
-    };
-    let text = canonical_top_item(&pseudo);
-    for tok in extract_word_tokens(&text) {
-        out.insert(tok);
-    }
 }
 
 fn extract_word_tokens(s: &str) -> Vec<String> {
