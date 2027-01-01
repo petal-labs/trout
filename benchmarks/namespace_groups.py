@@ -56,6 +56,25 @@ def measure(bins, root, count, error_at, env):
                 discover_ns=discover, index_ns=index, bind_ns=bind, units=units, reads=reads, **check)
 
 
+def check_tail(sides, roots, env):
+    """Repeat the smallest whole-process timing to distinguish p95 jitter from syntax cost."""
+    labels = list(sides)
+    samples = []
+    for i in range(-2, 120):
+        shift = i % len(labels)
+        times = {}
+        for label in labels[shift:] + labels[:shift]:
+            out, stats = bench.sample([sides[label] / "trout", "check", "--json", "main.tr"], roots[label], env)
+            bench.expect(not json.loads(out), out)
+            times[label] = stats["wall_ms"]
+        if i >= 0:
+            samples.append(times)
+    return dict(samples=samples, p95={
+        f"{a}-{b}": bench.concurrency.paired_delta_ci95(
+            [s[a] for s in samples], [s[b] for s in samples], stat="p95")
+        for a, b in (("parent", "repeat"), ("single", "group"))})
+
+
 def run(args):
     sides = {"parent": args.parent.resolve(), "repeat": args.parent.resolve(),
              "single": args.candidate.resolve(), "group": args.candidate.resolve()}
@@ -104,6 +123,8 @@ def run(args):
                     f"{a}-{b}": {s: bench.concurrency.paired_delta_ci95(values[a], values[b], stat=s)
                                  for s in ("median", "p95")}
                     for a, b in (("parent", "repeat"), ("parent", "single"), ("single", "group"))}
+            if count == 1:
+                cases["check_tail"] = check_tail(sides, roots, env)
             with gzip.open(args.output, "wt") as dest:
                 json.dump(report, dest, separators=(",", ":"))
             print(f"completed {count} imports", flush=True)
