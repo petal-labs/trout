@@ -175,6 +175,7 @@ impl Library {
         }
         let mut selected: BTreeSet<_> = self.explicit.keys().cloned().collect();
         let mut resolved = BTreeSet::new();
+        let mut chains = BTreeMap::<String, BTreeSet<(PathBuf, usize)>>::new();
         while let Some((name, from, span)) = requests.pop_front() {
             if !resolved.insert(name.clone()) {
                 continue;
@@ -225,6 +226,23 @@ impl Library {
                     prefix = module;
                 }
                 if let Some((module, target, file, site)) = redirect {
+                    let mut chain = chains.remove(&name).unwrap_or_default();
+                    if !chain.insert((file.clone(), site.start)) {
+                        return Err(error(format!(
+                            "cyclic public export in {name} at {}:{}..{}",
+                            file.display(),
+                            site.start,
+                            site.end
+                        )));
+                    }
+                    if !target.starts_with("std::") {
+                        return Err(error(format!(
+                            "standard module cannot import project path {target} at {}:{}",
+                            file.display(),
+                            site.start
+                        )));
+                    }
+                    chains.insert(target.clone(), chain);
                     requests.push_back((module, from, span));
                     requests.push_back((target, file, site));
                     continue;

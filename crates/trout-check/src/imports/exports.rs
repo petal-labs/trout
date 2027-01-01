@@ -56,6 +56,17 @@ impl Symbols {
                 let name = import.alias.as_deref().unwrap_or(import.path.last_ident());
                 let path = format!("{}::{name}", unit.module_key);
                 let source = self.absolute_import(unit, import)?;
+                if !unit.module_key.contains("::")
+                    && let Some(dep) = unit.dep_aliases.get(name)
+                    && dep != &source
+                {
+                    return Err(error(format!(
+                        "public name {path} at {}:{}..{} conflicts with dependency alias {name} for {dep}",
+                        unit.path.display(),
+                        import.span.start,
+                        import.span.end
+                    )));
+                }
                 let conflict = |file: &Path, span: Span| {
                     error(format!(
                         "competing public name {path} at {}:{}..{} and {}:{}..{}",

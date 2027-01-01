@@ -59,6 +59,8 @@ def artifacts(cli, root, wasm_rt):
     output, _ = bench.sample([cli, "verify", "--strict", "--json", *args], root, env)
     proof = json.loads(output)
     bench.expect(proof["verified"], "unproved benchmark fixture")
+    result["obligations"] = proof["total_obligations"]
+    result["reports"] = len(proof["reports"])
     result["proofs"] = sorted(r["symbol"] for r in proof["reports"] if r["has_obligations"])
     for target, flags in (("native", []), ("wasm", ["--target", "wasm32-unknown-unknown",
                                                    "--runtime-archive", wasm_rt])):
@@ -70,7 +72,14 @@ def artifacts(cli, root, wasm_rt):
         symbols = subprocess.check_output(["llvm-nm", "--defined-only", obj], text=True)
         calls = subprocess.check_output(["llvm-objdump", "-dr", obj], text=True).splitlines()[2:]
         subprocess.run(["llvm-strip", "-o", root / "stripped", binary], check=True)
-        result[target] = dict(stripped_bytes=(root / "stripped").stat().st_size,
+        if target == "native":
+            runtime = bench.describe_bench.measure_command([str(binary)], cwd=root, env=env)
+            bench.expect(runtime["returncode"] == 1, "unexpected native result")
+            result["runtime"] = {k: runtime[k] for k in ("maxrss_kib", "wall_ms", "returncode")}
+            sections = bench.run.elf_sections(binary)
+        else:
+            sections = subprocess.check_output(["llvm-size", "-A", binary], text=True).splitlines()[1:]
+        result[target] = dict(sections=sections, stripped_bytes=(root / "stripped").stat().st_size,
                               symbols=sorted(line.split()[-1] for line in symbols.splitlines() if line.strip()),
                               disassembly_hash=bench.digest(calls), build=measures,
                               cache_hit=json.loads(output)["object_cache_hit"])
@@ -86,16 +95,23 @@ def run(args):
                   wasm_rt=bench.run.sha256_file(wasm), native_rt=bench.run.sha256_file(Path(os.environ["TROUT_RT_ARCHIVE"])),
                   lock=bench.run.sha256_file(bench.ROOT / "Cargo.lock"),
                   affinity=sorted(os.sched_getaffinity(0)))
+    report["rustc"] = bench.command_version(["rustc", "-Vv"])
+    report["standard_library"] = bench.digest({p.relative_to(bench.ROOT / "std").as_posix(): bench.run.sha256_file(p)
+                                              for p in (bench.ROOT / "std").rglob("*.tr")})
     with tempfile.TemporaryDirectory() as tmp:
         for case in ("wide", "diamond", "1", "8", "32"):
             rows = []
-            data = report["cases"][case] = dict(samples=rows, comparison={})
+            data = report["cases"][case] = dict(samples=rows, comparison={}, fixture_hashes={})
             sides = {}
             for label, binary, public in (("parent", parent, False), ("direct", candidate, False),
                                           ("facade", candidate, True)):
                 root = Path(tmp) / case / label
                 manifest = fixture(root, case, public)
                 sides[label] = (binary, root, manifest)
+                data["fixture_hashes"][label] = bench.digest({p.relative_to(root).as_posix(): p.read_text()
+                                                             for p in root.rglob("*") if p.is_file()})
+            bench.expect(data["fixture_hashes"]["parent"] == data["fixture_hashes"]["direct"],
+                         "direct control inputs differ")
             sides["repeat"] = sides["parent"]
             orders = list(itertools.permutations(sides))
             for i in range(-2, args.rounds):
@@ -134,8 +150,9 @@ def run(args):
                         for field in ("stripped_bytes", "symbols", "disassembly_hash"):
                             bench.expect(data["artifacts"][side][target][field] ==
                                          data["artifacts"]["parent"][target][field], f"{side}/{target}/{field}")
-                    bench.expect(data["artifacts"][side]["proofs"] == data["artifacts"]["parent"]["proofs"],
-                                 "proof targets changed")
+                    for key in ("proofs", "obligations", "reports"):
+                        bench.expect(data["artifacts"][side][key] == data["artifacts"]["parent"][key],
+                                     f"changed proof {key}")
                 cli, root, manifest = sides["facade"]
                 env = dict(os.environ, TROUT_CACHE_DIR=str(root / "cache"))
                 call = [cli, "build", "--release", "--lto=off", "--cache-dir", root / "objects",
