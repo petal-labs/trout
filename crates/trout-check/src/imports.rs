@@ -554,6 +554,9 @@ impl Symbols {
     }
     fn import_target(&self, unit: &BoundUnit, i: &Import) -> Result<ImportTarget, ManifestError> {
         let full = self.absolute_import(unit, i)?;
+        if self.exports.is_empty() {
+            return self.lookup(&unit.module_key, &full, i.span);
+        }
         let canonical = self
             .expand_exports(&full, |_| false)
             .expect("complete export index");
@@ -593,6 +596,20 @@ impl Symbols {
                     "duplicate import alias {alias} at {} and {}",
                     other.use_span.start,
                     at()
+                )));
+            }
+            if file_scope
+                && !i.reexport
+                && !self.exports.is_empty()
+                && let Some(export) = self.exports.get(&format!("{}::{alias}", unit.module_key))
+                && overlaps(export.target.declaration.as_ref().map(|d| d.kind))
+            {
+                return Err(error(format!(
+                    "import alias {alias} at {} conflicts with public export at {}:{}..{}",
+                    at(),
+                    export.file.display(),
+                    export.target.use_span.start,
+                    export.target.use_span.end
                 )));
             }
             if file_scope
@@ -971,6 +988,16 @@ impl Bind<'_> {
             .chain([self.imports])
             .filter_map(|s| s.get(name))
             .flatten()
+            .chain(
+                (!self.symbols.exports.is_empty())
+                    .then(|| {
+                        self.symbols
+                            .exports
+                            .get(&format!("{}::{name}", self.module))
+                    })
+                    .flatten()
+                    .map(|e| &e.target),
+            )
             .find(|b| {
                 b.declaration
                     .as_ref()
@@ -1204,6 +1231,17 @@ impl Bind<'_> {
             && let Some(export) = self.symbols.exports.get(&format!("{owner}::{member}"))
             && let Some(d) = &export.target.declaration
         {
+            let expected = if end < p.segments.len() {
+                Space::Type
+            } else {
+                space
+            };
+            if d.kind.space() != expected {
+                return Err(error(format!(
+                    "wrong namespace for {owner}::{member} at {}..{}",
+                    p.span.start, p.span.end
+                )));
+            }
             self.record(d, p.span, p.segments.len() - end);
             if end == p.segments.len()
                 && let Some(path) = self.variant_path(d, p.span)

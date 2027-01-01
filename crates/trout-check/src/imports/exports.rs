@@ -150,6 +150,7 @@ impl Symbols {
                 let linked_name = target
                     .declaration
                     .as_ref()
+                    .filter(|d| d.kind == Kind::Function)
                     .map(|d| self.linked(&d.module, &d.name, d.kind.space()));
                 self.exports.insert(
                     path.clone(),
@@ -165,5 +166,34 @@ impl Symbols {
             }
         }
         Ok(())
+    }
+}
+
+impl ResolutionMap {
+    /// Add display paths to the public API without creating executable or proof declarations.
+    pub fn extend_public_surface(&self, surface: &mut Vec<crate::SurfaceFn>) {
+        if self.exports.is_empty() || surface.is_empty() {
+            return;
+        }
+        let signatures: BTreeMap<_, _> = surface
+            .iter()
+            .map(|s| (s.qualified_name.as_str(), s))
+            .collect();
+        let aliases: Vec<_> = self
+            .exports
+            .iter()
+            .filter_map(|(path, export)| {
+                let symbol = export.linked_name.as_deref()?;
+                let mut alias = (*signatures.get(symbol)?).clone();
+                alias.signature_summary = alias.signature_summary.replacen(
+                    &format!("fn {symbol}"),
+                    &format!("fn {path}"),
+                    1,
+                );
+                alias.qualified_name.clone_from(path);
+                Some(alias)
+            })
+            .collect();
+        surface.extend(aliases);
     }
 }

@@ -811,3 +811,143 @@ fn loading_a_sibling_does_not_introduce_its_enum_constructors() {
     let db = TroutDb::from_loose_files(&entry, &[]).unwrap();
     trout_mir::lower_to_mir("colors", &db.files(), &Default::default()).unwrap();
 }
+
+#[test]
+fn public_facade_preserves_consumer_types_symbols_and_proof_dependencies_after_move() {
+    let root = NativeScratch::create().unwrap();
+    write(
+        &root,
+        "trout.toml",
+        "[workspace]\nmembers=[\"app\",\"web\",\"engine\"]\n",
+    );
+    write(&root, "engine/trout.toml", &manifest("engine"));
+    write(
+        &root,
+        "web/trout.toml",
+        &(manifest("web") + "[dependencies]\ninner={package=\"engine\",path=\"../engine\"}\n"),
+    );
+    write(
+        &root,
+        "app/trout.toml",
+        &(manifest("app") + "[dependencies]\nweb={path=\"../web\"}\n"),
+    );
+    write(&root, "engine/src/main.tr", "");
+    write(
+        &root,
+        "engine/src/routing/mod.tr",
+        "pub struct Router { pub n: i64 }\n",
+    );
+    write(
+        &root,
+        "engine/src/routing/nested.tr",
+        "pub fn offset() -> i64 { 3 }\n",
+    );
+    write(
+        &root,
+        "web/src/main.tr",
+        "pub use api::Router\npub use api::Router as Reply\npub use api::score\npub use api::score as grade\npub use api::engine as route\n",
+    );
+    write(
+        &root,
+        "app/src/main.tr",
+        "use web::Router\nuse web::Reply\nuse web::score as s\nuse web::route::nested::offset\nuse web as w\nfn inspect(r: Reply) -> i64 { s(r) + w::grade(r) + offset() }\nfn main() ! IO { println(inspect(Router { n: 20 })) }\n",
+    );
+    let web = root.join("web");
+    let app = root.join("app");
+    let mut bindings = Vec::new();
+    for (filename, expected) in [("first", "43"), ("moved", "45")] {
+        write(
+            &web,
+            &format!("src/{filename}.tr"),
+            &format!(
+                "use inner::routing::Router\npub fn score(r: Router) -> i64 {{ r.n + {} }}\n",
+                if filename == "first" { 0 } else { 1 }
+            ),
+        );
+        write(
+            &web,
+            "src/api.tr",
+            &format!(
+                "pub use inner::routing as engine\npub use inner::routing::Router\npub use {filename}::score\n"
+            ),
+        );
+        let mut db = TroutDb::new();
+        let project = resolve_project(&app).unwrap();
+        let ctx = IndexContext::project(&project).unwrap();
+        db.set_resolved_project(project);
+        let exports = db.resolutions().exports();
+        let score = &exports["web::score"].target;
+        assert_eq!(
+            score.declaration_id(&ctx),
+            exports["web::grade"].target.declaration_id(&ctx)
+        );
+        assert!(score.definition.ends_with(format!("{filename}.tr")));
+        assert_eq!(
+            exports["web::Router"].target.declaration_id(&ctx),
+            exports["web::Reply"].target.declaration_id(&ctx)
+        );
+        let surface = db.check(Default::default()).surface;
+        assert!(
+            surface.iter().any(|s| s.qualified_name == "web::grade"
+                && s.signature_summary.contains("fn web::grade(")),
+            "{surface:?}"
+        );
+        bindings.push(db.proof_bindings()["inspect"].clone());
+        let output = Command::new(env!("CARGO_BIN_EXE_trout"))
+            .current_dir(&app)
+            .env("TROUT_CACHE_DIR", root.join("cache"))
+            .args(["run", "--manifest", "trout.toml"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
+        fs::remove_file(web.join(format!("src/{filename}.tr"))).unwrap();
+    }
+    assert_ne!(bindings[0], bindings[1]);
+}
+
+#[test]
+fn invalid_public_exports_identify_the_binding_and_cause() {
+    let root = NativeScratch::create().unwrap();
+    write(&root, "trout.toml", &manifest("lib"));
+    write(
+        &root,
+        "src/owner.tr",
+        "fn hidden() {}\npub(package) fn internal() {}\npub fn visible() {}\n",
+    );
+    for (src, fragments) in [
+        (
+            "pub use owner::hidden as leak",
+            vec!["hidden", "owner.tr:", "main.tr:"],
+        ),
+        (
+            "pub use owner::internal as leak",
+            vec!["internal", "owner.tr:", "main.tr:"],
+        ),
+        (
+            "pub use owner::visible as alias\npub use owner::visible as alias",
+            vec!["competing", "alias", "main.tr:"],
+        ),
+        (
+            "pub use owner::visible as alias\npub fn alias() {}",
+            vec!["competing", "alias", "main.tr:"],
+        ),
+        (
+            "pub use b as a\npub use a as b",
+            vec!["cyclic public export", "lib::a", "lib::b", "main.tr:"],
+        ),
+    ] {
+        write(&root, "src/main.tr", src);
+        let error = resolve_project(&root)
+            .err()
+            .expect("expected invalid facade")
+            .message;
+        for part in fragments {
+            assert!(error.contains(part), "{src}: {error}");
+        }
+    }
+}

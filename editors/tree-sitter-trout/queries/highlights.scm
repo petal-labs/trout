@@ -91,6 +91,7 @@
 ] @keyword
 
 (visibility) @keyword
+(public_use_declaration "pub" @keyword)
 
 ; Receiver
 (self) @variable.builtin

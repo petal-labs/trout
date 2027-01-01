@@ -1514,6 +1514,24 @@ fn spec_closure_for_files(
     for ((rel, _), ast) in tr_files.iter().zip(&asts) {
         h.update(rel.as_bytes());
         h.update(b"\0");
+        let exports: BTreeSet<_> = ast
+            .imports
+            .iter()
+            .filter(|i| i.reexport)
+            .map(|i| {
+                (
+                    i.alias.as_deref().unwrap_or(i.path.last_ident()),
+                    crate::stdlib::import_path(i),
+                )
+            })
+            .collect();
+        for (name, target) in exports {
+            h.update(b"pub use\0");
+            h.update(name.as_bytes());
+            h.update(b"\0");
+            h.update(target.as_bytes());
+            h.update(b"\0");
+        }
         for item in &ast.items {
             if item.visibility.is_public()
                 || matches!(item.kind, TopItemKind::Spec(_) | TopItemKind::GhostFn(_))

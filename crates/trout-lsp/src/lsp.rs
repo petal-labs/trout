@@ -730,31 +730,40 @@ fn build_definition(state: &LspState, uri: &str, pos: (usize, usize)) -> JsonVal
         return JsonVal::Null;
     };
 
-    // 1. If cursor is on `use <module_name>`, jump directly to `<src_dir>/<module_name>.tr`!
-    if prefix == "use" || prefix.ends_with(" use") {
-        let suffix = format!("/{word}.tr");
-        if let Some(target_uri) = state.raw_docs.keys().find(|u| u.ends_with(&suffix)) {
-            let map = EditorMap::new(target_uri, &state.raw_docs[target_uri]);
-            return make_location(target_uri, Span::new(0, 0), &map);
-        }
-    }
-
-    // The binder records the original definition before replacing a qualified path or alias.
+    // Imports, public aliases and their uses all navigate to the canonical definition.
     let offset = crate::positions::lsp_pos_to_offset(src, pos.0, pos.1);
     let path = state.binding_path(uri);
-    if let Some((_, reference)) =
-        state.db.resolutions().references(&path).find(|(span, r)| {
-            span.start <= offset && offset < span.end && r.remaining_segments == 0
-        })
-    {
-        let dest = &reference.declaration.file;
+    let resolutions = state.db.resolutions();
+    let imported = resolutions
+        .imports()
+        .get(&path)
+        .into_iter()
+        .flat_map(|scope| scope.values().flatten())
+        .find(|target| target.use_span.start <= offset && offset < target.use_span.end)
+        .map(|target| {
+            (
+                &target.definition,
+                target
+                    .declaration
+                    .as_ref()
+                    .map_or(Span::default(), |d| d.span),
+            )
+        });
+    let resolved = imported.or_else(|| {
+        resolutions
+            .references(&path)
+            .find(|(span, r)| {
+                span.start <= offset && offset < span.end && r.remaining_segments == 0
+            })
+            .map(|(_, r)| (&r.declaration.file, r.declaration.span))
+    });
+    if let Some((dest, declaration)) = resolved {
         let target_uri = if dest.is_absolute() {
             trout_check::paths::file_uri(dest)
         } else {
             dest.display().to_string()
         };
         if let Some(source) = state.raw_docs.get(&target_uri) {
-            let declaration = reference.declaration.span;
             let span = state
                 .db
                 .parsed_entries()
