@@ -1,15 +1,15 @@
 # Trout standard library
 
-Import a module with `use std::name`. An optional `as` alias applies only to the importing file. This example trims a UTF-8 string, builds a greeting in a caller-owned pool, and writes it to stdout.
+Import a module with `use std::name`. Use a module alias to qualify several calls, or import a single function under a local name such as `clean_text`. This example trims a UTF-8 string, builds a greeting in a caller-owned pool, and writes it to stdout.
 
 ```trout
-use std::str as text
+use std::str::trim as clean_text
 use std::fmt
 use std::io
 
 fn main() -> i64 ! IO {
     pool p = StackPool::fixed(128)
-    let greeting = match fmt::concat(mut p, "Hello, ", text::trim("  Trout  ")) {
+    let greeting = match fmt::concat(mut p, "Hello, ", clean_text("  Trout  ")) {
         Ok(s) => s,
         Err(_) => return 1,
     }

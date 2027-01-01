@@ -6,8 +6,8 @@ pub struct TaskNode {
 }
 
 pub struct TaskGraph {
-    nodes: SlotPool[TaskNode],
-    dep_edges: SlicePool[DetachedHandle[TaskNode]],
+    pub nodes: SlotPool[TaskNode],
+    pub dep_edges: SlicePool[DetachedHandle[TaskNode]],
 }
 
 impl TaskGraph {

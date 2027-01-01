@@ -1,6 +1,6 @@
 # File-based modules and declaration identity
 
-This alpha addendum specifies the target of [#391](https://github.com/petal-labs/trout/issues/391). P0 covers file ownership, binding and the identity used by the checker, verifier and backends. P1 adds visibility enforcement, grouped imports and public re-exports. Programs below describe the cutover target. The pre-series compiler still rejects some of them.
+This development-branch addendum specifies file ownership, name resolution, declaration identity, visibility and public re-exports as implemented in [#391](https://github.com/petal-labs/trout/issues/391). The [v0.1 specification](spec-v0.1.md) records the frozen grammar. For an introduction using a shipped package, see [File modules and imports](book/src/packages-and-workspaces.md#file-modules-and-imports).
 
 ## Which file owns a name?
 
