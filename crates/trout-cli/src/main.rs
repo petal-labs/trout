@@ -2959,7 +2959,7 @@ fn object_fingerprint(mir: &trout_mir::MirModule) -> String {
     hash.update(&(mir.functions.len() as u64).to_le_bytes());
     for function in &mir.functions {
         frame(&mut hash, format!("{function:?}").as_bytes());
-        if let Some(origin) = mir.origins.get(&function.export_name) {
+        if let Some(origin) = mir.origins.get(function.export_name.as_str()) {
             frame(&mut hash, &origin.id.encode());
             hash.update(&(origin.reads.len() as u64).to_le_bytes());
             for read in &origin.reads {

@@ -287,7 +287,7 @@ pub enum MirStmt {
     /// General direct function call supporting scalars, aggregates (via `PtrI64`), and recursion.
     Call {
         dst: Option<String>,
-        callee: String,
+        callee: InstanceSymbol,
         args: Vec<(MirOperand, MirType)>,
     },
     /// Host stdout helpers used by `trout run` and differential execution tests.
@@ -392,7 +392,7 @@ pub enum MirStmt {
         len: MirOperand,
     },
     CallSliceFn {
-        callee: String,
+        callee: InstanceSymbol,
         xs_ptr: String,
         xs_len: MirOperand,
         pool: String,
@@ -442,10 +442,39 @@ pub struct MirExternFn {
     pub ret_ty: MirType,
 }
 
+/// Fully resolved physical instance. The same key addresses the declaration in
+/// `MirModule::origins` and the symbol emitted or imported by either backend.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct InstanceSymbol(String);
+
+impl InstanceSymbol {
+    pub fn linkage(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for InstanceSymbol {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for InstanceSymbol {
+    fn from(value: &str) -> Self {
+        Self(value.into())
+    }
+}
+
+impl std::borrow::Borrow<str> for InstanceSymbol {
+    fn borrow(&self) -> &str {
+        self.linkage()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirModule {
     /// Keyed by the physical instance symbol used by calls in both native backends.
-    pub origins: BTreeMap<String, std::sync::Arc<trout_check::identity::BoundDefinition>>,
+    pub origins: BTreeMap<InstanceSymbol, std::sync::Arc<trout_check::identity::BoundDefinition>>,
     pub name: String,
     pub functions: Vec<MirFn>,
     pub extern_fns: Vec<MirExternFn>,
@@ -466,7 +495,12 @@ impl MirModule {
         self.origins = self
             .functions
             .iter()
-            .filter_map(|f| Some((f.export_name.clone(), definitions.get(&f.name)?.clone())))
+            .filter_map(|f| {
+                Some((
+                    f.export_name.clone().into(),
+                    definitions.get(&f.name)?.clone(),
+                ))
+            })
             .collect();
     }
 
@@ -636,44 +670,31 @@ fn lower_to_mir_internal(
     let names = trout_check::callable_keys::CallableNames::index(files);
     for f in files {
         for item in &f.items {
-            match &item.kind {
-                TopItemKind::Fn(decl) => {
-                    if let Some(mfn) = try_lower_slice_kernel(
-                        &decl.sig.name,
-                        &decl.sig.name,
-                        "prefix_sums",
-                        decl,
-                        *proven_symbols.get(&decl.sig.name).unwrap_or(&false),
-                    )? {
-                        specialized_exports.insert(mfn.export_name.clone());
-                        let mut mfn = mfn;
-                        mfn.exported = f.std_module.is_none() && item.is_pub;
-                        functions.push(mfn);
-                    }
+            let TopItemKind::Impl(imp) = &item.kind else {
+                continue;
+            };
+            let owner = imp.path.owner_key();
+            if imp.for_type.is_some() || !matches!(owner.as_ref(), "math::prefix" | "math::stats") {
+                continue;
+            }
+            for member in &imp.members {
+                let ImplMemberKind::Fn(decl) = &member.kind else {
+                    continue;
+                };
+                if trout_check::callable_keys::has_receiver(&decl.sig) {
+                    continue;
                 }
-                TopItemKind::Impl(imp) => {
-                    for m in &imp.members {
-                        if let ImplMemberKind::Fn(decl) = &m.kind {
-                            let qname =
-                                trout_check::callable_keys::member_symbol(imp, &decl.sig.name);
-                            let proven = *proven_symbols.get(&qname).unwrap_or(&false);
-                            if trout_check::callable_keys::has_receiver(&decl.sig) {
-                                continue;
-                            }
-                            let symbol = names.static_member_linkage(imp, &decl.sig.name);
-                            let prefix = names.static_member_linkage(imp, "prefix_sums");
-                            if let Some(mfn) =
-                                try_lower_slice_kernel(&qname, &symbol, &prefix, decl, proven)?
-                            {
-                                specialized_exports.insert(mfn.export_name.clone());
-                                let mut mfn = mfn;
-                                mfn.exported = f.std_module.is_none() && m.is_pub;
-                                functions.push(mfn);
-                            }
-                        }
-                    }
+                let qname = trout_check::callable_keys::member_symbol(imp, &decl.sig.name);
+                let proven = proven_symbols.get(&qname).copied().unwrap_or(false);
+                let symbol = names.static_member_linkage(imp, &decl.sig.name);
+                let prefix = names.static_member_linkage(imp, "prefix_sums");
+                if let Some(mut function) =
+                    try_lower_slice_kernel(&qname, &symbol, &prefix, decl, proven)?
+                {
+                    specialized_exports.insert(function.export_name.clone());
+                    function.exported = f.std_module.is_none() && member.is_pub;
+                    functions.push(function);
                 }
-                _ => {}
             }
         }
     }
@@ -808,7 +829,18 @@ fn try_lower_slice_kernel(
 
 fn has_pool_guard_calling_prefix_sums(blk: &Block) -> bool {
     let dbg = format!("{blk:?}");
-    dbg.contains("remaining") && dbg.contains("layout_of") && dbg.contains("prefix_sums")
+    let Some(Expr {
+        kind: ExprKind::Call { callee, args },
+        ..
+    }) = blk.tail.as_deref()
+    else {
+        return false;
+    };
+    matches!(&callee.kind, ExprKind::Ident(name) if name == "Ok")
+        && matches!(args.as_slice(), [arg] if matches!(&arg.expr.kind, ExprKind::Call { callee, .. }
+            if matches!(&callee.kind, ExprKind::Path(path) if path.owner_key() == "math::prefix::prefix_sums")))
+        && dbg.contains("remaining")
+        && dbg.contains("layout_of")
 }
 
 fn has_prefix_loop(blk: &Block) -> bool {
@@ -1287,7 +1319,7 @@ fn build_try_prefix_sums_mir(
         MirBlock {
             label: "call_inner".into(),
             stmts: vec![MirStmt::CallSliceFn {
-                callee: format!("trout_{prefix_sums}"),
+                callee: format!("trout_{prefix_sums}").into(),
                 xs_ptr: "xs_ptr".into(),
                 xs_len: MirOperand::Local("xs_len".into()),
                 pool: "pool".into(),

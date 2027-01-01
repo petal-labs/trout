@@ -610,6 +610,7 @@ fn lower_fn_to_clif(
                     builder.def_var(vars[dst], code);
                 }
                 MirStmt::Call { dst, callee, args } => {
+                    let callee = callee.linkage();
                     let callee_id = *func_ids
                         .get(callee)
                         .ok_or_else(|| err(format!("unknown callee `{callee}`")))?;
@@ -844,6 +845,7 @@ fn lower_fn_to_clif(
                     pool,
                     out_res,
                 } => {
+                    let callee = callee.linkage();
                     let callee_id = *func_ids
                         .get(callee)
                         .ok_or_else(|| err(format!("unknown callee `{callee}`")))?;

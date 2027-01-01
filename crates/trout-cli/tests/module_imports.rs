@@ -617,8 +617,20 @@ impl b::S {
             ["7", "11"]
         );
     }
-    let legacy = "fn read_s(s: S) -> i64 { s.read() }\nfn main() ! IO { println(read_s(a::S::new()) + a::S()) }";
-    assert_eq!(run(format!("{left}\n{legacy}")).trim(), "10");
+    let explicit = "fn read_s(s: a::S) -> i64 { s.read() }\nfn main() ! IO { println(read_s(a::S::new()) + a::S()) }";
+    assert_eq!(run(format!("{left}\n{explicit}")).trim(), "10");
+    write(
+        &root,
+        "main.tr",
+        &format!("{left}\nfn read_s(s: S) -> i64 {{ s.read() }}"),
+    );
+    let error = TroutDb::from_loose_files(&root.join("main.tr"), &[])
+        .err()
+        .unwrap();
+    assert!(
+        error.contains("qualify it with its declaring spec"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -678,16 +690,31 @@ fn module_entry_and_retargeted_calls_keep_their_owners_in_mir_and_cached_objects
             .find(|r| r.name.name == "main")
             .unwrap();
         let mut mir = trout_mir::lower_to_mir("entry", &db.files(), &Default::default()).unwrap();
-        mir.bind_origins(defs.clone());
-        assert!(
-            mir.origins
-                .iter()
-                .any(|(export, def)| export != "trout_main" && def.id == *selected)
-        );
+        let selected = selected.clone();
+        mir.bind_origins(defs);
+        let entry = mir
+            .functions
+            .iter()
+            .find(|f| f.export_name == "trout_main")
+            .unwrap();
+        let target = entry
+            .blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .find_map(|stmt| {
+                if let trout_mir::MirStmt::Call { callee, .. } = stmt {
+                    Some(callee)
+                } else {
+                    None
+                }
+            })
+            .expect("entry calls selected sibling");
+        assert_eq!(mir.origins[target].id, selected);
         assert_eq!(
             trout_mir::interp::run_mir_main(&mir, 1000).unwrap().stdout,
             [expected.to_string()]
         );
+        let executable = format!("program{}", std::env::consts::EXE_SUFFIX);
         let build = Command::new(env!("CARGO_BIN_EXE_trout"))
             .current_dir(&*root)
             .args([
@@ -697,7 +724,7 @@ fn module_entry_and_retargeted_calls_keep_their_owners_in_mir_and_cached_objects
                 "--cache-dir",
                 "cache",
                 "-o",
-                "program",
+                &executable,
                 "main.tr",
             ])
             .output()
@@ -711,7 +738,7 @@ fn module_entry_and_retargeted_calls_keep_their_owners_in_mir_and_cached_objects
             String::from_utf8_lossy(&build.stdout)
                 .contains(&format!("\"object_cache_hit\": {hit}"))
         );
-        let run = Command::new(root.join("program")).output().unwrap();
+        let run = Command::new(root.join(executable)).output().unwrap();
         assert!(run.status.success());
         assert_eq!(
             String::from_utf8(run.stdout).unwrap().trim(),

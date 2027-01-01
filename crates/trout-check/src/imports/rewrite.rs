@@ -148,7 +148,9 @@ impl Bind<'_> {
             }
             TopItemKind::Impl(d) => {
                 self.generics(&mut d.generics)?;
+                let scope = d.path.owner_key().into_owned();
                 self.path(&mut d.path, Space::Type)?;
+                self.spec_scope = scope;
                 for a in &mut d.path_args {
                     if let TypeArg::Type(t) = a {
                         self.ty(t)?;
@@ -177,6 +179,7 @@ impl Bind<'_> {
                     }
                 }
                 self.member_scope.clear();
+                self.spec_scope.clear();
             }
             TopItemKind::Spec(d) => {
                 let imports = self.spec_imports.take();
@@ -235,9 +238,7 @@ impl Bind<'_> {
                             self.expr(&mut c.value)?;
                         }
                         SpecMemberKind::Struct(d) => {
-                            d.name =
-                                self.symbols
-                                    .nested_type(self.module, &self.spec_scope, &d.name);
+                            d.name = nested_type(self.module, &self.spec_scope, &d.name);
                             let params = self.type_params.clone();
                             self.generics(&mut d.generics)?;
                             for field in &mut d.fields {
@@ -255,9 +256,7 @@ impl Bind<'_> {
                             self.type_params = params;
                         }
                         SpecMemberKind::Enum(d) => {
-                            d.name =
-                                self.symbols
-                                    .nested_type(self.module, &self.spec_scope, &d.name);
+                            d.name = nested_type(self.module, &self.spec_scope, &d.name);
                             let params = self.type_params.clone();
                             self.generics(&mut d.generics)?;
                             for v in &mut d.variants {

@@ -5608,7 +5608,7 @@ impl<'a> FnLowerer<'a> {
             mir_args.push((MirOperand::Local(out_ptr.clone()), MirType::PtrI64));
             self.emit(MirStmt::Call {
                 dst: None,
-                callee: callee_export,
+                callee: callee_export.into(),
                 args: mir_args,
             });
             LoweredVal::AggregatePtr {
@@ -5618,7 +5618,7 @@ impl<'a> FnLowerer<'a> {
         } else if callee_ret_ty == ResolvedTy::Unit {
             self.emit(MirStmt::Call {
                 dst: None,
-                callee: callee_export,
+                callee: callee_export.into(),
                 args: mir_args,
             });
             LoweredVal::Unit
@@ -5627,7 +5627,7 @@ impl<'a> FnLowerer<'a> {
             let dst = self.fresh_local("call_v", mty);
             self.emit(MirStmt::Call {
                 dst: Some(dst.clone()),
-                callee: callee_export,
+                callee: callee_export.into(),
                 args: mir_args,
             });
             LoweredVal::Scalar {
@@ -6295,19 +6295,19 @@ impl<'a> FnLowerer<'a> {
                 call_args.push((MirOperand::Local(out_p.clone()), MirType::PtrI64));
                 self.emit(MirStmt::Call {
                     dst: None,
-                    callee: callee_export,
+                    callee: callee_export.into(),
                     args: call_args,
                 });
             } else if let Some(ref sdst) = scalar_ret_loc {
                 self.emit(MirStmt::Call {
                     dst: Some(sdst.clone()),
-                    callee: callee_export,
+                    callee: callee_export.into(),
                     args: call_args,
                 });
             } else {
                 self.emit(MirStmt::Call {
                     dst: None,
-                    callee: callee_export,
+                    callee: callee_export.into(),
                     args: call_args,
                 });
             }
@@ -6363,7 +6363,7 @@ impl<'a> FnLowerer<'a> {
         if ret_ty == ResolvedTy::Unit {
             self.emit(MirStmt::Call {
                 dst: None,
-                callee: wrapper_name,
+                callee: wrapper_name.into(),
                 args: mir_args,
             });
             Ok(LoweredVal::Unit)
@@ -6371,7 +6371,7 @@ impl<'a> FnLowerer<'a> {
             let dst = self.fresh_local("ffi_r", ret_ty.scalar_mir_type());
             self.emit(MirStmt::Call {
                 dst: Some(dst.clone()),
-                callee: wrapper_name,
+                callee: wrapper_name.into(),
                 args: mir_args,
             });
             Ok(LoweredVal::Scalar {
@@ -6488,7 +6488,7 @@ fn synthesize_ffi_wrapper(
     let ret_val_local = if ret_ty == ResolvedTy::Unit {
         lowerer.emit(MirStmt::Call {
             dst: None,
-            callee: sig.name.clone(),
+            callee: sig.name.clone().into(),
             args: fwd_args,
         });
         None
@@ -6496,7 +6496,7 @@ fn synthesize_ffi_wrapper(
         let rloc = lowerer.fresh_local("ffi_ret", mir_ret_ty);
         lowerer.emit(MirStmt::Call {
             dst: Some(rloc.clone()),
-            callee: sig.name.clone(),
+            callee: sig.name.clone().into(),
             args: fwd_args,
         });
         lowerer.vars.insert(
