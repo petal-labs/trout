@@ -42,6 +42,7 @@ pub struct Namespace {
     modules: BTreeSet<String>,
     module_aliases: BTreeMap<String, String>,
     by_id: BTreeMap<DeclarationId, usize>,
+    source_ids: BTreeMap<PathBuf, BTreeMap<usize, usize>>,
     occurrences: BTreeMap<PathBuf, BTreeMap<usize, Occurrence>>,
     dependencies: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -155,13 +156,17 @@ impl Namespace {
             for (d, loc) in by_file.remove(file).unwrap_or_default() {
                 let name = &d.id.name;
                 let mut canonical = owner.to_string();
-                let chain = &name.owner;
+                let scope = name.owner.as_ref();
+                let chain = scope
+                    .iter()
+                    .position(|s| s == "@for")
+                    .map_or(scope, |i| &scope[i + 1..]);
                 if let Some(end) = chain.iter().position(|s| s == "@end") {
                     if let Some(associated) = chain.get(5..end).and_then(|p| p.last()) {
                         canonical.push_str("::");
                         canonical.push_str(associated);
                     }
-                } else if let [tag, en] = chain.as_ref()
+                } else if let [tag, en] = chain
                     && tag == "@enum"
                 {
                     canonical.push_str("::");
@@ -193,6 +198,13 @@ impl Namespace {
                     })
                     .collect();
                 let n = result.symbols.len();
+                for site in d.signature.iter().chain(&d.definition) {
+                    result
+                        .source_ids
+                        .entry(site.file.to_path_buf())
+                        .or_default()
+                        .insert(site.span.start, n);
+                }
                 result.paths.entry(canonical.clone()).or_default().push(n);
                 result.by_id.insert(d.id.clone(), n);
                 result.symbols.push(Symbol {
@@ -250,6 +262,35 @@ impl Namespace {
                             && let Some(&n) = result.by_id.get(&id)
                         {
                             owners.insert(n);
+                        }
+                    }
+                    if let Some(spec) = map
+                        .reference(file, imp.path.span)
+                        .and_then(|r| r.declaration.declaration_id(&ctx))
+                        .and_then(|id| result.by_id.get(&id).copied())
+                    {
+                        for m in &imp.members {
+                            let Some(&body) = result
+                                .source_ids
+                                .get(file)
+                                .and_then(|ids| ids.get(&m.span.start))
+                            else {
+                                continue;
+                            };
+                            let path = format!(
+                                "{}::{}",
+                                result.symbols[spec].canonical, result.symbols[body].id.name.name
+                            );
+                            if let Some(ids) = result.paths.get(&path) {
+                                for &id in ids {
+                                    if id != body && result.symbols[id].signature.is_some() {
+                                        result.symbols[id].implementations.push(Location {
+                                            file: Arc::from(file),
+                                            span: m.span,
+                                        });
+                                    }
+                                }
+                            }
                         }
                     }
                     for n in owners {
@@ -332,14 +373,25 @@ impl Namespace {
             .resolved_imports()
             .get(file)
             .and_then(|s| s.get(head))
-            .and_then(|t| t.iter().find(|t| t.declaration.is_none()));
+            .and_then(|targets| targets.first());
         let prefix = imported.map_or_else(
-            || self.absolute(owner, qualifier),
-            |t| {
-                if tail.is_empty() {
-                    t.module.clone()
+            || {
+                let local = format!("{owner}::{qualifier}");
+                if self.paths.contains_key(&local) {
+                    local
                 } else {
-                    format!("{}::{tail}", t.module)
+                    self.absolute(owner, qualifier)
+                }
+            },
+            |t| {
+                let path = t
+                    .declaration
+                    .as_ref()
+                    .map_or_else(|| t.module.clone(), |d| format!("{}::{}", d.module, d.name));
+                if tail.is_empty() {
+                    path
+                } else {
+                    format!("{path}::{tail}")
                 }
             },
         );

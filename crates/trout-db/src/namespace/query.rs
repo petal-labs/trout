@@ -180,15 +180,19 @@ impl Namespace {
                 let sym = symbol.ok_or("Q0401: missing declaration selector")?;
                 if let Some(n) = self.select_visible(sym, None)? {
                     let s = &self.symbols[n];
+                    let suffix = format!("::{sym}");
+                    let public_path = if sym.contains("::") {
+                        sym
+                    } else if s.canonical.ends_with(&suffix) {
+                        &s.canonical
+                    } else {
+                        self.paths
+                            .iter()
+                            .find(|(p, ids)| p.ends_with(&suffix) && ids.contains(&n))
+                            .map_or(&s.canonical, |(p, _)| p)
+                    };
                     if op == "declaration" {
-                        rows.push(self.symbol_json(
-                            n,
-                            if sym.contains("::") {
-                                sym
-                            } else {
-                                &s.canonical
-                            },
-                        ));
+                        rows.push(self.symbol_json(n, public_path));
                     } else {
                         let locations: Vec<_> = if op == "references" {
                             self.occurrences()
@@ -208,7 +212,7 @@ impl Namespace {
                                 .collect()
                         };
                         rows.push(object([
-                            ("declaration", self.symbol_json(n, &s.canonical)),
+                            ("declaration", self.symbol_json(n, public_path)),
                             ("locations", Array(locations)),
                         ]));
                     }

@@ -29,7 +29,7 @@ fn ident(t: &Token) -> Option<&str> {
     }
 }
 struct Binding {
-    name: String,
+    module: Option<String>,
     key: RenameKey,
     symbol: Option<usize>,
     scope: Span,
@@ -173,7 +173,15 @@ impl Namespace {
                     continue;
                 };
                 bindings.entry(name.into()).or_default().push(Binding {
-                    name: name.into(),
+                    module: target
+                        .filter(|t| t.declaration.is_none())
+                        .map(|t| t.module.clone())
+                        .or_else(|| {
+                            i.resolved
+                                .as_ref()
+                                .filter(|r| r.member.is_none())
+                                .map(|r| r.module.clone())
+                        }),
                     key,
                     symbol: n,
                     scope,
@@ -194,6 +202,21 @@ impl Namespace {
                 let Some(end) = parts.len().checked_sub(r.remaining_segments + 1) else {
                     continue;
                 };
+                if let Some((owner, member)) = r.member_location()
+                    && let Some(&member_id) = self
+                        .source_ids
+                        .get(owner)
+                        .and_then(|ids| ids.get(&member.start))
+                    && let Some((_, sp)) = parts.get(end + 1)
+                {
+                    self.record(
+                        file,
+                        *sp,
+                        Some(member_id),
+                        RenameKey::Declaration(member_id),
+                        false,
+                    );
+                }
                 let (leaf, token) = parts[end];
                 // Imports and declarations have already been recorded with precise binding roles.
                 if self.at(file, token.start).is_some() {
@@ -218,11 +241,6 @@ impl Namespace {
                         b.key.clone()
                     } else {
                         self.record(file, parts[0].1, None, b.key.clone(), false);
-                        let module = map
-                            .imports()
-                            .get(file)
-                            .and_then(|s| s.get(&b.name))
-                            .and_then(|v| v.iter().find(|t| t.declaration.is_none()));
                         let suffix = parts[1..=end]
                             .iter()
                             .map(|p| p.0)
@@ -231,7 +249,7 @@ impl Namespace {
                         source_key(
                             self.expand_module(&format!(
                                 "{}::{suffix}",
-                                module.map_or(head, |t| t.module.as_str())
+                                b.module.as_deref().unwrap_or(head)
                             )),
                             n,
                         )

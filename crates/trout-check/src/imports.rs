@@ -85,6 +85,13 @@ pub struct Reference {
     member: Option<Arc<SpecItem>>,
 }
 
+impl Reference {
+    /// The associated member selected after the owning type or spec, when available.
+    pub fn member_location(&self) -> Option<(&Path, Span)> {
+        self.member.as_ref().map(|m| (m.file.as_ref(), m.span))
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ResolutionMap {
     imports: ImportMap,

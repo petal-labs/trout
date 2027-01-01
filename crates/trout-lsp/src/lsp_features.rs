@@ -1260,8 +1260,10 @@ fn collect_identifier_occurrences(
     cursor_span: Span,
     rename: bool,
 ) -> Vec<(String, Span)> {
-    if let Ok(ns) = state.db.namespace()
-        && let Some(target) = ns.at(&state.binding_path(uri), cursor_span.start)
+    let path = state.binding_path(uri);
+    let namespace = state.db.namespace().ok();
+    if let Some(ns) = namespace
+        && let Some(target) = ns.at(&path, cursor_span.start)
     {
         return ns
             .occurrences()
@@ -1287,14 +1289,10 @@ fn collect_identifier_occurrences(
     tokens
         .into_iter()
         .filter(|t| {
-            state
-                .db
-                .namespace()
-                .ok()
-                .is_none_or(|ns| ns.at(&state.binding_path(uri), t.span.start).is_none())
-                && scope.start <= t.span.start
+            scope.start <= t.span.start
                 && t.span.end <= scope.end
-                && matches!(&t.kind,TokenKind::Ident(n) if n==name)
+                && matches!(&t.kind, TokenKind::Ident(n) if n == name)
+                && namespace.is_none_or(|ns| ns.at(&path, t.span.start).is_none())
         })
         .map(|t| (uri.to_owned(), t.span))
         .collect()
@@ -1356,7 +1354,17 @@ pub fn build_references(
     let mut locs = Vec::new();
     for (doc_uri, sp) in hits {
         if let Some(doc_src) = state.raw_docs.get(&doc_uri) {
-            if !include_decl && is_declaration_token(doc_src, sp, &word) {
+            if !include_decl
+                && state
+                    .db
+                    .namespace()
+                    .ok()
+                    .and_then(|ns| ns.at(&state.binding_path(&doc_uri), sp.start))
+                    .map_or_else(
+                        || is_declaration_token(doc_src, sp, &word),
+                        |o| o.definition,
+                    )
+            {
                 continue;
             }
             let map = EditorMap::new(&doc_uri, doc_src);
