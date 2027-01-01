@@ -288,7 +288,8 @@ impl ResolvedWorkspace {
         }
         let bound_units = packages.into_iter().rev().flatten().collect();
 
-        let (linked_all, imports) = crate::stdlib::link_bound(bound_units)?;
+        let (linked_all, imports) =
+            crate::stdlib::link_bound(bound_units, requested.remove("std").unwrap_or_default())?;
 
         // Effective manifest merges member's package/entry with root's verify & trust settings
         let mut eff_manifest = member.manifest.clone();

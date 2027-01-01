@@ -951,3 +951,60 @@ fn invalid_public_exports_identify_the_binding_and_cause() {
         }
     }
 }
+
+#[test]
+fn a_public_module_alias_discovers_standard_descendants() {
+    let root = NativeScratch::create().unwrap();
+    write(&root, "api.tr", "pub use std::bytes as buffer\n");
+    write(
+        &root,
+        "main.tr",
+        "use api::buffer::codec::signed16 as signed\nfn main() -> i16 { signed(1) }\n",
+    );
+    let db = TroutDb::from_loose_files(&root.join("main.tr"), &[]).unwrap();
+    let exports = db.resolutions().exports();
+    assert_eq!(exports["<loose>::api::buffer"].target.module, "std::bytes");
+    let imports = db.resolved_imports();
+    let binding = &imports[&root.join("main.tr").canonicalize().unwrap()]["signed"][0];
+    assert_eq!(binding.module, "std::bytes::codec");
+}
+
+#[test]
+fn reexported_dependency_requires_original_effect_and_trust_grants() {
+    let root = NativeScratch::create().unwrap();
+    write(
+        &root,
+        "app/trout.toml",
+        &(manifest("app") + "[dependencies]\nweb={path=\"../web\"}\n"),
+    );
+    write(
+        &root,
+        "web/trout.toml",
+        &(manifest("web") + "[dependencies]\nengine={path=\"../engine\"}\n"),
+    );
+    write(&root, "engine/trout.toml", &manifest("engine"));
+    write(
+        &root,
+        "engine/src/main.tr",
+        "@unverified\npub fn fast() -> i64 ! Net { 1 }\n",
+    );
+    write(&root, "web/src/main.tr", "pub use engine::fast as call\n");
+    write(
+        &root,
+        "app/src/main.tr",
+        "use web::call\nfn main() -> i64 ! Net { call() }\n",
+    );
+    let mut db = TroutDb::new();
+    db.set_resolved_project(resolve_project(&root.join("app")).unwrap());
+    let checked = db.check(Default::default());
+    for code in ["E0317", "L0102"] {
+        assert!(
+            checked
+                .diagnostics
+                .iter()
+                .any(|d| d.code == code && d.message.contains("engine")),
+            "{:?}",
+            checked.diagnostics
+        );
+    }
+}

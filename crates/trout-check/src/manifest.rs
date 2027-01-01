@@ -1100,19 +1100,23 @@ pub fn resolve_project_with_sources(
 
     // Fast path for standalone single-package manifests (preserves exact v0.1 behavior)
     let entry_path = manifest.resolved_entry_path(&root_dir);
-    let ordered = discover_sources(
+    let discovered = discover_sources(
         &entry_path,
         &root_dir,
         &BTreeMap::new(),
         &BTreeMap::new(),
         sources,
-    )?
-    .units;
+    )?;
 
-    validate_module_trust(&root_dir, &manifest, &manifest.package_name, &ordered)?;
+    validate_module_trust(
+        &root_dir,
+        &manifest,
+        &manifest.package_name,
+        &discovered.units,
+    )?;
     let package_policy = PackagePolicy::from_standalone_manifest(&manifest);
 
-    let (files, imports) = crate::stdlib::link_local(ordered, &entry_path, &manifest.package_name)?;
+    let (files, imports) = discovered.link_local(&entry_path, &manifest.package_name)?;
     Ok(ResolvedProject {
         manifest,
         workspace_root: root_dir.clone(),
@@ -1177,6 +1181,27 @@ pub struct DiscoveredModules {
     pub units: Vec<crate::stdlib::SourceUnit>,
     pub source_reads: usize,
     pub cache_hits: usize,
+}
+
+impl DiscoveredModules {
+    pub fn link_local(
+        mut self,
+        entry: &Path,
+        package: &str,
+    ) -> Result<
+        (
+            Vec<crate::stdlib::SourceUnit>,
+            crate::imports::ResolutionMap,
+        ),
+        ManifestError,
+    > {
+        crate::stdlib::link_local_with_requests(
+            self.units,
+            entry,
+            package,
+            self.forwarded.remove("std").unwrap_or_default(),
+        )
+    }
 }
 
 /// Discover the sources of a standalone package before binding.
@@ -1493,15 +1518,17 @@ impl<'a> ModuleLoader<'a> {
             }
             name = format!("{source}{}", &name[end..]);
             if let Some((head, tail)) = name.split_once("::") {
-                if let Some(dep) = self.aliases.get(head) {
+                if let Some(dep) = self
+                    .aliases
+                    .get(head)
+                    .map(String::as_str)
+                    .or((head == "std").then_some("std"))
+                {
                     self.forwarded
-                        .entry(dep.clone())
+                        .entry(dep.to_owned())
                         .or_default()
                         .entry(tail.to_owned())
                         .or_insert_with(|| (from.to_owned(), span));
-                    return Ok(());
-                }
-                if head == "std" {
                     return Ok(());
                 }
             }
@@ -1542,6 +1569,28 @@ impl<'a> ModuleLoader<'a> {
         }
         for imp in imports {
             let head = &imp.path.segments[0].name;
+            if imp.reexport {
+                let mut segments = crate::identity::module_segments(path, self.entry)
+                    .map_err(crate::stdlib::error)?;
+                segments.push(
+                    imp.alias
+                        .as_deref()
+                        .unwrap_or(imp.path.last_ident())
+                        .to_owned(),
+                );
+                let public = segments.join("::");
+                if public != crate::stdlib::import_path(&imp)
+                    && let Some(other) = self.locate(&public)?
+                {
+                    return Err(crate::stdlib::error(format!(
+                        "competing public name {public} at {}:{}..{} and module {}",
+                        path.display(),
+                        imp.span.start,
+                        imp.span.end,
+                        other.display()
+                    )));
+                }
+            }
             if head == "std" {
                 continue;
             }

@@ -142,8 +142,15 @@ impl Library {
         Ok(Some((path, ast)))
     }
 
-    fn discover(&mut self, inputs: &[BoundUnit]) -> Result<BTreeSet<String>, ManifestError> {
-        let mut requests = std::collections::VecDeque::new();
+    fn discover(
+        &mut self,
+        inputs: &[BoundUnit],
+        extra: crate::manifest::ModuleRequests,
+    ) -> Result<BTreeSet<String>, ManifestError> {
+        let mut requests = extra
+            .into_iter()
+            .map(|(path, (from, span))| (format!("std::{path}"), from, span))
+            .collect();
         fn enqueue(
             requests: &mut std::collections::VecDeque<(String, PathBuf, trout_syntax::Span)>,
             path: &Path,
@@ -197,6 +204,31 @@ impl Library {
             } else if parent_source.is_some() {
                 parent
             } else {
+                // An exported standard module can also name one of its descendants.
+                let mut prefix = parent;
+                let mut redirect = None;
+                while let Some((module, alias)) = prefix.rsplit_once("::") {
+                    if module != "std"
+                        && let Some((file, ast)) = self.source(module, inputs)?
+                        && let Some(export) = ast.imports.iter().find(|i| {
+                            i.reexport && i.alias.as_deref().unwrap_or(i.path.last_ident()) == alias
+                        })
+                    {
+                        redirect = Some((
+                            module.to_owned(),
+                            format!("{}{}", import_path(export), &name[prefix.len()..]),
+                            file.to_owned(),
+                            export.span,
+                        ));
+                        break;
+                    }
+                    prefix = module;
+                }
+                if let Some((module, target, file, site)) = redirect {
+                    requests.push_back((module, from, span));
+                    requests.push_back((target, file, site));
+                    continue;
+                }
                 return Err(error(format!(
                     "unresolved standard module `{name}` at {}:{}",
                     from.display(),
@@ -314,6 +346,15 @@ pub fn link_local(
     entry: &Path,
     package: &str,
 ) -> Result<(Vec<SourceUnit>, ResolutionMap), ManifestError> {
+    link_local_with_requests(inputs, entry, package, Default::default())
+}
+
+pub(crate) fn link_local_with_requests(
+    inputs: Vec<SourceUnit>,
+    entry: &Path,
+    package: &str,
+    extra: crate::manifest::ModuleRequests,
+) -> Result<(Vec<SourceUnit>, ResolutionMap), ManifestError> {
     let entry = crate::identity::disk_path(entry);
     let aliases = std::sync::Arc::default();
     let mut units = Vec::with_capacity(inputs.len());
@@ -328,11 +369,12 @@ pub fn link_local(
             is_dependency: false,
         });
     }
-    link_bound(units)
+    link_bound(units, extra)
 }
 
 pub(crate) fn link_bound(
     mut inputs: Vec<BoundUnit>,
+    extra: crate::manifest::ModuleRequests,
 ) -> Result<(Vec<SourceUnit>, ResolutionMap), ManifestError> {
     let mut library = Library {
         root: discovery(),
@@ -349,7 +391,7 @@ pub(crate) fn link_bound(
         }
         prelude(&mut unit.ast);
     }
-    let selected = library.discover(&inputs)?;
+    let selected = library.discover(&inputs, extra)?;
     let aliases = std::sync::Arc::default();
     for (name, (path, source, ast)) in library.modules {
         if selected.contains(&name) {
