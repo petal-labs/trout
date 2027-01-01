@@ -1176,20 +1176,13 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// The proof cache key is versioned `trout-sym-proof-v11`: verdicts under older keys
-    /// (see `symbol_disk_key`) are never reused.
     #[test]
-    fn symbol_disk_key_is_versioned_v11() {
+    fn symbol_disk_key_binds_v12_and_trust_modules() {
         let mut h = Sha256::new();
-        // v12 validates the inputs read by the verifier for this declaration.
-        h.update(b"trout-sym-proof-v12\0");
-        for trusted in &self.trust_modules {
-            h.update(trusted.as_bytes());
-            h.update(b"\0");
-        }
-        h.update(b"\0");
+        h.update(b"trout-sym-proof-v12\0trusted\0\0");
         h.update(KERNEL_VERSION.as_bytes());
-        let db = TroutDb::new();
+        let mut db = TroutDb::new();
+        db.trust_modules = vec!["trusted".into()];
         h.update(b"\0");
         h.update(db.policy.canonical_str().as_bytes());
         h.update(b"\0sym\0spec\0ws");
