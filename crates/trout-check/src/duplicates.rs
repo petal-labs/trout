@@ -33,17 +33,6 @@ use std::collections::BTreeSet;
 use trout_syntax::ast::*;
 use trout_syntax::span::Span;
 
-/// The type an impl block adds methods to, as the verifier's callee index keys it.
-fn impl_type_name(imp: &ImplDecl) -> &str {
-    match &imp.for_type {
-        Some(TypeExpr {
-            kind: TypeKind::Named { path, .. },
-            ..
-        }) => path.last_ident(),
-        _ => imp.path.last_ident(),
-    }
-}
-
 fn struct_names(files: &[SourceFile]) -> BTreeSet<&str> {
     let mut names = BTreeSet::new();
     for item in files.iter().flat_map(|f| &f.items) {
@@ -110,7 +99,7 @@ pub(crate) fn check(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>
                     }
                 }
                 TopItemKind::Impl(imp) => {
-                    let ty = impl_type_name(imp);
+                    let ty = imp.receiver_key().unwrap_or_else(|| imp.path.owner_key());
                     let lowered_on = callable_keys::impl_struct(imp, |s| {
                         structs.contains(s)
                             || enums.contains(s)

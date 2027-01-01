@@ -104,22 +104,24 @@ fn assume(s: &mut State, f: &Formula) -> Option<()> {
     Some(())
 }
 
-fn element_name(t: &TypeExpr) -> Option<&str> {
+fn element_name(t: &TypeExpr) -> Option<std::borrow::Cow<'_, str>> {
     let e = match &t.kind {
         TypeKind::Array { elem, .. } => elem.as_ref(),
-        TypeKind::Named { path, args, .. } if matches!(path.last_ident(), "Slice" | "MutSlice") => {
+        TypeKind::Named { path, args, .. }
+            if matches!(path.owner_key().as_ref(), "Slice" | "MutSlice") =>
+        {
             let TypeArg::Type(e) = args.first()? else {
                 return None;
             };
             e
         }
-        TypeKind::Named { path, .. } if matches!(path.last_ident(), "Str" | "Bytes") => {
-            return Some("u8");
+        TypeKind::Named { path, .. } if matches!(path.owner_key().as_ref(), "Str" | "Bytes") => {
+            return Some("u8".into());
         }
         _ => return None,
     };
     if let TypeKind::Named { path, .. } = &e.kind {
-        Some(path.last_ident())
+        Some(path.owner_key())
     } else {
         None
     }
@@ -326,7 +328,8 @@ impl Engine<'_> {
                 }
                 let len = match &t.kind {
                     TypeKind::Named { path, .. } => {
-                        let ty = path.last_ident();
+                        let owner = path.owner_key();
+                        let ty = owner.as_ref();
                         s.types.insert(name.clone(), ty.into());
                         if let Some(range) = integer_range(&n, ty) {
                             assume(&mut s, &range)?;

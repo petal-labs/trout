@@ -1,20 +1,20 @@
 //! Resolve the scalar types used by the integer proof model at each concrete call.
 use super::*;
 
-fn simple_type(t: &TypeExpr) -> Option<&str> {
+fn simple_type(t: &TypeExpr) -> Option<std::borrow::Cow<'_, str>> {
     match &t.kind {
-        TypeKind::Named { path, .. } => Some(path.last_ident()),
+        TypeKind::Named { path, .. } => Some(path.owner_key()),
         _ => None,
     }
 }
 
-fn type_argument(item: &BracketItem) -> Option<&str> {
+fn type_argument(item: &BracketItem) -> Option<std::borrow::Cow<'_, str>> {
     match item {
         BracketItem::Type(t) => simple_type(t),
         BracketItem::Expr(Expr {
             kind: ExprKind::Ident(n),
             ..
-        }) => Some(n),
+        }) => Some(n.as_str().into()),
         _ => None,
     }
 }
@@ -123,7 +123,7 @@ impl Engine<'_> {
                     return Some(ty.into());
                 }
                 self.substitutions(s, f.sig, explicit, args)?
-                    .get(ty)
+                    .get(ty.as_ref())
                     .cloned()
             }
             _ => None,

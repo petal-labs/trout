@@ -370,13 +370,7 @@ impl<'a> Contracts<'a> {
                                 inline,
                             };
                             if matches!(sig.params.first(), Some(Param::Receiver { .. })) {
-                                let ty = match &imp.for_type {
-                                    Some(TypeExpr {
-                                        kind: TypeKind::Named { path, .. },
-                                        ..
-                                    }) => path.last_ident(),
-                                    _ => imp.path.last_ident(),
-                                };
+                                let ty = imp.receiver_key().unwrap_or_else(|| imp.path.owner_key());
                                 callees
                                     .methods
                                     .insert(format!("{ty}::{}", sig.name), callee);

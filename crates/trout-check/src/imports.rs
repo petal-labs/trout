@@ -107,11 +107,14 @@ struct Module {
     names: BTreeMap<String, Vec<Arc<DeclarationTarget>>>,
     spec_prefixes: BTreeSet<String>,
     variants: BTreeSet<(String, String)>,
+    /// Spec-owned records and enums, indexed by leaf for legacy unqualified uses.
+    nested_types: BTreeMap<String, BTreeSet<String>>,
 }
 #[derive(Default)]
 struct Symbols {
     modules: BTreeMap<String, Module>,
     shared_names: BTreeSet<String>,
+    shared_type_names: BTreeSet<String>,
     fractional_clock_types: BTreeSet<String>,
     struct_aliases: BTreeMap<String, String>,
 }
@@ -147,6 +150,7 @@ fn package(module: &str) -> &str {
 impl Symbols {
     fn collect(units: &[BoundUnit]) -> Result<Self, ManifestError> {
         let mut result = Self::default();
+        let mut type_names = BTreeSet::new();
         for u in units {
             let module_name: Arc<str> = u.module_key.as_str().into();
             let file: std::sync::Arc<Path> = u.path.as_path().into();
@@ -159,6 +163,7 @@ impl Symbols {
                     names: BTreeMap::new(),
                     spec_prefixes: BTreeSet::new(),
                     variants: BTreeSet::new(),
+                    nested_types: BTreeMap::new(),
                 });
             if crate::identity::implementation_path(&module.file)
                 != crate::identity::implementation_path(&file)
@@ -190,6 +195,21 @@ impl Symbols {
                     decls.push((
                         if let TopItemKind::Spec(spec) = &i.kind {
                             spec_name = spec.path.display_str().replace('.', "::");
+                            for member in &spec.members {
+                                let leaf = match &member.kind {
+                                    SpecMemberKind::Struct(s) => &s.name,
+                                    SpecMemberKind::Enum(e) => &e.name,
+                                    _ => continue,
+                                };
+                                if !type_names.insert(leaf.clone()) {
+                                    result.shared_type_names.insert(leaf.clone());
+                                }
+                                module
+                                    .nested_types
+                                    .entry(leaf.clone())
+                                    .or_default()
+                                    .insert(spec_name.clone());
+                            }
                             if spec.path.segments.len() > 1 {
                                 module
                                     .spec_prefixes
@@ -219,6 +239,11 @@ impl Symbols {
                     }
                 }
                 for (name, span, kind, enum_owner) in decls {
+                    if matches!(kind, Kind::Struct | Kind::Enum | Kind::Alias)
+                        && !type_names.insert(name.to_owned())
+                    {
+                        result.shared_type_names.insert(name.to_owned());
+                    }
                     let root_abi = kind == Kind::Extern
                         && !u.is_dependency
                         && u.dep_aliases.is_empty()
@@ -280,6 +305,14 @@ impl Symbols {
             }
         }
         Ok(result)
+    }
+
+    fn nested_type(&self, module: &str, spec: &str, leaf: &str) -> String {
+        if self.shared_type_names.contains(leaf) || self.modules[module].dependency {
+            crate::pkg::qualified_pkg_symbol(module, &format!("{spec}::{leaf}"))
+        } else {
+            leaf.to_owned()
+        }
     }
 
     fn linked(&self, module: &str, name: &str) -> String {
@@ -536,6 +569,7 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
             locals: BTreeSet::new(),
             type_params: BTreeSet::new(),
             dependencies: &u.dep_aliases,
+            spec_scope: String::new(),
             references: Default::default(),
         };
         for item in &mut u.ast.items {
@@ -571,6 +605,7 @@ fn struct_aliases(
             imports,
             symbols,
             dependencies: &u.dep_aliases,
+            spec_scope: String::new(),
             references: Default::default(),
             locals: BTreeSet::new(),
             type_params: BTreeSet::new(),
@@ -623,6 +658,7 @@ fn struct_aliases(
 }
 struct Bind<'a> {
     module: &'a str,
+    spec_scope: String,
     locals: BTreeSet<String>,
     type_params: BTreeSet<String>,
     imports: &'a FileImports,
@@ -698,6 +734,29 @@ impl Bind<'_> {
         if space == Space::Type && self.type_params.contains(&first.name) {
             return Ok(());
         }
+        let module = &self.symbols.modules[self.module];
+        if (space == Space::Type || p.segments.len() > 1)
+            && let Some(owners) = module.nested_types.get(&first.name)
+        {
+            let scope = if owners.contains(&self.spec_scope) {
+                Some(&self.spec_scope)
+            } else if self.binding(&first.name, Space::Type).is_some()
+                || module.names.contains_key(&first.name)
+            {
+                None
+            } else if owners.len() == 1 {
+                owners.first()
+            } else {
+                return Err(error(format!(
+                    "ambiguous type {}; qualify it with its declaring spec at {}..{}",
+                    first.name, p.span.start, p.span.end
+                )));
+            };
+            if let Some(spec) = scope {
+                p.segments[0].name = self.symbols.nested_type(self.module, spec, &first.name);
+                return Ok(());
+            }
+        }
         if p.segments.len() == 1 {
             self.reference(&mut p.segments[0].name, space, p.span);
             return Ok(());
@@ -706,11 +765,11 @@ impl Bind<'_> {
         let names: Vec<&str> = p.segments.iter().map(|s| s.name.as_str()).collect();
         let pkg = package(self.module);
         if let Some((spec, end)) = self.spec_prefix(self.module, &names) {
-            return self.associated(p, self.module, &spec, end);
+            return self.associated(p, self.module, &spec, end, space);
         }
         let (mut owner, start) = if let Some(binding) = self.binding(head, Space::Type) {
             if let Some(member) = &binding.declaration {
-                return self.associated(p, &binding.module, &member.name, 1);
+                return self.associated(p, &binding.module, &member.name, 1, space);
             }
             (binding.module.clone(), 1)
         } else if self.symbols.modules[self.module]
@@ -719,7 +778,7 @@ impl Bind<'_> {
             .is_some_and(|ds| ds.iter().any(|d| d.kind.space() == Space::Type))
         {
             let name = head.to_owned();
-            return self.associated(p, self.module, &name, 1);
+            return self.associated(p, self.module, &name, 1, space);
         } else if let Some(member) = fmt_member(p) {
             return self.member_path(p, "std::fmt", member, p.segments.len(), space);
         } else if head == "std" {
@@ -811,7 +870,7 @@ impl Bind<'_> {
             *p = path;
             return Ok(());
         }
-        self.associated(p, owner, member, end)
+        self.associated(p, owner, member, end, space)
     }
     fn variant_path(
         &self,
@@ -839,6 +898,7 @@ impl Bind<'_> {
         owner: &str,
         name: &str,
         end: usize,
+        space: Space,
     ) -> Result<(), ManifestError> {
         let remaining = p.segments.len() - end;
         // Associated paths record the owning type. Its member keeps its exact suffix.
@@ -849,6 +909,23 @@ impl Bind<'_> {
                 .and_then(|ds| ds.iter().find(|d| d.kind.space() == Space::Type))
         {
             self.record(decl, p.span, remaining);
+        }
+        if (space == Space::Type || remaining > 1)
+            && let Some(member) = p.segments.get(end)
+            && self.symbols.modules[owner]
+                .nested_types
+                .get(&member.name)
+                .is_some_and(|specs| specs.contains(name))
+        {
+            let linked = self.symbols.nested_type(owner, name, &member.name);
+            p.segments.splice(
+                ..=end,
+                [PathSegment {
+                    name: linked,
+                    sep: PathSep::None,
+                }],
+            );
+            return Ok(());
         }
         let linked = self.symbols.linked(owner, name);
         if linked.contains("::") {

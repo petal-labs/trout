@@ -172,7 +172,9 @@ impl Bind<'_> {
                     self.path(bound, Space::Type)?;
                 }
                 self.generics(&mut d.generics)?;
+                let scope = d.path.owner_key().into_owned();
                 self.path(&mut d.path, Space::Type)?;
+                self.spec_scope = scope;
                 for m in &mut d.members {
                     match &mut m.kind {
                         SpecMemberKind::Const(c) => {
@@ -180,6 +182,9 @@ impl Bind<'_> {
                             self.expr(&mut c.value)?;
                         }
                         SpecMemberKind::Struct(d) => {
+                            d.name =
+                                self.symbols
+                                    .nested_type(self.module, &self.spec_scope, &d.name);
                             let params = self.type_params.clone();
                             self.generics(&mut d.generics)?;
                             for field in &mut d.fields {
@@ -197,6 +202,9 @@ impl Bind<'_> {
                             self.type_params = params;
                         }
                         SpecMemberKind::Enum(d) => {
+                            d.name =
+                                self.symbols
+                                    .nested_type(self.module, &self.spec_scope, &d.name);
                             let params = self.type_params.clone();
                             self.generics(&mut d.generics)?;
                             for v in &mut d.variants {
@@ -213,6 +221,7 @@ impl Bind<'_> {
                         _ => {}
                     }
                 }
+                self.spec_scope.clear();
             }
             TopItemKind::ExternBlock(d) => {
                 for s in &mut d.fns {

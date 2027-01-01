@@ -187,7 +187,8 @@ fn value_parameters<'a>(decl: &'a FnDecl, callees: &Callees<'_>) -> BTreeSet<&'a
                     TypeKind::Named {
                         path, member: None, ..
                     } => {
-                        let ty = path.last_ident();
+                        let owner = path.owner_key();
+                        let ty = owner.as_ref();
                         !decl.sig.generics.iter().any(|g| g.name == ty)
                             && (trout_syntax::is_primitive_type(ty)
                                 || trout_check::callable_keys::is_builtin_receiver_type(ty)
@@ -408,7 +409,7 @@ impl Engine<'_> {
                                 .as_ref()
                                 .and_then(|t| match &t.kind {
                                     TypeKind::Named { path, .. } => {
-                                        Some(path.last_ident().to_owned())
+                                        Some(path.owner_key().into_owned())
                                     }
                                     _ => None,
                                 })
@@ -502,7 +503,7 @@ impl Engine<'_> {
             return Some(self.fresh());
         }
         if let ExprKind::StructLit { path, fields } = &value.kind {
-            s.types.insert(name.into(), path.last_ident().into());
+            s.types.insert(name.into(), path.owner_key().into_owned());
             for field in fields {
                 let v = self.eval(s, &field.value)?;
                 s.env.insert(format!("{name}.{}", field.name), v);
