@@ -201,12 +201,7 @@ fn typed_contracts_ghosts_and_aliases_observe_member_visibility() {
     assert!(doc.contains("shown") && !doc.contains("secret") && !doc.contains("internal"));
     let doc = invoke(
         &dir,
-        &[
-            "doc",
-            "--no-verify",
-            "--include-private",
-            "main.tr",
-        ],
+        &["doc", "--no-verify", "--include-private", "main.tr"],
         true,
     );
     assert!(doc.contains("secret") && doc.contains("internal"));
