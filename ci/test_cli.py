@@ -307,6 +307,18 @@ class CliContracts(unittest.TestCase):
         for name in ("A", "B", "C"):
             self.assertNotEqual(original[name], changed[name], name)
 
+    def test_lock_uses_the_same_std_surface_for_item_and_module_aliases(self):
+        main = self.tmp / "main.tr"
+        lock = self.tmp / "surface.lock"
+
+        def surface(import_path, reference):
+            main.write_text(f"use {import_path} as selected\n"
+                            f"spec Api {{ fn read() -> f64 ens ret == {reference} }}\n")
+            run("spec", "lock", main, "-o", lock)
+            return lock.read_bytes()
+
+        self.assertEqual(surface("std::math", "selected::PI"), surface("std::math::PI", "selected"))
+
     def test_lock_follows_selected_constants_and_nested_layouts(self):
         project = self.tmp / "transitive"
         project.mkdir()

@@ -102,7 +102,7 @@ impl Path {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedSpecImport {
+pub struct ResolvedImport {
     pub module: String,
     /// Original declaration name, or None for a module import.
     pub member: Option<String>,
@@ -110,7 +110,7 @@ pub struct ResolvedSpecImport {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Import {
-    pub resolved: Option<Box<ResolvedSpecImport>>,
+    pub resolved: Option<Box<ResolvedImport>>,
     pub comments: Vec<String>,
     pub path: Path,
     pub alias: Option<String>,

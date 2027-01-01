@@ -136,6 +136,24 @@ fn strip_implementation(item: &mut TopItem) {
     }
 }
 
+fn standard_import<'a, T>(
+    import: &Import,
+    modules: &'a BTreeMap<String, T>,
+) -> Option<(&'a String, &'a T)> {
+    if import.path.segments.first()?.name != "std" {
+        return None;
+    }
+    if let Some(binding) = &import.resolved {
+        return modules.get_key_value(&binding.module);
+    }
+    // Synthetic prelude imports and raw parser trees have no resolver metadata.
+    let path = crate::stdlib::import_path(import);
+    modules.get_key_value(&path).or_else(|| {
+        let (parent, _) = path.rsplit_once("::")?;
+        modules.get_key_value(parent)
+    })
+}
+
 fn standard_closures(files: &[SourceFile], policy: &str) -> BTreeMap<String, String> {
     let standard: BTreeMap<_, _> = files
         .iter()
@@ -154,19 +172,10 @@ fn standard_closures(files: &[SourceFile], policy: &str) -> BTreeMap<String, Str
                 continue;
             }
             if let Some(f) = standard.get(&n) {
-                queue.extend(f.module_imports().map(|i| {
-                    if let Some(b) = &i.resolved {
-                        return b.module.clone();
-                    }
-                    let path = crate::stdlib::import_path(i);
-                    if !standard.contains_key(&path)
-                        && let Some((parent, _)) = path.rsplit_once("::")
-                        && standard.contains_key(parent)
-                    {
-                        return parent.to_owned();
-                    }
-                    path
-                }));
+                queue.extend(
+                    f.module_imports()
+                        .filter_map(|i| standard_import(i, &standard).map(|(n, _)| n.clone())),
+                );
             }
         }
         for n in refs {
@@ -306,13 +315,8 @@ pub fn compute_spec_lock(
         h.update(b"\0");
         h.update(spec_norm.as_bytes());
         h.update(b"\0");
-        for module in file.imports.iter().map(crate::stdlib::import_path).chain(
-            sp.imports()
-                .filter_map(|i| i.resolved.as_ref().map(|b| b.module.clone())),
-        ) {
-            if module.starts_with("std::")
-                && let Some(hash) = spec_closures.get(&module)
-            {
+        for import in file.imports.iter().chain(sp.imports()) {
+            if let Some((module, hash)) = standard_import(import, &spec_closures) {
                 closure_items.insert(format!("import:{module}"), hash.clone());
             }
         }

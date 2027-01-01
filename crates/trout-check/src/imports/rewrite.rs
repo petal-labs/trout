@@ -257,19 +257,14 @@ impl Bind<'_> {
                             self.type_params = params;
                         }
                         SpecMemberKind::Import(i) => {
-                            let alias = i.alias.as_deref().unwrap_or(i.path.last_ident());
                             let t = self
                                 .spec_imports
-                                .and_then(|s| s.get(alias))
-                                .and_then(|ts| ts.iter().find(|t| t.use_span == i.span))
+                                .and_then(|s| import_target(s, i))
                                 .expect("indexed spec import");
                             if let Some(d) = &t.declaration {
                                 self.record(d, i.path.span, 0);
                             }
-                            i.resolved = Some(Box::new(ResolvedSpecImport {
-                                module: t.module.clone(),
-                                member: t.declaration.as_ref().map(|d| d.name.clone()),
-                            }));
+                            t.annotate(i);
                         }
                         SpecMemberKind::FnSig(s) => self.scoped_sig(s, None)?,
                         SpecMemberKind::GhostFn(f) => {

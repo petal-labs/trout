@@ -25,9 +25,21 @@ pub struct ImportTarget {
     pub use_span: Span,
 }
 impl ImportTarget {
+    fn annotate(&self, import: &mut Import) {
+        import.resolved = Some(Box::new(ResolvedImport {
+            module: self.module.clone(),
+            member: self.declaration.as_ref().map(|d| d.name.clone()),
+        }));
+    }
+
     pub fn declaration_id(&self, context: &IndexContext) -> Option<DeclarationId> {
         self.declaration.as_ref()?.declaration_id(context)
     }
+}
+
+fn import_target<'a>(scope: &'a FileImports, import: &Import) -> Option<&'a ImportTarget> {
+    let alias = import.alias.as_deref().unwrap_or(import.path.last_ident());
+    scope.get(alias)?.iter().find(|t| t.use_span == import.span)
 }
 
 /// Bindings by source file and alias. A spelling can bind distinct type and value items.
@@ -606,6 +618,15 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
             map.dependencies
                 .entry(package(&u.module_key).into())
                 .or_insert_with(|| u.dep_aliases.clone());
+        }
+        if has_specs || u.ast.std_module.is_some() {
+            for i in &mut u.ast.imports {
+                if i.path.segments.first().is_some_and(|s| s.name == "std")
+                    && let Some(t) = import_target(&imports, i)
+                {
+                    t.annotate(i);
+                }
+            }
         }
         let mut binder = Bind {
             module: &u.module_key,
