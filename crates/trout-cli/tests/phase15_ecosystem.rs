@@ -164,7 +164,13 @@ fn trout_mcp_binary_end_to_end_all_12_tools() {
 
     // 3-6. trout_effects, trout_layout, trout_trust_audit, trout_definition
     assert!(json_obj_get(&extract_tool_json(&responses, 5), "main").is_some());
-    assert!(json_obj_get(&extract_tool_json(&responses, 6), "Account").is_some());
+    assert!(
+        json_obj_get(
+            &extract_tool_json(&responses, 6),
+            "pkg__project_demo__ledger__Account"
+        )
+        .is_some()
+    );
     assert!(matches!(
         extract_tool_json(&responses, 7),
         JsonVal::Array(_)

@@ -215,7 +215,7 @@ fn mcp_exposes_all_12_tools_and_executes_in_process_tools() {
     let effs = tool_payload(&msgs, 9);
     assert!(json_obj_get(&effs, "double_slice").is_some());
     let layout = tool_payload(&msgs, 10);
-    assert!(json_obj_get(&layout, "Account").is_some());
+    assert!(json_obj_get(&layout, "pkg__project_demo__ledger__Account").is_some());
     let audit = tool_payload(&msgs, 11);
     assert!(matches!(audit, JsonVal::Array(_)));
 
