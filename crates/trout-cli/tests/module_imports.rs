@@ -1055,3 +1055,47 @@ fn changing_a_facade_rechecks_the_callers_obligation_on_warm_verify() {
         }
     }
 }
+
+#[test]
+fn standard_facades_load_only_the_requested_descendant_and_report_cycles() {
+    let root = NativeScratch::create().unwrap();
+    write(
+        &root,
+        "main.tr",
+        "use std::api::route::child::score as score\nfn main() -> i64 { score() }\n",
+    );
+    write(&root, "stdlib/api.tr", "pub use std::real as route\n");
+    write(&root, "stdlib/real.tr", "");
+    write(
+        &root,
+        "stdlib/real/child.tr",
+        "pub fn score() -> i64 { 2 }\n",
+    );
+    write(&root, "stdlib/real/broken.tr", "{");
+    let check = || {
+        Command::new(env!("CARGO_BIN_EXE_trout"))
+            .current_dir(&*root)
+            .env("TROUT_STD_PATH", root.join("stdlib"))
+            .args(["check", "main.tr"])
+            .output()
+            .unwrap()
+    };
+    let good = check();
+    assert!(
+        good.status.success(),
+        "{}",
+        String::from_utf8_lossy(&good.stderr)
+    );
+    write(
+        &root,
+        "stdlib/api.tr",
+        "pub use std::api::route::next as route\n",
+    );
+    let bad = check();
+    assert!(!bad.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("cyclic public export"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+}
