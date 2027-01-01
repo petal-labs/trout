@@ -1008,3 +1008,50 @@ fn reexported_dependency_requires_original_effect_and_trust_grants() {
         );
     }
 }
+
+#[test]
+fn changing_a_facade_rechecks_the_callers_obligation_on_warm_verify() {
+    let root = NativeScratch::create().unwrap();
+    write(
+        &root,
+        "main.tr",
+        "use api::get\nfn caller() -> i64 ens ret == 0 { get(0) }\n",
+    );
+    write(
+        &root,
+        "owner.tr",
+        "pub fn zero(x: i64) -> i64 req x == 0 ens ret == x { x }\npub fn one(x: i64) -> i64 req x == 1 ens ret == x { x }\n",
+    );
+    for (target, success) in [("zero", true), ("zero", true), ("one", false)] {
+        write(
+            &root,
+            "api.tr",
+            &format!("pub use owner::{target} as get\n"),
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_trout"))
+            .current_dir(&*root)
+            .args([
+                "verify",
+                "--strict",
+                "--json",
+                "--cache-dir",
+                "cache",
+                "main.tr",
+            ])
+            .output()
+            .unwrap();
+        let report = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            output.status.success(),
+            success,
+            "{report} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if !success {
+            assert!(
+                report.contains("refuted") && report.contains("caller"),
+                "{report}"
+            );
+        }
+    }
+}

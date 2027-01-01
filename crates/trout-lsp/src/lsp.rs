@@ -1064,3 +1064,41 @@ fn fmt_contracts(clauses: &[ContractClause], src: &str) -> Vec<String> {
 /// Ensures VerifierPolicy remains imported cleanly.
 #[allow(dead_code)]
 fn _policy_ref(_: VerifierPolicy) {}
+
+#[cfg(test)]
+mod export_navigation_tests {
+    use super::*;
+
+    #[test]
+    fn retargeting_a_public_binding_moves_import_and_call_definitions() {
+        let main = "use api::run as call\nfn main() -> i64 { call() }";
+        let mut state = LspState {
+            db: TroutDb::new(),
+            raw_docs: BTreeMap::new(),
+            open: BTreeMap::new(),
+            manifest: None,
+            target: None,
+            error: None,
+        };
+        for module in ["first", "second"] {
+            let files = vec![
+                ("main.tr".into(), main.into()),
+                ("api.tr".into(), format!("pub use {module}::value as run")),
+                ("first.tr".into(), "pub fn value() -> i64 { 1 }".into()),
+                ("second.tr".into(), "pub fn value() -> i64 { 2 }".into()),
+            ];
+            state.db.set_files(files.clone()).unwrap();
+            state.raw_docs = files.into_iter().collect();
+            for (file, pos) in [
+                ("main.tr", (0, 10)),
+                ("main.tr", (1, 21)),
+                ("api.tr", (0, 12)),
+            ] {
+                let JsonVal::Object(location) = build_definition(&state, file, pos) else {
+                    panic!("missing definition at {file}:{pos:?}")
+                };
+                assert_eq!(location["uri"], JsonVal::Str(format!("{module}.tr")));
+            }
+        }
+    }
+}
