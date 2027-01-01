@@ -367,7 +367,7 @@ The [plain check phase profile](namespace-394-check.md) times loading and semant
 
 The [#395 import-resolution comparison](namespace-395-resolution.md) measures discovery, declaration indexing, binding, and peak compiler RSS before and after retargeting an import. It compares the same library as a workspace member and as a dependency.
 
-The [#396 proof-cache comparison](namespace-396-proof-bindings.md) measures cold, warm and post-edit strict verification across 100 module owners, including the verdict after an import selects a different contract.
+The [#396 proof-cache comparison](namespace-396-proof-bindings.md) measures cold, warm and post-edit strict verification across 100 module owners, including the verdict after an import selects a different contract. The [follow-up comparison](namespace-396-proof-reads.md) records which functions are rechecked after each edit.
 
 The [protected native control capture](baselines/issue-394-linux-x86_64-native-controls.json.gz) compares `9d8b5a1` and `c193a4f`. Run `python3 benchmarks/run.py --langs trout --warmup 0 --runs 1 --out result.json` with each checkout's `TROUT_BIN`, `TROUT_RT_ARCHIVE` and `TROUT_STD_PATH`. Output checksums and stripped sizes matched for noop, hello, sieve, matmul_f64 and json_parse on Cranelift, LLVM, LLVM ThinLTO and the x86-64-v3 probe. This one-run check measures correctness and size.
 
