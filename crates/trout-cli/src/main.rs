@@ -2901,14 +2901,25 @@ fn cmd_query(args: &[String]) -> ExitCode {
                     _ => None,
                 })
                 .collect();
-            for (name, l) in &checked.struct_layouts {
-                if name.starts_with("std__") && !requested.contains(name) {
-                    continue;
-                }
+            let layouts: Vec<_> = checked
+                .struct_layouts
+                .iter()
+                .filter(|(name, _)| !name.starts_with("std__") || requested.contains(*name))
+                .map(|(name, layout)| (trout_check::pkg::display_pkg_symbol(name, None), layout))
+                .collect();
+            let mut counts = BTreeMap::new();
+            for (path, _) in &layouts {
+                *counts
+                    .entry(path.rsplit("::").next().unwrap())
+                    .or_insert(0usize) += 1;
+            }
+            for (path, l) in &layouts {
+                let leaf = path.rsplit("::").next().unwrap();
+                let name = if counts[leaf] == 1 { leaf } else { path };
                 let mut s = BTreeMap::new();
                 s.insert("size".into(), JsonVal::Int(l.size as i128));
                 s.insert("align".into(), JsonVal::Int(l.align as i128));
-                structs.insert(name.clone(), JsonVal::Object(s));
+                structs.insert(name.to_owned(), JsonVal::Object(s));
             }
             let mut frames = BTreeMap::new();
             for (name, f) in &checked.async_frames {

@@ -413,7 +413,7 @@ fn loose_entry_discovers_transitive_siblings_and_explicit_seeds_once() {
     write(
         &root,
         "left.tr",
-        "use shared::leaf as l\npub fn value() -> i64 { l::answer() }",
+        "use shared::leaf as l\npub fn value() -> i64 { l::answer() }\n@test\nfn sibling_test() { assert_eq(value(), 21) }",
     );
     write(
         &root,
@@ -447,7 +447,10 @@ fn loose_entry_discovers_transitive_siblings_and_explicit_seeds_once() {
     };
     assert_eq!(invoke(&["check", "--json", "main.tr"]).trim(), "[]");
     assert_eq!(invoke(&["run", "main.tr"]).trim(), "42");
-    assert!(invoke(&["test", "--json", "main.tr"]).contains("\"passed\": 1"));
+    let tests = invoke(&["test", "--json", "main.tr"]);
+    assert!(tests.contains("\"passed\": 2"), "{tests}");
+    assert!(tests.contains("__left__sibling_test"), "{tests}");
+    assert!(tests.contains("__shared__leaf__sibling_test"), "{tests}");
     let additional =
         ["shared/leaf.tr", "./left.tr", "extra.tr"].map(|p| root.join(p).display().to_string());
     let graph =
@@ -792,9 +795,7 @@ fn loading_a_sibling_does_not_introduce_its_enum_constructors() {
     write(&root, "side.tr", "pub enum Color { Crimson, Green }");
     let entry = root.join("main.tr");
     write(&root, "main.tr", "use side\nfn main() { let c = Crimson }");
-    let err = TroutDb::from_loose_files(&entry, &[])
-        .err()
-        .expect("missing import");
+    let err = TroutDb::from_loose_files(&entry, &[]).expect_err("missing import");
     assert!(
         err.to_string().contains("unresolved value `Crimson`"),
         "{err}"
