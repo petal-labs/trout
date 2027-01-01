@@ -86,7 +86,7 @@ pub fn lower_async_to_mir(
                 let mut counter = 0usize;
                 let specialized = specialize_poly_async_fn(decl, &fn_map, &mut counter);
                 let (spec, mut init_fn, mut poll_fn) = lower_single_async_fn(&specialized)?;
-                let exported = f.std_module.is_none() && item.is_pub;
+                let exported = f.std_module.is_none() && item.visibility.is_public();
                 init_fn.exported = exported;
                 poll_fn.exported = exported;
                 frames.push(spec);

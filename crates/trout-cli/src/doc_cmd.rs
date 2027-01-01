@@ -377,11 +377,14 @@ fn demangle_std_name(raw: &str, current_mod: Option<&str>) -> String {
     raw.to_string()
 }
 
-fn format_sig(sig: &FnSig, is_pub: bool, is_ghost: bool, std_mod: Option<&str>) -> String {
+fn format_sig(
+    sig: &FnSig,
+    visibility: Visibility,
+    is_ghost: bool,
+    std_mod: Option<&str>,
+) -> String {
     let mut out = String::new();
-    if is_pub {
-        out.push_str("pub ");
-    }
+    out.push_str(visibility.prefix());
     if is_ghost {
         out.push_str("ghost ");
     }
@@ -581,12 +584,12 @@ fn proof_fields_for(
 
 fn module_has_any_pub(ast: &SourceFile) -> bool {
     ast.items.iter().any(|item| {
-        if item.is_pub {
+        if item.visibility.is_public() {
             return true;
         }
         match &item.kind {
-            TopItemKind::Impl(imp) => imp.members.iter().any(|m| m.is_pub),
-            TopItemKind::Spec(sp) => sp.members.iter().any(|m| m.is_pub),
+            TopItemKind::Impl(imp) => imp.members.iter().any(|m| m.visibility.is_public()),
+            TopItemKind::Spec(sp) => sp.members.iter().any(|m| m.visibility.is_public()),
             _ => false,
         }
     })
@@ -618,7 +621,7 @@ fn extract_module_items(
         }
         let docs = clean_doc_comments(&top.comments);
         match &top.kind {
-            TopItemKind::Fn(decl) if top.is_pub || show_all => {
+            TopItemKind::Fn(decl) if top.visibility.is_public() || show_all => {
                 let raw_name = decl.sig.name.clone();
                 let display_name = demangle_std_name(&raw_name, std_mod);
                 let qn = if is_std {
@@ -633,7 +636,7 @@ fn extract_module_items(
                     kind: "fn",
                     name: display_name,
                     qualified_name: qn,
-                    signature: format_sig(&sig_for_fmt, top.is_pub, false, std_mod),
+                    signature: format_sig(&sig_for_fmt, top.visibility, false, std_mod),
                     docs,
                     pools: extract_pools(&decl.sig),
                     effects: extract_effects(&decl.sig),
@@ -647,7 +650,7 @@ fn extract_module_items(
                     spec_closure_hash: pf.spec_closure_hash,
                 });
             }
-            TopItemKind::GhostFn(decl) if top.is_pub || show_all => {
+            TopItemKind::GhostFn(decl) if top.visibility.is_public() || show_all => {
                 let display_name = demangle_std_name(&decl.sig.name, std_mod);
                 let mut sig_for_fmt = decl.sig.clone();
                 sig_for_fmt.name = display_name.clone();
@@ -655,7 +658,7 @@ fn extract_module_items(
                     kind: "ghost_fn",
                     name: display_name.clone(),
                     qualified_name: format!("{mod_name}::{display_name}"),
-                    signature: format_sig(&sig_for_fmt, top.is_pub, true, std_mod),
+                    signature: format_sig(&sig_for_fmt, top.visibility, true, std_mod),
                     docs,
                     pools: extract_pools(&decl.sig),
                     effects: Vec::new(),
@@ -671,9 +674,9 @@ fn extract_module_items(
                     spec_closure_hash: None,
                 });
             }
-            TopItemKind::Struct(st) if top.is_pub || show_all => {
+            TopItemKind::Struct(st) if top.visibility.is_public() || show_all => {
                 let display_name = demangle_std_name(&st.name, std_mod);
-                let vis = if top.is_pub { "pub " } else { "" };
+                let vis = top.visibility.prefix();
                 let mut sig = format!("{vis}struct {display_name}");
                 if !st.generics.is_empty() {
                     let gs: Vec<&str> = st.generics.iter().map(|g| g.name.as_str()).collect();
@@ -686,7 +689,7 @@ fn extract_module_items(
                     .fields
                     .iter()
                     .map(|f| {
-                        let fvis = if f.is_pub { "pub " } else { "" };
+                        let fvis = f.visibility.prefix();
                         format!("{fvis}{}: {}", f.name, format_type(&f.ty, std_mod))
                     })
                     .collect();
@@ -712,9 +715,9 @@ fn extract_module_items(
                     spec_closure_hash: None,
                 });
             }
-            TopItemKind::Enum(en) if top.is_pub || show_all => {
+            TopItemKind::Enum(en) if top.visibility.is_public() || show_all => {
                 let display_name = demangle_std_name(&en.name, std_mod);
-                let vis = if top.is_pub { "pub " } else { "" };
+                let vis = top.visibility.prefix();
                 let mut sig = format!("{vis}enum {display_name}");
                 if !en.generics.is_empty() {
                     let gs: Vec<&str> = en.generics.iter().map(|g| g.name.as_str()).collect();
@@ -759,9 +762,9 @@ fn extract_module_items(
                     spec_closure_hash: None,
                 });
             }
-            TopItemKind::TypeAlias(ta) if top.is_pub || show_all => {
+            TopItemKind::TypeAlias(ta) if top.visibility.is_public() || show_all => {
                 let display_name = demangle_std_name(&ta.name, std_mod);
-                let vis = if top.is_pub { "pub " } else { "" };
+                let vis = top.visibility.prefix();
                 let target = ta
                     .target
                     .as_ref()
@@ -785,9 +788,9 @@ fn extract_module_items(
                     spec_closure_hash: None,
                 });
             }
-            TopItemKind::Const(c) if top.is_pub || show_all => {
+            TopItemKind::Const(c) if top.visibility.is_public() || show_all => {
                 let display_name = demangle_std_name(&c.name, std_mod);
-                let vis = if top.is_pub { "pub " } else { "" };
+                let vis = top.visibility.prefix();
                 items.push(DocItem {
                     kind: "const",
                     name: display_name.clone(),
@@ -849,7 +852,7 @@ fn extract_module_items(
                                 kind: "spec_fn",
                                 name: sig.name.clone(),
                                 qualified_name: qn,
-                                signature: format_sig(sig, m.is_pub, false, std_mod),
+                                signature: format_sig(sig, m.visibility, false, std_mod),
                                 docs: mdocs,
                                 pools: extract_pools(sig),
                                 effects: extract_effects(sig),
@@ -868,7 +871,7 @@ fn extract_module_items(
                                 kind: "ghost_fn",
                                 name: g.sig.name.clone(),
                                 qualified_name: format!("{prefix}::{}", g.sig.name),
-                                signature: format_sig(&g.sig, m.is_pub, true, std_mod),
+                                signature: format_sig(&g.sig, m.visibility, true, std_mod),
                                 docs: mdocs,
                                 pools: Vec::new(),
                                 effects: Vec::new(),
@@ -895,7 +898,7 @@ fn extract_module_items(
                     None => prefix.clone(),
                 };
                 for m in &imp.members {
-                    if !m.is_pub && !show_all {
+                    if !m.visibility.is_public() && !show_all {
                         continue;
                     }
                     if let ImplMemberKind::Fn(decl) = &m.kind {
@@ -913,7 +916,7 @@ fn extract_module_items(
                             kind: "method",
                             name: decl.sig.name.clone(),
                             qualified_name: format!("{display_owner}::{}", decl.sig.name),
-                            signature: format_sig(&decl.sig, m.is_pub, false, std_mod),
+                            signature: format_sig(&decl.sig, m.visibility, false, std_mod),
                             docs: clean_doc_comments(&m.comments),
                             pools: extract_pools(&decl.sig),
                             effects: extract_effects(&decl.sig),
@@ -931,6 +934,14 @@ fn extract_module_items(
             }
             TopItemKind::ExternBlock(eb) => {
                 for sig in &eb.fns {
+                    let visibility = eb
+                        .visibility
+                        .get(&sig.span.start)
+                        .copied()
+                        .unwrap_or(top.visibility);
+                    if !show_all && !visibility.is_public() {
+                        continue;
+                    }
                     items.push(DocItem {
                         kind: "extern_fn",
                         name: sig.name.clone(),
@@ -938,7 +949,7 @@ fn extract_module_items(
                         signature: format!(
                             "trusted extern \"{}\" {}",
                             eb.abi,
-                            format_sig(sig, true, false, std_mod)
+                            format_sig(sig, visibility, false, std_mod)
                         ),
                         docs: docs.clone(),
                         pools: extract_pools(sig),

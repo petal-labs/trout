@@ -1,6 +1,7 @@
 //! Resolve imports once on original source identifiers, then rewrite each selected
 //! reference for the checker, verifier and lowering using the same bindings.
 mod rewrite;
+mod surface;
 use crate::identity::{DeclarationId, DeclarationName, IndexContext, Kind, Space};
 use crate::{
     manifest::ManifestError,
@@ -50,7 +51,7 @@ pub type ImportMap = BTreeMap<PathBuf, FileImports>;
 pub struct DeclarationTarget {
     pub module: Arc<str>,
     pub name: String,
-    public: bool,
+    visibility: Visibility,
     pub file: Arc<Path>,
     pub span: Span,
     pub kind: Kind,
@@ -322,7 +323,14 @@ impl Symbols {
                     declarations.push(Arc::new(DeclarationTarget {
                         module: module_name.clone(),
                         name: name.to_owned(),
-                        public: i.is_pub,
+                        visibility: match &i.kind {
+                            TopItemKind::ExternBlock(block) => block
+                                .visibility
+                                .get(&span.start)
+                                .copied()
+                                .unwrap_or(i.visibility),
+                            _ => i.visibility,
+                        },
                         file: file.clone(),
                         span,
                         kind,
@@ -422,19 +430,22 @@ impl Symbols {
                 other.span.start
             )));
         }
-        let visible = first.filter(|d| {
-            d.public
-                || from == module
-                || (package(module) != "std" && package(from) == package(module))
-        });
-        visible.ok_or_else(|| {
-            let kind = if package(module) == "std" {
-                "standard"
-            } else {
-                "package"
-            };
-            error(format!("unknown or private {kind} symbol {module}::{name}"))
-        })
+        let kind = if package(module) == "std" {
+            "standard"
+        } else {
+            "package"
+        };
+        let declaration = first
+            .ok_or_else(|| error(format!("unknown or private {kind} symbol {module}::{name}")))?;
+        if !declaration.visibility.accessible_from(module, from) {
+            return Err(error(format!(
+                "unknown or private {kind} symbol {module}::{name} from {from}; defined at {}:{}..{}",
+                declaration.file.display(),
+                declaration.span.start,
+                declaration.span.end
+            )));
+        }
+        Ok(declaration)
     }
 
     fn imports<'a>(
@@ -647,6 +658,10 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
     });
     let mut map = ResolutionMap::default();
     for ((u, imports), spec_scopes) in units.iter_mut().zip(scopes).zip(spec_scopes) {
+        u.ast.origin = Some(ModuleSource {
+            module: u.module_key.clone(),
+            file: u.path.clone(),
+        });
         map.modules.insert(u.path.clone(), u.module_key.clone());
         if !u.dep_aliases.is_empty() {
             map.dependencies
@@ -689,7 +704,10 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
                         | TopItemKind::Enum(_)
                 );
             *binder.lock_reads.get_mut() = track.then(BTreeSet::new);
-            binder.item(item)?;
+            binder
+                .item(item)
+                .and_then(|()| binder.check_surface(item))
+                .map_err(|e| error(format!("{} (in {})", e.message, u.path.display())))?;
             if let Some(reads) = binder.lock_reads.take() {
                 u.ast
                     .lock_reads
@@ -801,7 +819,7 @@ fn struct_aliases(
         };
         for item in &file.items {
             match &item.kind {
-                TopItemKind::Struct(d) if item.is_pub && d.generics.is_empty() => {
+                TopItemKind::Struct(d) if item.visibility.is_public() && d.generics.is_empty() => {
                     structs.insert(qualified(module, &d.name));
                 }
                 TopItemKind::TypeAlias(d) if d.generics.is_empty() => {

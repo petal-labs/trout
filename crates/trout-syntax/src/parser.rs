@@ -175,6 +175,7 @@ impl<I: Iterator<Item = Token>> Parser<I> {
         }
         let trailing_comments = self.take_comments();
         Ok(SourceFile {
+            origin: None,
             unbound_values: None,
             lock_reads: Default::default(),
             std_module: None,
@@ -268,11 +269,30 @@ impl<I: Iterator<Item = Token>> Parser<I> {
         Ok(attrs)
     }
 
+    fn parse_visibility(&mut self) -> Result<Visibility, ParseError> {
+        if !self.eat_kw(Keyword::Pub) {
+            return Ok(Visibility::Module);
+        }
+        if !self.eat(&TokenKind::LParen) {
+            return Ok(Visibility::Public);
+        }
+        let (name, span) = self.expect_ident()?;
+        if name != "package" {
+            return Err(ParseError {
+                code: "E0101",
+                message: "expected `package` in visibility modifier".into(),
+                span,
+            });
+        }
+        self.expect(&TokenKind::RParen, "`)`")?;
+        Ok(Visibility::Package)
+    }
+
     fn parse_top_item(&mut self) -> Result<TopItem, ParseError> {
         let comments = self.take_comments();
         let start = self.peek().span;
         let attrs = self.parse_attrs()?;
-        let is_pub = self.eat_kw(Keyword::Pub);
+        let visibility = self.parse_visibility()?;
 
         let kind = if self.at_kw(Keyword::Spec) {
             TopItemKind::Spec(self.parse_spec_decl()?)
@@ -305,7 +325,7 @@ impl<I: Iterator<Item = Token>> Parser<I> {
         Ok(TopItem {
             comments,
             attrs,
-            is_pub,
+            visibility,
             kind,
             span: start.merge(end),
         })
@@ -340,14 +360,14 @@ impl<I: Iterator<Item = Token>> Parser<I> {
                 members.push(SpecMember {
                     comments: Vec::new(),
                     attrs: Vec::new(),
-                    is_pub: false,
+                    visibility: Visibility::Module,
                     kind: SpecMemberKind::Import(imp),
                     span: sp,
                 });
                 continue;
             }
             let attrs = self.parse_attrs()?;
-            let is_pub = self.eat_kw(Keyword::Pub);
+            let visibility = self.parse_visibility()?;
             let kind = if self.at_kw(Keyword::Ghost) {
                 self.bump();
                 SpecMemberKind::GhostFn(self.parse_fn_decl()?)
@@ -372,7 +392,7 @@ impl<I: Iterator<Item = Token>> Parser<I> {
             members.push(SpecMember {
                 comments,
                 attrs,
-                is_pub,
+                visibility,
                 kind,
                 span: start.merge(end),
             });
@@ -413,14 +433,14 @@ impl<I: Iterator<Item = Token>> Parser<I> {
                 members.push(ImplMember {
                     comments: Vec::new(),
                     attrs: Vec::new(),
-                    is_pub: false,
+                    visibility: Visibility::Module,
                     kind: ImplMemberKind::Import(imp),
                     span: sp,
                 });
                 continue;
             }
             let attrs = self.parse_attrs()?;
-            let is_pub = self.eat_kw(Keyword::Pub);
+            let visibility = self.parse_visibility()?;
             let mut kind = if self.at_kw(Keyword::Ghost) {
                 self.bump();
                 ImplMemberKind::GhostFn(self.parse_fn_decl()?)
@@ -458,7 +478,7 @@ impl<I: Iterator<Item = Token>> Parser<I> {
             members.push(ImplMember {
                 comments,
                 attrs,
-                is_pub,
+                visibility,
                 kind,
                 span: start.merge(end),
             });
@@ -492,12 +512,18 @@ impl<I: Iterator<Item = Token>> Parser<I> {
         };
         self.expect(&TokenKind::LBrace, "`{`")?;
         let mut fns = Vec::new();
+        let mut visibility = std::collections::BTreeMap::new();
         while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
-            self.eat_kw(Keyword::Pub);
-            fns.push(self.parse_fn_sig()?);
+            let vis = self.parse_visibility()?;
+            let sig = self.parse_fn_sig()?;
+            if vis != Visibility::Module {
+                visibility.insert(sig.span.start, vis);
+            }
+            fns.push(sig);
         }
         self.expect(&TokenKind::RBrace, "`}`")?;
         Ok(ExternBlock {
+            visibility,
             abi,
             fns,
             link_names: Default::default(),
@@ -714,14 +740,14 @@ impl<I: Iterator<Item = Token>> Parser<I> {
                 continue;
             }
             let f_start = self.peek().span;
-            let is_pub = self.eat_kw(Keyword::Pub);
+            let visibility = self.parse_visibility()?;
             let (fname, _) = self.expect_ident()?;
             self.expect(&TokenKind::Colon, "`:`")?;
             let ty = self.parse_type()?;
             let f_span = f_start.merge(ty.span);
             self.eat(&TokenKind::Comma);
             fields.push(FieldDecl {
-                is_pub,
+                visibility,
                 name: fname,
                 ty,
                 span: f_span,

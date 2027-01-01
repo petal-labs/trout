@@ -4,6 +4,8 @@ use crate::span::Span;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceFile {
+    /// Original file and owning module for visibility checks after binding.
+    pub origin: Option<ModuleSource>,
     /// Identifiers with no lexical value binding, for diagnostics on unqualified statics.
     pub unbound_values: Option<std::collections::BTreeSet<usize>>,
     /// External names read by lockable declarations during binding, indexed by item start.
@@ -17,6 +19,12 @@ pub struct SourceFile {
     pub imports: Vec<Import>,
     pub items: Vec<TopItem>,
     pub trailing_comments: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleSource {
+    pub module: String,
+    pub file: std::path::PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -126,11 +134,40 @@ pub struct Attr {
     pub span: Span,
 }
 
+/// Source-level access, ordered from narrowest to widest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Visibility {
+    #[default]
+    Module,
+    Package,
+    Public,
+}
+
+impl Visibility {
+    pub fn is_public(self) -> bool {
+        self == Self::Public
+    }
+
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Self::Module => "",
+            Self::Package => "pub(package) ",
+            Self::Public => "pub ",
+        }
+    }
+
+    pub fn accessible_from(self, owner: &str, from: &str) -> bool {
+        owner == from
+            || self.is_public()
+            || (self == Self::Package && owner.split("::").next() == from.split("::").next())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopItem {
     pub comments: Vec<String>,
     pub attrs: Vec<Attr>,
-    pub is_pub: bool,
+    pub visibility: Visibility,
     pub kind: TopItemKind,
     pub span: Span,
 }
@@ -162,7 +199,7 @@ pub struct SpecDecl {
 pub struct SpecMember {
     pub comments: Vec<String>,
     pub attrs: Vec<Attr>,
-    pub is_pub: bool,
+    pub visibility: Visibility,
     pub kind: SpecMemberKind,
     pub span: Span,
 }
@@ -245,7 +282,7 @@ impl ImplDecl {
 pub struct ImplMember {
     pub comments: Vec<String>,
     pub attrs: Vec<Attr>,
-    pub is_pub: bool,
+    pub visibility: Visibility,
     pub kind: ImplMemberKind,
     pub span: Span,
 }
@@ -260,6 +297,8 @@ pub enum ImplMemberKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternBlock {
+    /// Explicit function visibility, keyed by signature start across linkage rewrites.
+    pub visibility: std::collections::BTreeMap<usize, Visibility>,
     /// Fixed C names for declarations whose Trout linkage is module-qualified.
     pub link_names: std::collections::BTreeMap<String, String>,
     pub abi: String,
@@ -361,7 +400,7 @@ pub struct StructDecl {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldDecl {
-    pub is_pub: bool,
+    pub visibility: Visibility,
     pub name: String,
     pub ty: TypeExpr,
     pub span: Span,

@@ -3865,6 +3865,7 @@ fn build_surface_fn(prefix: &str, sig: &FnSig, is_verified: bool, is_ghost: bool
         })
         .collect();
     let mut dummy_file = SourceFile {
+        origin: None,
         unbound_values: None,
         lock_reads: Default::default(),
         std_module: None,
@@ -3874,7 +3875,7 @@ fn build_surface_fn(prefix: &str, sig: &FnSig, is_verified: bool, is_ghost: bool
         items: vec![TopItem {
             comments: Vec::new(),
             attrs: Vec::new(),
-            is_pub: true,
+            visibility: Visibility::Public,
             kind: TopItemKind::Spec(SpecDecl {
                 resolved_ghosts: Vec::new(),
                 path: Path {
@@ -3889,7 +3890,7 @@ fn build_surface_fn(prefix: &str, sig: &FnSig, is_verified: bool, is_ghost: bool
                 members: vec![SpecMember {
                     comments: Vec::new(),
                     attrs: Vec::new(),
-                    is_pub: true,
+                    visibility: Visibility::Public,
                     kind: SpecMemberKind::FnSig(FnSig {
                         contracts: Vec::new(),
                         ..sig.clone()
@@ -3921,7 +3922,7 @@ fn build_surface_fn(prefix: &str, sig: &FnSig, is_verified: bool, is_ghost: bool
             members: vec![SpecMember {
                 comments: Vec::new(),
                 attrs: Vec::new(),
-                is_pub: false,
+                visibility: Visibility::Module,
                 kind: SpecMemberKind::FnSig(FnSig {
                     name: "_".into(),
                     generics: Vec::new(),

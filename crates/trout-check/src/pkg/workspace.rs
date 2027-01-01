@@ -1512,10 +1512,13 @@ fn spec_closure_for_files(
         h.update(rel.as_bytes());
         h.update(b"\0");
         for item in &ast.items {
-            if item.is_pub || matches!(item.kind, TopItemKind::Spec(_) | TopItemKind::GhostFn(_)) {
+            if item.visibility.is_public()
+                || matches!(item.kind, TopItemKind::Spec(_) | TopItemKind::GhostFn(_))
+            {
                 let mut stripped = item.clone();
                 strip_item_bodies(&mut stripped);
                 let sf = SourceFile {
+                    origin: None,
                     unbound_values: None,
                     lock_reads: Default::default(),
                     std_module: None,
