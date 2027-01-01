@@ -403,12 +403,12 @@ pub fn verify_workspace(
     trust_modules: &[String],
     policy: &VerifierPolicy,
 ) -> Vec<VerificationReport> {
-    verify_workspace_with_owners(files, trust_modules, policy, &BTreeMap::new())
+    verify_workspace_with_bindings(files, trust_modules, policy, &BTreeMap::new())
 }
 
-/// Verify a resolved snapshot with the canonical declaration fingerprints for
+/// Verify a resolved snapshot with the resolved declaration fingerprints for
 /// its report symbols. They form part of each regenerated VC certificate key.
-pub fn verify_workspace_with_owners(
+pub fn verify_workspace_with_bindings(
     files: &[SourceFile],
     trust_modules: &[String],
     policy: &VerifierPolicy,

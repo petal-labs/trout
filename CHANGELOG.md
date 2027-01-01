@@ -11,6 +11,8 @@
 
 ### Changes
 
+- Persisted verification reports and certificate keys now include the original declaration owner and resolved import references. Identical checkouts can share disk proofs after relocation. The first verification after upgrading rebuilds entries from earlier versions.
+
 - Method and static lookup now uses the full type or spec path. Two qualified specs such as `left.Reader` and `right.Reader` retain separate method tables during dynamic dispatch.
 
 - Loose-file commands such as `trout check main.tr` now load imported sibling modules and their paired specifications automatically. Missing imports report the importing file and source span.

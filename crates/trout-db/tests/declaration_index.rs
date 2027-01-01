@@ -131,3 +131,32 @@ fn failed_loose_edit_preserves_snapshot_and_successful_edit_replaces_it() {
             .any(|(m, files)| m.segments == ["a"] && files[0].as_ref() == Path::new("root/a.tr"))
     );
 }
+
+#[test]
+fn proof_bindings_follow_the_selected_declaration_across_edits() {
+    let mut db = TroutDb::new();
+    let caller = |module: &str, alias: &str| {
+        format!("use {module}::value as {alias}\nfn caller() -> i64 {{ {alias}() }}")
+    };
+    let body = "pub fn value() -> i64 { 7 }";
+    db.set_files([
+        ("main.tr".into(), caller("left", "read")),
+        ("left.tr".into(), body.into()),
+        ("right.tr".into(), body.into()),
+    ])
+    .unwrap();
+    let original = db.proof_bindings();
+    assert_eq!(original.len(), 3);
+    db.set_file("main.tr", caller("left", "longer_spelling"))
+        .unwrap();
+    assert_eq!(db.proof_bindings(), original);
+    db.set_file("main.tr", caller("right", "longer_spelling"))
+        .unwrap();
+    let rebound = db.proof_bindings();
+    assert_ne!(rebound["caller"], original["caller"]);
+    for (symbol, key) in original {
+        if symbol != "caller" {
+            assert_eq!(rebound[&symbol], key);
+        }
+    }
+}

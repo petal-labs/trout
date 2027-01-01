@@ -93,6 +93,15 @@ impl ResolutionMap {
     pub fn reference(&self, file: &Path, span: Span) -> Option<&Reference> {
         self.references.get(file)?.get(&(span.start, span.end))
     }
+    /// Bindings within an original declaration, in source order. Offsets find
+    /// the uses, but are not themselves part of persistent declaration keys.
+    pub fn references_in(&self, file: &Path, span: Span) -> impl Iterator<Item = &Reference> {
+        self.references.get(file).into_iter().flat_map(move |refs| {
+            refs.range((span.start, 0)..=(span.end, usize::MAX))
+                .filter(move |((_, end), _)| *end <= span.end)
+                .map(|(_, reference)| reference)
+        })
+    }
     pub fn references(&self, file: &Path) -> impl Iterator<Item = (Span, &Reference)> {
         self.references
             .get(file)

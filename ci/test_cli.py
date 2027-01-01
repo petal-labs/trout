@@ -114,6 +114,37 @@ class CliContracts(unittest.TestCase):
         self.maxDiff = None
         self.assertEqual(self.cli_schemas(), expected)
 
+    def test_proof_replay_tracks_declaration_owners(self):
+        def verify(root, cache, selected):
+            (root / "main.tr").write_text(
+                f"use {selected}::value as selected\n"
+                "fn caller() -> i64 ens ret == 7 { selected() }\n"
+            )
+            good = selected == "left"
+            report = invoke("verify", "--strict", "--cache-dir", cache,
+                            "main.tr", "left.tr", "right.tr", cwd=root, status=0 if good else 1)
+            self.assertEqual(report["verified"], good)
+            caller = next(r for r in report["reports"] if r["symbol"] == "caller")
+            self.assertEqual(caller["status"], "proven" if good else "refuted")
+            return report
+
+        original = self.tmp / "project"
+        original.mkdir()
+        for module, value in [("left", 7), ("right", 11)]:
+            (original / f"{module}.tr").write_text(
+                f"pub fn value() -> i64 ens ret == {value} {{ {value} }}\n")
+        relocated = self.tmp / "moved"
+        shutil.copytree(original, relocated)
+        for first, second in [("left", "right"), ("right", "left")]:
+            cache = self.tmp / f"proofs-{first}"
+            verify(original, cache, first)
+            verify(original, cache, second)
+            good = verify(original, cache, "left")
+            warm = verify(relocated, cache, "left")
+            self.assertEqual(warm["reports"], good["reports"])
+            self.assertEqual(warm["disk_proof_hits"], len(good["reports"]))
+            verify(relocated, cache, "right")
+
     def test_spec_lock_mutations(self):
         approved = self.tmp / "approved.lock"
         run("spec", "lock", SPEC, IMPL, "-o", approved)

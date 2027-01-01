@@ -70,6 +70,15 @@ enum IndexSource {
     Project(Box<dyn IndexResult<IndexContext>>),
 }
 
+impl IndexSource {
+    fn context(&self) -> Result<std::borrow::Cow<'_, IndexContext>, &str> {
+        match self {
+            Self::Loose(entry) => Ok(std::borrow::Cow::Owned(IndexContext::loose(entry))),
+            Self::Project(ctx) => ctx.result().map(std::borrow::Cow::Borrowed),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ParsedSource {
     text: String,
@@ -237,8 +246,7 @@ impl TroutDb {
         self.resolutions = proj.resolutions;
     }
 
-    /// Original declaration identities for this snapshot. Existing checking, lowering and
-    /// cache keys continue to use their current representations until the resolver cutover.
+    /// Original declaration identities for this linked snapshot.
     pub fn declaration_index(&self) -> Result<&DeclarationIndex, &str> {
         self.declaration_index
             .get_or_init(|| {
@@ -247,10 +255,8 @@ impl TroutDb {
                     .into_iter()
                     .map(|(p, src, ast)| (Path::new(p), src, ast));
                 Box::new(match &self.index_source {
-                    Some(IndexSource::Loose(entry)) => IndexContext::loose(entry)
-                        .index_with_resolutions(units, Some(&self.resolutions)),
-                    Some(IndexSource::Project(context)) => context
-                        .result()
+                    Some(source) => source
+                        .context()
                         .map_err(str::to_owned)
                         .and_then(|ctx| ctx.index_with_resolutions(units, Some(&self.resolutions))),
                     None => Ok(DeclarationIndex::default()),
@@ -261,11 +267,15 @@ impl TroutDb {
 
     /// Report symbols are linkage names. Join them to original declarations by
     /// their definition locations while the linked and parsed spans still agree.
-    /// A missing or ambiguous identity is ineligible for persistent proof reuse.
-    pub fn proof_owners(&self) -> BTreeMap<String, String> {
+    /// Fingerprint the definition ID and the selected declarations in its signature
+    /// and body. A missing or ambiguous identity is ineligible for disk reuse.
+    pub fn proof_bindings(&self) -> BTreeMap<String, String> {
         use trout_check::identity::Kind;
         use trout_syntax::ast::{ImplMemberKind, TopItemKind};
 
+        let Some(context) = self.index_source.as_ref().and_then(|s| s.context().ok()) else {
+            return BTreeMap::new();
+        };
         let Ok(index) = self.declaration_index() else {
             return BTreeMap::new();
         };
@@ -275,7 +285,7 @@ impl TroutDb {
             .filter(|d| d.id.kind == Kind::Function && !d.ambiguous)
             .filter_map(|d| {
                 let loc = d.definition.as_ref()?;
-                Some(((loc.file.as_ref(), loc.span.start, loc.span.end), &d.id))
+                Some(((loc.file.as_ref(), loc.span.start, loc.span.end), d))
             })
             .collect();
         let mut owners = BTreeMap::new();
@@ -283,7 +293,20 @@ impl TroutDb {
             let mut add = |symbol: String, span: trout_syntax::Span| {
                 let owner = ids
                     .get(&(Path::new(path), span.start, span.end))
-                    .map(|id| sha256_prefixed(&id.encode()));
+                    .and_then(|decl| {
+                        let mut h = Sha256::new();
+                        h.update(b"trout-proof-bindings-v1\0");
+                        h.update(&decl.id.encode());
+                        for location in [&decl.signature, &decl.definition] {
+                            h.update(&[u8::from(location.is_some())]);
+                            if let Some(loc) = location {
+                                for r in self.resolutions.references_in(&loc.file, loc.span) {
+                                    h.update(&r.declaration.declaration_id(&context)?.encode());
+                                }
+                            }
+                        }
+                        Some(format!("sha256:{}", h.finalize_hex()))
+                    });
                 owners
                     .entry(symbol)
                     .and_modify(|o| *o = None)

@@ -47,7 +47,7 @@ use trout_syntax::{
 };
 use trout_verify::{
     PackageProofCounts, VerificationReport, VerificationSummary, package_proof_counts,
-    trust_exempt_symbols, verify_workspace_with_owners,
+    trust_exempt_symbols, verify_workspace_with_bindings,
 };
 
 fn main() -> ExitCode {
@@ -613,7 +613,7 @@ pub(crate) fn verify_with_cache(
     files: &[trout_syntax::SourceFile],
     db: &mut TroutDb,
 ) -> Vec<VerificationReport> {
-    let owners = db.proof_owners();
+    let owners = db.proof_bindings();
     let fp = db
         .disk_cache_dir()
         .is_some()
@@ -623,7 +623,7 @@ pub(crate) fn verify_with_cache(
     {
         return reports;
     }
-    let reports = verify_workspace_with_owners(files, &db.trust_modules, &db.policy, &owners);
+    let reports = verify_workspace_with_bindings(files, &db.trust_modules, &db.policy, &owners);
     if let Some(fp) = &fp {
         store_proven_reports(db, &reports, fp, &owners);
     }
@@ -2598,7 +2598,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
     };
     let files = db.files();
     let reports =
-        verify_workspace_with_owners(&files, &db.trust_modules, &db.policy, &db.proof_owners());
+        verify_workspace_with_bindings(&files, &db.trust_modules, &db.policy, &db.proof_bindings());
     let proven = mir_proven_map(&reports);
     let mir = match lower_to_mir("trout_bench", &files, &proven) {
         Ok(m) => m,
@@ -2926,11 +2926,11 @@ fn cmd_query(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         "proof" => {
-            let reports = verify_workspace_with_owners(
+            let reports = verify_workspace_with_bindings(
                 &files,
                 &db.trust_modules,
                 &db.policy,
-                &db.proof_owners(),
+                &db.proof_bindings(),
             );
             if json {
                 let arr: Vec<JsonVal> = reports.iter().map(report_to_json).collect();
