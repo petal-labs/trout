@@ -1490,6 +1490,7 @@ fn cursor_matches_child(text: Str, expected: i64) -> bool {
         }
         n += 1
     }
+    // An exhausted cursor stays exhausted.
     match next_element(mut c) {
         Some(_) => false,
         None => n == expected,
