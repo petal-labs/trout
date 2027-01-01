@@ -143,14 +143,17 @@ impl Command {
         next
     }
 
-    /// Run to completion with inherited streams by default. A requested pipe has no reader here.
+    /// Run to completion. Standard input, output and error are all inherited unless set.
+    /// A requested pipe has no reader here.
     pub fn status(self) -> Result[i64, io::IoError] ! Process {
         pool scratch = StackPool::fixed(1)
         let c = start(mut scratch, self, 128)?
         c.wait()
     }
 
-    /// Capture stdout and stderr into one pool buffer with a combined byte limit.
+    /// Capture stdout and stderr into one pool buffer with a combined byte limit. Both are
+    /// always piped. Standard input is empty unless set: the child sees its end at once. Use
+    /// `.stdin(process::Inherit)` for a program that reads the caller's input or terminal.
     pub fn output(self, mut p: @stack, max_output_bytes: i64) -> Result[Output, io::IoError] @p ! Alloc(p), Process {
         if max_output_bytes < 0 {
             return Err(io::Kind(io::InvalidInput))

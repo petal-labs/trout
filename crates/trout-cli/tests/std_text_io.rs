@@ -32,12 +32,12 @@ fn main() -> i64 ! IO {
     let mut w = match io::buffered_writer(mut p, 3) { Ok(v) => v, Err(_) => return 20 }
     let first = match r.read_line(mut p, 4) { Ok(opt) => match opt { Some(s) => s, None => return 21 }, Err(_) => return 22 }
     if !w.write_line(first) { return 23 }
-    if !match io::read_line(mut p, mut r, 3) { Err(io::IoFailed) => true, _ => false } { return 24 }
+    if !match io::read_line(mut p, mut r, 3) { Err(io::Kind(io::LineTooLong)) => true, _ => false } { return 24 }
     let blank = match r.read_line(mut p, 0) { Ok(opt) => match opt { Some(s) => s, None => return 25 }, Err(_) => return 26 }
     if !io::write_line(mut w, blank) { return 27 }
     let solitary = match r.read_line(mut p, 3) { Ok(opt) => match opt { Some(s) => s, None => return 28 }, Err(_) => return 29 }
     if !w.write_str(solitary) || !w.put(10) { return 30 }
-    if !match r.read_line(mut p, 2) { Err(io::IoFailed) => true, _ => false } { return 31 }
+    if !match r.read_line(mut p, 2) { Err(io::Kind(io::InvalidData)) => true, _ => false } { return 31 }
     let tail = match r.read_line(mut p, 5) { Ok(opt) => match opt { Some(s) => s, None => return 32 }, Err(_) => return 33 }
     if !w.write_str(tail) || !w.flush() { return 34 }
     if !match r.read_line(mut p, 0) { Ok(opt) => match opt { None => true, Some(_) => false }, Err(_) => false } { return 35 }

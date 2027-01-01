@@ -1,0 +1,31 @@
+struct K {
+    s: Str,
+}
+
+fn a(mut k: K, s: Str) {
+    k.s = s
+}
+
+fn b(mut k: K, s: Str, n: i64) {
+    if n > 0 {
+        b(mut k, s, n - 1)
+    } else {
+        a(mut k, s)
+    }
+}
+
+fn main() -> i64 {
+    let mut k = K { s: "" }
+    if true {
+        pool q = StackPool::fixed(64)
+        b(mut k, txt(mut q), 3)
+    }
+    k.s.len
+}
+
+fn txt(mut q: @stack) -> Str @q ! Alloc(q) {
+    match Str::from_lit(mut q, "dangling") {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+}

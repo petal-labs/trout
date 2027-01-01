@@ -139,8 +139,8 @@ const CORE_DIAGNOSTICS: &[DiagnosticEntry] = &[
         "lexer",
         "lex",
         "Unknown string escape sequence.",
-        "A backslash inside a string literal was followed by an unrecognized escape character.",
-        "Use a supported escape (`\\n`, `\\r`, `\\t`, `\\\\`, `\\\"`, `\\0`) or escape the backslash itself (`\\\\`).",
+        "A backslash inside a string literal was followed by an unrecognized escape character, or by an invalid `\\u{...}` or `\\xNN` code point.",
+        "Use a supported escape: `\\n`, `\\r`, `\\t`, `\\\\`, `\\\"`, `\\xNN` from 00 to 7F, or `\\u{...}` with one to six hexadecimal digits for any Unicode scalar value.",
         &[single_error_variant(
             "unknown_escape",
             "Unrecognized escape sequence inside string literal.",

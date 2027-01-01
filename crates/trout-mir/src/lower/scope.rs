@@ -168,8 +168,11 @@ impl FnLowerer<'_> {
             let by_ref =
                 *mode == ParamMode::Mut && !ty.is_aggregate() && ty != ResolvedTy::StackPool;
             let local = self.fresh_local("frame_arg", mty);
-            if let Local(n) = &arg {
-                self.regions.mark(&local, self.regions.origin(n));
+            // The inlined body sees the caller's own storage.
+            if let Local(n) = &arg
+                && mty != MirType::I64
+            {
+                self.regions.alias(&local, n);
             }
             self.emit(MirStmt::Assign {
                 dst: local.clone(),
@@ -482,7 +485,9 @@ impl FnLowerer<'_> {
         self.vars = vars;
         self.closures = closures;
         let depth = self.regions.scopes.len() - 1;
-        Regions::check(self.value_region(&result), depth)?;
+        let src = self.value_region(&result);
+        self.regions
+            .check_depth(src, depth, "it is the value of the task scope that owns it");
         self.drop_scopes_from(depth);
         self.regions.scopes.pop();
         self.regions.file_owners.pop();
@@ -581,9 +586,6 @@ impl FnLowerer<'_> {
         self.start_block(cleanup);
         let ty = values[0].ty();
         let ptr = self.alloc_aggregate("race_result", &ty)?;
-        self.regions
-            .slots
-            .insert(ptr.clone(), self.regions.scopes.len());
         for (i, (c, v)) in children.iter().zip(&values).enumerate() {
             let keep = self.fresh_bb("keep_result");
             let drop_child = self.fresh_bb("cancel_loser");

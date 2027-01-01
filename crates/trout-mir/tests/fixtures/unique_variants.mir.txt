@@ -7,7 +7,7 @@ MirModule {
             export_name: "trout_area",
             params: [
                 MirParam {
-                    name: "s",
+                    name: "arg.s",
                     ty: PtrI64,
                     readonly: true,
                     noalias: None,
@@ -31,7 +31,7 @@ MirModule {
                     stmts: [
                         LoadI64 {
                             dst: "tag_1",
-                            base: "s",
+                            base: "arg.s",
                             idx: ConstI64(
                                 0,
                             ),
@@ -62,7 +62,7 @@ MirModule {
                     stmts: [
                         LoadI64 {
                             dst: "ld_2",
-                            base: "s",
+                            base: "arg.s",
                             idx: ConstI64(
                                 1,
                             ),
@@ -127,7 +127,7 @@ MirModule {
                     stmts: [
                         LoadI64 {
                             dst: "ld_6",
-                            base: "s",
+                            base: "arg.s",
                             idx: ConstI64(
                                 1,
                             ),
@@ -192,7 +192,11 @@ MirModule {
                 },
                 MirBlock {
                     label: "match_next_3_7",
-                    stmts: [],
+                    stmts: [
+                        Trap {
+                            code: 108,
+                        },
+                    ],
                     term: Jump(
                         "match_join_0",
                     ),
@@ -215,7 +219,7 @@ MirModule {
             export_name: "trout_checked",
             params: [
                 MirParam {
-                    name: "n",
+                    name: "arg.n",
                     ty: I64,
                     readonly: true,
                     noalias: None,
@@ -246,7 +250,7 @@ MirModule {
                         Assign {
                             dst: "p_n",
                             val: Local(
-                                "n",
+                                "arg.n",
                             ),
                         },
                         Cmp {
@@ -975,7 +979,11 @@ MirModule {
                 },
                 MirBlock {
                     label: "match_next_2_5",
-                    stmts: [],
+                    stmts: [
+                        Trap {
+                            code: 108,
+                        },
+                    ],
                     term: Jump(
                         "match_join_0",
                     ),
@@ -1114,7 +1122,11 @@ MirModule {
                 },
                 MirBlock {
                     label: "match_next_2_11",
-                    stmts: [],
+                    stmts: [
+                        Trap {
+                            code: 108,
+                        },
+                    ],
                     term: Jump(
                         "match_join_6",
                     ),
@@ -1548,7 +1560,7 @@ MirModule {
             export_name: "trout_maybe",
             params: [
                 MirParam {
-                    name: "n",
+                    name: "arg.n",
                     ty: I64,
                     readonly: true,
                     noalias: None,
@@ -1585,7 +1597,7 @@ MirModule {
                         Assign {
                             dst: "p_n",
                             val: Local(
-                                "n",
+                                "arg.n",
                             ),
                         },
                         Cmp {

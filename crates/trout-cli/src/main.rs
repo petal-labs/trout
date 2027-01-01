@@ -41,7 +41,7 @@ use trout_llvm::{
 };
 use trout_mir::{MirType, lower_to_mir, lower_to_mir_with_selected_tests};
 use trout_runtime::run_canonical_planner_sim;
-use trout_syntax::{ast::TopItemKind, format_file, parse_source};
+use trout_syntax::{ast::TopItemKind, format_file, format_source, parse_source};
 use trout_verify::{
     PackageProofCounts, VerificationReport, VerificationSummary, package_proof_counts,
     trust_exempt_symbols, verify_workspace_with_bindings,
@@ -126,7 +126,7 @@ fn print_usage() {
          \x20 trout check [--target TRIPLE] [--json] [--strict] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>]\n\
          \x20 trout verify [--target TRIPLE] [--json] [--strict] [--locked] [--offline] [--package PKG] [--rlimit N] [--cache-dir DIR] [--lock-baseline FILE] [--manifest trout.toml | <files...>]\n\
          \x20 trout build [--target TRIPLE] [--sysroot DIR] [--runtime-archive PATH] [--linker PATH] [--backend cranelift|llvm] [--release] [--symbols] [--lto thin|off] [--bin] [--emit-ir] [--cache-dir DIR] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [-o OUT] [--manifest trout.toml | <files...>]\n\
-         \x20 trout run [--target TRIPLE] [--sysroot DIR] [--runtime-archive PATH] [--linker PATH] [--backend cranelift|llvm] [--release] [--lto=thin] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
+         \x20 trout run [--target TRIPLE] [--sysroot DIR] [--runtime-archive PATH] [--linker PATH] [--backend cranelift|llvm] [--release] [--lto=thin] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [--manifest trout.toml | <files...>] [-- ARGS...]\n\
          \x20 trout test [--trace] [--target TRIPLE] [--sysroot DIR] [--runtime-archive PATH] [--linker PATH] [--backend cranelift|llvm] [--release] [--lto=thin] [--seed U64] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout sim [--seed U64] [--json]\n\
          \x20 trout bench [--iters N] [--json] [--manifest trout.toml | <files...>]\n\
@@ -362,15 +362,15 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
             Ok(a) => a,
             Err(e) => {
                 eprintln!(
-                    "parse error in `{}` ({}): {}",
-                    p.display(),
+                    "parse error in {} ({}): {}",
+                    trout_syntax::location(p.display(), &src, e.span),
                     e.code,
                     e.message
                 );
                 return ExitCode::FAILURE;
             }
         };
-        let formatted = format_file(&ast);
+        let formatted = format_source(&ast, &src);
         if formatted != src {
             if check_only {
                 eprintln!("unformatted: {}", p.display());
@@ -1751,6 +1751,8 @@ struct ExecutionOptions {
     json: bool,
     seed: u64,
     trace: bool,
+    /// What `trout run` passes to the program: everything after `--`.
+    program_args: Vec<String>,
 }
 
 impl ExecutionOptions {
@@ -1769,10 +1771,16 @@ impl ExecutionOptions {
         let mut json = false;
         let mut trace = false;
         let mut seed = 0xA1B2_C3D4;
+        let mut program_args = Vec::new();
         let mut args = args.iter().map(String::as_str);
         while let Some(arg) = args.next() {
             if arg == "--" {
-                paths.extend(args.map(str::to_owned));
+                let rest = args.map(str::to_owned);
+                if testing {
+                    paths.extend(rest);
+                } else {
+                    program_args.extend(rest);
+                }
                 break;
             }
             let mut value = |expected: &str| {
@@ -1836,6 +1844,7 @@ impl ExecutionOptions {
             json,
             seed,
             trace,
+            program_args,
         })
     }
 
@@ -1954,6 +1963,13 @@ fn cmd_run(args: &[String]) -> ExitCode {
     } else {
         None
     };
+    if target.is_freestanding_wasm() && !options.program_args.is_empty() {
+        eprintln!(
+            "error: {} has no command line; run with --target wasm32-wasip1 to pass arguments",
+            target.triple
+        );
+        return ExitCode::FAILURE;
+    }
     let config = match options.link_config(&mir) {
         Ok(config) => config,
         Err(e) => {
@@ -1993,9 +2009,23 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let compile_us = compile_start.elapsed().as_micros() as i128;
 
     let run_start = Instant::now();
-    let exec = match runner {
-        Some(runner) => runner.execute(&bin_path, "main", &[]),
-        None => Command::new(&bin_path).output(),
+    let program_args = &options.program_args;
+    let exec = if options.json {
+        match runner {
+            Some(runner) => runner.execute(&bin_path, "main", program_args),
+            None => Command::new(&bin_path).args(program_args).output(),
+        }
+    } else {
+        // The program uses our own streams, so it can prompt, stream and drive a terminal.
+        match runner {
+            Some(runner) => runner.execute_inherited(&bin_path, "main", program_args),
+            None => Command::new(&bin_path).args(program_args).status(),
+        }
+        .map(|status| std::process::Output {
+            status,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        })
     };
     let run_us = run_start.elapsed().as_micros() as i128;
 
@@ -2026,16 +2056,6 @@ fn cmd_run(args: &[String]) -> ExitCode {
             JsonVal::Str(String::from_utf8_lossy(&exec.stderr).into_owned()),
         );
         println!("{}", JsonVal::Object(obj).to_pretty_string());
-    } else {
-        use std::io::Write;
-        if let Err(e) = io::stdout()
-            .lock()
-            .write_all(&exec.stdout)
-            .and_then(|()| io::stderr().lock().write_all(&exec.stderr))
-        {
-            eprintln!("error forwarding program output: {e}");
-            return ExitCode::FAILURE;
-        }
     }
 
     ExitCode::from((exit_code & 0xFF) as u8)
@@ -3040,12 +3060,18 @@ fn lower_project(
     tests: Option<&BTreeSet<String>>,
 ) -> Result<trout_mir::MirModule, trout_mir::LowerError> {
     let mut mir = match tests {
-        Some(selected) => lower_to_mir_with_selected_tests(name, files, proven, selected)?,
-        None => lower_to_mir(name, files, proven)?,
-    };
+        Some(selected) => lower_to_mir_with_selected_tests(name, files, proven, selected),
+        None => lower_to_mir(name, files, proven),
+    }
+    .map_err(|mut e| {
+        if let Some(location) = e.at.and_then(|(file, span)| db.location(file, span)) {
+            e.message = format!("{location}: {}", e.message);
+        }
+        e
+    })?;
     mir.bind_origins(
         db.codegen_bindings()
-            .map_err(|message| trout_mir::LowerError { message })?,
+            .map_err(|message| trout_mir::LowerError { message, at: None })?,
     );
     Ok(mir)
 }
@@ -3254,20 +3280,21 @@ mod tests {
         ]
         .map(str::to_owned);
 
-        let options = ExecutionOptions::parse(&args, false).unwrap();
+        // `run` hands them to the program; `test` reads them as source files.
+        for testing in [false, true] {
+            let options = ExecutionOptions::parse(&args, testing).unwrap();
 
-        assert_eq!(options.backend, "llvm");
-        assert!(options.cross.linker.is_none());
-        assert!(!options.allow_unverified);
-        assert_eq!(
-            options.paths,
-            [
-                "--linker",
-                "attacker-linker",
-                "--allow-unverified",
-                "main.tr"
-            ]
-        );
+            assert_eq!(options.backend, "llvm");
+            assert!(options.cross.linker.is_none());
+            assert!(!options.allow_unverified);
+            let (operands, unused) = if testing {
+                (options.paths, options.program_args)
+            } else {
+                (options.program_args, options.paths)
+            };
+            assert_eq!(operands, args[3..]);
+            assert!(unused.is_empty());
+        }
     }
 
     #[test]

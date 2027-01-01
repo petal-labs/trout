@@ -792,7 +792,7 @@ module.exports = grammar({
       '"',
     ),
 
-    escape_sequence: _ => token.immediate(/\\[nrt\\"]/),
+    escape_sequence: _ => token.immediate(/\\([nrt\\"]|x[0-7][0-9A-Fa-f]|u\{[0-9A-Fa-f]{1,6}\})/),
 
     identifier: _ => /[a-zA-Z_][a-zA-Z0-9_]*/,
   },

@@ -11,16 +11,45 @@ pub fn format_expanded_imports(file: &SourceFile) -> String {
     format_import_style(file, false)
 }
 
+/// Like [`format_file`], but keeps `\u{...}` and `\xNN` escapes the way `src` spells them.
+pub fn format_source(file: &SourceFile, src: &str) -> String {
+    format_with(
+        file,
+        Formatter {
+            source: Some(src),
+            ..Formatter::new()
+        },
+    )
+}
+
+/// Whether a quoted literal uses `\u` or `\x`, skipping escaped backslashes.
+fn has_code_point_escape(literal: &str) -> bool {
+    let mut chars = literal.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' && matches!(chars.next(), Some('u' | 'x')) {
+            return true;
+        }
+    }
+    false
+}
+
 fn same_group(a: Option<&Import>, b: Option<&Import>) -> bool {
     matches!((a.and_then(|i| i.group.as_ref()), b.and_then(|i| i.group.as_ref())),
              (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a, b))
 }
 
 fn format_import_style(file: &SourceFile, groups: bool) -> String {
-    let mut f = Formatter {
-        groups,
-        ..Formatter::new()
-    };
+    format_with(
+        file,
+        Formatter {
+            groups,
+            ..Formatter::new()
+        },
+    )
+}
+
+fn format_with(file: &SourceFile, mut f: Formatter<'_>) -> String {
+    let groups = f.groups;
     for (idx, imports) in file
         .imports
         .chunk_by(|a, b| groups && same_group(Some(a), Some(b)))
@@ -55,15 +84,17 @@ pub fn format_type(ty: &TypeExpr) -> String {
     formatter.out
 }
 
-struct Formatter {
+struct Formatter<'a> {
+    source: Option<&'a str>,
     out: String,
     indent: usize,
     groups: bool,
 }
 
-impl Formatter {
+impl Formatter<'_> {
     fn new() -> Self {
         Self {
+            source: None,
             out: String::new(),
             indent: 0,
             groups: true,
@@ -696,6 +727,14 @@ impl Formatter {
                 self.out.push_str(v)
             }
             ExprKind::StringLit(v) => {
+                let written = self
+                    .source
+                    .and_then(|src| src.get(e.span.start..e.span.end))
+                    .filter(|s| s.starts_with('"') && has_code_point_escape(s));
+                if let Some(literal) = written {
+                    self.out.push_str(literal);
+                    return;
+                }
                 self.out.push('"');
                 for ch in v.chars() {
                     match ch {

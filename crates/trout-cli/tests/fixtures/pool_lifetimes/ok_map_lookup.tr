@@ -1,0 +1,29 @@
+use std::collections
+
+fn main() -> i64 ! Mem {
+    pool p = StackPool::fixed(4096)
+    let mut m = match collections::hash_map[Str, i64](mut p, 16) {
+        Ok(x) => x,
+        Err(_) => return 1,
+    }
+    let _ = m.insert("dangling", 5)
+    let mut n = 0
+    for i in 0..3 {
+        pool q = StackPool::fixed(64)
+        match m.get(txt(mut q)) {
+            Some(v) => {
+                n = n + v
+            },
+            None => {
+            },
+        }
+    }
+    n
+}
+
+fn txt(mut q: @stack) -> Str @q ! Alloc(q) {
+    match Str::from_lit(mut q, "dangling") {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+}

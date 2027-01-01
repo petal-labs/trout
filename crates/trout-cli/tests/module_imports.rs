@@ -1243,7 +1243,6 @@ fn invalid_group_members_report_their_source_range() {
             "pub use owner::{a, restricted as leak}",
             "restricted as leak",
         ),
-        ("use owner::{a, b as }", "}"),
     ] {
         write(&root, "src/main.tr", source);
         let err = resolve_project(&root).unwrap_err().message;
@@ -1253,6 +1252,10 @@ fn invalid_group_members_report_their_source_range() {
             "{source}: {err}"
         );
     }
+    // A parse error names the line and column instead.
+    write(&root, "src/main.tr", "use owner::{a, b as }");
+    let err = resolve_project(&root).unwrap_err().message;
+    assert!(err.contains("main.tr:1:21"), "{err}");
 }
 
 #[test]

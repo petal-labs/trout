@@ -556,6 +556,8 @@ impl MirModule {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LowerError {
     pub message: String,
+    /// Where the error is, when known: the file's position in the lowered workspace and a span.
+    pub at: Option<(usize, trout_syntax::span::Span)>,
 }
 
 impl std::fmt::Display for LowerError {
@@ -641,7 +643,10 @@ fn lower_to_mir_internal(
             .map(|(i, ast)| (format!("<input-{i}>").into(), String::new(), ast))
             .collect();
         linked = trout_check::stdlib::link(units)
-            .map_err(|e| LowerError { message: e.message })?
+            .map_err(|e| LowerError {
+                message: e.message,
+                at: None,
+            })?
             .into_iter()
             .map(|(_, _, ast)| ast)
             .collect::<Vec<_>>();
@@ -654,6 +659,7 @@ fn lower_to_mir_internal(
     if let Some(d) = conflicts.first() {
         return Err(LowerError {
             message: format!("{}: {}", d.code, d.message),
+            at: None,
         });
     }
     // Non-test builds do not contain test code: a reference to it from non-test code

@@ -1,0 +1,39 @@
+struct K @p {
+    xs: Slice[Str],
+}
+
+fn build(mut p: @stack, s: Str) -> Result[K, PoolFull] @p ! Alloc(p) {
+    let xs = p.try_alloc_slice[Str](1, "")?
+    let k = K { xs: xs }
+    let mut h = xs
+    let _ = core::set(mut h, 0, s)
+    Ok(k)
+}
+
+fn main() -> i64 {
+    pool p = StackPool::fixed(128)
+    let mut keep: Slice[Str] = []
+    if true {
+        pool q = StackPool::fixed(64)
+        let t = txt(mut q)
+        match build(mut p, t) {
+            Ok(k) => {
+                keep = k.xs
+            },
+            Err(_) => {
+            },
+        }
+    }
+    if keep.len > 0 {
+        keep[0].len
+    } else {
+        0
+    }
+}
+
+fn txt(mut q: @stack) -> Str @q ! Alloc(q) {
+    match Str::from_lit(mut q, "dangling") {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+}

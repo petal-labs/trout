@@ -116,6 +116,7 @@ OpenSSL to issue a temporary localhost certificate.
 - `crc32_4mb` — stdlib CRC-32 IEEE over 4 MiB × 8 rounds (32 MiB)
 - `sha256_4mb` — stdlib SHA-256 over 2 MiB × 4 rounds (8 MiB), testing both pure-Trout `std::hash::sha256` and runtime-backed `std::crypto::sha256` (`sha256_rt_4mb.tr`)
 - `json_parse` — single-pass parsing of `40,000` structured NDJSON records
+- `json_array` (not part of `run.py`) — milliseconds to walk JSON arrays of `10,000` to `80,000` numbers with `std::json::next_element`; doubling the array should double the time. Run it with `trout run --release benchmarks/trout/json_array.tr`
 
 ## Running
 

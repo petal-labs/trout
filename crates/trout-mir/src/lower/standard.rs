@@ -513,9 +513,10 @@ impl FnLowerer<'_> {
             if v.mode != ParamMode::Mut {
                 return Err(err("writing requires mut collection"));
             }
-            let x = self.lower_expr(&x.expr, Some(&elem))?;
+            let source = &x.expr;
+            let x = self.lower_expr(source, Some(&elem))?;
             Self::check_element_type(&elem, &x)?;
-            Regions::check(self.value_region(&x), self.expression_region(&v.expr))?;
+            self.store_through(&v.expr, &x, Some(source));
             let store = self.fresh_bb("store_element");
             let end = self.fresh_bb("stored");
             self.branch(ok.clone(), &store, &end);

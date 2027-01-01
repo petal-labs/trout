@@ -1,0 +1,51 @@
+spec Sink {
+    fn put(mut self, s: Str) -> i64
+}
+
+struct A {
+    s: Slice[Str],
+}
+
+struct B {
+    n: i64,
+}
+
+impl Sink for A {
+    fn put(mut self, s: Str) -> i64 {
+        let mut h = self.s
+        let _ = core::set(mut h, 0, s)
+        1
+    }
+}
+
+impl Sink for B {
+    fn put(mut self, s: Str) -> i64 {
+        s.len
+    }
+}
+
+fn feed(mut d: dyn Sink, s: Str) -> i64 {
+    d.put(s)
+}
+
+fn main() -> i64 {
+    pool p = StackPool::fixed(64)
+    let xs = match p.try_alloc_slice[Str](1, "") {
+        Ok(v) => v,
+        Err(_) => return 1,
+    }
+    let mut a = A { s: xs }
+    if true {
+        pool q = StackPool::fixed(64)
+        let t = txt(mut q)
+        let _ = feed(mut a, t)
+    }
+    xs[0].len
+}
+
+fn txt(mut q: @stack) -> Str @q ! Alloc(q) {
+    match Str::from_lit(mut q, "dangling") {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+}

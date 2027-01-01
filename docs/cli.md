@@ -73,7 +73,7 @@ Read [Contracts, specs, and Alethe proofs](book/src/formal-verification.md) for 
 | --- | --- |
 | `trout test [--release] [--seed U64] [--trace]` | Run `@test` and `@sim_test` functions. Set a seed to reproduce a simulation and add `--trace` to inspect the events. |
 | `trout sim --seed 42` | Replay Trout's built-in planner simulation. Use `trout test` for a project's simulations. |
-| `trout run [--release]` | Compile and run `main`. Native development builds use Cranelift. Release builds use LLVM with `-O3`. Both WebAssembly targets use LLVM. |
+| `trout run [--release]` | Compile and run `main`. Native development builds use Cranelift. Release builds use LLVM with `-O3`. Both WebAssembly targets use LLVM. Everything after `--` goes to the program: `trout run -- input.txt --verbose`, or `trout run main.tr -- input.txt`. The program uses the terminal's own input and output. With `--json`, its output is captured and its input is empty. |
 | `trout build [-o OUT]` | Emit an object file. Use `--bin` for an executable or `--emit-ir` for the compiler's intermediate representation. |
 | `trout bench --iters 3` | Compare compile time, execution time and results across the two backends. |
 

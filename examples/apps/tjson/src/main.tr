@@ -306,11 +306,18 @@ fn read_and_process_stdin_line(r: io::Reader, cfg: Config, mut stats_pool: @stac
         Ok(v) => v,
         Err(e) => {
             return match e {
-                io::IoFailed => {
-                    stats::note_oversized(mut summary)
-                    Ok((reader, true))
+                io::Kind(kind) => match kind {
+                    io::LineTooLong => {
+                        stats::note_oversized(mut summary)
+                        Ok((reader, true))
+                    },
+                    io::InvalidData => {
+                        stats::note_invalid(mut summary)
+                        Ok((reader, true))
+                    },
+                    _ => Err(e),
                 },
-                io::IoPoolFull => Err(io::IoPoolFull),
+                _ => Err(e),
             }
         },
     }

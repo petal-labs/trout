@@ -41,6 +41,7 @@ trout check
 trout verify
 trout test
 trout run
+trout run -- input.txt --verbose   # everything after -- goes to the program
 ```
 
 For automation, request JSON and strict verification. Use `--manifest path/to/trout.toml` to select a different project, or pass a `.tr` file to work on a standalone program.

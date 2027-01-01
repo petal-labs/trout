@@ -1,0 +1,25 @@
+use std::collections
+
+fn main() -> i64 ! Mem {
+    pool p = StackPool::fixed(1024)
+    let mut v = match collections::vector[Str](mut p, 4) {
+        Ok(x) => x,
+        Err(_) => return 1,
+    }
+    for i in 0..3 {
+        pool q = StackPool::fixed(64)
+        let t = txt(mut q)
+        let _ = v.push(t)
+    }
+    match v.get(0) {
+        Some(s) => s.len,
+        None => 0,
+    }
+}
+
+fn txt(mut q: @stack) -> Str @q ! Alloc(q) {
+    match Str::from_lit(mut q, "dangling") {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+}

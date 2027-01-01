@@ -1,0 +1,37 @@
+spec Cmd {
+    fn run(self, s: Str) -> i64
+}
+
+struct Add {
+    by: i64,
+}
+
+impl Cmd for Add {
+    fn run(self, s: Str) -> i64 {
+        s.len + self.by
+    }
+}
+
+fn main() -> i64 {
+    pool p = StackPool::fixed(256)
+    match p.try_alloc_box[dyn Cmd](Add { by: 2 }) {
+        Ok(a) => {
+            let table: Slice[Box[dyn Cmd]] = [a]
+            let c = table[0]
+            let mut n = 0
+            for i in 0..2 {
+                pool q = StackPool::fixed(64)
+                n = n + c.run(txt(mut q))
+            }
+            n
+        },
+        Err(_) => 1,
+    }
+}
+
+fn txt(mut q: @stack) -> Str @q ! Alloc(q) {
+    match Str::from_lit(mut q, "dangling") {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+}

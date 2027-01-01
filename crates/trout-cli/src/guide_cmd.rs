@@ -37,6 +37,7 @@ You can write rules for your functions and check them before the program runs.
   trout verify             # statically check & formally verify contracts
   trout test               # run @test unit tests and deterministic @sim_test simulations
   trout run                # compile and run fn main() (add --release for LLVM -O3)
+  trout run -- a.txt -v    # everything after -- goes to the program
   trout build --bin --release --lto=thin -o hello_trout
 
 Explicit `--manifest <path>` and explicit `.tr` file paths remain supported on every command.

@@ -182,8 +182,10 @@ impl TroutDb {
         let inputs = roots
             .into_iter()
             .map(|(path, src)| {
-                let ast = parse_document(Path::new(&path), &src)
-                    .map_err(|e| format!("{path}:{:?}: {}", e.span, e.message))?;
+                let ast = parse_document(Path::new(&path), &src).map_err(|e| {
+                    let at = trout_syntax::location(&path, &src, e.span);
+                    format!("{at}: {}", e.message)
+                })?;
                 Ok((PathBuf::from(path), src, ast))
             })
             .collect::<Result<_, String>>()?;
@@ -425,6 +427,12 @@ impl TroutDb {
 
     pub fn files(&self) -> Vec<SourceFile> {
         self.parsed.values().map(|file| file.ast.clone()).collect()
+    }
+
+    /// `path:line:col` of a span in the file at this position in [`Self::files`].
+    pub fn location(&self, file: usize, span: trout_syntax::Span) -> Option<String> {
+        let (path, file) = self.parsed.iter().nth(file)?;
+        Some(trout_syntax::location(path, &file.text, span))
     }
 
     /// Source files selected by the client, including its manifest modules.

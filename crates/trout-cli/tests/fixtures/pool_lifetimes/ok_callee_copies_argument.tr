@@ -1,0 +1,18 @@
+use std::fmt
+
+fn main() -> i64 {
+    pool p = StackPool::fixed(1024)
+    let mut w = match fmt::writer(mut p, 400) {
+        Ok(v) => v,
+        Err(_) => return 1,
+    }
+    for i in 0..3 {
+        pool line = StackPool::fixed(256)
+        let s = match fmt::format_i64(mut line, i) {
+            Ok(v) => v,
+            Err(_) => return 1,
+        }
+        let _ = w.write_line(s)
+    }
+    0
+}

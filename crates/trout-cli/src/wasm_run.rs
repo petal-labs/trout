@@ -2,7 +2,7 @@
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, ExitStatus, Output},
 };
 use trout_check::TargetProfile;
 
@@ -70,6 +70,34 @@ impl Runner {
 
     /// WASI commands receive argv; freestanding modules expose the named function.
     pub fn execute(&self, module: &Path, export: &str, args: &[String]) -> io::Result<Output> {
+        self.command(module, export, args)
+            .output()
+            .map_err(|e| self.failed(e))
+    }
+
+    /// Like [`Self::execute`], with this process's own standard streams.
+    pub fn execute_inherited(
+        &self,
+        module: &Path,
+        export: &str,
+        args: &[String],
+    ) -> io::Result<ExitStatus> {
+        self.command(module, export, args)
+            .status()
+            .map_err(|e| self.failed(e))
+    }
+
+    fn failed(&self, e: io::Error) -> io::Error {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "failed to execute Wasm runner '{}': {e}",
+                self.path.display()
+            ),
+        )
+    }
+
+    fn command(&self, module: &Path, export: &str, args: &[String]) -> Command {
         let mut cmd = Command::new(&self.path);
         match self.kind {
             Kind::Node => {
@@ -93,15 +121,8 @@ impl Runner {
                 cmd.arg(module);
             }
         }
-        cmd.args(args).output().map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!(
-                    "failed to execute Wasm runner '{}': {e}",
-                    self.path.display()
-                ),
-            )
-        })
+        cmd.args(args);
+        cmd
     }
 }
 

@@ -134,10 +134,8 @@ impl Library {
             };
             let mut ast = parse_document(&path, &source).map_err(|e| {
                 error(format!(
-                    "{}:{}..{}: {}",
-                    path.display(),
-                    e.span.start,
-                    e.span.end,
+                    "{}: {}",
+                    trout_syntax::location(path.display(), &source, e.span),
                     e.message
                 ))
             })?;

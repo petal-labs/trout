@@ -1,0 +1,25 @@
+struct Keep {
+    xs: Slice[i64],
+}
+
+fn touch(mut k: Keep, n: i64) -> i64 {
+    n
+}
+
+fn main() -> i64 {
+    pool outer = StackPool::fixed(64)
+    let xs = match outer.try_alloc_slice[i64](1, 0) {
+        Ok(v) => v,
+        Err(_) => return 1,
+    }
+    let mut k = Keep { xs: xs }
+    for i in 0..1 {
+        pool inner = StackPool::fixed(64)
+        let b = match Bytes::try_alloc(mut inner, 2, 0) {
+            Ok(v) => v,
+            Err(_) => return 1,
+        }
+        let _ = touch(mut k, b.len)
+    }
+    0
+}
