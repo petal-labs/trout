@@ -197,8 +197,13 @@ class CliContracts(unittest.TestCase):
         self.assertEqual(invoke(*args)["disk_proof_hits"], 2)
         with other.open("a") as out:
             out.write("fn x(v: i64) -> i64 req v > 1 { v }\n")
+        isolated = invoke(*args)
+        self.assertEqual(isolated["disk_proof_hits"], 2)
+        self.assertEqual(isolated["disk_proof_writes"], 1)
+        with main.open("a") as out:
+            out.write("fn x(v: i64) -> i64 req v > 1 { v }\n")
         changed = invoke(*args)
-        self.assertEqual(changed["disk_proof_hits"], 1)
+        self.assertEqual(changed["disk_proof_hits"], 2)
         self.assertEqual(changed["disk_proof_writes"], 2)
         clean = invoke("verify", "--strict", main, other, "--cache-dir", self.tmp / "empty")
         self.assertEqual(changed["reports"], clean["reports"])

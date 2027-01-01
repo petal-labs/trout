@@ -673,7 +673,7 @@ impl<'a> Machine<'a> {
                         for (a, _) in args {
                             cargs.push(eval_op(a, &env)?);
                         }
-                        let rv = self.exec_fn(callee, &cargs)?;
+                        let rv = self.exec_fn(callee.linkage(), &cargs)?;
                         if let Some(d) = dst {
                             env.insert(d.clone(), rv);
                         }

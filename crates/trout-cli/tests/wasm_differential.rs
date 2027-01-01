@@ -144,7 +144,7 @@ fn node_calls_stripped_exports_and_shares_the_moving_average_layout() {
         const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
         assert.deepEqual(WebAssembly.Module.imports(mod), []);
         const e = new WebAssembly.Instance(mod).exports;
-        assert.equal(e.add(1099511627776n, 1n), 1099511627777n);
+        assert.equal(e.pkg__7x3c6c6f6f73653e__add__add(1099511627776n, 1n), 1099511627777n);
         assert.equal(e.trout_add, undefined);
         const pool = e.memory.grow(1) * 65536;
         const result = pool + 24, xs = pool + 48, arena = pool + 80;

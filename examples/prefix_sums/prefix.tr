@@ -21,6 +21,6 @@ impl math.prefix {
         if p.remaining() < layout_of[i64](xs.len) {
             return Err(PoolFull)
         }
-        Ok(prefix_sums(xs, mut p))
+        Ok(math::prefix::prefix_sums(xs, mut p))
     }
 }

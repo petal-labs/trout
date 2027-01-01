@@ -270,15 +270,73 @@ impl TroutDb {
     /// Fingerprint the definition ID and the selected declarations in its signature
     /// and body. A missing or ambiguous identity is ineligible for disk reuse.
     pub fn proof_bindings(&self) -> BTreeMap<String, String> {
-        use trout_check::identity::Kind;
-        use trout_syntax::ast::{ImplMemberKind, TopItemKind};
-
         let Some(context) = self.index_source.as_ref().and_then(|s| s.context().ok()) else {
             return BTreeMap::new();
         };
         let Ok(index) = self.declaration_index() else {
             return BTreeMap::new();
         };
+        self.linked_functions(index, false)
+            .into_iter()
+            .filter_map(|(symbol, decl)| {
+                let decl = decl?;
+                let mut h = Sha256::new();
+                h.update(b"trout-proof-bindings-v1\0");
+                h.update(&decl.id.encode());
+                for location in [&decl.signature, &decl.definition] {
+                    h.update(&[u8::from(location.is_some())]);
+                    if let Some(loc) = location {
+                        for r in self.resolutions.references_in(&loc.file, loc.span) {
+                            h.update(&r.declaration.declaration_id(&context)?.encode());
+                        }
+                    }
+                }
+                Some((symbol, format!("sha256:{}", h.finalize_hex())))
+            })
+            .collect()
+    }
+
+    /// Source owners of definitions and references consumed by code generation.
+    pub fn codegen_bindings(
+        &self,
+    ) -> Result<BTreeMap<String, trout_check::identity::BoundDefinition>, String> {
+        let context = self
+            .index_source
+            .as_ref()
+            .ok_or("missing project identity")?
+            .context()?;
+        let mut out = BTreeMap::new();
+        for (symbol, decl) in self.linked_functions(self.declaration_index()?, true) {
+            let Some(decl) = decl else { continue };
+            let location = decl.definition.as_ref().expect("indexed function body");
+            let reads = self
+                .resolutions
+                .references_in(&location.file, location.span)
+                .map(|r| {
+                    r.declaration
+                        .declaration_id(&context)
+                        .ok_or_else(|| format!("missing owner for {}", r.declaration.name))
+                })
+                .collect::<Result<_, _>>()?;
+            out.insert(
+                symbol,
+                trout_check::identity::BoundDefinition {
+                    id: decl.id.clone(),
+                    reads,
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    fn linked_functions<'a>(
+        &self,
+        index: &'a DeclarationIndex,
+        include_unverified: bool,
+    ) -> BTreeMap<String, Option<&'a trout_check::identity::Declaration>> {
+        use trout_check::identity::Kind;
+        use trout_syntax::ast::{ImplMemberKind, TopItemKind};
+
         let ids: BTreeMap<_, _> = index
             .declarations()
             .iter()
@@ -291,29 +349,14 @@ impl TroutDb {
         let mut owners = BTreeMap::new();
         for (path, file) in &self.parsed {
             let mut add = |symbol: String, span: trout_syntax::Span| {
-                let owner = ids
-                    .get(&(Path::new(path), span.start, span.end))
-                    .and_then(|decl| {
-                        let mut h = Sha256::new();
-                        h.update(b"trout-proof-bindings-v1\0");
-                        h.update(&decl.id.encode());
-                        for location in [&decl.signature, &decl.definition] {
-                            h.update(&[u8::from(location.is_some())]);
-                            if let Some(loc) = location {
-                                for r in self.resolutions.references_in(&loc.file, loc.span) {
-                                    h.update(&r.declaration.declaration_id(&context)?.encode());
-                                }
-                            }
-                        }
-                        Some(format!("sha256:{}", h.finalize_hex()))
-                    });
+                let owner = ids.get(&(Path::new(path), span.start, span.end)).copied();
                 owners
                     .entry(symbol)
                     .and_modify(|o| *o = None)
                     .or_insert(owner);
             };
             for item in &file.ast.items {
-                if trout_check::verifier_skips(&item.attrs) {
+                if !include_unverified && trout_check::verifier_skips(&item.attrs) {
                     continue;
                 }
                 match &item.kind {
@@ -321,7 +364,8 @@ impl TroutDb {
                     TopItemKind::Impl(imp) => {
                         for member in &imp.members {
                             if let ImplMemberKind::Fn(f) = &member.kind
-                                && !trout_check::verifier_skips(&member.attrs)
+                                && (include_unverified
+                                    || !trout_check::verifier_skips(&member.attrs))
                             {
                                 add(
                                     trout_check::callable_keys::member_symbol(imp, &f.sig.name),
@@ -335,9 +379,6 @@ impl TroutDb {
             }
         }
         owners
-            .into_iter()
-            .filter_map(|(s, id)| Some((s, id?)))
-            .collect()
     }
 
     /// Original import owners selected when this snapshot was linked.
@@ -489,8 +530,8 @@ impl TroutDb {
         mir_fingerprint: &str,
     ) -> String {
         let mut h = Sha256::new();
-        // v5: per-task memory budgets, atomic frames-pool rollback, and runtime transfer guards (#233).
-        h.update(b"trout-object-cache-v5\0");
+        // v6: owner-qualified call targets and structurally framed specializations.
+        h.update(b"trout-object-cache-v6\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
         h.update(triple.as_bytes());
@@ -682,8 +723,8 @@ impl TroutDb {
         // Tier 0 verdicts are stored. v10 binds the policy directly, even if
         // a caller supplies a workspace fingerprint from a different target.
         // v11 binds CLI verdicts to the encoded declaration ID in the resolved snapshot.
-        // v14 distinguishes nominal type declarations from intrinsic pool and value types.
-        h.update(b"trout-sym-proof-v14\0");
+        // v15 binds unqualified values within their lexical module or impl.
+        h.update(b"trout-sym-proof-v15\0");
         for trusted in &self.trust_modules {
             h.update(trusted.as_bytes());
             h.update(b"\0");
@@ -1177,9 +1218,9 @@ mod tests {
     }
 
     #[test]
-    fn symbol_disk_key_binds_v14_and_trust_modules() {
+    fn symbol_disk_key_binds_v15_and_trust_modules() {
         let mut h = Sha256::new();
-        h.update(b"trout-sym-proof-v14\0trusted\0\0");
+        h.update(b"trout-sym-proof-v15\0trusted\0\0");
         h.update(KERNEL_VERSION.as_bytes());
         let mut db = TroutDb::new();
         db.trust_modules = vec!["trusted".into()];
@@ -1258,16 +1299,19 @@ mod tests {
                 }
             }
         "#;
-        let caller_src = r#"
+        let caller_src = r#"use svc
             pub fn parent_op(x: u64) -> u64 ! Async {
-                let r: u64 = child_op(x).await
+                let r: u64 = svc::net::svc::child_op(x).await
                 r
             }
         "#;
 
-        db.set_file("svc.spec.tr", spec_src).unwrap();
-        db.set_file("callee.tr", callee_v1).unwrap();
-        db.set_file("caller.tr", caller_src).unwrap();
+        db.set_files([
+            ("caller.tr".into(), caller_src.into()),
+            ("svc.spec.tr".into(), spec_src.into()),
+            ("svc.tr".into(), callee_v1.into()),
+        ])
+        .unwrap();
 
         // Initial proof & layout queries for parent_op
         let p1 = db.query_proof("parent_op", caller_src, &["net.svc".into()], || {
@@ -1288,7 +1332,7 @@ mod tests {
                 }
             }
         "#;
-        db.set_file("callee.tr", callee_v2).unwrap();
+        db.set_file("svc.tr", callee_v2).unwrap();
 
         // Caller proof MUST be a cache HIT (0 re-verifications!)
         let p2 = db.query_proof("parent_op", caller_src, &["net.svc".into()], || {
@@ -1338,9 +1382,10 @@ mod tests {
                 a + b
             }
         "#;
-        let caller_src = r#"
+        let caller_src = r#"use svc
+            use comb::retry_twice
             pub fn async_caller(x: u64) -> u64 ! Async {
-                let r: u64 = retry_twice[!Async](x, |v| child_op(v).await)
+                let r: u64 = retry_twice[!Async](x, |v| svc::net::svc::child_op(v).await)
                 r
             }
             pub fn sync_caller(x: u64) -> u64 {
@@ -1348,10 +1393,17 @@ mod tests {
             }
         "#;
 
-        db.set_file("svc.spec.tr", spec_src).unwrap();
-        db.set_file("callee.tr", callee_v1).unwrap();
-        db.set_file("comb.tr", comb_v1).unwrap();
-        db.set_file("caller.tr", caller_src).unwrap();
+        db.set_files([
+            ("caller.tr".into(), caller_src.into()),
+            ("svc.spec.tr".into(), spec_src.into()),
+            ("svc.tr".into(), callee_v1.into()),
+            ("comb.tr".into(), comb_v1.into()),
+        ])
+        .unwrap();
+        let comb_instance = format!(
+            "{}[!Async]",
+            trout_check::pkg::qualified_pkg_symbol("<loose>::comb", "retry_twice")
+        );
 
         let checked = db.check(CheckOptions {
             strict_verify: false,
@@ -1368,7 +1420,7 @@ mod tests {
             ProofStatus::proven("sha256:poly_initial", ProofTier::Tier0Builtin, "sha256:pk1")
         });
         assert!(p1.is_proven());
-        let comb_l1 = db.query_async_frame_layout("retry_twice[!Async]").unwrap();
+        let comb_l1 = db.query_async_frame_layout(&comb_instance).unwrap();
         let caller_l1 = db.query_async_frame_layout("async_caller").unwrap();
         assert!(caller_l1.total_size >= comb_l1.total_size);
 
@@ -1382,7 +1434,7 @@ mod tests {
                 }
             }
         "#;
-        db.set_file("callee.tr", callee_v2).unwrap();
+        db.set_file("svc.tr", callee_v2).unwrap();
 
         let p2 = db.query_proof("async_caller", caller_src, &["net.svc".into()], || {
             panic!(
@@ -1417,7 +1469,7 @@ mod tests {
         assert_eq!(p1, p3);
         assert_eq!(db.metrics.proof_cache_hits, 2);
 
-        let comb_l2 = db.query_async_frame_layout("retry_twice[!Async]").unwrap();
+        let comb_l2 = db.query_async_frame_layout(&comb_instance).unwrap();
         let caller_l3 = db.query_async_frame_layout("async_caller").unwrap();
         assert!(
             comb_l2.total_size > comb_l1.total_size,
@@ -1796,15 +1848,18 @@ mod tests {
                 }
             }
         "#;
-        let worker_src = r#"
+        let worker_src = r#"use svc
             pub fn parent_worker(x: i64) -> i64 ! Async {
-                let r: i64 = handle(x).await
+                let r: i64 = svc::work::svc::handle(x).await
                 r
             }
         "#;
-        db.set_file("svc.spec.tr", spec_src).unwrap();
-        db.set_file("impl.tr", impl_v1).unwrap();
-        db.set_file("worker.tr", worker_src).unwrap();
+        db.set_files([
+            ("worker.tr".into(), worker_src.into()),
+            ("svc.spec.tr".into(), spec_src.into()),
+            ("svc.tr".into(), impl_v1.into()),
+        ])
+        .unwrap();
 
         db.set_target(TargetProfile::LINUX_X64);
         let b64 = db.query_task_group_budget("parent_worker", 16).unwrap();
@@ -1830,7 +1885,7 @@ mod tests {
                 }
             }
         "#;
-        db.set_file("impl.tr", impl_v2).unwrap();
+        db.set_file("svc.tr", impl_v2).unwrap();
         let p2 = db.query_proof("parent_worker", worker_src, &["work.svc".into()], || {
             panic!("caller proof must remain valid when only callee child StackPool size changes");
         });

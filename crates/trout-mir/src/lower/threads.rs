@@ -191,7 +191,7 @@ pub(super) fn check_worker_calls(
         if let Some(f) = by_name.get(name) {
             for stmt in f.blocks.iter().flat_map(|b| &b.stmts) {
                 match stmt {
-                    MirStmt::Call { callee, .. } => pending.push(callee),
+                    MirStmt::Call { callee, .. } => pending.push(callee.linkage()),
                     MirStmt::PrintI64 { .. }
                     | MirStmt::PrintF64 { .. }
                     | MirStmt::PrintStr { .. }

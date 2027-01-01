@@ -98,6 +98,7 @@ pub fn lower_async_to_mir(
 
     Ok(LoweredAsyncModule {
         mir: MirModule {
+            origins: Default::default(),
             name: module_name.into(),
             functions,
             extern_fns: Vec::new(),

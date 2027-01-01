@@ -413,7 +413,7 @@ fn loose_entry_discovers_transitive_siblings_and_explicit_seeds_once() {
     write(
         &root,
         "left.tr",
-        "use shared::leaf as l\npub fn value() -> i64 { l::answer() }",
+        "use shared::leaf as l\npub fn value() -> i64 { l::answer() }\n@test\nfn sibling_test() { assert_eq(value(), 21) }",
     );
     write(
         &root,
@@ -447,7 +447,10 @@ fn loose_entry_discovers_transitive_siblings_and_explicit_seeds_once() {
     };
     assert_eq!(invoke(&["check", "--json", "main.tr"]).trim(), "[]");
     assert_eq!(invoke(&["run", "main.tr"]).trim(), "42");
-    assert!(invoke(&["test", "--json", "main.tr"]).contains("\"passed\": 1"));
+    let tests = invoke(&["test", "--json", "main.tr"]);
+    assert!(tests.contains("\"passed\": 2"), "{tests}");
+    assert!(tests.contains("__left__sibling_test"), "{tests}");
+    assert!(tests.contains("__shared__leaf__sibling_test"), "{tests}");
     let additional =
         ["shared/leaf.tr", "./left.tr", "extra.tr"].map(|p| root.join(p).display().to_string());
     let graph =
@@ -458,7 +461,7 @@ fn loose_entry_discovers_transitive_siblings_and_explicit_seeds_once() {
 #[test]
 fn loose_inputs_load_paired_specs_from_either_spelling() {
     let root = NativeScratch::create().unwrap();
-    write(&root, "main.tr", "fn main() -> i64 { marker() }");
+    write(&root, "main.tr", "fn main() -> i64 { 42 }");
     write(
         &root,
         "main.spec.tr",
@@ -617,6 +620,191 @@ impl b::S {
             ["7", "11"]
         );
     }
-    let legacy = "fn read_s(s: S) -> i64 { s.read() }\nfn main() ! IO { println(read_s(a::S::new()) + a::S()) }";
-    assert_eq!(run(format!("{left}\n{legacy}")).trim(), "10");
+    let explicit = "fn read_s(s: a::S) -> i64 { s.read() }\nfn main() ! IO { println(read_s(a::S::new()) + a::S()) }";
+    assert_eq!(run(format!("{left}\n{explicit}")).trim(), "10");
+    write(
+        &root,
+        "main.tr",
+        &format!("{left}\nfn read_s(s: S) -> i64 {{ s.read() }}"),
+    );
+    let error = TroutDb::from_loose_files(&root.join("main.tr"), &[])
+        .err()
+        .unwrap();
+    assert!(
+        error.contains("qualify it with its declaring spec"),
+        "{error}"
+    );
+}
+
+#[test]
+fn specialization_does_not_capture_a_function_named_like_its_old_linkage() {
+    let root = NativeScratch::create().unwrap();
+    write(
+        &root,
+        "main.tr",
+        "fn echo[T](v: T) -> T { v }
+fn echo__i64(v: i64) -> i64 { v + 100 }
+fn main() ! IO { println(echo[i64](7))
+ println(echo__i64(7)) }",
+    );
+    for backend in ["cranelift", "llvm"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_trout"))
+            .current_dir(&*root)
+            .env("TROUT_CACHE_DIR", root.join("cache"))
+            .args(["run", "--backend", backend, "main.tr"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["7", "107"]
+        );
+    }
+}
+
+#[test]
+fn module_entry_and_retargeted_calls_keep_their_owners_in_mir_and_cached_objects() {
+    let root = NativeScratch::create().unwrap();
+    for (name, n) in [("left", 7), ("right", 11)] {
+        write(
+            &root,
+            &format!("{name}.tr"),
+            &format!("pub fn main() -> i64 {{ {n} }}"),
+        );
+    }
+    for (name, expected, hit) in [("left", 7, false), ("left", 7, true), ("right", 11, false)] {
+        write(
+            &root,
+            "main.tr",
+            &format!("use {name}::main as selected\nfn main() ! IO {{ println(selected()) }}"),
+        );
+        let db = TroutDb::from_loose_files(&root.join("main.tr"), &[]).unwrap();
+        let defs = db.codegen_bindings().unwrap();
+        let selected = defs["main"]
+            .reads
+            .iter()
+            .find(|r| r.name.name == "main")
+            .unwrap();
+        let mut mir = trout_mir::lower_to_mir("entry", &db.files(), &Default::default()).unwrap();
+        let selected = selected.clone();
+        mir.bind_origins(defs);
+        let entry = mir
+            .functions
+            .iter()
+            .find(|f| f.export_name == "trout_main")
+            .unwrap();
+        let target = entry
+            .blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .find_map(|stmt| {
+                if let trout_mir::MirStmt::Call { callee, .. } = stmt {
+                    Some(callee)
+                } else {
+                    None
+                }
+            })
+            .expect("entry calls selected sibling");
+        assert_eq!(mir.origins[target].id, selected);
+        assert_eq!(
+            trout_mir::interp::run_mir_main(&mir, 1000).unwrap().stdout,
+            [expected.to_string()]
+        );
+        let executable = format!("program{}", std::env::consts::EXE_SUFFIX);
+        let build = Command::new(env!("CARGO_BIN_EXE_trout"))
+            .current_dir(&*root)
+            .args([
+                "build",
+                "--bin",
+                "--json",
+                "--cache-dir",
+                "cache",
+                "-o",
+                &executable,
+                "main.tr",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&build.stdout)
+                .contains(&format!("\"object_cache_hit\": {hit}"))
+        );
+        let run = Command::new(root.join(executable)).output().unwrap();
+        assert!(run.status.success());
+        assert_eq!(
+            String::from_utf8(run.stdout).unwrap().trim(),
+            expected.to_string()
+        );
+    }
+    write(
+        &root,
+        "main.tr",
+        "use left\nfn helper() -> i64 { left::main() }",
+    );
+    let run = Command::new(env!("CARGO_BIN_EXE_trout"))
+        .current_dir(&*root)
+        .args(["build", "--bin", "main.tr"])
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("entry point"));
+}
+
+#[test]
+fn fixed_c_names_and_contract_wrapper_conflicts_report_both_declarations() {
+    let root = NativeScratch::create().unwrap();
+    write(
+        &root,
+        "abi.tr",
+        "trusted extern \"C\" { fn helper(n: i64) -> i64 ! FFI }",
+    );
+    for name in ["helper", "trout_ffi_helper"] {
+        write(
+            &root,
+            "main.tr",
+            &format!("use abi\ntrusted extern \"C\" {{ fn {name}(x: i64) -> i64 ! FFI }}"),
+        );
+        let error = TroutDb::from_loose_files(&root.join("main.tr"), &[])
+            .err()
+            .unwrap();
+        let message = error.to_string();
+        assert!(
+            message.contains("duplicate external symbol")
+                && message.contains("main.tr:")
+                && message.contains("abi.tr:"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn loading_a_sibling_does_not_introduce_its_enum_constructors() {
+    let root = NativeScratch::create().unwrap();
+    write(&root, "side.tr", "pub enum Color { Crimson, Green }");
+    let entry = root.join("main.tr");
+    write(&root, "main.tr", "use side\nfn main() { let c = Crimson }");
+    let err = TroutDb::from_loose_files(&entry, &[]).expect_err("missing import");
+    assert!(
+        err.to_string().contains("unresolved value `Crimson`"),
+        "{err}"
+    );
+    write(
+        &root,
+        "main.tr",
+        "use side::Color\nfn main() { let c = Color::Crimson }",
+    );
+    let db = TroutDb::from_loose_files(&entry, &[]).unwrap();
+    trout_mir::lower_to_mir("colors", &db.files(), &Default::default()).unwrap();
 }

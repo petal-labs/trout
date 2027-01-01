@@ -70,6 +70,12 @@ struct Keys {
 
 /// Reports every callable whose key in one of the indexes is already taken.
 pub(crate) fn check(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>) {
+    check_definitions(files, diagnostics);
+    ambiguous_references(files, diagnostics);
+}
+
+/// Check declaration collisions before any lowering index can discard a body.
+pub fn check_definitions(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>) {
     let structs = struct_names(files);
     let enums: BTreeSet<&str> = files
         .iter()
@@ -80,8 +86,7 @@ pub(crate) fn check(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>
         })
         .collect();
     let mut keys = Keys::default();
-    // Names of receiverless impl functions.
-    let mut statics: BTreeSet<String> = BTreeSet::new();
+    let mut constants = BTreeSet::new();
     for file in files {
         let pkg = file.package_id.as_deref();
         for item in &file.items {
@@ -98,6 +103,16 @@ pub(crate) fn check(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>
                         }
                     }
                 }
+                TopItemKind::Spec(spec) => {
+                    for member in &spec.members {
+                        if let SpecMemberKind::Const(c) = &member.kind {
+                            let key = format!("{}::{}", spec.path.owner_key(), c.name);
+                            if !constants.insert(key.clone()) {
+                                diagnostics.push(duplicate(&key, pkg, member.span));
+                            }
+                        }
+                    }
+                }
                 TopItemKind::Impl(imp) => {
                     let ty = imp.receiver_key().unwrap_or_else(|| imp.path.owner_key());
                     let lowered_on = callable_keys::impl_struct(imp, |s| {
@@ -106,6 +121,12 @@ pub(crate) fn check(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>
                             || callable_keys::is_builtin_receiver_type(s)
                     });
                     for m in &imp.members {
+                        if let ImplMemberKind::Const(c) = &m.kind {
+                            let key = callable_keys::static_call_path(imp, &c.name);
+                            if !constants.insert(key.clone()) {
+                                diagnostics.push(duplicate(&key, pkg, m.span));
+                            }
+                        }
                         let ImplMemberKind::Fn(d) = &m.kind else {
                             continue;
                         };
@@ -120,7 +141,6 @@ pub(crate) fn check(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>
                             if !keys.statics.insert(path.clone()) {
                                 diagnostics.push(duplicate(&path, pkg, d.sig.span));
                             }
-                            statics.insert(name.clone());
                             continue;
                         }
                         let member = format!("{ty}::{name}");
@@ -137,31 +157,27 @@ pub(crate) fn check(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>
             }
         }
     }
-    // A call by a bare name or by a path lowering does not know resolves to an extern of
-    // that name first, so an extern may share its name with no function at all.
+    // A free function and an extern cannot occupy the same module value slot.
     for file in files {
         let pkg = file.package_id.as_deref();
         for item in &file.items {
             if let TopItemKind::ExternBlock(ex) = &item.kind {
                 for sig in &ex.fns {
-                    let named = keys.lowered.contains(&sig.name) || statics.contains(&sig.name);
-                    if named {
+                    if keys.lowered.contains(&sig.name) {
                         diagnostics.push(duplicate(&sig.name, pkg, sig.span));
                     }
                 }
             }
         }
     }
-    ambiguous_references(files, diagnostics);
 }
 
 /// Refuses a reference (a call, or a function passed as a value) that the shared resolver
 /// finds ambiguous: a bare name several receiverless callables share and no top-level
 /// function owns, or a path that names none, or several, of its name's candidates.
 /// Lowering would refuse it and the verifier would give it no contract, so it is refused
-/// here rather than checked against some definition. An identifier is refused even when
-/// it could be a local of that name: telling the two apart needs scopes, and failing
-/// closed only asks for a rename.
+/// here rather than checked against some definition. The binder identifies lexical references so local
+/// parameters and variables can safely shadow an associated function.
 fn ambiguous_references(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>) {
     let names = callable_keys::CallableNames::index(files);
     for file in files {
@@ -169,8 +185,16 @@ fn ambiguous_references(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnos
         crate::declaration_exprs::walk(file, |_| false, true, &mut |owner, target| {
             let reference = match &target.kind {
                 // An identifier with `::` is a generic method call the checker rewrote.
-                ExprKind::Ident(n) if !n.contains("::") => n.clone(),
-                ExprKind::Path(p) => p.display_str(),
+                ExprKind::Ident(n)
+                    if !n.contains("::")
+                        && file
+                            .unbound_values
+                            .as_ref()
+                            .is_none_or(|spans| spans.contains(&target.span.start)) =>
+                {
+                    n.clone()
+                }
+                ExprKind::Path(p) => p.owner_key().into_owned(),
                 _ => return,
             };
             let ambiguous = names.resolve(&reference) == callable_keys::Resolution::Ambiguous;

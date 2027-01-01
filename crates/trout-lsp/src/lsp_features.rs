@@ -1259,6 +1259,89 @@ fn collect_identifier_occurrences(
     name: &str,
     cursor_span: Span,
 ) -> Vec<(String, Span)> {
+    // A linked name can differ from its source spelling. Collect declaration and use
+    // tokens from the same binding so a sibling with the same leaf is never renamed.
+    let resolutions = state.db.resolutions();
+    let mut bound = BTreeMap::new();
+    let mut definitions = BTreeMap::new();
+    for (doc_uri, src) in &state.raw_docs {
+        let path = state.binding_path(doc_uri);
+        for (span, reference) in resolutions.references(&path) {
+            let decl = &reference.declaration;
+            if decl.name != name || reference.remaining_segments != 0 {
+                continue;
+            }
+            // The binder spans the whole path. Select only its final source token.
+            if let Some(start) = span.end.checked_sub(name.len())
+                && start >= span.start
+                && src.get(start..span.end) == Some(name)
+                && (start == span.start
+                    || src[..start].trim_end().ends_with("::")
+                    || src[..start].trim_end().ends_with('.'))
+            {
+                bound.insert((doc_uri.clone(), start, span.end), decl);
+            }
+            definitions.insert((&decl.file, decl.span.start), decl);
+        }
+        if let Some(imports) = resolutions.imports().get(&path) {
+            for binding in imports.values().flatten() {
+                let Some(decl) = binding.declaration.as_ref().filter(|d| d.name == name) else {
+                    continue;
+                };
+                definitions.insert((&decl.file, decl.span.start), decl);
+                let span = binding.use_span;
+                if let Some(fragment) = src.get(span.start..span.end)
+                    && let Ok(tokens) = lex(fragment)
+                    && let Some(token) = tokens
+                        .into_iter()
+                        .take_while(|t| !matches!(t.kind, TokenKind::Kw(Keyword::As)))
+                        .filter(|t| matches!(&t.kind, TokenKind::Ident(n) if n == name))
+                        .last()
+                {
+                    bound.insert(
+                        (
+                            doc_uri.clone(),
+                            span.start + token.span.start,
+                            span.start + token.span.end,
+                        ),
+                        decl,
+                    );
+                }
+            }
+        }
+    }
+    for decl in definitions.into_values() {
+        let dest = if decl.file.is_absolute() {
+            trout_check::paths::file_uri(&decl.file)
+        } else {
+            decl.file.display().to_string()
+        };
+        if let Some(fragment) = state
+            .raw_docs
+            .get(&dest)
+            .and_then(|s| s.get(decl.span.start..decl.span.end))
+            && let Ok(tokens) = lex(fragment)
+            && let Some(token) = tokens
+                .into_iter()
+                .find(|t| matches!(&t.kind, TokenKind::Ident(n) if n == name))
+        {
+            bound.insert(
+                (
+                    dest,
+                    decl.span.start + token.span.start,
+                    decl.span.start + token.span.end,
+                ),
+                decl,
+            );
+        }
+    }
+    if let Some(&target) = bound.get(&(uri.to_owned(), cursor_span.start, cursor_span.end)) {
+        return bound
+            .iter()
+            .filter(|(_, decl)| std::sync::Arc::ptr_eq(decl, target))
+            .map(|((uri, start, end), _)| (uri.clone(), Span::new(*start, *end)))
+            .collect();
+    }
     let symbols = state.index_symbols();
     let is_workspace_symbol = symbols
         .iter()

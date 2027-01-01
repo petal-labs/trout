@@ -419,7 +419,7 @@ impl FnLowerer<'_> {
         let _ = self.group_rt_call(Op::GroupCancelAll, C(0));
         self.emit(MirStmt::Call {
             dst: None,
-            callee: active.cancel_pending_fn.clone(),
+            callee: active.cancel_pending_fn.clone().into(),
             args: vec![(Local(active.frames_base.clone()), MirType::PtrI64)],
         });
         let end_rc = self.group_rt_call(Op::ScopeEnd, C(0));
@@ -486,13 +486,13 @@ impl FnLowerer<'_> {
         self.start_block(pending_bb);
         self.emit(MirStmt::Call {
             dst: None,
-            callee: active.poll_ready_fn.clone(),
+            callee: active.poll_ready_fn.clone().into(),
             args: vec![(Local(active.frames_base.clone()), MirType::PtrI64)],
         });
         self.emit_group_wait_or_park(&active);
         self.emit(MirStmt::Call {
             dst: None,
-            callee: active.poll_ready_fn.clone(),
+            callee: active.poll_ready_fn.clone().into(),
             args: vec![(Local(active.frames_base.clone()), MirType::PtrI64)],
         });
         self.terminate(MirTerminator::Jump(resume_bb));
@@ -528,7 +528,7 @@ impl FnLowerer<'_> {
             let _ = self.group_rt_call(Op::GroupCancelAll, C(0));
             self.emit(MirStmt::Call {
                 dst: None,
-                callee: active.cancel_pending_fn.clone(),
+                callee: active.cancel_pending_fn.clone().into(),
                 args: vec![(Local(active.frames_base.clone()), MirType::PtrI64)],
             });
             let _ = self.group_rt_call(Op::ScopeEnd, C(0));
@@ -1535,7 +1535,7 @@ impl FnLowerer<'_> {
                 },
                 MirStmt::Call {
                     dst: Some("poll_rc".into()),
-                    callee: poll_fn.to_string(),
+                    callee: poll_fn.into(),
                     args: vec![
                         (Local("slot_ptr".into()), MirType::PtrI64),
                         (C(-1), MirType::I64),
@@ -1545,7 +1545,7 @@ impl FnLowerer<'_> {
         }
         body_stmts.push(MirStmt::Call {
             dst: Some("ack_rc".into()),
-            callee: op_sym.clone(),
+            callee: op_sym.clone().into(),
             args: vec![
                 (C(Op::GroupCancelAck as i64), MirType::I64),
                 (C(0), MirType::PtrI64),
@@ -1565,7 +1565,7 @@ impl FnLowerer<'_> {
                 label: "loop".into(),
                 stmts: vec![MirStmt::Call {
                     dst: Some("slot_id".into()),
-                    callee: op_sym,
+                    callee: op_sym.into(),
                     args: vec![
                         (C(Op::GroupPopCancel as i64), MirType::I64),
                         (C(0), MirType::PtrI64),
@@ -1646,7 +1646,7 @@ impl FnLowerer<'_> {
                 stmts: vec![
                     MirStmt::Call {
                         dst: Some("rc".into()),
-                        callee: thread_sym,
+                        callee: thread_sym.into(),
                         args: vec![
                             (C(Op::ExecutorGroupPoll as i64), MirType::I64),
                             (C(0), MirType::PtrI64),
@@ -1657,7 +1657,7 @@ impl FnLowerer<'_> {
                     },
                     MirStmt::Call {
                         dst: None,
-                        callee: cancel_fn.to_string(),
+                        callee: cancel_fn.into(),
                         args: vec![(Local("__frames".into()), MirType::PtrI64)],
                     },
                 ],
@@ -1698,7 +1698,7 @@ impl FnLowerer<'_> {
                 label: "entry".into(),
                 stmts: vec![MirStmt::Call {
                     dst: Some("turn_budget".into()),
-                    callee: op_sym.clone(),
+                    callee: op_sym.clone().into(),
                     args: vec![
                         (C(Op::CoopTurnBudget as i64), MirType::I64),
                         (C(0), MirType::PtrI64),
@@ -1713,7 +1713,7 @@ impl FnLowerer<'_> {
                 label: "loop".into(),
                 stmts: vec![MirStmt::Call {
                     dst: Some("slot_id".into()),
-                    callee: op_sym.clone(),
+                    callee: op_sym.clone().into(),
                     args: vec![
                         (C(Op::GroupPopReady as i64), MirType::I64),
                         (C(0), MirType::PtrI64),
@@ -1754,7 +1754,7 @@ impl FnLowerer<'_> {
                     },
                     MirStmt::Call {
                         dst: Some("status".into()),
-                        callee: poll_fn.to_string(),
+                        callee: poll_fn.into(),
                         args: vec![
                             (Local("slot_ptr".into()), MirType::PtrI64),
                             (Local("turn_budget".into()), MirType::I64),
@@ -1773,7 +1773,7 @@ impl FnLowerer<'_> {
                 label: "on_ok".into(),
                 stmts: vec![MirStmt::Call {
                     dst: Some("rc".into()),
-                    callee: op_sym.clone(),
+                    callee: op_sym.clone().into(),
                     args: vec![
                         (C(Op::GroupCompleteOk as i64), MirType::I64),
                         (C(0), MirType::PtrI64),
@@ -1800,7 +1800,7 @@ impl FnLowerer<'_> {
                 stmts: vec![
                     MirStmt::Call {
                         dst: Some("rc".into()),
-                        callee: op_sym,
+                        callee: op_sym.into(),
                         args: vec![
                             (C(Op::GroupCompleteErr as i64), MirType::I64),
                             (C(0), MirType::PtrI64),
@@ -1811,7 +1811,7 @@ impl FnLowerer<'_> {
                     },
                     MirStmt::Call {
                         dst: None,
-                        callee: cancel_fn.to_string(),
+                        callee: cancel_fn.into(),
                         args: vec![(Local("__frames".into()), MirType::PtrI64)],
                     },
                 ],
@@ -1906,7 +1906,7 @@ impl FnLowerer<'_> {
                 let _ = self.group_rt_call(Op::GroupCancelAll, C(0));
                 self.emit(MirStmt::Call {
                     dst: None,
-                    callee: active.cancel_pending_fn.clone(),
+                    callee: active.cancel_pending_fn.clone().into(),
                     args: vec![(Local(active.frames_base.clone()), MirType::PtrI64)],
                 });
                 Ok(LoweredVal::Scalar {
@@ -2210,7 +2210,7 @@ impl FnLowerer<'_> {
         // Always drive ready children first so progress happens even when full.
         self.emit(MirStmt::Call {
             dst: None,
-            callee: active.poll_ready_fn.clone(),
+            callee: active.poll_ready_fn.clone().into(),
             args: vec![(Local(active.frames_base.clone()), MirType::PtrI64)],
         });
         let st = self.group_rt_call(Op::GroupQuery, C(GROUP_QUERY_RESERVE_STATUS));
@@ -2486,7 +2486,7 @@ impl FnLowerer<'_> {
         self.start_block(loop_bb.clone());
         self.emit(MirStmt::Call {
             dst: None,
-            callee: active.poll_ready_fn.clone(),
+            callee: active.poll_ready_fn.clone().into(),
             args: vec![(Local(active.frames_base.clone()), MirType::PtrI64)],
         });
         let st = self.group_rt_call(Op::GroupQuery, C(GROUP_QUERY_RESERVE_STATUS));
@@ -2565,7 +2565,7 @@ impl FnLowerer<'_> {
         // Poll any immediately ready tasks without blocking.
         self.emit(MirStmt::Call {
             dst: None,
-            callee: active.poll_ready_fn.clone(),
+            callee: active.poll_ready_fn.clone().into(),
             args: vec![(Local(active.frames_base.clone()), MirType::PtrI64)],
         });
         let raw = self.group_rt_call(Op::GroupPopNext, C(0));
@@ -2652,7 +2652,7 @@ impl FnLowerer<'_> {
         self.start_block(loop_bb.clone());
         self.emit(MirStmt::Call {
             dst: None,
-            callee: active.poll_ready_fn.clone(),
+            callee: active.poll_ready_fn.clone().into(),
             args: vec![(Local(active.frames_base.clone()), MirType::PtrI64)],
         });
         let raw = self.group_rt_call(Op::GroupPopNext, C(0));
@@ -2737,7 +2737,7 @@ impl FnLowerer<'_> {
         self.start_block(loop_bb.clone());
         self.emit(MirStmt::Call {
             dst: None,
-            callee: active.poll_ready_fn.clone(),
+            callee: active.poll_ready_fn.clone().into(),
             args: vec![(Local(active.frames_base.clone()), MirType::PtrI64)],
         });
         let raw = self.group_rt_call(Op::GroupPopNext, C(0));
@@ -2823,7 +2823,7 @@ impl FnLowerer<'_> {
         self.start_block(loop_bb.clone());
         self.emit(MirStmt::Call {
             dst: None,
-            callee: active.poll_ready_fn.clone(),
+            callee: active.poll_ready_fn.clone().into(),
             args: vec![(Local(active.frames_base.clone()), MirType::PtrI64)],
         });
         let raw = self.group_rt_call(Op::GroupPopNext, C(0));

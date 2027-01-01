@@ -1530,7 +1530,9 @@ fn cmd_build(args: &[String]) -> ExitCode {
     }
     let proven = mir_proven_map(&reports);
 
-    let mir = match lower_to_mir("trout_module", &files, &proven) {
+    let phase_trace = std::env::var_os("TROUT_TRACE_CODEGEN_PHASES").is_some();
+    let lower_start = Instant::now();
+    let mir = match lower_project(&db, "trout_module", &files, &proven, None) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("MIR lowering error: {}", e.message);
@@ -1538,6 +1540,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
         }
     };
 
+    let lowering = lower_start.elapsed();
     let mut main_ret = MirType::Unit;
     if build_bin && !target.is_freestanding_wasm() {
         let Some(main) = mir.functions.iter().find(|f| f.export_name == "trout_main") else {
@@ -1571,7 +1574,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let mut mir_fp = sha256_prefixed(format!("{mir:?}").as_bytes());
+    let mut mir_fp = object_fingerprint(&mir);
     if target == TargetProfile::WINDOWS_X64 && db.disk_cache_dir().is_some() {
         // The database already keys by triple, backend and LTO mode. Invalidate
         // COFF/bitcode when the code generator changes, including a replaced Clang.
@@ -1637,6 +1640,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
         }
     };
 
+    let codegen = compile_start.elapsed();
     if emit_ir {
         if emitted_ir.is_empty() && backend == "llvm" {
             emitted_ir = emit_llvm_ir_for_target(&mir, target);
@@ -1656,6 +1660,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     if target == TargetProfile::WINDOWS_X64 && !build_bin && !emit_ir && out_path.is_none() {
         out_path = Some(PathBuf::from("a").with_extension(target.object_extension));
     }
+    let link_start = Instant::now();
     let (artifact_kind, final_path_str, final_size) = if build_bin {
         let bin_out = out_path.unwrap_or_else(|| {
             if target.executable_extension.is_empty() {
@@ -1693,6 +1698,14 @@ fn cmd_build(args: &[String]) -> ExitCode {
         ("object", String::new(), obj_bytes.len())
     };
     let compile_us = compile_start.elapsed().as_micros() as i128;
+    if phase_trace {
+        eprintln!(
+            "codegen-phases lowering_us={} object_us={} link_or_write_us={}",
+            lowering.as_micros(),
+            codegen.as_micros(),
+            link_start.elapsed().as_micros()
+        );
+    }
 
     if json {
         let mut obj = BTreeMap::new();
@@ -1900,7 +1913,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     }
     let proven = mir_proven_map(&reports);
 
-    let mir = match lower_to_mir("trout_run_mod", &files, &proven) {
+    let mir = match lower_project(&db, "trout_run_mod", &files, &proven, None) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("MIR lowering error: {}", e.message);
@@ -2121,14 +2134,13 @@ fn cmd_test(args: &[String]) -> ExitCode {
             .chain(&sim_test_names)
             .cloned()
             .collect();
-        let mir =
-            match lower_to_mir_with_selected_tests("trout_test_mod", &files, &proven, &selected) {
-                Ok(m) => m,
-                Err(e) => {
-                    eprintln!("MIR lowering error: {}", e.message);
-                    return ExitCode::FAILURE;
-                }
-            };
+        let mir = match lower_project(&db, "trout_test_mod", &files, &proven, Some(&selected)) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("MIR lowering error: {}", e.message);
+                return ExitCode::FAILURE;
+            }
+        };
 
         let mut test_entries: Vec<(String, String, MirType)> = Vec::new();
         for name in unit_test_names.iter().chain(&sim_test_names) {
@@ -2517,7 +2529,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
     let reports =
         verify_workspace_with_bindings(&files, &db.trust_modules, &db.policy, &db.proof_bindings());
     let proven = mir_proven_map(&reports);
-    let mir = match lower_to_mir("trout_bench", &files, &proven) {
+    let mir = match lower_project(&db, "trout_bench", &files, &proven, None) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("MIR error: {}", e.message);
@@ -2889,14 +2901,25 @@ fn cmd_query(args: &[String]) -> ExitCode {
                     _ => None,
                 })
                 .collect();
-            for (name, l) in &checked.struct_layouts {
-                if name.starts_with("std__") && !requested.contains(name) {
-                    continue;
-                }
+            let layouts: Vec<_> = checked
+                .struct_layouts
+                .iter()
+                .filter(|(name, _)| !name.starts_with("std__") || requested.contains(*name))
+                .map(|(name, layout)| (trout_check::pkg::display_pkg_symbol(name, None), layout))
+                .collect();
+            let mut counts = BTreeMap::new();
+            for (path, _) in &layouts {
+                *counts
+                    .entry(path.rsplit("::").next().unwrap())
+                    .or_insert(0usize) += 1;
+            }
+            for (path, l) in &layouts {
+                let leaf = path.rsplit("::").next().unwrap();
+                let name = if counts[leaf] == 1 { leaf } else { path };
                 let mut s = BTreeMap::new();
                 s.insert("size".into(), JsonVal::Int(l.size as i128));
                 s.insert("align".into(), JsonVal::Int(l.align as i128));
-                structs.insert(name.clone(), JsonVal::Object(s));
+                structs.insert(name.to_owned(), JsonVal::Object(s));
             }
             let mut frames = BTreeMap::new();
             for (name, f) in &checked.async_frames {
@@ -2934,6 +2957,51 @@ fn cmd_query(args: &[String]) -> ExitCode {
 
 /// The proven map handed to MIR lowering: a function is `true` only when nothing in it is
 /// left to a runtime check, so code generation never assumes a runtime-checked index is safe.
+/// Persist the selected declaration and instance independently of the source spelling.
+fn object_fingerprint(mir: &trout_mir::MirModule) -> String {
+    let mut hash = trout_core::Sha256::new();
+    fn frame(hash: &mut trout_core::Sha256, bytes: &[u8]) {
+        hash.update(&(bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
+    hash.update(b"trout-mir-object-v1\0");
+    frame(&mut hash, mir.name.as_bytes());
+    hash.update(&mir.pool_slice_overhead.to_le_bytes());
+    hash.update(&(mir.functions.len() as u64).to_le_bytes());
+    for function in &mir.functions {
+        frame(&mut hash, format!("{function:?}").as_bytes());
+        if let Some(origin) = mir.origins.get(function.export_name.as_str()) {
+            frame(&mut hash, &origin.id.encode());
+            hash.update(&(origin.reads.len() as u64).to_le_bytes());
+            for read in &origin.reads {
+                frame(&mut hash, &read.encode());
+            }
+        } else {
+            frame(&mut hash, &[]);
+        }
+    }
+    frame(&mut hash, format!("{:?}", mir.extern_fns).as_bytes());
+    format!("sha256:{}", hash.finalize_hex())
+}
+
+fn lower_project(
+    db: &TroutDb,
+    name: &str,
+    files: &[trout_syntax::SourceFile],
+    proven: &BTreeMap<String, bool>,
+    tests: Option<&BTreeSet<String>>,
+) -> Result<trout_mir::MirModule, trout_mir::LowerError> {
+    let mut mir = match tests {
+        Some(selected) => lower_to_mir_with_selected_tests(name, files, proven, selected)?,
+        None => lower_to_mir(name, files, proven)?,
+    };
+    mir.bind_origins(
+        db.codegen_bindings()
+            .map_err(|message| trout_mir::LowerError { message })?,
+    );
+    Ok(mir)
+}
+
 fn mir_proven_map(reports: &[VerificationReport]) -> BTreeMap<String, bool> {
     reports
         .iter()

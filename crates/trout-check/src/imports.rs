@@ -127,15 +127,16 @@ struct Module {
     dependency: bool,
     names: BTreeMap<String, Vec<Arc<DeclarationTarget>>>,
     spec_prefixes: BTreeSet<String>,
+    spec_constants: BTreeMap<String, BTreeSet<String>>,
     variants: BTreeSet<(String, String)>,
-    /// Spec-owned records and enums, indexed by leaf for legacy unqualified uses.
+    /// Spec-owned records and enums, indexed by leaf within their declaring spec.
     nested_types: BTreeMap<String, BTreeSet<String>>,
 }
 #[derive(Default)]
 struct Symbols {
     modules: BTreeMap<String, Module>,
-    shared_names: BTreeSet<String>,
-    shared_type_names: BTreeSet<String>,
+    project_values: BTreeSet<String>,
+    project_types: BTreeSet<String>,
     fractional_clock_types: BTreeSet<String>,
     struct_aliases: BTreeMap<String, String>,
 }
@@ -186,6 +187,10 @@ pub(crate) fn builtin_type(name: &str) -> bool {
 fn reserved(name: &str) -> bool {
     name.starts_with("std__") || name.starts_with("pkg__")
 }
+fn nested_type(module: &str, spec: &str, leaf: &str) -> String {
+    crate::pkg::qualified_pkg_symbol(module, &format!("{spec}::{leaf}"))
+}
+
 fn package(module: &str) -> &str {
     module.split("::").next().unwrap_or(module)
 }
@@ -193,7 +198,6 @@ fn package(module: &str) -> &str {
 impl Symbols {
     fn collect(units: &[BoundUnit]) -> Result<Self, ManifestError> {
         let mut result = Self::default();
-        let mut type_names = BTreeSet::new();
         for u in units {
             let module_name: Arc<str> = u.module_key.as_str().into();
             let file: std::sync::Arc<Path> = u.path.as_path().into();
@@ -205,6 +209,7 @@ impl Symbols {
                     dependency: u.is_dependency,
                     names: BTreeMap::new(),
                     spec_prefixes: BTreeSet::new(),
+                    spec_constants: BTreeMap::new(),
                     variants: BTreeSet::new(),
                     nested_types: BTreeMap::new(),
                 });
@@ -239,14 +244,18 @@ impl Symbols {
                         if let TopItemKind::Spec(spec) = &i.kind {
                             spec_name = spec.path.display_str().replace('.', "::");
                             for member in &spec.members {
+                                if let SpecMemberKind::Const(c) = &member.kind {
+                                    module
+                                        .spec_constants
+                                        .entry(spec_name.clone())
+                                        .or_default()
+                                        .insert(c.name.clone());
+                                }
                                 let leaf = match &member.kind {
                                     SpecMemberKind::Struct(s) => &s.name,
                                     SpecMemberKind::Enum(e) => &e.name,
                                     _ => continue,
                                 };
-                                if !type_names.insert(leaf.clone()) {
-                                    result.shared_type_names.insert(leaf.clone());
-                                }
                                 module
                                     .nested_types
                                     .entry(leaf.clone())
@@ -282,11 +291,6 @@ impl Symbols {
                     }
                 }
                 for (name, span, kind, enum_owner) in decls {
-                    if matches!(kind, Kind::Struct | Kind::Enum | Kind::Alias)
-                        && !type_names.insert(name.to_owned())
-                    {
-                        result.shared_type_names.insert(name.to_owned());
-                    }
                     let root_abi = kind == Kind::Extern
                         && !u.is_dependency
                         && u.dep_aliases.is_empty()
@@ -336,48 +340,54 @@ impl Symbols {
                 }
             }
         }
-        let mut seen = BTreeSet::new();
         for (owner, module) in &result.modules {
-            if module.dependency || package(owner) == "std" {
-                continue;
-            }
-            for (name, member) in &module.names {
-                if member.iter().any(|d| d.kind != Kind::Variant) && !seen.insert(name) {
-                    result.shared_names.insert(name.clone());
-                }
+            if package(owner) != "std" {
+                result.project_types.extend(
+                    module
+                        .names
+                        .iter()
+                        .filter(|(_, ds)| ds.iter().any(|d| d.kind.space() == Space::Type))
+                        .map(|(n, _)| n.clone()),
+                );
+                result.project_values.extend(
+                    module
+                        .names
+                        .iter()
+                        .filter(|(_, ds)| {
+                            ds.iter().any(|d| {
+                                matches!(
+                                    d.kind,
+                                    Kind::Function | Kind::Constant | Kind::Ghost | Kind::Extern
+                                ) || (d.kind == Kind::Variant
+                                    && builtin_variant_owner(&d.name).is_none()
+                                    && d.name != "PoolFull")
+                            })
+                        })
+                        .map(|(name, _)| name.clone()),
+                );
             }
         }
         Ok(result)
     }
 
-    fn nested_type(&self, module: &str, spec: &str, leaf: &str) -> String {
-        if (module.contains("::") && package(module) != "std")
-            || builtin_type(leaf)
-            || self.shared_type_names.contains(leaf)
-            || self.modules[module].dependency
-        {
-            crate::pkg::qualified_pkg_symbol(module, &format!("{spec}::{leaf}"))
-        } else {
-            leaf.to_owned()
-        }
-    }
-
     fn linked(&self, module: &str, name: &str, space: Space) -> String {
         let m = &self.modules[module];
         let declarations = m.names.get(name);
-        if space == Space::Value
-            && declarations.is_some_and(|ds| ds.iter().any(|d| d.kind == Kind::Extern))
-        {
-            name.to_owned()
-        } else if package(module) == "std" {
+        if package(module) == "std" {
             qualified(module, name)
         } else if m.dependency
-            // Lockable declarations keep the same owner even if only one provider is loaded.
             || (space == Space::Type && (module.contains("::") || builtin_type(name)))
-            || declarations.is_some_and(|ds| ds.iter().any(|d| {
-                d.kind.space() == space && (d.kind == Kind::Ghost || (module.contains("::")
-                    && (d.kind == Kind::Constant || (d.kind != Kind::Variant && self.shared_names.contains(name)))))
-            }))
+            || declarations.is_some_and(|ds| {
+                ds.iter().any(|d| {
+                    d.kind.space() == space
+                        && (d.kind == Kind::Ghost
+                            || (module.contains("::")
+                                && matches!(
+                                    d.kind,
+                                    Kind::Function | Kind::Constant | Kind::Extern
+                                )))
+                })
+            })
         {
             crate::pkg::qualified_pkg_symbol(module, name)
         } else {
@@ -659,8 +669,10 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
             locals: BTreeSet::new(),
             type_params: BTreeSet::new(),
             dependencies: &u.dep_aliases,
+            member_scope: BTreeMap::new(),
             spec_scope: String::new(),
             spec_imports: None,
+            unbound_values: Default::default(),
             lock_reads: Default::default(),
             references: Default::default(),
         };
@@ -684,6 +696,7 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
                     .insert(item.span.start, reads.into_iter().collect());
             }
         }
+        u.ast.unbound_values = Some(binder.unbound_values);
         let references = binder.references.into_inner();
         if !references.is_empty() {
             map.references.insert(u.path.clone(), references);
@@ -692,7 +705,70 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
             map.imports.insert(u.path.clone(), imports);
         }
     }
+    check_external_symbols(units)?;
     Ok(map)
+}
+
+/// C imports and their contract wrappers use fixed spellings in the object file.
+fn check_external_symbols(units: &[BoundUnit]) -> Result<(), ManifestError> {
+    let mut fixed = BTreeMap::new();
+    let conflict =
+        |symbol: &str, (first, a): (&Path, Span), (second, b): (&Path, Span)| ManifestError {
+            code: "E0319",
+            message: format!(
+                "duplicate external symbol `{symbol}` at {}:{}..{} and {}:{}..{}",
+                first.display(),
+                a.start,
+                a.end,
+                second.display(),
+                b.start,
+                b.end
+            ),
+        };
+    for unit in units {
+        for item in &unit.ast.items {
+            if let TopItemKind::ExternBlock(block) = &item.kind {
+                for sig in &block.fns {
+                    let c = block.link_names.get(&sig.name).unwrap_or(&sig.name);
+                    let loc = (unit.path.as_path(), sig.span);
+                    for symbol in [c.clone(), format!("trout_ffi_{c}")] {
+                        if let Some(first) = fixed.insert(symbol.clone(), loc) {
+                            return Err(conflict(&symbol, first, loc));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if fixed.is_empty() {
+        return Ok(());
+    }
+    let names = crate::callable_keys::CallableNames::index(units.iter().map(|u| &u.ast));
+    for unit in units {
+        let check = |linkage: &str, span| {
+            let symbol = format!("trout_{linkage}");
+            match fixed.get(&symbol) {
+                Some(&first) => Err(conflict(&symbol, first, (unit.path.as_path(), span))),
+                None => Ok(()),
+            }
+        };
+        for item in &unit.ast.items {
+            match &item.kind {
+                TopItemKind::Fn(f) => check(&f.sig.name, f.sig.span)?,
+                TopItemKind::Impl(imp) => {
+                    for m in &imp.members {
+                        if let ImplMemberKind::Fn(f) = &m.kind
+                            && !crate::callable_keys::has_receiver(&f.sig)
+                        {
+                            check(&names.static_member_linkage(imp, &f.sig.name), f.sig.span)?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 // Resolve transparent aliases to concrete standard structs in their defining
 // module. All later phases then see the original type, including its inherent
@@ -714,8 +790,10 @@ fn struct_aliases(
             imports,
             symbols,
             dependencies: &u.dep_aliases,
+            member_scope: BTreeMap::new(),
             spec_scope: String::new(),
             spec_imports: None,
+            unbound_values: Default::default(),
             lock_reads: Default::default(),
             references: Default::default(),
             locals: BTreeSet::new(),
@@ -769,11 +847,13 @@ fn struct_aliases(
 }
 struct Bind<'a> {
     module: &'a str,
+    member_scope: BTreeMap<String, trout_syntax::ast::Path>,
     spec_scope: String,
     locals: BTreeSet<String>,
     type_params: BTreeSet<String>,
     imports: &'a FileImports,
     spec_imports: Option<&'a FileImports>,
+    unbound_values: BTreeSet<usize>,
     lock_reads: RefCell<Option<BTreeSet<LockRead>>>,
     dependencies: &'a BTreeMap<String, String>,
     references: RefCell<BTreeMap<(usize, usize), Reference>>,
@@ -833,8 +913,9 @@ impl Bind<'_> {
                 .names
                 .get(name)
                 .and_then(|ds| {
-                    ds.iter()
-                        .find(|d| d.kind == Kind::Ghost && d.kind.space() == space)
+                    let mut matches = ds.iter().filter(|d| d.kind.space() == space);
+                    let first = matches.next()?;
+                    matches.next().is_none().then_some(first)
                 })
             {
                 self.record(d, span, 0);
@@ -879,32 +960,26 @@ impl Bind<'_> {
         if (space == Space::Type || p.segments.len() > 1)
             && let Some(owners) = module.nested_types.get(&first.name)
         {
-            let scope = if owners.contains(&self.spec_scope) {
-                Some(&self.spec_scope)
-            } else if self.binding(&first.name, Space::Type).is_some()
-                || module.names.contains_key(&first.name)
+            if owners.contains(&self.spec_scope) {
+                p.segments[0].name = nested_type(self.module, &self.spec_scope, &first.name);
+                return Ok(());
+            }
+            if self.binding(&first.name, Space::Type).is_none()
+                && !module.names.contains_key(&first.name)
             {
-                None
-            } else if owners.len() == 1 {
-                owners.first()
-            } else {
                 return Err(error(format!(
-                    "ambiguous type {}; qualify it with its declaring spec at {}..{}",
+                    "unresolved type {}; qualify it with its declaring spec at {}..{}",
                     first.name, p.span.start, p.span.end
                 )));
-            };
-            if let Some(spec) = scope {
-                if spec != &self.spec_scope {
-                    self.read_lock_name(
-                        Space::Type,
-                        &self.symbols.linked(self.module, spec, Space::Type),
-                    );
-                }
-                p.segments[0].name = self.symbols.nested_type(self.module, spec, &first.name);
-                return Ok(());
             }
         }
         if p.segments.len() == 1 {
+            if space == Space::Type && self.foreign_type(&first.name) {
+                return Err(error(format!(
+                    "unresolved type `{}` in {} at {}..{}; import it from its declaring module",
+                    first.name, self.module, p.span.start, p.span.end
+                )));
+            }
             self.reference(&mut p.segments[0].name, space, p.span);
             return Ok(());
         }
@@ -945,7 +1020,9 @@ impl Bind<'_> {
             }
         }
         let Some((owner, next)) = found else {
-            if space == Space::Type && p.segments.iter().any(|s| s.sep == PathSep::ColonColon) {
+            if self.foreign_type(head)
+                || (space == Space::Type && p.segments.iter().any(|s| s.sep == PathSep::ColonColon))
+            {
                 return Err(error(format!(
                     "unresolved type qualifier in {} at {}..{}",
                     p.display_str(),
@@ -971,6 +1048,16 @@ impl Bind<'_> {
         }
         let name = names[next].to_owned();
         self.member_path(p, &owner, &name, next + 1, space)
+    }
+
+    fn foreign_type(&self, name: &str) -> bool {
+        self.symbols.project_types.contains(name)
+            && !builtin_type(name)
+            && self.binding(name, Space::Type).is_none()
+            && !self.symbols.modules[self.module]
+                .names
+                .get(name)
+                .is_some_and(|decls| decls.iter().any(|d| d.kind.space() == Space::Type))
     }
 
     fn spec_prefix(&self, owner: &str, segments: &[&str]) -> Option<(String, usize)> {
@@ -1083,7 +1170,7 @@ impl Bind<'_> {
                 .get(&member.name)
                 .is_some_and(|specs| specs.contains(name))
         {
-            let linked = self.symbols.nested_type(owner, name, &member.name);
+            let linked = nested_type(owner, name, &member.name);
             p.segments.splice(
                 ..=end,
                 [PathSegment {

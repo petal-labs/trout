@@ -148,7 +148,9 @@ impl Bind<'_> {
             }
             TopItemKind::Impl(d) => {
                 self.generics(&mut d.generics)?;
+                let scope = d.path.owner_key().into_owned();
                 self.path(&mut d.path, Space::Type)?;
+                self.spec_scope = scope;
                 for a in &mut d.path_args {
                     if let TypeArg::Type(t) = a {
                         self.ty(t)?;
@@ -156,6 +158,23 @@ impl Bind<'_> {
                 }
                 if let Some(t) = &mut d.for_type {
                     self.ty(t)?;
+                }
+                if let Some(constants) = self.symbols.modules[self.module]
+                    .spec_constants
+                    .get(&self.spec_scope)
+                {
+                    self.member_scope
+                        .extend(constants.iter().map(|name| (name.clone(), d.path.clone())));
+                }
+                for member in &d.members {
+                    let name = match &member.kind {
+                        ImplMemberKind::Fn(f) if !crate::callable_keys::has_receiver(&f.sig) => {
+                            &f.sig.name
+                        }
+                        ImplMemberKind::Const(c) => &c.name,
+                        _ => continue,
+                    };
+                    self.member_scope.insert(name.clone(), d.path.clone());
                 }
                 for m in &mut d.members {
                     match &mut m.kind {
@@ -169,6 +188,8 @@ impl Bind<'_> {
                         _ => {}
                     }
                 }
+                self.member_scope.clear();
+                self.spec_scope.clear();
             }
             TopItemKind::Spec(d) => {
                 let imports = self.spec_imports.take();
@@ -214,7 +235,9 @@ impl Bind<'_> {
                             member.span.start
                         )));
                     }
-                    if space == Space::Value {
+                    if matches!(member.kind, SpecMemberKind::Const(_)) {
+                        self.member_scope.insert(name.clone(), d.path.clone());
+                    } else if space == Space::Value {
                         self.locals.insert(name.clone());
                     } else if matches!(member.kind, SpecMemberKind::TypeAlias(_)) {
                         self.type_params.insert(name.clone());
@@ -227,9 +250,7 @@ impl Bind<'_> {
                             self.expr(&mut c.value)?;
                         }
                         SpecMemberKind::Struct(d) => {
-                            d.name =
-                                self.symbols
-                                    .nested_type(self.module, &self.spec_scope, &d.name);
+                            d.name = nested_type(self.module, &self.spec_scope, &d.name);
                             let params = self.type_params.clone();
                             self.generics(&mut d.generics)?;
                             for field in &mut d.fields {
@@ -247,9 +268,7 @@ impl Bind<'_> {
                             self.type_params = params;
                         }
                         SpecMemberKind::Enum(d) => {
-                            d.name =
-                                self.symbols
-                                    .nested_type(self.module, &self.spec_scope, &d.name);
+                            d.name = nested_type(self.module, &self.spec_scope, &d.name);
                             let params = self.type_params.clone();
                             self.generics(&mut d.generics)?;
                             for v in &mut d.variants {
@@ -292,10 +311,16 @@ impl Bind<'_> {
                     })
                     .collect();
                 self.locals = locals;
+                self.member_scope.clear();
                 self.spec_scope.clear();
             }
             TopItemKind::ExternBlock(d) => {
                 for s in &mut d.fns {
+                    let linkage = self.symbols.linked(self.module, &s.name, Space::Value);
+                    if linkage != s.name {
+                        d.link_names
+                            .insert(linkage.clone(), std::mem::replace(&mut s.name, linkage));
+                    }
                     self.scoped_sig(s, None)?;
                 }
             }
@@ -351,17 +376,29 @@ impl Bind<'_> {
                     return Err(error("standard symbols must be accessed through an import"));
                 }
                 if !self.locals.contains(n) {
+                    if let Some(owner) = self.member_scope.get(n) {
+                        let mut path = owner.clone();
+                        path.span = e.span;
+                        path.segments.push(PathSegment {
+                            name: n.clone(),
+                            sep: PathSep::ColonColon,
+                        });
+                        e.kind = ExprKind::Path(path);
+                        return Ok(());
+                    }
                     if let Some(decl) = self
                         .binding(n, Space::Value)
                         .and_then(|b| b.declaration.as_ref())
                         .or_else(|| {
-                            let owner = builtin_variant_owner(n)?;
+                            let builtin = builtin_variant_owner(n);
                             let declarations = self.symbols.modules[self.module].names.get(n)?;
                             let mut values = declarations
                                 .iter()
                                 .filter(|d| d.kind.space() == Space::Value);
                             let first = values.next()?;
-                            (values.next().is_none() && first.enum_owner.as_deref() == Some(owner))
+                            (values.next().is_none()
+                                && first.enum_owner.is_some()
+                                && (builtin.is_none() || first.enum_owner.as_deref() == builtin))
                                 .then_some(first)
                         })
                         && let Some(path) = self.variant_path(decl, e.span)
@@ -369,6 +406,20 @@ impl Bind<'_> {
                         self.record(decl, e.span, 0);
                         e.kind = ExprKind::Path(path);
                         return Ok(());
+                    }
+                    if self.binding(n, Space::Value).is_none()
+                        && !self.symbols.modules[self.module]
+                            .names
+                            .get(n)
+                            .is_some_and(|ds| ds.iter().any(|d| d.kind.space() == Space::Value))
+                    {
+                        self.unbound_values.insert(e.span.start);
+                        if self.symbols.project_values.contains(n) {
+                            return Err(error(format!(
+                                "unresolved value `{n}` in {} at {}..{}; import it from its declaring module",
+                                self.module, e.span.start, e.span.end
+                            )));
+                        }
                     }
                     self.reference(n, Space::Value, e.span);
                     if let Some(target) = self.symbols.struct_aliases.get(n) {

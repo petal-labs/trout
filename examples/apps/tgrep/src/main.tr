@@ -110,7 +110,7 @@ pub fn main() -> i64 ! FS, IO, Env {
         },
         Run(c) => c,
     }
-    let stats = match run_search(cfg) {
+    let stats = match search::run_search(cfg) {
         Ok(s) => s,
         Err(code) => {
             let _ = io::eprintln("tgrep: target path not found or unreadable")
@@ -125,7 +125,7 @@ pub fn main() -> i64 ! FS, IO, Env {
             return env::exit_code(1)
         },
     }
-    let _ = write_summary(mut out, stats)
+    let _ = search::write_summary(mut out, stats)
     env::exit_code(0)
 }
 

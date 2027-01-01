@@ -1025,7 +1025,11 @@ fn check_overflow_obligations(
             let witness = Val::Slice(vec![Val::Int(i64::MAX), Val::Int(1)]);
             let mut exec = ExecContext::from_files(callees.files(), 10_000);
             let mut pool = StackPoolRuntime::new(layout_of_slice("i64", 2).unwrap());
-            let run = exec.call_fn(&impl_decl.sig.name, vec![witness.clone()], Some(&mut pool));
+            let run = exec.call_fn(
+                &qname.replace('.', "::"),
+                vec![witness.clone()],
+                Some(&mut pool),
+            );
             if let Err(RuntimeTrap::IntegerOverflow(detail)) = run {
                 let mut inputs = BTreeMap::new();
                 inputs.insert("xs".into(), witness.display_compact());
@@ -1196,7 +1200,11 @@ fn check_postcondition_obligations(
             }
             let mut pool = StackPoolRuntime::new(pool_cap);
             let mut exec = ExecContext::from_files(callees.files(), 50_000);
-            let call_res = exec.call_fn(&impl_decl.sig.name, vec![xs_val.clone()], Some(&mut pool));
+            let call_res = exec.call_fn(
+                &qname.replace('.', "::"),
+                vec![xs_val.clone()],
+                Some(&mut pool),
+            );
             match call_res {
                 Ok(ret_val) => {
                     let mut c_env = BTreeMap::new();

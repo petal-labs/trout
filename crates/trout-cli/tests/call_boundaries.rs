@@ -55,7 +55,6 @@ fn strict_verification_agrees_at_the_precondition_boundary() {
     };
     exercise(SPEND, "spend(INPUT)", 1);
     exercise(BUDGET, "Budget::spend(INPUT)", 1);
-    exercise(BUDGET, "spend(INPUT)", 1);
 
     exercise(&format!("{SPEND}\n{APPLY}"), "apply(spend, INPUT)", 1);
     exercise(
@@ -63,7 +62,7 @@ fn strict_verification_agrees_at_the_precondition_boundary() {
         "apply(Budget::spend, INPUT)",
         1,
     );
-    exercise(BUDGET, "let _ = spend(INPUT)\n 0", 1);
+    exercise(BUDGET, "let _ = Budget::spend(INPUT)\n 0", 1);
     exercise(SPEND, "let f = spend\n f(INPUT)", 1);
     exercise(METHOD, "let b = Budget { amount: INPUT }\n b.spend()", 1);
     exercise(

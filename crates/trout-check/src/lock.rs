@@ -445,6 +445,7 @@ fn canonical_top_item(item: &TopItem) -> String {
         span: item.span,
     };
     let sf = SourceFile {
+        unbound_values: None,
         lock_reads: Default::default(),
         std_module: None,
         bundled_std: false,

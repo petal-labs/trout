@@ -11,6 +11,8 @@
 
 ### Changes
 
+- Sibling functions now require a module path or an item import. A sibling named `main` cannot become the program entry. Generic specializations, methods, and functions with matching leaves have distinct symbols on both native backends and WebAssembly. Existing object and proof caches rebuild on first use. [Module identity and exports](docs/spec-module-namespaces.md#code-generation-and-exports)
+
 - A user-defined `Box[T]` now keeps its fields through generic calls, construction and returns. Other modules can still use the built-in pool box. Cached verification reports rebuild once after this change. (#223)
 
 - Imports inside a spec now discover modules and bind names within that spec. Ghost proofs and spec locks follow the selected helper across aliases and same-named providers. File-level standard-library item imports now pin the same module surface as module imports. Review updated locks for specs using these imports or ghost helpers.

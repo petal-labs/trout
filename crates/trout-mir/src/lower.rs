@@ -230,29 +230,27 @@ impl ResolvedTy {
             Self::U128 => "u128".into(),
             Self::F32 => "f32".into(),
             Self::F64 => "f64".into(),
-            Self::StrLit | Self::Str => "str".into(),
+            Self::StrLit => "strlit".into(),
+            Self::Str => "str".into(),
             Self::Bytes => "bytes".into(),
             Self::StackPool => "pool".into(),
             Self::TaskPool => "tasks".into(),
-            Self::Pool { kind, elem, .. } => format!("{kind:?}_{}", elem.mangle()),
-            Self::Span(elem) => format!("span_{}", elem.mangle()),
-            Self::PoolKey(kind, elem) => format!("key_{kind:?}_{}", elem.mangle()),
+            Self::Pool { kind, elem, typed } => {
+                format!("pool.{kind:?}.{}.{}", u8::from(*typed), elem.mangle())
+            }
+            Self::Span(elem) => format!("span.{}", elem.mangle()),
+            Self::PoolKey(kind, elem) => format!("key.{kind:?}.{}", elem.mangle()),
             Self::Chunk => "chunk".into(),
-            Self::DynSpec(s) => format!("dyn_{s}"),
+            Self::DynSpec(s) => format!("dyn.{}", symbol_part(s)),
             Self::FnClosure => "fn".into(),
-            Self::Slice(elem) => format!("slice_{}", elem.mangle()),
-            Self::Struct { name, type_args } | Self::Enum { name, type_args } => {
-                if type_args.is_empty() {
-                    name.clone()
-                } else {
-                    let args: Vec<String> = type_args.iter().map(Self::mangle).collect();
-                    format!("{name}_{}", args.join("_"))
-                }
+            Self::Slice(elem) => format!("slice.{}", elem.mangle()),
+            Self::Struct { name, type_args } => {
+                format!("struct.{}.{}", symbol_part(name), type_list(type_args))
             }
-            Self::Tuple(es) => {
-                let args: Vec<String> = es.iter().map(Self::mangle).collect();
-                format!("tup_{}", args.join("_"))
+            Self::Enum { name, type_args } => {
+                format!("enum.{}.{}", symbol_part(name), type_list(type_args))
             }
+            Self::Tuple(items) => format!("tuple.{}", type_list(items)),
         }
     }
 
@@ -280,6 +278,15 @@ impl ResolvedTy {
     }
 }
 
+// Lengths frame components even when names or nested types contain separators.
+fn symbol_part(name: &str) -> String {
+    format!("{}x{name}", name.len())
+}
+
+fn type_list(types: &[ResolvedTy]) -> String {
+    types.iter().map(|ty| symbol_part(&ty.mangle())).collect()
+}
+
 #[derive(Debug, Clone)]
 struct FnTemplate {
     qname: String,
@@ -303,14 +310,18 @@ struct MonoInstanceKey {
 
 impl MonoInstanceKey {
     fn export_name(&self) -> String {
-        let mut base = if self.type_args.is_empty() {
-            format!("trout_{}", self.fn_name)
-        } else {
-            let suffix: Vec<String> = self.type_args.iter().map(ResolvedTy::mangle).collect();
-            format!("trout_{}__{}", self.fn_name, suffix.join("__"))
-        };
+        if self.type_args.is_empty() && self.closure_tag.is_none() {
+            return format!("trout_{}", self.fn_name);
+        }
+        // A dot cannot occur in a source identifier. A specialization cannot
+        // alias an ordinary function, even one named e.g. echo__i64.
+        let mut base = format!(
+            "trout_mono.{}.{}",
+            symbol_part(&self.fn_name),
+            type_list(&self.type_args)
+        );
         if let Some(tag) = self.closure_tag {
-            base.push_str(&format!("__cl{tag}"));
+            base.push_str(&format!(".closure.{tag}"));
         }
         base
     }
@@ -456,21 +467,14 @@ impl WorkspaceIndex {
                     TopItemKind::Const(c) => {
                         idx.consts
                             .insert(c.name.clone(), (c.ty.clone(), c.value.clone()));
-                        if let Some(m) = &f.std_module {
-                            let bare = m.strip_prefix("std::").unwrap_or(m);
-                            idx.consts.insert(
-                                format!("{bare}::{}", c.name),
-                                (c.ty.clone(), c.value.clone()),
-                            );
-                            idx.consts.insert(
-                                format!("std::{bare}::{}", c.name),
-                                (c.ty.clone(), c.value.clone()),
-                            );
-                        }
                     }
                     TopItemKind::ExternBlock(ex) => {
                         for sig in &ex.fns {
-                            idx.extern_fns.insert(sig.name.clone(), sig.clone());
+                            let mut abi = sig.clone();
+                            if let Some(name) = ex.link_names.get(&sig.name) {
+                                abi.name.clone_from(name);
+                            }
+                            idx.extern_fns.insert(sig.name.clone(), abi);
                         }
                     }
                     TopItemKind::Spec(sp) => {
@@ -488,8 +492,10 @@ impl WorkspaceIndex {
                                     idx.enums.insert(e.name.clone(), e.clone());
                                 }
                                 SpecMemberKind::Const(c) => {
-                                    idx.consts
-                                        .insert(c.name.clone(), (c.ty.clone(), c.value.clone()));
+                                    idx.consts.insert(
+                                        format!("{spec_name}::{}", c.name),
+                                        (c.ty.clone(), c.value.clone()),
+                                    );
                                 }
                                 SpecMemberKind::FnSig(sig)
                                     if sig
@@ -512,7 +518,6 @@ impl WorkspaceIndex {
         }
 
         // Pass 2: collect functions and `impl` methods
-        let mut statics = Vec::new();
         for f in files {
             for item in &f.items {
                 if trout_check::is_test_attrs(&item.attrs) && !tests.any() {
@@ -558,15 +563,25 @@ impl WorkspaceIndex {
                                 .insert(sname.clone());
                         }
                         for m in &imp.members {
+                            if let ImplMemberKind::Const(c) = &m.kind {
+                                idx.consts.insert(
+                                    trout_check::callable_keys::static_call_path(imp, &c.name),
+                                    (c.ty.clone(), c.value.clone()),
+                                );
+                            }
                             if trout_check::is_test_attrs(&m.attrs) && !tests.any() {
                                 continue;
                             }
                             if let ImplMemberKind::Fn(decl) = &m.kind {
                                 let has_recv = trout_check::callable_keys::has_receiver(&decl.sig);
-                                let fn_key = trout_check::callable_keys::member_key(
-                                    target_struct.as_deref(),
-                                    &decl.sig,
-                                );
+                                let fn_key = if has_recv {
+                                    trout_check::callable_keys::member_key(
+                                        target_struct.as_deref(),
+                                        &decl.sig,
+                                    )
+                                } else {
+                                    idx.names.static_member_linkage(imp, &decl.sig.name)
+                                };
                                 let export = format!("trout_{fn_key}");
                                 if !specialized_exports.contains(&export)
                                     && is_general_lowerable(decl)
@@ -598,17 +613,16 @@ impl WorkspaceIndex {
                                         exported: trout_check::is_test_attrs(&m.attrs)
                                             || (f.std_module.is_none() && m.is_pub),
                                     };
-                                    if has_recv {
-                                        idx.fns.insert(fn_key, template);
-                                    } else {
+                                    if !has_recv {
                                         // Calls name a static by its source path.
                                         let call_path =
                                             trout_check::callable_keys::static_call_path(
                                                 imp,
                                                 &decl.sig.name,
                                             );
-                                        statics.push((call_path, template));
+                                        idx.qualified_fns.insert(call_path, fn_key.clone());
                                     }
+                                    idx.fns.insert(fn_key, template);
                                 }
                             }
                         }
@@ -616,19 +630,6 @@ impl WorkspaceIndex {
                     _ => {}
                 }
             }
-        }
-
-        // Keep the existing bare export where possible. A qualified call must
-        // reach the body whose contract was checked even when names overlap, and a
-        // top-level function's name is its own even when it is not lowered.
-        for (i, (call_path, t)) in statics.into_iter().rev().enumerate() {
-            let mut key = t.decl.sig.name.clone();
-            if idx.fns.contains_key(&key) || idx.names.is_free(&key) {
-                // A dot keeps internal symbols outside the source identifier space.
-                key = format!("static.{i}.{key}");
-            }
-            idx.qualified_fns.insert(call_path, key.clone());
-            idx.fns.insert(key, t);
         }
 
         // Also match structural spec implementors (structs implementing every method in `spec`).
@@ -707,7 +708,7 @@ impl WorkspaceIndex {
     }
 
     fn function_key(&self, path: &Path) -> Result<String, LowerError> {
-        self.callable_key(&path.display_str())
+        self.callable_key(&path.owner_key())
     }
 
     /// The function key a reference (a bare name or a path) reaches, by the resolver the
@@ -716,10 +717,6 @@ impl WorkspaceIndex {
     /// reference with several candidates, or to a declaration or test code the build does
     /// not define, is refused rather than resolved to some other body.
     fn callable_key(&self, reference: &str) -> Result<String, LowerError> {
-        // A static's internal key (`static.{i}.name`) is already resolved.
-        if reference.starts_with("static.") && self.fns.contains_key(reference) {
-            return Ok(reference.to_owned());
-        }
         match self.names.resolve(reference) {
             Resolution::Free(name) => Ok(name.to_owned()),
             Resolution::Path(path) => self.qualified_fns.get(path).cloned().ok_or_else(|| {
@@ -1799,6 +1796,11 @@ impl<'a> FnLowerer<'a> {
                 .consts
                 .get(n)
                 .and_then(|(_, e)| self.eval_const_u64(e)),
+            ExprKind::Path(p) => self
+                .index
+                .consts
+                .get(p.owner_key().as_ref())
+                .and_then(|(_, e)| self.eval_const_u64(e)),
             ExprKind::Binary { op, lhs, rhs } => {
                 let l = self.eval_const_u64(lhs)?;
                 let r = self.eval_const_u64(rhs)?;
@@ -2449,7 +2451,7 @@ impl<'a> FnLowerer<'a> {
                 Err(err(format!("unknown identifier `{name}`")))
             }
             ExprKind::Path(path) => {
-                let disp = path.display_str();
+                let disp = path.owner_key().into_owned();
                 match disp.as_str() {
                     "i8::MIN" => {
                         return Ok(LoweredVal::Scalar {
@@ -2613,16 +2615,9 @@ impl<'a> FnLowerer<'a> {
                     let rty = self.index.resolve_type(&cty, &self.subst)?;
                     return self.lower_expr(&cexpr, Some(&rty));
                 }
-                if path.segments.len() >= 2 {
+                if path.segments.len() == 2 {
                     let enum_name = &path.segments[path.segments.len() - 2].name;
                     let var_name = &path.segments[path.segments.len() - 1].name;
-                    if self.index.enums.contains_key(enum_name) {
-                        return self.construct_variant(enum_name, var_name, &[], expected);
-                    }
-                    if let Some((cty, cexpr)) = self.index.consts.get(var_name).cloned() {
-                        let rty = self.index.resolve_type(&cty, &self.subst)?;
-                        return self.lower_expr(&cexpr, Some(&rty));
-                    }
                     return self.construct_variant(enum_name, var_name, &[], expected);
                 }
                 Err(err(format!("unsupported path `{disp}`")))
@@ -5253,7 +5248,7 @@ impl<'a> FnLowerer<'a> {
                     return self.construct_variant(&ename, n, args, expected);
                 }
             }
-            ExprKind::Path(p) if p.segments.len() >= 2 => {
+            ExprKind::Path(p) if p.segments.len() == 2 => {
                 let ename = &p.segments[p.segments.len() - 2].name;
                 let vname = &p.segments[p.segments.len() - 1].name;
                 if ename == "Option" || ename == "Result" || self.index.enums.contains_key(ename) {
@@ -5397,7 +5392,7 @@ impl<'a> FnLowerer<'a> {
                     {
                         let key = self.index.callable_key(fname)?;
                         closure_bindings
-                            .insert(name.clone(), self.closure_from_fn_ref(&key, a.span)?);
+                            .insert(name.clone(), self.closure_from_fn_ref(&key, &a.expr)?);
                     }
                     ExprKind::Path(p)
                         if self
@@ -5407,7 +5402,7 @@ impl<'a> FnLowerer<'a> {
                     {
                         let key = self.index.function_key(p)?;
                         closure_bindings
-                            .insert(name.clone(), self.closure_from_fn_ref(&key, a.span)?);
+                            .insert(name.clone(), self.closure_from_fn_ref(&key, &a.expr)?);
                     }
                     _ => {
                         return Err(err(format!(
@@ -5608,7 +5603,7 @@ impl<'a> FnLowerer<'a> {
             mir_args.push((MirOperand::Local(out_ptr.clone()), MirType::PtrI64));
             self.emit(MirStmt::Call {
                 dst: None,
-                callee: callee_export,
+                callee: callee_export.into(),
                 args: mir_args,
             });
             LoweredVal::AggregatePtr {
@@ -5618,7 +5613,7 @@ impl<'a> FnLowerer<'a> {
         } else if callee_ret_ty == ResolvedTy::Unit {
             self.emit(MirStmt::Call {
                 dst: None,
-                callee: callee_export,
+                callee: callee_export.into(),
                 args: mir_args,
             });
             LoweredVal::Unit
@@ -5627,7 +5622,7 @@ impl<'a> FnLowerer<'a> {
             let dst = self.fresh_local("call_v", mty);
             self.emit(MirStmt::Call {
                 dst: Some(dst.clone()),
-                callee: callee_export,
+                callee: callee_export.into(),
                 args: mir_args,
             });
             LoweredVal::Scalar {
@@ -5898,7 +5893,7 @@ impl<'a> FnLowerer<'a> {
                 None
             }
             ExprKind::Path(p) => {
-                let disp = p.display_str();
+                let disp = p.owner_key().into_owned();
                 if let Some((cty, _)) = self.index.consts.get(&disp) {
                     return self.index.resolve_type(cty, &self.subst).ok();
                 }
@@ -5923,15 +5918,6 @@ impl<'a> FnLowerer<'a> {
                     if prim.is_some() {
                         return prim;
                     }
-                }
-                if p.segments.len() >= 2
-                    && !self
-                        .index
-                        .enums
-                        .contains_key(&p.segments[p.segments.len() - 2].name)
-                    && let Some((cty, _)) = self.index.consts.get(p.last_ident())
-                {
-                    return self.index.resolve_type(cty, &self.subst).ok();
                 }
                 None
             }
@@ -6295,19 +6281,19 @@ impl<'a> FnLowerer<'a> {
                 call_args.push((MirOperand::Local(out_p.clone()), MirType::PtrI64));
                 self.emit(MirStmt::Call {
                     dst: None,
-                    callee: callee_export,
+                    callee: callee_export.into(),
                     args: call_args,
                 });
             } else if let Some(ref sdst) = scalar_ret_loc {
                 self.emit(MirStmt::Call {
                     dst: Some(sdst.clone()),
-                    callee: callee_export,
+                    callee: callee_export.into(),
                     args: call_args,
                 });
             } else {
                 self.emit(MirStmt::Call {
                     dst: None,
-                    callee: callee_export,
+                    callee: callee_export.into(),
                     args: call_args,
                 });
             }
@@ -6363,7 +6349,7 @@ impl<'a> FnLowerer<'a> {
         if ret_ty == ResolvedTy::Unit {
             self.emit(MirStmt::Call {
                 dst: None,
-                callee: wrapper_name,
+                callee: wrapper_name.into(),
                 args: mir_args,
             });
             Ok(LoweredVal::Unit)
@@ -6371,7 +6357,7 @@ impl<'a> FnLowerer<'a> {
             let dst = self.fresh_local("ffi_r", ret_ty.scalar_mir_type());
             self.emit(MirStmt::Call {
                 dst: Some(dst.clone()),
-                callee: wrapper_name,
+                callee: wrapper_name.into(),
                 args: mir_args,
             });
             Ok(LoweredVal::Scalar {
@@ -6488,7 +6474,7 @@ fn synthesize_ffi_wrapper(
     let ret_val_local = if ret_ty == ResolvedTy::Unit {
         lowerer.emit(MirStmt::Call {
             dst: None,
-            callee: sig.name.clone(),
+            callee: sig.name.clone().into(),
             args: fwd_args,
         });
         None
@@ -6496,7 +6482,7 @@ fn synthesize_ffi_wrapper(
         let rloc = lowerer.fresh_local("ffi_ret", mir_ret_ty);
         lowerer.emit(MirStmt::Call {
             dst: Some(rloc.clone()),
-            callee: sig.name.clone(),
+            callee: sig.name.clone().into(),
             args: fwd_args,
         });
         lowerer.vars.insert(

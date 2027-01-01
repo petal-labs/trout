@@ -16,7 +16,7 @@ TARGET = "x86_64-pc-windows-msvc"
 SUFFIX = "_" + TARGET.upper().replace("-", "_")
 PROJECT = ("--manifest", "trout.toml")
 MODES = {"cranelift": (), "llvm": ("--release",), "thin": ("--release", "--lto=thin")}
-MAIN = """use value
+MAIN = """use value::answer
 
 fn main() ! IO {
     println(answer())
@@ -83,7 +83,7 @@ class Project:
         path.write_text(body, encoding="utf-8")
 
     def edit(self, value):
-        self.write("src/value.tr", f"fn answer() -> i64 {{ {value} }}\n")
+        self.write("src/value.tr", f"pub fn answer() -> i64 {{ {value} }}\n")
 
     def cache(self, name):
         self.cache_dir = self.root / name

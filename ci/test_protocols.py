@@ -20,13 +20,13 @@ BINARY = "trout.exe" if os.name == "nt" else "trout"
 CLI = Path(os.environ.get("TROUT_BIN", ROOT / "target/debug" / BINARY)).resolve()
 LINUX = "x86_64-unknown-linux-gnu"
 WINDOWS = "x86_64-pc-windows-msvc"
-SOURCE = """use math
-fn main() -> i64 { let _s = "🐟🌊"; answer() }
+SOURCE = """use math as numbers
+fn main() -> i64 { let _s = "🐟🌊"; numbers::answer() }
 
 fn gain() -> i64 ens ret == 2 { 2 }
 
 @test
-fn correct() { assert_eq(answer(), 42) }
+fn correct() { assert_eq(numbers::answer(), 42) }
 """
 TYPE_ERROR = """fn pair[T](x:T,y:T) -> T { x }
 fn bad() { let _s = "🐟🌊"; let _v = pair(1, true) }

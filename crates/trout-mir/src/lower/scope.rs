@@ -858,7 +858,7 @@ mod tests {
 
     fn callee(stmts: &[MirStmt]) -> &str {
         match stmts.last() {
-            Some(MirStmt::Call { callee, .. }) => callee,
+            Some(MirStmt::Call { callee, .. }) => callee.linkage(),
             other => panic!("expected a runtime call, got {other:?}"),
         }
     }
@@ -921,7 +921,7 @@ mod tests {
                 .flat_map(|b| &b.stmts)
                 .chain(&lowerer.cur_stmts)
                 .filter_map(|s| match s {
-                    MirStmt::Call { callee, .. } => Some(callee.as_str()),
+                    MirStmt::Call { callee, .. } => Some(callee.linkage()),
                     _ => None,
                 })
                 .collect();

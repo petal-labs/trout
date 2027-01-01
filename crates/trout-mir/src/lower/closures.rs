@@ -2,7 +2,6 @@
 //! with hidden capture parameters. All captures of the same scalar share one caller-owned
 //! slot, so callbacks observe preceding writes in order.
 use super::*;
-use trout_syntax::span::Span;
 
 /// Deepest `captured_closures` chain one function-typed binding may carry. Only a callback
 /// re-wrapped at every recursive call grows past it; no finite specialization exists then.
@@ -250,8 +249,9 @@ impl FnLowerer<'_> {
     pub(super) fn closure_from_fn_ref(
         &self,
         fn_name: &str,
-        span: Span,
+        callee: &Expr,
     ) -> Result<Closure, LowerError> {
+        let span = callee.span;
         let tmpl = self
             .index
             .fns
@@ -275,10 +275,7 @@ impl FnLowerer<'_> {
         }
         let body = Expr {
             kind: ExprKind::Call {
-                callee: Box::new(Expr {
-                    kind: ExprKind::Ident(fn_name.to_string()),
-                    span,
-                }),
+                callee: Box::new(callee.clone()),
                 args: call_args,
             },
             span,

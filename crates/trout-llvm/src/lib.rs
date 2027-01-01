@@ -813,6 +813,7 @@ fn emit_fn(
                     }
                 }
                 MirStmt::Call { dst, callee, args } => {
+                    let callee = callee.linkage();
                     let io_symbol = Subsystem::from_symbol(callee);
                     if target.triple.starts_with("wasm32")
                         && io_symbol.is_some()
@@ -1193,6 +1194,7 @@ fn emit_fn(
                     pool,
                     out_res,
                 } => {
+                    let callee = callee.linkage();
                     let l = load_operand(out, xs_len, &mfn.locals, &mut next_tmp);
                     let _ = writeln!(
                         out,

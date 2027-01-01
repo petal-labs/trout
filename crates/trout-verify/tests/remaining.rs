@@ -97,11 +97,9 @@ fn ghost_rewrite_needs_a_unique_definition_and_identical_pure_terms() {
     let extra = POLICY.replace("ens ret ==", "ens false ens ret ==");
     assert!(auth_inputs(&[AUTH, POLICY]).is_err());
     assert!(auth_inputs(&[AUTH, POLICY, HELPER, HELPER]).is_err());
-    for sources in [
-        vec![AUTH, POLICY, &swapped],
-        vec![AUTH, POLICY, HELPER, shadow],
-        vec![AUTH, &extra, HELPER],
-    ] {
+    let err = auth_inputs(&[AUTH, POLICY, HELPER, shadow]).unwrap_err();
+    assert!(err.message.contains("unresolved value `hmac_eq`"), "{err}");
+    for sources in [vec![AUTH, POLICY, &swapped], vec![AUTH, &extra, HELPER]] {
         let r = verify(&sources, 500_000);
         assert!(!r.overall.is_proven(), "{r:?}");
     }

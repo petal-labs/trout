@@ -1,4 +1,5 @@
 MirModule {
+    origins: {},
     name: "entry",
     functions: [
         MirFn {
@@ -869,7 +870,9 @@ MirModule {
                         },
                         Call {
                             dst: None,
-                            callee: "trout_maybe",
+                            callee: InstanceSymbol(
+                                "trout_maybe",
+                            ),
                             args: [
                                 (
                                     ConstI64(
@@ -992,7 +995,9 @@ MirModule {
                         },
                         Call {
                             dst: None,
-                            callee: "trout_checked",
+                            callee: InstanceSymbol(
+                                "trout_checked",
+                            ),
                             args: [
                                 (
                                     ConstI64(
@@ -1167,7 +1172,9 @@ MirModule {
                             dst: Some(
                                 "call_v_36",
                             ),
-                            callee: "trout_area",
+                            callee: InstanceSymbol(
+                                "trout_area",
+                            ),
                             args: [
                                 (
                                     Local(
@@ -1221,7 +1228,9 @@ MirModule {
                             dst: Some(
                                 "call_v_40",
                             ),
-                            callee: "trout_area",
+                            callee: InstanceSymbol(
+                                "trout_area",
+                            ),
                             args: [
                                 (
                                     Local(
@@ -1286,7 +1295,9 @@ MirModule {
                             dst: Some(
                                 "call_v_45",
                             ),
-                            callee: "trout_area",
+                            callee: InstanceSymbol(
+                                "trout_area",
+                            ),
                             args: [
                                 (
                                     Local(
@@ -1391,7 +1402,9 @@ MirModule {
                             dst: Some(
                                 "call_v_53",
                             ),
-                            callee: "trout_area",
+                            callee: InstanceSymbol(
+                                "trout_area",
+                            ),
                             args: [
                                 (
                                     Local(
@@ -1418,7 +1431,9 @@ MirModule {
                         },
                         Call {
                             dst: None,
-                            callee: "trout_fallback",
+                            callee: InstanceSymbol(
+                                "trout_fallback",
+                            ),
                             args: [
                                 (
                                     Local(
@@ -1472,7 +1487,9 @@ MirModule {
                             dst: Some(
                                 "call_v_59",
                             ),
-                            callee: "trout_area",
+                            callee: InstanceSymbol(
+                                "trout_area",
+                            ),
                             args: [
                                 (
                                     Local(

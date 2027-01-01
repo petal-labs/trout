@@ -50,14 +50,18 @@ pub fn has_receiver(sig: &FnSig) -> bool {
 /// member is lowered under a unique key and called by [`static_call_path`].)
 pub fn member_key(struct_name: Option<&str>, sig: &FnSig) -> String {
     match struct_name {
-        Some(s) if has_receiver(sig) => format!("{s}__{}", sig.name),
+        Some(s) if has_receiver(sig) => format!(
+            "method.{}.{}",
+            crate::pkg::bind::encode_segment(s),
+            sig.name
+        ),
         _ => sig.name.clone(),
     }
 }
 
 /// The path a call names a receiverless impl function by, `<impl path>::name` with `::`
 /// separators: lowering's `qualified_fns` key and the verifier's exact callee key for it.
-/// Each such path names one definition; the bare name is only a fallback.
+/// A static call names its complete owner.
 pub fn static_call_path(imp: &ImplDecl, name: &str) -> String {
     format!("{}::{name}", imp.path.owner_key())
 }
@@ -101,9 +105,7 @@ pub enum Resolution<'a> {
 /// the checker, lowering and the verifier so the three cannot resolve a reference
 /// differently.
 ///
-/// A bare name means the top-level function that owns it, if any. Otherwise it means its
-/// one candidate: a spec's declaration of it (with that spec's impl, whose call path is
-/// the declaration's), or one impl's static. A qualified path must match an exact
+/// A bare callable name selects its module value binding. A qualified path must match an exact
 /// spelling of a declaration. Module imports have already been bound in their file.
 /// The checker and the verifier index every file, test code included, so a reference that
 /// test code makes ambiguous is refused (E0319) and gets no contract. Lowering indexes the
@@ -127,6 +129,9 @@ impl CallableNames {
             match &item.kind {
                 TopItemKind::Fn(f) => {
                     names.free.insert(f.sig.name.clone());
+                }
+                TopItemKind::ExternBlock(b) => {
+                    names.free.extend(b.fns.iter().map(|f| f.name.clone()))
                 }
                 TopItemKind::Enum(e) => {
                     names
@@ -225,12 +230,21 @@ impl CallableNames {
             && !self.non_function_path(reference)
     }
 
-    /// Every name a receiverless callable has.
-    pub fn bare_names(&self) -> impl Iterator<Item = &str> {
-        self.free
-            .iter()
-            .chain(self.paths.keys().filter(|n| !self.free.contains(*n)))
-            .map(String::as_str)
+    /// Public singleton statics retain their documented leaf export. Disambiguate
+    /// every colliding static by owner, independent of file or declaration order.
+    pub fn static_member_linkage(&self, imp: &ImplDecl, name: &str) -> String {
+        let owner = imp.path.owner_key();
+        if !owner.starts_with("pkg__")
+            && !self.is_free(name)
+            && self.paths.get(name).is_some_and(|paths| paths.len() == 1)
+        {
+            return name.to_owned();
+        }
+        format!(
+            "static.{}.{}",
+            crate::pkg::bind::encode_segment(&owner),
+            name
+        )
     }
 
     /// Whether a top-level function has this name: no static may then take it as its key.
@@ -246,7 +260,6 @@ impl CallableNames {
                 return Resolution::Free(name);
             }
             return match self.paths.get(&reference) {
-                Some(c) if c.len() == 1 => Resolution::Path(c.iter().next().unwrap()),
                 Some(_) => Resolution::Ambiguous,
                 None => Resolution::NotCallable,
             };
@@ -349,7 +362,8 @@ mod tests {
         let n = names(
             "spec pol {\n    fn f() -> i64\n}\n\nstruct S {\n    v: i64,\n}\n\nimpl pol for S {\n    fn f() -> i64 {\n        1\n    }\n}\n",
         );
-        for r in ["f", "pol::f", "S::f"] {
+        assert_eq!(n.resolve("f"), Resolution::Ambiguous);
+        for r in ["pol::f", "S::f"] {
             assert_eq!(n.resolve(r), Resolution::Path("pol::f"), "{r}");
         }
         assert_eq!(n.resolve("x::f"), Resolution::Ambiguous);
