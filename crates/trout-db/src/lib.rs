@@ -92,7 +92,7 @@ struct ParsedSource {
 pub struct TroutDb {
     index_source: Option<IndexSource>,
     resolutions: trout_check::imports::ResolutionMap,
-    namespace: OnceLock<Result<namespace::Namespace, String>>,
+    namespace: OnceLock<Result<Box<namespace::Namespace>, String>>,
     declaration_index: OnceLock<Box<dyn IndexResult<DeclarationIndex>>>,
     source_roots: BTreeSet<String>,
     parsed: BTreeMap<String, ParsedSource>,
@@ -274,8 +274,8 @@ impl TroutDb {
 
     pub fn namespace(&self) -> Result<&namespace::Namespace, &str> {
         self.namespace
-            .get_or_init(|| namespace::Namespace::build(self))
-            .as_ref()
+            .get_or_init(|| namespace::Namespace::build(self).map(Box::new))
+            .as_deref()
             .map_err(String::as_str)
     }
 

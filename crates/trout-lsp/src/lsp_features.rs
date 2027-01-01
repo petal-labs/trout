@@ -1287,7 +1287,12 @@ fn collect_identifier_occurrences(
     tokens
         .into_iter()
         .filter(|t| {
-            scope.start <= t.span.start
+            state
+                .db
+                .namespace()
+                .ok()
+                .is_none_or(|ns| ns.at(&state.binding_path(uri), t.span.start).is_none())
+                && scope.start <= t.span.start
                 && t.span.end <= scope.end
                 && matches!(&t.kind,TokenKind::Ident(n) if n==name)
         })

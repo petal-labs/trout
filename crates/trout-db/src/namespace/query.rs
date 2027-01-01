@@ -88,27 +88,25 @@ impl Namespace {
             ),
         ])
     }
-    pub fn select(&self, name: &str) -> Result<Option<usize>, String> {
+    pub fn select_visible(&self, name: &str, from: Option<&str>) -> Result<Option<usize>, String> {
         if !selector(name) {
             return Err(format!("Q0401: invalid selector `{name}`"));
         }
-        let expanded = self.expand_module(name);
+        let visible = |n: &usize| {
+            let s = &self.symbols[*n];
+            from.map_or(s.visibility.is_public(), |f| {
+                s.visibility.accessible_from(&s.owner, f)
+            })
+        };
         let mut matches = BTreeSet::new();
+        let expanded = self.expand_module(name);
         if let Some(ids) = self.paths.get(&expanded) {
-            matches.extend(
-                ids.iter()
-                    .copied()
-                    .filter(|n| self.symbols[*n].visibility.is_public()),
-            );
-        }
-        if !name.contains("::") {
-            for (p, ids) in &self.paths {
-                if p.rsplit("::").next() == Some(name) {
-                    matches.extend(
-                        ids.iter()
-                            .copied()
-                            .filter(|n| self.symbols[*n].visibility.is_public()),
-                    );
+            matches.extend(ids.iter().copied().filter(visible));
+        } else if !name.contains("::") || from.is_some() {
+            let suffix = format!("::{name}");
+            for (path, ids) in &self.paths {
+                if path.ends_with(&suffix) {
+                    matches.extend(ids.iter().copied().filter(visible));
                 }
             }
         }
@@ -180,7 +178,7 @@ impl Namespace {
             }
             "declaration" | "references" | "implementations" => {
                 let sym = symbol.ok_or("Q0401: missing declaration selector")?;
-                if let Some(n) = self.select(sym)? {
+                if let Some(n) = self.select_visible(sym, None)? {
                     let s = &self.symbols[n];
                     if op == "declaration" {
                         rows.push(self.symbol_json(

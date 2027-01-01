@@ -44,6 +44,8 @@ jobs:
           cargo test --locked -p trout-lsp --lib
       - name: Exercise isolated servers over binary stdio
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -X utf8 ci/test_protocols.py
+      - name: Check namespace queries and editor overlays
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -X utf8 ci/test_namespace_queries.py
       - uses: actions/upload-artifact@v4
         with:
           name: protocols-${{ matrix.host }}

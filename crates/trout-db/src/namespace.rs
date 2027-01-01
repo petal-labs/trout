@@ -21,6 +21,7 @@ pub struct Symbol {
     pub signature: Option<Location>,
     pub definition: Option<Location>,
     pub detail: String,
+    pub linked_function: Option<String>,
     effects: Vec<String>,
     contracts: Vec<(String, Span, Vec<DeclarationId>)>,
     implementations: Vec<Location>,
@@ -202,6 +203,7 @@ impl Namespace {
                     definition: d.definition.clone(),
                     visibility: m.map_or(Visibility::Module, |m| m.visibility),
                     detail,
+                    linked_function: sig.map(|s| s.name.clone()),
                     contracts,
                     effects: sig
                         .into_iter()
@@ -303,6 +305,24 @@ impl Namespace {
         }
     }
 
+    pub fn local_completions(&self, db: &TroutDb, file: &Path) -> Vec<(String, String)> {
+        let Some(owner) = db.resolutions().module(file) else {
+            return vec![];
+        };
+        let mut items: BTreeMap<_, _> = self.children(owner, Some(owner)).into_iter().collect();
+        if let Some(bindings) = db.resolved_imports().get(file) {
+            for (name, targets) in bindings {
+                if let Some(target) = targets.first() {
+                    let detail = target.declaration.as_ref().map_or_else(
+                        || format!("module {}", target.module),
+                        |d| format!("{}::{}", d.module, d.name),
+                    );
+                    items.insert(name.clone(), detail);
+                }
+            }
+        }
+        items.into_iter().collect()
+    }
     pub fn completions(&self, db: &TroutDb, file: &Path, qualifier: &str) -> Vec<(String, String)> {
         let Some(owner) = db.resolutions().module(file) else {
             return vec![];

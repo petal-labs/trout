@@ -198,7 +198,7 @@ def extract_registry_error_codes(repo_root: Path) -> dict[str, str]:
 
 
 def extract_active_diagnostic_codes(repo_root: Path) -> dict[str, list[str]]:
-    pat = re.compile(r'"([EVL]\d{4})(?:"|:\s)')
+    pat = re.compile(r'"([EVLQ]\d{4})(?:"|:\s)')
     found: dict[str, set[str]] = {}
     crates_dir = repo_root / "crates"
     for p in sorted(crates_dir.rglob("*.rs")):
@@ -360,7 +360,7 @@ def run_example_via_cli(
             except json.JSONDecodeError:
                 pass
             if proc.returncode != 0 and not codes:
-                codes = re.findall(r"\b[EVL]\d{4}\b", proc.stderr)
+                codes = re.findall(r"\b[EVLQ]\d{4}\b", proc.stderr)
                 if not codes and "error:" in proc.stderr:
                     codes = ["PARSE_ERROR"]
             return proc.returncode == 0, codes, (proc.stderr or proc.stdout).strip()[:200]

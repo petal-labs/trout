@@ -973,8 +973,8 @@ pub(crate) const CONSTRUCTS: &[ConstructEntry] = &[
         id: "declarations",
         aliases: &["items", "use", "const", "type", "pub"],
         title: "Top-Level Declarations & Imports",
-        summary: "Modules contain `use` imports, `const` values, `type` aliases, `struct`/`enum`/`spec`/`impl`, and `fn` items, optionally prefixed with `pub`.",
-        grammar: "[pub] (use | const | type | struct | enum | spec | impl | [ghost] fn) ...",
+        summary: "File modules use exact paths. Grouped imports and public re-exports share declaration identities. Aliases introduce explicit local names.",
+        grammar: "[pub] use path [as name] | [pub] use path::{name [as alias], ...} | [pub] (const | type | struct | enum | spec | impl | [ghost] fn) ...",
         related_ids: &["functions", "types-and-records", "contracts"],
         examples: &[SyntaxExample {
             title: "Constant and type alias declarations",

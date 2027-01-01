@@ -47,7 +47,7 @@ fn tool_payload(msgs: &[JsonVal], id: i128) -> JsonVal {
 }
 
 #[test]
-fn mcp_exposes_all_12_tools_and_executes_in_process_tools() {
+fn mcp_exposes_all_13_tools_and_executes_in_process_tools() {
     let root = repo_root();
     let project_manifest = root.join("examples/project_demo/trout.toml");
     let prefix_spec = root.join("examples/prefix_sums/prefix.spec.tr");
