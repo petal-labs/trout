@@ -144,7 +144,8 @@ impl TroutDb {
     pub fn from_loose_files(entry: &Path, additional: &[String]) -> Result<Self, String> {
         let inputs = trout_check::manifest::discover_loose_files(entry, additional)
             .map_err(|e| e.to_string())?;
-        let (units, resolutions) = trout_check::stdlib::link_local(inputs.units, entry, "<loose>")
+        let (units, resolutions) = inputs
+            .link_local(entry, "<loose>")
             .map_err(|e| e.to_string())?;
         let mut db = Self::new();
         db.index_source = Some(IndexSource::Loose(entry.to_owned()));
@@ -420,13 +421,19 @@ impl TroutDb {
 
     pub fn check(&self, opts: CheckOptions) -> CheckOutput {
         let files = self.files();
-        check_workspace_with_policy(&files, &self.trust_modules, &self.package_policy, opts)
+        let mut checked =
+            check_workspace_with_policy(&files, &self.trust_modules, &self.package_policy, opts);
+        self.resolutions.extend_public_surface(&mut checked.surface);
+        checked
     }
 
     /// Check a one-shot database, moving its files into checker order.
     pub fn into_check(self, opts: CheckOptions) -> CheckOutput {
         let files: Vec<_> = self.parsed.into_values().map(|file| file.ast).collect();
-        check_workspace_with_policy(&files, &self.trust_modules, &self.package_policy, opts)
+        let mut checked =
+            check_workspace_with_policy(&files, &self.trust_modules, &self.package_policy, opts);
+        self.resolutions.extend_public_surface(&mut checked.surface);
+        checked
     }
 
     /// Computes the Proof Graph key for `fn_symbol`.

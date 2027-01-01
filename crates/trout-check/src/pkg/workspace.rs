@@ -261,13 +261,16 @@ impl ResolvedWorkspace {
         ) {
             let pkg = &self.packages[name];
             let mut units = Vec::new();
-            load_package_bound_units(
+            let forwarded = load_package_bound_units(
                 pkg,
                 (name == member_name).then_some(self),
                 &requested.remove(name).unwrap_or_default(),
                 sources,
                 &mut units,
             )?;
+            for (package, paths) in forwarded {
+                requested.entry(package).or_default().extend(paths);
+            }
             for unit in &units {
                 for imp in unit.ast.module_imports() {
                     if let Some(dep) = pkg.dep_aliases.get(&imp.path.segments[0].name)
@@ -285,7 +288,8 @@ impl ResolvedWorkspace {
         }
         let bound_units = packages.into_iter().rev().flatten().collect();
 
-        let (linked_all, imports) = crate::stdlib::link_bound(bound_units)?;
+        let (linked_all, imports) =
+            crate::stdlib::link_bound(bound_units, requested.remove("std").unwrap_or_default())?;
 
         // Effective manifest merges member's package/entry with root's verify & trust settings
         let mut eff_manifest = member.manifest.clone();
@@ -1511,6 +1515,24 @@ fn spec_closure_for_files(
     for ((rel, _), ast) in tr_files.iter().zip(&asts) {
         h.update(rel.as_bytes());
         h.update(b"\0");
+        let exports: BTreeSet<_> = ast
+            .imports
+            .iter()
+            .filter(|i| i.reexport)
+            .map(|i| {
+                (
+                    i.alias.as_deref().unwrap_or(i.path.last_ident()),
+                    crate::stdlib::import_path(i),
+                )
+            })
+            .collect();
+        for (name, target) in exports {
+            h.update(b"pub use\0");
+            h.update(name.as_bytes());
+            h.update(b"\0");
+            h.update(target.as_bytes());
+            h.update(b"\0");
+        }
         for item in &ast.items {
             if item.visibility.is_public()
                 || matches!(item.kind, TopItemKind::Spec(_) | TopItemKind::GhostFn(_))
@@ -1562,16 +1584,16 @@ fn load_package_bound_units(
     requests: &ModuleRequests,
     sources: &BTreeMap<PathBuf, &str>,
     out: &mut Vec<BoundUnit>,
-) -> Result<(), ManifestError> {
+) -> Result<BTreeMap<String, ModuleRequests>, ManifestError> {
     let entry_path = pkg.manifest.resolved_entry_path(&pkg.root_dir);
-    let ordered = discover_sources(
+    let discovered = discover_sources(
         &entry_path,
         &pkg.root_dir,
         &pkg.dep_aliases,
         requests,
         sources,
-    )?
-    .units;
+    )?;
+    let ordered = discovered.units;
     if let Some(ws) = workspace {
         crate::manifest::validate_module_trust(
             &ws.root_dir,
@@ -1594,7 +1616,7 @@ fn load_package_bound_units(
             dep_aliases: aliases.clone(),
         });
     }
-    Ok(())
+    Ok(discovered.forwarded)
 }
 
 #[derive(Debug, Clone)]

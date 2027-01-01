@@ -120,6 +120,8 @@ pub struct ResolvedImport {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Import {
+    /// A file-level public path to the original module or declaration.
+    pub reexport: bool,
     pub resolved: Option<Box<ResolvedImport>>,
     pub comments: Vec<String>,
     pub path: Path,

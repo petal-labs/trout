@@ -167,7 +167,10 @@ impl<I: Iterator<Item = Token>> Parser<I> {
         let mut items = Vec::new();
 
         while !self.at(&TokenKind::Eof) {
-            if self.at_kw(Keyword::Use) {
+            if self.at_kw(Keyword::Use)
+                || (self.at_kw(Keyword::Pub)
+                    && self.peek_nth(1).kind == TokenKind::Kw(Keyword::Use))
+            {
                 imports.push(self.parse_import()?);
             } else {
                 items.push(self.parse_top_item()?);
@@ -189,7 +192,9 @@ impl<I: Iterator<Item = Token>> Parser<I> {
 
     fn parse_import(&mut self) -> Result<Import, ParseError> {
         let comments = self.take_comments();
-        let start = self.expect_kw(Keyword::Use)?.span;
+        let start = self.peek().span;
+        let reexport = self.eat_kw(Keyword::Pub);
+        self.expect_kw(Keyword::Use)?;
         let path = self.parse_path()?;
         let mut end = path.span;
         let alias = if self.eat_kw(Keyword::As) {
@@ -201,6 +206,7 @@ impl<I: Iterator<Item = Token>> Parser<I> {
         };
         self.eat(&TokenKind::Semi);
         Ok(Import {
+            reexport,
             resolved: None,
             comments,
             path,

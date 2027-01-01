@@ -51,6 +51,29 @@ mod tests {
     }
 
     #[test]
+    fn public_imports_roundtrip_only_at_file_scope() {
+        let text = "// public name\npub use response::Response as Reply\nuse router\n";
+        let file = parse_source(text).unwrap();
+        assert!(file.imports[0].reexport);
+        assert_eq!(
+            &text[file.imports[0].span.start..file.imports[0].span.end],
+            "pub use response::Response as Reply"
+        );
+        assert!(!file.imports[1].reexport);
+        let formatted = format_file(&file);
+        assert!(formatted.contains("// public name\npub use response::Response as Reply"));
+        assert_eq!(format_file(&parse_source(&formatted).unwrap()), formatted);
+        for invalid in [
+            "spec S { pub use owner::f }",
+            "impl S { pub use owner::f }",
+            "pub use owner::*",
+            "pub use owner::{a, b}",
+        ] {
+            assert!(parse_source(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn parse_and_format_roundtrip_all_five_reference_benchmarks() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()

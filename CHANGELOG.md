@@ -11,6 +11,7 @@
 
 ### Changes
 
+- Libraries can expose a stable public path with `pub use router::Router` or `pub use response::Response as Reply`. Consumers can import that path across packages while types, proofs and generated code retain their original owner.
 - Declarations, methods and fields now default to their defining file module. Use `pub(package)` for access from other modules in the same package, and `pub` for consumers in another package. The compiler checks contracts and signatures for private dependencies. [Module visibility](docs/spec-module-namespaces.md#visibility-and-exports-p1)
 
 - Sibling functions now require a module path or an item import. A sibling named `main` cannot become the program entry. Generic specializations, methods, and functions with matching leaves have distinct symbols on both native backends and WebAssembly. Existing object and proof caches rebuild on first use. [Module identity and exports](docs/spec-module-namespaces.md#code-generation-and-exports)

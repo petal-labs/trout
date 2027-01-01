@@ -811,3 +811,355 @@ fn loading_a_sibling_does_not_introduce_its_enum_constructors() {
     let db = TroutDb::from_loose_files(&entry, &[]).unwrap();
     trout_mir::lower_to_mir("colors", &db.files(), &Default::default()).unwrap();
 }
+
+#[test]
+fn public_facade_preserves_consumer_types_symbols_and_proof_dependencies_after_move() {
+    let root = NativeScratch::create().unwrap();
+    write(
+        &root,
+        "trout.toml",
+        "[workspace]\nmembers=[\"app\",\"web\",\"engine\"]\n",
+    );
+    write(&root, "engine/trout.toml", &manifest("engine"));
+    write(
+        &root,
+        "web/trout.toml",
+        &(manifest("web") + "[dependencies]\ninner={package=\"engine\",path=\"../engine\"}\n"),
+    );
+    write(
+        &root,
+        "app/trout.toml",
+        &(manifest("app") + "[dependencies]\nweb={path=\"../web\"}\n"),
+    );
+    write(&root, "engine/src/main.tr", "");
+    write(
+        &root,
+        "engine/src/routing/mod.tr",
+        "pub struct Router { pub n: i64 }\n",
+    );
+    write(
+        &root,
+        "engine/src/routing/nested.tr",
+        "pub fn offset() -> i64 { 3 }\n",
+    );
+    write(
+        &root,
+        "web/src/main.tr",
+        "pub use api::Router\npub use api::Router as Reply\npub use api::score\npub use api::score as grade\npub use api::engine as route\n",
+    );
+    write(
+        &root,
+        "app/src/main.tr",
+        "use web::Router\nuse web::Reply\nuse web::score as s\nuse web::route::nested::offset\nuse web as w\nfn inspect(r: Reply) -> i64 { s(r) + w::grade(r) + offset() }\nfn main() ! IO { println(inspect(Router { n: 20 })) }\n",
+    );
+    let web = root.join("web");
+    let app = root.join("app");
+    let mut bindings = Vec::new();
+    for (filename, expected) in [("first", "43"), ("moved", "45")] {
+        write(
+            &web,
+            &format!("src/{filename}.tr"),
+            &format!(
+                "use inner::routing::Router\npub fn score(r: Router) -> i64 {{ r.n + {} }}\n",
+                if filename == "first" { 0 } else { 1 }
+            ),
+        );
+        write(
+            &web,
+            "src/api.tr",
+            &format!(
+                "pub use inner::routing as engine\npub use inner::routing::Router\npub use {filename}::score\n"
+            ),
+        );
+        let mut db = TroutDb::new();
+        let project = resolve_project(&app).unwrap();
+        let ctx = IndexContext::project(&project).unwrap();
+        db.set_resolved_project(project);
+        let exports = db.resolutions().exports();
+        let score = &exports["web::score"].target;
+        assert_eq!(
+            score.declaration_id(&ctx),
+            exports["web::grade"].target.declaration_id(&ctx)
+        );
+        assert!(score.definition.ends_with(format!("{filename}.tr")));
+        assert_eq!(
+            exports["web::Router"].target.declaration_id(&ctx),
+            exports["web::Reply"].target.declaration_id(&ctx)
+        );
+        let surface = db.check(Default::default()).surface;
+        assert!(
+            surface.iter().any(|s| s.qualified_name == "web::grade"
+                && s.signature_summary.contains("fn web::grade(")),
+            "{surface:?}"
+        );
+        bindings.push(db.proof_bindings()["inspect"].clone());
+        let output = Command::new(env!("CARGO_BIN_EXE_trout"))
+            .current_dir(&app)
+            .env("TROUT_CACHE_DIR", root.join("cache"))
+            .args(["run", "--manifest", "trout.toml"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
+        fs::remove_file(web.join(format!("src/{filename}.tr"))).unwrap();
+    }
+    assert_ne!(bindings[0], bindings[1]);
+}
+
+#[test]
+fn invalid_public_exports_identify_the_binding_and_cause() {
+    let root = NativeScratch::create().unwrap();
+    write(&root, "trout.toml", &manifest("lib"));
+    write(
+        &root,
+        "src/owner.tr",
+        "fn hidden() {}\npub(package) fn internal() {}\npub fn visible() {}\n",
+    );
+    for (src, fragments) in [
+        (
+            "pub use owner::hidden as leak",
+            vec!["hidden", "owner.tr:", "main.tr:"],
+        ),
+        (
+            "pub use owner::internal as leak",
+            vec!["internal", "owner.tr:", "main.tr:"],
+        ),
+        (
+            "pub use owner::visible as alias\npub use owner::visible as alias",
+            vec!["competing", "alias", "main.tr:"],
+        ),
+        (
+            "pub use owner::visible as alias\npub fn alias() {}",
+            vec!["competing", "alias", "main.tr:"],
+        ),
+        (
+            "pub use b as a\npub use a as b",
+            vec!["cyclic public export", "lib::a", "lib::b", "main.tr:"],
+        ),
+    ] {
+        write(&root, "src/main.tr", src);
+        let error = resolve_project(&root)
+            .expect_err("expected invalid facade")
+            .message;
+        for part in fragments {
+            assert!(error.contains(part), "{src}: {error}");
+        }
+    }
+}
+
+#[test]
+fn a_public_module_alias_discovers_standard_descendants() {
+    let root = NativeScratch::create().unwrap();
+    write(&root, "api.tr", "pub use std::bytes as buffer\n");
+    write(
+        &root,
+        "main.tr",
+        "use api::buffer::codec::signed16 as signed\nfn main() -> i16 { signed(1) }\n",
+    );
+    let db = TroutDb::from_loose_files(&root.join("main.tr"), &[]).unwrap();
+    let exports = db.resolutions().exports();
+    assert_eq!(exports["<loose>::api::buffer"].target.module, "std::bytes");
+    let imports = db.resolved_imports();
+    let binding = &imports[&root.join("main.tr").canonicalize().unwrap()]["signed"][0];
+    assert_eq!(binding.module, "std::bytes::codec");
+}
+
+#[test]
+fn reexported_dependency_requires_original_effect_and_trust_grants() {
+    let root = NativeScratch::create().unwrap();
+    write(
+        &root,
+        "app/trout.toml",
+        &(manifest("app") + "[dependencies]\nweb={path=\"../web\"}\n"),
+    );
+    write(
+        &root,
+        "web/trout.toml",
+        &(manifest("web") + "[dependencies]\nengine={path=\"../engine\"}\n"),
+    );
+    write(&root, "engine/trout.toml", &manifest("engine"));
+    write(
+        &root,
+        "engine/src/main.tr",
+        "@unverified\npub fn fast() -> i64 ! Net { 1 }\n",
+    );
+    write(&root, "web/src/main.tr", "pub use engine::fast as call\n");
+    write(
+        &root,
+        "app/src/main.tr",
+        "use web::call\nfn main() -> i64 ! Net { call() }\n",
+    );
+    let mut db = TroutDb::new();
+    db.set_resolved_project(resolve_project(&root.join("app")).unwrap());
+    let checked = db.check(Default::default());
+    for code in ["E0317", "L0102"] {
+        assert!(
+            checked
+                .diagnostics
+                .iter()
+                .any(|d| d.code == code && d.message.contains("engine")),
+            "{:?}",
+            checked.diagnostics
+        );
+    }
+}
+
+#[test]
+fn changing_a_facade_rechecks_the_callers_obligation_on_warm_verify() {
+    let root = NativeScratch::create().unwrap();
+    write(
+        &root,
+        "main.tr",
+        "use api::get\nfn caller() -> i64 ens ret == 0 { get(0) }\n",
+    );
+    write(
+        &root,
+        "owner.tr",
+        "pub fn zero(x: i64) -> i64 req x == 0 ens ret == x { x }\npub fn one(x: i64) -> i64 req x == 1 ens ret == x { x }\n",
+    );
+    for (target, success) in [("zero", true), ("zero", true), ("one", false)] {
+        write(
+            &root,
+            "api.tr",
+            &format!("pub use owner::{target} as get\n"),
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_trout"))
+            .current_dir(&*root)
+            .args([
+                "verify",
+                "--strict",
+                "--json",
+                "--cache-dir",
+                "cache",
+                "main.tr",
+            ])
+            .output()
+            .unwrap();
+        let report = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            output.status.success(),
+            success,
+            "{report} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if !success {
+            assert!(
+                report.contains("refuted") && report.contains("caller"),
+                "{report}"
+            );
+        }
+    }
+}
+
+#[test]
+fn standard_facades_load_only_the_requested_descendant_and_report_cycles() {
+    let root = NativeScratch::create().unwrap();
+    write(
+        &root,
+        "main.tr",
+        "use std::api::route::child::score as score\nfn main() -> i64 { score() }\n",
+    );
+    write(&root, "stdlib/api.tr", "pub use std::real as route\n");
+    write(&root, "stdlib/real.tr", "");
+    write(
+        &root,
+        "stdlib/real/child.tr",
+        "pub fn score() -> i64 { 2 }\n",
+    );
+    write(&root, "stdlib/real/broken.tr", "{");
+    let check = || {
+        Command::new(env!("CARGO_BIN_EXE_trout"))
+            .current_dir(&*root)
+            .env("TROUT_STD_PATH", root.join("stdlib"))
+            .args(["check", "main.tr"])
+            .output()
+            .unwrap()
+    };
+    let good = check();
+    assert!(
+        good.status.success(),
+        "{}",
+        String::from_utf8_lossy(&good.stderr)
+    );
+    write(
+        &root,
+        "stdlib/api.tr",
+        "pub use std::api::route::next as route\n",
+    );
+    let bad = check();
+    assert!(!bad.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("cyclic public export"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+}
+
+#[test]
+fn moving_the_exported_type_changes_only_the_library_facade() {
+    let root = NativeScratch::create().unwrap();
+    let app = root.join("app");
+    let web = root.join("web");
+    write(
+        &app,
+        "trout.toml",
+        &(manifest("app") + "[dependencies]\nweb={path=\"../web\"}\n"),
+    );
+    write(&web, "trout.toml", &manifest("web"));
+    write(
+        &app,
+        "src/main.tr",
+        "use web::Router\nuse web::provider as p\nfn take(x: Router) -> i64 { p::size(x) }\nfn main() -> i64 { take(p::make()) }\n",
+    );
+    write(
+        &web,
+        "src/router.tr",
+        "pub struct Router { pub n: i64 }\npub fn make() -> Router { Router { n: 42 } }\npub fn size(x: Router) -> i64 { x.n }\n",
+    );
+    for owner in ["router", "routing"] {
+        if owner == "routing" {
+            fs::rename(web.join("src/router.tr"), web.join("src/routing.tr")).unwrap();
+        }
+        write(
+            &web,
+            "src/main.tr",
+            &format!("pub use {owner}::Router\npub use {owner} as provider\n"),
+        );
+        let project = resolve_project(&app).unwrap();
+        let context = IndexContext::project(&project).unwrap();
+        let mut db = TroutDb::new();
+        db.set_resolved_project(project);
+        let consumer = app.join("src/main.tr").canonicalize().unwrap();
+        let binding = &db.resolved_imports()[&consumer]["Router"][0];
+        let id = binding.declaration_id(&context).unwrap();
+        assert_eq!(id.name.module.segments, [owner]);
+        assert_eq!(id.name.module.package.name, "web");
+        assert!(binding.definition.ends_with(format!("{owner}.tr")));
+        assert!(db.check(Default::default()).diagnostics.is_empty());
+    }
+}
+
+#[test]
+fn only_exact_file_and_directory_spellings_bind_a_facade() {
+    let root = NativeScratch::create().unwrap();
+    write(&root, "trout.toml", &manifest("lib"));
+    write(
+        &root,
+        "src/api/router.tr",
+        "pub struct Router { pub n: i64 }",
+    );
+    for import in ["Api::router", "api::Router", "api::router"] {
+        write(&root, "src/main.tr", &format!("pub use {import}::Router"));
+        let result = resolve_project(&root);
+        if import == "api::router" {
+            assert!(result.is_ok(), "{result:?}");
+        } else {
+            let err = result.expect_err("Trout import paths are case-sensitive");
+            assert!(err.message.contains(import), "{err}");
+        }
+    }
+}

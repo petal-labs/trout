@@ -1,6 +1,8 @@
 //! Resolve imports once on original source identifiers, then rewrite each selected
 //! reference for the checker, verifier and lowering using the same bindings.
+mod exports;
 mod rewrite;
+pub use exports::PublicExport;
 mod surface;
 use crate::identity::{DeclarationId, DeclarationName, IndexContext, Kind, Space};
 use crate::{
@@ -86,12 +88,17 @@ pub struct Reference {
 #[derive(Clone, Debug, Default)]
 pub struct ResolutionMap {
     imports: ImportMap,
+    exports: BTreeMap<String, PublicExport>,
     /// File ownership and direct dependency slots used to bind this snapshot.
     modules: BTreeMap<PathBuf, String>,
     dependencies: BTreeMap<String, Arc<BTreeMap<String, String>>>,
     references: BTreeMap<PathBuf, BTreeMap<(usize, usize), Reference>>,
 }
 impl ResolutionMap {
+    /// Explicit public paths in deterministic order, with their defining targets.
+    pub fn exports(&self) -> &BTreeMap<String, PublicExport> {
+        &self.exports
+    }
     pub fn imports(&self) -> &ImportMap {
         &self.imports
     }
@@ -146,6 +153,7 @@ struct Module {
 }
 #[derive(Default)]
 struct Symbols {
+    exports: BTreeMap<String, PublicExport>,
     modules: BTreeMap<String, Module>,
     project_values: BTreeSet<String>,
     project_types: BTreeSet<String>,
@@ -481,6 +489,80 @@ impl Symbols {
         Ok(declaration)
     }
 
+    fn absolute_import(&self, unit: &BoundUnit, i: &Import) -> Result<String, ManifestError> {
+        let pkg = package(&unit.module_key);
+        let path = import_path(i);
+        let head = &i.path.segments[0].name;
+        let root = if head == "std" {
+            "std"
+        } else if let Some(target) = unit.dep_aliases.get(head) {
+            let local = format!("{pkg}::{head}");
+            if self.modules.contains_key(&local)
+                || self
+                    .modules
+                    .get(pkg)
+                    .is_some_and(|m| m.names.contains_key(head))
+            {
+                return Err(error(format!(
+                    "ambiguous local and dependency name {head} at {}",
+                    format_args!("{}:{}..{}", unit.path.display(), i.span.start, i.span.end)
+                )));
+            }
+            target
+        } else {
+            pkg
+        };
+        Ok(if head == "std" {
+            path.clone()
+        } else if unit.dep_aliases.contains_key(head) {
+            format!("{root}{}", &path[head.len()..])
+        } else {
+            format!("{root}::{path}")
+        })
+    }
+    fn lookup(&self, from: &str, full: &str, span: Span) -> Result<ImportTarget, ManifestError> {
+        let module = self.modules.get(full);
+        let member = full.rsplit_once("::").filter(|(owner, n)| {
+            self.modules
+                .get(*owner)
+                .is_some_and(|m| m.names.contains_key(*n))
+        });
+        let (owner, definition, declaration) = match (module, member) {
+            (Some(m), None) => (full, m.file.clone(), None),
+            (None, Some((owner, n))) => {
+                let d = self.visible(from, owner, n, None)?;
+                (owner, d.file.clone(), Some(d))
+            }
+            (Some(m), Some((owner, n))) => {
+                return Err(error(format!(
+                    "ambiguous import {full}: module {} and declaration {}:{}",
+                    m.file.display(),
+                    self.modules[owner].names[n][0].file.display(),
+                    self.modules[owner].names[n][0].span.start
+                )));
+            }
+            (None, None) => {
+                return Err(error(format!("unresolved module or item import {full}")));
+            }
+        };
+        Ok(ImportTarget {
+            module: owner.to_owned(),
+            definition,
+            declaration: declaration.cloned(),
+            use_span: span,
+        })
+    }
+    fn import_target(&self, unit: &BoundUnit, i: &Import) -> Result<ImportTarget, ManifestError> {
+        let full = self.absolute_import(unit, i)?;
+        if self.exports.is_empty() {
+            return self.lookup(&unit.module_key, &full, i.span);
+        }
+        let canonical = self
+            .expand_exports(&full, |_| false)
+            .expect("complete export index");
+        self.lookup(&unit.module_key, &canonical, i.span)
+    }
+
     fn imports<'a>(
         &self,
         unit: &BoundUnit,
@@ -488,74 +570,19 @@ impl Symbols {
         file_scope: bool,
     ) -> Result<FileImports, ManifestError> {
         let mut bindings: FileImports = BTreeMap::new();
-        let pkg = package(&unit.module_key);
         for i in imports {
             if i.span.end == 0 {
                 continue;
             }
-            let path = import_path(i);
-            let head = &i.path.segments[0].name;
             let alias = i.alias.as_deref().unwrap_or(i.path.last_ident());
             let at = || format!("{}:{}..{}", unit.path.display(), i.span.start, i.span.end);
             if alias == "std" || reserved(alias) {
                 return Err(error(format!("reserved import alias {alias} at {}", at())));
             }
-            let root = if head == "std" {
-                "std"
-            } else if let Some(target) = unit.dep_aliases.get(head) {
-                let local = format!("{pkg}::{head}");
-                if self.modules.contains_key(&local)
-                    || self
-                        .modules
-                        .get(pkg)
-                        .is_some_and(|m| m.names.contains_key(head))
-                {
-                    return Err(error(format!(
-                        "ambiguous local and dependency name {head} at {}",
-                        at()
-                    )));
-                }
-                target
-            } else {
-                pkg
-            };
-            let full = if head == "std" {
-                path.clone()
-            } else if unit.dep_aliases.contains_key(head) {
-                format!("{root}{}", &path[head.len()..])
-            } else {
-                format!("{root}::{path}")
-            };
-            let module = self.modules.get(&full);
-            let member = full.rsplit_once("::").filter(|(owner, n)| {
-                self.modules
-                    .get(*owner)
-                    .is_some_and(|m| m.names.contains_key(*n))
-            });
-            let (owner, definition, declaration) = match (module, member) {
-                (Some(m), None) => (full.as_str(), m.file.clone(), None),
-                (None, Some((owner, n))) => {
-                    let d = self
-                        .visible(&unit.module_key, owner, n, None)
-                        .map_err(|e| error(format!("{} at {}", e.message, at())))?;
-                    (owner, d.file.clone(), Some(d))
-                }
-                (Some(m), Some((owner, n))) => {
-                    return Err(error(format!(
-                        "ambiguous import {path} at {}: module {} and declaration {}:{}",
-                        at(),
-                        m.file.display(),
-                        self.modules[owner].names[n][0].file.display(),
-                        self.modules[owner].names[n][0].span.start
-                    )));
-                }
-                (None, None) => {
-                    return Err(error(format!(
-                        "unresolved module or item import {path} at {}",
-                        at()
-                    )));
-                }
-            };
+            let target = self
+                .import_target(unit, i)
+                .map_err(|e| error(format!("{} at {}", e.message, at())))?;
+            let declaration = target.declaration.as_ref();
             let kind = declaration.map(|d| d.kind);
             let overlaps = |other: Option<Kind>| {
                 kind.is_none() || other.is_none() || kind.map(Kind::space) == other.map(Kind::space)
@@ -572,6 +599,20 @@ impl Symbols {
                 )));
             }
             if file_scope
+                && !i.reexport
+                && !self.exports.is_empty()
+                && let Some(export) = self.exports.get(&format!("{}::{alias}", unit.module_key))
+                && overlaps(export.target.declaration.as_ref().map(|d| d.kind))
+            {
+                return Err(error(format!(
+                    "import alias {alias} at {} conflicts with public export at {}:{}..{}",
+                    at(),
+                    export.file.display(),
+                    export.target.use_span.start,
+                    export.target.use_span.end
+                )));
+            }
+            if file_scope
                 && let Some(d) = self.modules[&unit.module_key]
                     .names
                     .get(alias)
@@ -584,12 +625,7 @@ impl Symbols {
                     d.span.start
                 )));
             }
-            aliases.push(ImportTarget {
-                module: owner.to_owned(),
-                declaration: declaration.cloned(),
-                definition,
-                use_span: i.span,
-            });
+            aliases.push(target);
         }
         Ok(bindings)
     }
@@ -663,6 +699,7 @@ fn check_cycles(
 
 pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, ManifestError> {
     let mut symbols = Symbols::collect(units)?;
+    symbols.collect_exports(units)?;
     let scopes = units
         .iter()
         .map(|u| symbols.imports(u, u.ast.imports.iter(), true))
@@ -757,6 +794,7 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
             map.imports.insert(u.path.clone(), imports);
         }
     }
+    map.exports = symbols.exports;
     check_external_symbols(units)?;
     Ok(map)
 }
@@ -950,6 +988,16 @@ impl Bind<'_> {
             .chain([self.imports])
             .filter_map(|s| s.get(name))
             .flatten()
+            .chain(
+                (!self.symbols.exports.is_empty())
+                    .then(|| {
+                        self.symbols
+                            .exports
+                            .get(&format!("{}::{name}", self.module))
+                    })
+                    .flatten()
+                    .map(|e| &e.target),
+            )
             .find(|b| {
                 b.declaration
                     .as_ref()
@@ -1089,6 +1137,11 @@ impl Bind<'_> {
         for (i, segment) in names[..names.len() - 1].iter().enumerate().skip(start) {
             owner.push_str("::");
             owner.push_str(segment);
+            if let Some(export) = self.symbols.exports.get(&owner)
+                && export.target.declaration.is_none()
+            {
+                owner.clone_from(&export.target.module);
+            }
             if self.symbols.modules.contains_key(&owner) {
                 found = Some((owner.clone(), i + 1));
             }
@@ -1174,6 +1227,30 @@ impl Bind<'_> {
         end: usize,
         space: Space,
     ) -> Result<(), ManifestError> {
+        if !self.symbols.exports.is_empty()
+            && let Some(export) = self.symbols.exports.get(&format!("{owner}::{member}"))
+            && let Some(d) = &export.target.declaration
+        {
+            let expected = if end < p.segments.len() {
+                Space::Type
+            } else {
+                space
+            };
+            if d.kind.space() != expected {
+                return Err(error(format!(
+                    "wrong namespace for {owner}::{member} at {}..{}",
+                    p.span.start, p.span.end
+                )));
+            }
+            self.record(d, p.span, p.segments.len() - end);
+            if end == p.segments.len()
+                && let Some(path) = self.variant_path(d, p.span)
+            {
+                *p = path;
+                return Ok(());
+            }
+            return self.associated(p, &d.module, &d.name, end, space);
+        }
         let declaration = self
             .symbols
             .visible(
