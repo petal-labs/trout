@@ -228,6 +228,20 @@ pub(crate) fn fmt_member(p: &trout_syntax::ast::Path) -> Option<&'static str> {
 pub fn needs_link(ast: &SourceFile) -> bool {
     ast.module_imports()
         .any(|i| import_path(i).starts_with("std::"))
+        || ast.items.iter().any(|item| match &item.kind {
+            TopItemKind::Struct(d) => crate::imports::builtin_type(&d.name),
+            TopItemKind::Enum(d) => crate::imports::builtin_type(&d.name),
+            TopItemKind::TypeAlias(d) => crate::imports::builtin_type(&d.name),
+            TopItemKind::Spec(d) => {
+                crate::imports::builtin_type(&d.path.owner_key())
+                    || d.members.iter().any(|m| match &m.kind {
+                        SpecMemberKind::Struct(d) => crate::imports::builtin_type(&d.name),
+                        SpecMemberKind::Enum(d) => crate::imports::builtin_type(&d.name),
+                        _ => false,
+                    })
+            }
+            _ => false,
+        })
         || needs_fmt(ast)
 }
 fn needs_fmt(ast: &SourceFile) -> bool {

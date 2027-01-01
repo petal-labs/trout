@@ -110,11 +110,11 @@ impl Bind<'_> {
         let params = self.type_params.clone();
         match &mut i.kind {
             TopItemKind::Fn(d) | TopItemKind::GhostFn(d) => {
-                self.local(&mut d.sig.name);
+                self.local(&mut d.sig.name, Space::Value);
                 self.function(d)?;
             }
             TopItemKind::Struct(d) => {
-                self.local(&mut d.name);
+                self.local(&mut d.name, Space::Type);
                 self.generics(&mut d.generics)?;
                 for f in &mut d.fields {
                     self.ty(&mut f.ty)?;
@@ -122,24 +122,24 @@ impl Bind<'_> {
                 self.clauses(&mut d.invariants)?;
             }
             TopItemKind::Enum(d) => {
-                self.local(&mut d.name);
+                self.local(&mut d.name, Space::Type);
                 self.generics(&mut d.generics)?;
                 for v in &mut d.variants {
-                    self.local(&mut v.name);
+                    self.local(&mut v.name, Space::Value);
                     for t in &mut v.fields {
                         self.ty(t)?;
                     }
                 }
             }
             TopItemKind::TypeAlias(d) => {
-                self.local(&mut d.name);
+                self.local(&mut d.name, Space::Type);
                 self.generics(&mut d.generics)?;
                 if let Some(t) = &mut d.target {
                     self.ty(t)?;
                 }
             }
             TopItemKind::Const(d) => {
-                self.local(&mut d.name);
+                self.local(&mut d.name, Space::Value);
                 self.ty(&mut d.ty)?;
                 self.expr(&mut d.value)?;
             }
@@ -280,8 +280,11 @@ impl Bind<'_> {
                     .map(|(&(start, end), r)| {
                         (
                             Span { start, end },
-                            self.symbols
-                                .linked(&r.declaration.module, &r.declaration.name),
+                            self.symbols.linked(
+                                &r.declaration.module,
+                                &r.declaration.name,
+                                Space::Value,
+                            ),
                         )
                     })
                     .collect();

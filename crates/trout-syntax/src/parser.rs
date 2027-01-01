@@ -1632,7 +1632,10 @@ impl<I: Iterator<Item = Token>> Parser<I> {
                             && matches!(self.peek().kind, TokenKind::Ident(_))
                             && matches!(
                                 self.peek_nth(1).kind,
-                                TokenKind::LBracket | TokenKind::ColonColon
+                                TokenKind::LBracket
+                                    | TokenKind::ColonColon
+                                    | TokenKind::Comma
+                                    | TokenKind::RBracket
                             ))
                     {
                         items.push(BracketItem::Type(self.parse_type()?));

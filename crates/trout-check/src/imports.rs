@@ -161,6 +161,28 @@ pub(crate) fn declaration_span(file: &SourceFile, name: &str) -> Option<Span> {
     })
 }
 
+/// Names that have an intrinsic meaning when no type declaration is in scope.
+pub(crate) fn builtin_type(name: &str) -> bool {
+    crate::layout::primitive_layout(name).is_some()
+        || matches!(
+            name,
+            "Box"
+                | "Option"
+                | "Result"
+                | "PoolFull"
+                | "Utf8Error"
+                | "SharedPool"
+                | "SharedChunk"
+                | "isize"
+                | "int"
+                | "real"
+                | "TaskGroup"
+                | "TaskGraph"
+                | "FutureFrame"
+                | "ReserveErr"
+        )
+}
+
 fn reserved(name: &str) -> bool {
     name.starts_with("std__") || name.starts_with("pkg__")
 }
@@ -329,31 +351,32 @@ impl Symbols {
     }
 
     fn nested_type(&self, module: &str, spec: &str, leaf: &str) -> String {
-        if self.shared_type_names.contains(leaf) || self.modules[module].dependency {
+        if builtin_type(leaf)
+            || self.shared_type_names.contains(leaf)
+            || self.modules[module].dependency
+        {
             crate::pkg::qualified_pkg_symbol(module, &format!("{spec}::{leaf}"))
         } else {
             leaf.to_owned()
         }
     }
 
-    fn linked(&self, module: &str, name: &str) -> String {
+    fn linked(&self, module: &str, name: &str, space: Space) -> String {
         let m = &self.modules[module];
-        if m.names
-            .get(name)
-            .is_some_and(|ds| ds.iter().any(|d| d.kind == Kind::Extern))
+        let declarations = m.names.get(name);
+        if space == Space::Value
+            && declarations.is_some_and(|ds| ds.iter().any(|d| d.kind == Kind::Extern))
         {
             name.to_owned()
         } else if package(module) == "std" {
             qualified(module, name)
         } else if m.dependency
-            || m.names
-                .get(name)
-                .is_some_and(|ds| ds.iter().any(|d| d.kind == Kind::Ghost))
+            || (space == Space::Type && builtin_type(name))
+            || (space == Space::Value
+                && declarations.is_some_and(|ds| ds.iter().any(|d| d.kind == Kind::Ghost)))
             || (module.contains("::")
                 && self.shared_names.contains(name)
-                && m.names
-                    .get(name)
-                    .is_some_and(|ds| ds.iter().any(|d| d.kind != Kind::Variant)))
+                && declarations.is_some_and(|ds| ds.iter().any(|d| d.kind != Kind::Variant)))
         {
             crate::pkg::qualified_pkg_symbol(module, name)
         } else {
@@ -777,9 +800,13 @@ fn qualified(module: &str, name: &str) -> String {
     encoded.join("__")
 }
 impl Bind<'_> {
-    fn local(&self, name: &mut String) {
-        if self.symbols.modules[self.module].names.contains_key(name) {
-            *name = self.symbols.linked(self.module, name);
+    fn local(&self, name: &mut String, space: Space) {
+        if self.symbols.modules[self.module]
+            .names
+            .get(name)
+            .is_some_and(|ds| ds.iter().any(|d| d.kind.space() == space))
+        {
+            *name = self.symbols.linked(self.module, name, space);
         }
     }
     fn binding(&self, name: &str, space: Space) -> Option<&ImportTarget> {
@@ -799,7 +826,7 @@ impl Bind<'_> {
             && let Some(member) = &binding.declaration
         {
             self.record(member, span, 0);
-            *name = self.symbols.linked(&binding.module, &member.name);
+            *name = self.symbols.linked(&binding.module, &member.name, space);
         } else {
             if let Some(d) = self.symbols.modules[self.module]
                 .names
@@ -811,7 +838,7 @@ impl Bind<'_> {
             {
                 self.record(d, span, 0);
             }
-            self.local(name);
+            self.local(name, space);
         }
         self.read_lock_name(space, name);
     }
@@ -867,7 +894,10 @@ impl Bind<'_> {
             };
             if let Some(spec) = scope {
                 if spec != &self.spec_scope {
-                    self.read_lock_name(Space::Type, &self.symbols.linked(self.module, spec));
+                    self.read_lock_name(
+                        Space::Type,
+                        &self.symbols.linked(self.module, spec, Space::Type),
+                    );
                 }
                 p.segments[0].name = self.symbols.nested_type(self.module, spec, &first.name);
                 return Ok(());
@@ -957,7 +987,11 @@ impl Bind<'_> {
         if self.lock_reads.borrow().is_some() {
             self.read_lock_name(
                 declaration.kind.space(),
-                &self.symbols.linked(&declaration.module, &declaration.name),
+                &self.symbols.linked(
+                    &declaration.module,
+                    &declaration.name,
+                    declaration.kind.space(),
+                ),
             );
         }
         self.references.borrow_mut().insert(
@@ -1009,11 +1043,15 @@ impl Bind<'_> {
             span,
             segments: vec![
                 PathSegment {
-                    name: self.symbols.linked(&declaration.module, owner),
+                    name: self.symbols.linked(&declaration.module, owner, Space::Type),
                     sep: PathSep::None,
                 },
                 PathSegment {
-                    name: self.symbols.linked(&declaration.module, &declaration.name),
+                    name: self.symbols.linked(
+                        &declaration.module,
+                        &declaration.name,
+                        declaration.kind.space(),
+                    ),
                     sep: PathSep::ColonColon,
                 },
             ],
@@ -1054,7 +1092,9 @@ impl Bind<'_> {
             );
             return Ok(());
         }
-        let linked = self.symbols.linked(owner, name);
+        let linked =
+            self.symbols
+                .linked(owner, name, if remaining > 0 { Space::Type } else { space });
         if linked.contains("::") {
             // A local dotted spec retains its declared path in reports and spec locks.
             p.segments.splice(
@@ -1078,7 +1118,7 @@ impl Bind<'_> {
                 .variants
                 .contains(&(name.to_owned(), variant.name.clone()))
         {
-            variant.name = self.symbols.linked(owner, &variant.name);
+            variant.name = self.symbols.linked(owner, &variant.name, Space::Value);
         }
         Ok(())
     }
