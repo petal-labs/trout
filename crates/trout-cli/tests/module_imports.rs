@@ -1098,3 +1098,47 @@ fn standard_facades_load_only_the_requested_descendant_and_report_cycles() {
         String::from_utf8_lossy(&bad.stderr)
     );
 }
+
+#[test]
+fn moving_the_exported_type_changes_only_the_library_facade() {
+    let root = NativeScratch::create().unwrap();
+    let app = root.join("app");
+    let web = root.join("web");
+    write(
+        &app,
+        "trout.toml",
+        &(manifest("app") + "[dependencies]\nweb={path=\"../web\"}\n"),
+    );
+    write(&web, "trout.toml", &manifest("web"));
+    write(
+        &app,
+        "src/main.tr",
+        "use web::Router\nuse web::provider as p\nfn take(x: Router) -> i64 { p::size(x) }\nfn main() -> i64 { take(p::make()) }\n",
+    );
+    write(
+        &web,
+        "src/router.tr",
+        "pub struct Router { pub n: i64 }\npub fn make() -> Router { Router { n: 42 } }\npub fn size(x: Router) -> i64 { x.n }\n",
+    );
+    for owner in ["router", "routing"] {
+        if owner == "routing" {
+            fs::rename(web.join("src/router.tr"), web.join("src/routing.tr")).unwrap();
+        }
+        write(
+            &web,
+            "src/main.tr",
+            &format!("pub use {owner}::Router\npub use {owner} as provider\n"),
+        );
+        let project = resolve_project(&app).unwrap();
+        let context = IndexContext::project(&project).unwrap();
+        let mut db = TroutDb::new();
+        db.set_resolved_project(project);
+        let consumer = app.join("src/main.tr").canonicalize().unwrap();
+        let binding = &db.resolved_imports()[&consumer]["Router"][0];
+        let id = binding.declaration_id(&context).unwrap();
+        assert_eq!(id.name.module.segments, [owner]);
+        assert_eq!(id.name.module.package.name, "web");
+        assert!(binding.definition.ends_with(format!("{owner}.tr")));
+        assert!(db.check(Default::default()).diagnostics.is_empty());
+    }
+}
