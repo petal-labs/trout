@@ -157,6 +157,13 @@ impl Bind<'_> {
                 if let Some(t) = &mut d.for_type {
                     self.ty(t)?;
                 }
+                for member in &d.members {
+                    if let ImplMemberKind::Fn(f) = &member.kind
+                        && !crate::callable_keys::has_receiver(&f.sig)
+                    {
+                        self.member_scope.insert(f.sig.name.clone(), d.path.clone());
+                    }
+                }
                 for m in &mut d.members {
                     match &mut m.kind {
                         ImplMemberKind::Fn(f) | ImplMemberKind::GhostFn(f) => {
@@ -169,6 +176,7 @@ impl Bind<'_> {
                         _ => {}
                     }
                 }
+                self.member_scope.clear();
             }
             TopItemKind::Spec(d) => {
                 let imports = self.spec_imports.take();
@@ -296,6 +304,11 @@ impl Bind<'_> {
             }
             TopItemKind::ExternBlock(d) => {
                 for s in &mut d.fns {
+                    let linkage = self.symbols.linked(self.module, &s.name, Space::Value);
+                    if linkage != s.name {
+                        d.link_names
+                            .insert(linkage.clone(), std::mem::replace(&mut s.name, linkage));
+                    }
                     self.scoped_sig(s, None)?;
                 }
             }
@@ -351,6 +364,16 @@ impl Bind<'_> {
                     return Err(error("standard symbols must be accessed through an import"));
                 }
                 if !self.locals.contains(n) {
+                    if let Some(owner) = self.member_scope.get(n) {
+                        let mut path = owner.clone();
+                        path.span = e.span;
+                        path.segments.push(PathSegment {
+                            name: n.clone(),
+                            sep: PathSep::ColonColon,
+                        });
+                        e.kind = ExprKind::Path(path);
+                        return Ok(());
+                    }
                     if let Some(decl) = self
                         .binding(n, Space::Value)
                         .and_then(|b| b.declaration.as_ref())
@@ -369,6 +392,18 @@ impl Bind<'_> {
                         self.record(decl, e.span, 0);
                         e.kind = ExprKind::Path(path);
                         return Ok(());
+                    }
+                    if self.symbols.project_values.contains(n)
+                        && self.binding(n, Space::Value).is_none()
+                        && !self.symbols.modules[self.module]
+                            .names
+                            .get(n)
+                            .is_some_and(|ds| ds.iter().any(|d| d.kind.space() == Space::Value))
+                    {
+                        return Err(error(format!(
+                            "unresolved value `{n}` in {} at {}..{}; import it from its declaring module",
+                            self.module, e.span.start, e.span.end
+                        )));
                     }
                     self.reference(n, Space::Value, e.span);
                     if let Some(target) = self.symbols.struct_aliases.get(n) {

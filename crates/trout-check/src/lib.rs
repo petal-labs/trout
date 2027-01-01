@@ -204,6 +204,7 @@ pub use checker::group_connection_handle;
 pub use checker::thread_handle;
 pub use linear::linear_handle;
 mod duplicates;
+pub use duplicates::check_definitions;
 mod system_effects;
 pub mod test_items;
 mod test_refs;

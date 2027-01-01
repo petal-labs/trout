@@ -15,7 +15,7 @@ pub struct BoundUnit {
     pub dep_aliases: std::sync::Arc<BTreeMap<String, String>>,
 }
 
-fn encode_segment(s: &str) -> String {
+pub(crate) fn encode_segment(s: &str) -> String {
     if s.contains("__")
         || s.starts_with('_')
         || s.ends_with('_')

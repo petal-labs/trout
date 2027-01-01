@@ -258,6 +258,8 @@ pub enum ImplMemberKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternBlock {
+    /// Fixed C names for declarations whose Trout linkage is module-qualified.
+    pub link_names: std::collections::BTreeMap<String, String>,
     pub abi: String,
     pub fns: Vec<FnSig>,
 }

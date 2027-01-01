@@ -1,4 +1,5 @@
 MirModule {
+    origins: {},
     name: "entry",
     functions: [
         MirFn {

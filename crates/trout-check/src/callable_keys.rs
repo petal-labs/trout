@@ -50,7 +50,11 @@ pub fn has_receiver(sig: &FnSig) -> bool {
 /// member is lowered under a unique key and called by [`static_call_path`].)
 pub fn member_key(struct_name: Option<&str>, sig: &FnSig) -> String {
     match struct_name {
-        Some(s) if has_receiver(sig) => format!("{s}__{}", sig.name),
+        Some(s) if has_receiver(sig) => format!(
+            "method.{}.{}",
+            crate::pkg::bind::encode_segment(s),
+            sig.name
+        ),
         _ => sig.name.clone(),
     }
 }
@@ -225,12 +229,21 @@ impl CallableNames {
             && !self.non_function_path(reference)
     }
 
-    /// Every name a receiverless callable has.
-    pub fn bare_names(&self) -> impl Iterator<Item = &str> {
-        self.free
-            .iter()
-            .chain(self.paths.keys().filter(|n| !self.free.contains(*n)))
-            .map(String::as_str)
+    /// Public singleton statics retain their documented leaf export. Disambiguate
+    /// every colliding static by owner, independent of file or declaration order.
+    pub fn static_member_linkage(&self, imp: &ImplDecl, name: &str) -> String {
+        let owner = imp.path.owner_key();
+        if !owner.starts_with("pkg__")
+            && !self.is_free(name)
+            && self.paths.get(name).is_some_and(|paths| paths.len() == 1)
+        {
+            return name.to_owned();
+        }
+        format!(
+            "static.{}.{}",
+            crate::pkg::bind::encode_segment(&owner),
+            name
+        )
     }
 
     /// Whether a top-level function has this name: no static may then take it as its key.
@@ -246,7 +259,6 @@ impl CallableNames {
                 return Resolution::Free(name);
             }
             return match self.paths.get(&reference) {
-                Some(c) if c.len() == 1 => Resolution::Path(c.iter().next().unwrap()),
                 Some(_) => Resolution::Ambiguous,
                 None => Resolution::NotCallable,
             };

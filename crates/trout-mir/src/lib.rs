@@ -444,6 +444,8 @@ pub struct MirExternFn {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirModule {
+    /// Keyed by the physical instance symbol used by calls in both native backends.
+    pub origins: BTreeMap<String, std::sync::Arc<trout_check::identity::BoundDefinition>>,
     pub name: String,
     pub functions: Vec<MirFn>,
     pub extern_fns: Vec<MirExternFn>,
@@ -451,6 +453,23 @@ pub struct MirModule {
 }
 
 impl MirModule {
+    /// Attach source identities to all emitted instances, including monomorphizations.
+    /// Synthesized runtime helpers have no source declaration.
+    pub fn bind_origins(
+        &mut self,
+        definitions: BTreeMap<String, trout_check::identity::BoundDefinition>,
+    ) {
+        let definitions: BTreeMap<_, _> = definitions
+            .into_iter()
+            .map(|(key, def)| (key, std::sync::Arc::new(def)))
+            .collect();
+        self.origins = self
+            .functions
+            .iter()
+            .filter_map(|f| Some((f.export_name.clone(), definitions.get(&f.name)?.clone())))
+            .collect();
+    }
+
     pub fn uses_print_i64(&self) -> bool {
         self.functions.iter().any(|f| {
             f.blocks.iter().any(|b| {
@@ -596,6 +615,13 @@ fn lower_to_mir_internal(
     } else {
         files
     };
+    let mut conflicts = Vec::new();
+    trout_check::check_definitions(files, &mut conflicts);
+    if let Some(d) = conflicts.first() {
+        return Err(LowerError {
+            message: format!("{}: {}", d.code, d.message),
+        });
+    }
     // Non-test builds do not contain test code: a reference to it from non-test code
     // (which the checker refuses with E0318) then fails to resolve here.
     let stripped;
@@ -607,12 +633,15 @@ fn lower_to_mir_internal(
     };
     let mut specialized_exports = std::collections::BTreeSet::new();
 
+    let names = trout_check::callable_keys::CallableNames::index(files);
     for f in files {
         for item in &f.items {
             match &item.kind {
                 TopItemKind::Fn(decl) => {
                     if let Some(mfn) = try_lower_slice_kernel(
                         &decl.sig.name,
+                        &decl.sig.name,
+                        "prefix_sums",
                         decl,
                         *proven_symbols.get(&decl.sig.name).unwrap_or(&false),
                     )? {
@@ -627,11 +656,15 @@ fn lower_to_mir_internal(
                         if let ImplMemberKind::Fn(decl) = &m.kind {
                             let qname =
                                 trout_check::callable_keys::member_symbol(imp, &decl.sig.name);
-                            let proven = *proven_symbols
-                                .get(&qname)
-                                .or_else(|| proven_symbols.get(&decl.sig.name))
-                                .unwrap_or(&false);
-                            if let Some(mfn) = try_lower_slice_kernel(&qname, decl, proven)? {
+                            let proven = *proven_symbols.get(&qname).unwrap_or(&false);
+                            if trout_check::callable_keys::has_receiver(&decl.sig) {
+                                continue;
+                            }
+                            let symbol = names.static_member_linkage(imp, &decl.sig.name);
+                            let prefix = names.static_member_linkage(imp, "prefix_sums");
+                            if let Some(mfn) =
+                                try_lower_slice_kernel(&qname, &symbol, &prefix, decl, proven)?
+                            {
                                 specialized_exports.insert(mfn.export_name.clone());
                                 let mut mfn = mfn;
                                 mfn.exported = f.std_module.is_none() && m.is_pub;
@@ -650,6 +683,7 @@ fn lower_to_mir_internal(
     functions.extend(general_fns);
 
     Ok(MirModule {
+        origins: Default::default(),
         name: module_name.into(),
         functions,
         extern_fns,
@@ -659,6 +693,8 @@ fn lower_to_mir_internal(
 
 fn try_lower_slice_kernel(
     qname: &str,
+    linkage: &str,
+    prefix_sums: &str,
     decl: &FnDecl,
     proven: bool,
 ) -> Result<Option<MirFn>, LowerError> {
@@ -701,7 +737,7 @@ fn try_lower_slice_kernel(
         return Ok(None);
     }
 
-    let export_name = format!("trout_{}", decl.sig.name);
+    let export_name = format!("trout_{linkage}");
 
     // Benchmark 2: `moving_avg(xs: Slice[f64], window: usize, mut p: @stack)`
     if slice_elem == Some("f64") && has_window_param && has_nested_for_loops(&decl.body) {
@@ -749,6 +785,7 @@ fn try_lower_slice_kernel(
             return Ok(Some(build_try_prefix_sums_mir(
                 qname,
                 &export_name,
+                prefix_sums,
                 params,
                 proven,
             )));
@@ -1206,6 +1243,7 @@ fn build_prefix_sums_mir(
 fn build_try_prefix_sums_mir(
     qname: &str,
     export_name: &str,
+    prefix_sums: &str,
     params: Vec<MirParam>,
     proven: bool,
 ) -> MirFn {
@@ -1247,7 +1285,7 @@ fn build_try_prefix_sums_mir(
         MirBlock {
             label: "call_inner".into(),
             stmts: vec![MirStmt::CallSliceFn {
-                callee: "trout_prefix_sums".into(),
+                callee: format!("trout_{prefix_sums}"),
                 xs_ptr: "xs_ptr".into(),
                 xs_len: MirOperand::Local("xs_len".into()),
                 pool: "pool".into(),

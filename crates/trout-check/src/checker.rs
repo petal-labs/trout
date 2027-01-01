@@ -1464,17 +1464,7 @@ impl<'a> CallIndex<'a> {
                 index.insert(&f.sig, None);
             }
         }
-        // A bare name means what the shared resolver says it means: a top-level function
-        // first, else the one static that has the name.
         index.names = crate::callable_keys::CallableNames::index(files);
-        let names = &index.names;
-        for name in names.bare_names() {
-            if let crate::callable_keys::Resolution::Path(path) = names.resolve(name)
-                && let Some(decl) = index.statics.get(path).cloned()
-            {
-                index.functions.insert(name.to_owned(), decl);
-            }
-        }
         index
     }
 

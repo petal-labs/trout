@@ -134,7 +134,7 @@ struct Module {
 #[derive(Default)]
 struct Symbols {
     modules: BTreeMap<String, Module>,
-    shared_names: BTreeSet<String>,
+    project_values: BTreeSet<String>,
     shared_type_names: BTreeSet<String>,
     fractional_clock_types: BTreeSet<String>,
     struct_aliases: BTreeMap<String, String>,
@@ -186,6 +186,25 @@ pub(crate) fn builtin_type(name: &str) -> bool {
 fn reserved(name: &str) -> bool {
     name.starts_with("std__") || name.starts_with("pkg__")
 }
+fn link_conflict(
+    symbol: &str,
+    first: &DeclarationTarget,
+    second: &DeclarationTarget,
+) -> ManifestError {
+    ManifestError {
+        code: "E0319",
+        message: format!(
+            "duplicate external symbol `{symbol}` at {}:{}..{} and {}:{}..{}",
+            first.file.display(),
+            first.span.start,
+            first.span.end,
+            second.file.display(),
+            second.span.start,
+            second.span.end
+        ),
+    }
+}
+
 fn package(module: &str) -> &str {
     module.split("::").next().unwrap_or(module)
 }
@@ -336,14 +355,54 @@ impl Symbols {
                 }
             }
         }
-        let mut seen = BTreeSet::new();
+        let mut externs = BTreeMap::new();
         for (owner, module) in &result.modules {
-            if module.dependency || package(owner) == "std" {
-                continue;
+            for decl in module
+                .names
+                .values()
+                .flatten()
+                .filter(|d| d.kind == Kind::Extern)
+            {
+                if let Some(first) = externs.insert(decl.name.as_str(), decl) {
+                    return Err(link_conflict(&decl.name, first, decl));
+                }
             }
-            for (name, member) in &module.names {
-                if member.iter().any(|d| d.kind != Kind::Variant) && !seen.insert(name) {
-                    result.shared_names.insert(name.clone());
+            if package(owner) != "std" {
+                result.project_values.extend(
+                    module
+                        .names
+                        .iter()
+                        .filter(|(_, ds)| {
+                            ds.iter().any(|d| {
+                                matches!(
+                                    d.kind,
+                                    Kind::Function | Kind::Constant | Kind::Ghost | Kind::Extern
+                                )
+                            })
+                        })
+                        .map(|(name, _)| name.clone()),
+                );
+            }
+        }
+        if !externs.is_empty() {
+            for (owner, module) in &result.modules {
+                for decl in module
+                    .names
+                    .values()
+                    .flatten()
+                    .filter(|d| d.kind == Kind::Function)
+                {
+                    let symbol =
+                        format!("trout_{}", result.linked(owner, &decl.name, Space::Value));
+                    if let Some(first) = externs.get(symbol.as_str()) {
+                        return Err(link_conflict(&symbol, first, decl));
+                    }
+                    if let Some(first) = symbol
+                        .strip_prefix("trout_ffi_")
+                        .and_then(|n| externs.get(n))
+                    {
+                        return Err(link_conflict(&symbol, first, decl));
+                    }
                 }
             }
         }
@@ -365,19 +424,21 @@ impl Symbols {
     fn linked(&self, module: &str, name: &str, space: Space) -> String {
         let m = &self.modules[module];
         let declarations = m.names.get(name);
-        if space == Space::Value
-            && declarations.is_some_and(|ds| ds.iter().any(|d| d.kind == Kind::Extern))
-        {
-            name.to_owned()
-        } else if package(module) == "std" {
+        if package(module) == "std" {
             qualified(module, name)
         } else if m.dependency
-            // Lockable declarations keep the same owner even if only one provider is loaded.
             || (space == Space::Type && (module.contains("::") || builtin_type(name)))
-            || declarations.is_some_and(|ds| ds.iter().any(|d| {
-                d.kind.space() == space && (d.kind == Kind::Ghost || (module.contains("::")
-                    && (d.kind == Kind::Constant || (d.kind != Kind::Variant && self.shared_names.contains(name)))))
-            }))
+            || declarations.is_some_and(|ds| {
+                ds.iter().any(|d| {
+                    d.kind.space() == space
+                        && (d.kind == Kind::Ghost
+                            || (module.contains("::")
+                                && matches!(
+                                    d.kind,
+                                    Kind::Function | Kind::Constant | Kind::Extern
+                                )))
+                })
+            })
         {
             crate::pkg::qualified_pkg_symbol(module, name)
         } else {
@@ -659,6 +720,7 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
             locals: BTreeSet::new(),
             type_params: BTreeSet::new(),
             dependencies: &u.dep_aliases,
+            member_scope: BTreeMap::new(),
             spec_scope: String::new(),
             spec_imports: None,
             lock_reads: Default::default(),
@@ -714,6 +776,7 @@ fn struct_aliases(
             imports,
             symbols,
             dependencies: &u.dep_aliases,
+            member_scope: BTreeMap::new(),
             spec_scope: String::new(),
             spec_imports: None,
             lock_reads: Default::default(),
@@ -769,6 +832,7 @@ fn struct_aliases(
 }
 struct Bind<'a> {
     module: &'a str,
+    member_scope: BTreeMap<String, trout_syntax::ast::Path>,
     spec_scope: String,
     locals: BTreeSet<String>,
     type_params: BTreeSet<String>,

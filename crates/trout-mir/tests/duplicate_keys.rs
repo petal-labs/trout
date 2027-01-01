@@ -1,7 +1,4 @@
-//! The definitions the duplicate-definition check (`E0319`) refuses still collapse in
-//! lowering: one key keeps one body, so a call cannot reach the other. Same-name
-//! receiverless functions of two types stay apart, and each spelling reaches the body the
-//! shared resolver names.
+//! MIR rejects duplicate declarations and preserves exact callable owners.
 
 use std::collections::BTreeMap;
 use trout_mir::{interp::run_mir_main, lower_to_mir};
@@ -26,22 +23,17 @@ fn receiverless_functions_of_two_types_stay_apart() {
 }
 
 #[test]
-fn two_methods_of_one_type_collapse() {
-    let one = "impl S {\n    fn get(self) -> i64 {\n        1\n    }\n}\n";
-    let two = "impl S {\n    fn get(self) -> i64 {\n        2\n    }\n}\n";
-    let call = "let s = S { v: 0 }\n    s.get()";
-    // Whichever comes last answers every call: the other body is unreachable.
-    assert_eq!(run(&format!("{one}\n{two}"), call), 2);
-    assert_eq!(run(&format!("{two}\n{one}"), call), 1);
-}
-
-#[test]
-fn two_receiverless_functions_with_one_call_path_collapse() {
-    let one = "impl S {\n    fn new() -> i64 {\n        1\n    }\n}\n";
-    let two = "impl S {\n    fn new() -> i64 {\n        2\n    }\n}\n";
-    // One body answers `S::new` in either order: the other is unreachable.
-    assert_eq!(run(&format!("{one}\n{two}"), "S::new()"), 1);
-    assert_eq!(run(&format!("{two}\n{one}"), "S::new()"), 2);
+fn duplicate_methods_and_statics_are_refused_even_when_lowering_directly() {
+    for signature in ["fn get(self)", "fn new()"] {
+        for (a, b) in [(1, 2), (2, 1)] {
+            let src = format!(
+                "{TYPES}impl S {{ {signature} -> i64 {{ {a} }} }}\nimpl S {{ {signature} -> i64 {{ {b} }} }}"
+            );
+            let error = lower_to_mir("entry", &[parse_source(&src).unwrap()], &BTreeMap::new())
+                .unwrap_err();
+            assert!(error.message.contains("E0319"), "{error}");
+        }
+    }
 }
 
 /// `S::new` of `impl Make for S` is a spelling of its call path `Make::new`, so it

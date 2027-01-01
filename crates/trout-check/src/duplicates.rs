@@ -70,6 +70,12 @@ struct Keys {
 
 /// Reports every callable whose key in one of the indexes is already taken.
 pub(crate) fn check(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>) {
+    check_definitions(files, diagnostics);
+    ambiguous_references(files, diagnostics);
+}
+
+/// Check declaration collisions before any lowering index can discard a body.
+pub fn check_definitions(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>) {
     let structs = struct_names(files);
     let enums: BTreeSet<&str> = files
         .iter()
@@ -152,7 +158,6 @@ pub(crate) fn check(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>
             }
         }
     }
-    ambiguous_references(files, diagnostics);
 }
 
 /// Refuses a reference (a call, or a function passed as a value) that the shared resolver

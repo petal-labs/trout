@@ -270,15 +270,73 @@ impl TroutDb {
     /// Fingerprint the definition ID and the selected declarations in its signature
     /// and body. A missing or ambiguous identity is ineligible for disk reuse.
     pub fn proof_bindings(&self) -> BTreeMap<String, String> {
-        use trout_check::identity::Kind;
-        use trout_syntax::ast::{ImplMemberKind, TopItemKind};
-
         let Some(context) = self.index_source.as_ref().and_then(|s| s.context().ok()) else {
             return BTreeMap::new();
         };
         let Ok(index) = self.declaration_index() else {
             return BTreeMap::new();
         };
+        self.linked_functions(index, false)
+            .into_iter()
+            .filter_map(|(symbol, decl)| {
+                let decl = decl?;
+                let mut h = Sha256::new();
+                h.update(b"trout-proof-bindings-v1\0");
+                h.update(&decl.id.encode());
+                for location in [&decl.signature, &decl.definition] {
+                    h.update(&[u8::from(location.is_some())]);
+                    if let Some(loc) = location {
+                        for r in self.resolutions.references_in(&loc.file, loc.span) {
+                            h.update(&r.declaration.declaration_id(&context)?.encode());
+                        }
+                    }
+                }
+                Some((symbol, format!("sha256:{}", h.finalize_hex())))
+            })
+            .collect()
+    }
+
+    /// Source owners of definitions and references consumed by code generation.
+    pub fn codegen_bindings(
+        &self,
+    ) -> Result<BTreeMap<String, trout_check::identity::BoundDefinition>, String> {
+        let context = self
+            .index_source
+            .as_ref()
+            .ok_or("missing project identity")?
+            .context()?;
+        let mut out = BTreeMap::new();
+        for (symbol, decl) in self.linked_functions(self.declaration_index()?, true) {
+            let Some(decl) = decl else { continue };
+            let location = decl.definition.as_ref().expect("indexed function body");
+            let reads = self
+                .resolutions
+                .references_in(&location.file, location.span)
+                .map(|r| {
+                    r.declaration
+                        .declaration_id(&context)
+                        .ok_or_else(|| format!("missing owner for {}", r.declaration.name))
+                })
+                .collect::<Result<_, _>>()?;
+            out.insert(
+                symbol,
+                trout_check::identity::BoundDefinition {
+                    id: decl.id.clone(),
+                    reads,
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    fn linked_functions<'a>(
+        &self,
+        index: &'a DeclarationIndex,
+        include_unverified: bool,
+    ) -> BTreeMap<String, Option<&'a trout_check::identity::Declaration>> {
+        use trout_check::identity::Kind;
+        use trout_syntax::ast::{ImplMemberKind, TopItemKind};
+
         let ids: BTreeMap<_, _> = index
             .declarations()
             .iter()
@@ -291,29 +349,14 @@ impl TroutDb {
         let mut owners = BTreeMap::new();
         for (path, file) in &self.parsed {
             let mut add = |symbol: String, span: trout_syntax::Span| {
-                let owner = ids
-                    .get(&(Path::new(path), span.start, span.end))
-                    .and_then(|decl| {
-                        let mut h = Sha256::new();
-                        h.update(b"trout-proof-bindings-v1\0");
-                        h.update(&decl.id.encode());
-                        for location in [&decl.signature, &decl.definition] {
-                            h.update(&[u8::from(location.is_some())]);
-                            if let Some(loc) = location {
-                                for r in self.resolutions.references_in(&loc.file, loc.span) {
-                                    h.update(&r.declaration.declaration_id(&context)?.encode());
-                                }
-                            }
-                        }
-                        Some(format!("sha256:{}", h.finalize_hex()))
-                    });
+                let owner = ids.get(&(Path::new(path), span.start, span.end)).copied();
                 owners
                     .entry(symbol)
                     .and_modify(|o| *o = None)
                     .or_insert(owner);
             };
             for item in &file.ast.items {
-                if trout_check::verifier_skips(&item.attrs) {
+                if !include_unverified && trout_check::verifier_skips(&item.attrs) {
                     continue;
                 }
                 match &item.kind {
@@ -321,7 +364,8 @@ impl TroutDb {
                     TopItemKind::Impl(imp) => {
                         for member in &imp.members {
                             if let ImplMemberKind::Fn(f) = &member.kind
-                                && !trout_check::verifier_skips(&member.attrs)
+                                && (include_unverified
+                                    || !trout_check::verifier_skips(&member.attrs))
                             {
                                 add(
                                     trout_check::callable_keys::member_symbol(imp, &f.sig.name),
@@ -335,9 +379,6 @@ impl TroutDb {
             }
         }
         owners
-            .into_iter()
-            .filter_map(|(s, id)| Some((s, id?)))
-            .collect()
     }
 
     /// Original import owners selected when this snapshot was linked.
@@ -682,8 +723,8 @@ impl TroutDb {
         // Tier 0 verdicts are stored. v10 binds the policy directly, even if
         // a caller supplies a workspace fingerprint from a different target.
         // v11 binds CLI verdicts to the encoded declaration ID in the resolved snapshot.
-        // v14 distinguishes nominal type declarations from intrinsic pool and value types.
-        h.update(b"trout-sym-proof-v14\0");
+        // v15 binds unqualified values within their lexical module or impl.
+        h.update(b"trout-sym-proof-v15\0");
         for trusted in &self.trust_modules {
             h.update(trusted.as_bytes());
             h.update(b"\0");
@@ -1177,9 +1218,9 @@ mod tests {
     }
 
     #[test]
-    fn symbol_disk_key_binds_v14_and_trust_modules() {
+    fn symbol_disk_key_binds_v15_and_trust_modules() {
         let mut h = Sha256::new();
-        h.update(b"trout-sym-proof-v14\0trusted\0\0");
+        h.update(b"trout-sym-proof-v15\0trusted\0\0");
         h.update(KERNEL_VERSION.as_bytes());
         let mut db = TroutDb::new();
         db.trust_modules = vec!["trusted".into()];

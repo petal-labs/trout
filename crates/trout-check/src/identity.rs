@@ -70,6 +70,13 @@ pub struct DeclarationId {
     pub kind: Kind,
 }
 
+/// Selected source definition and the resolved declarations read by its body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundDefinition {
+    pub id: DeclarationId,
+    pub reads: Vec<DeclarationId>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Handle(u32);
 

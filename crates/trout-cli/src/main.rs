@@ -1530,7 +1530,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     }
     let proven = mir_proven_map(&reports);
 
-    let mir = match lower_to_mir("trout_module", &files, &proven) {
+    let mir = match lower_project(&db, "trout_module", &files, &proven, None) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("MIR lowering error: {}", e.message);
@@ -1900,7 +1900,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     }
     let proven = mir_proven_map(&reports);
 
-    let mir = match lower_to_mir("trout_run_mod", &files, &proven) {
+    let mir = match lower_project(&db, "trout_run_mod", &files, &proven, None) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("MIR lowering error: {}", e.message);
@@ -2121,14 +2121,13 @@ fn cmd_test(args: &[String]) -> ExitCode {
             .chain(&sim_test_names)
             .cloned()
             .collect();
-        let mir =
-            match lower_to_mir_with_selected_tests("trout_test_mod", &files, &proven, &selected) {
-                Ok(m) => m,
-                Err(e) => {
-                    eprintln!("MIR lowering error: {}", e.message);
-                    return ExitCode::FAILURE;
-                }
-            };
+        let mir = match lower_project(&db, "trout_test_mod", &files, &proven, Some(&selected)) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("MIR lowering error: {}", e.message);
+                return ExitCode::FAILURE;
+            }
+        };
 
         let mut test_entries: Vec<(String, String, MirType)> = Vec::new();
         for name in unit_test_names.iter().chain(&sim_test_names) {
@@ -2517,7 +2516,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
     let reports =
         verify_workspace_with_bindings(&files, &db.trust_modules, &db.policy, &db.proof_bindings());
     let proven = mir_proven_map(&reports);
-    let mir = match lower_to_mir("trout_bench", &files, &proven) {
+    let mir = match lower_project(&db, "trout_bench", &files, &proven, None) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("MIR error: {}", e.message);
@@ -2934,6 +2933,24 @@ fn cmd_query(args: &[String]) -> ExitCode {
 
 /// The proven map handed to MIR lowering: a function is `true` only when nothing in it is
 /// left to a runtime check, so code generation never assumes a runtime-checked index is safe.
+fn lower_project(
+    db: &TroutDb,
+    name: &str,
+    files: &[trout_syntax::SourceFile],
+    proven: &BTreeMap<String, bool>,
+    tests: Option<&BTreeSet<String>>,
+) -> Result<trout_mir::MirModule, trout_mir::LowerError> {
+    let mut mir = match tests {
+        Some(selected) => lower_to_mir_with_selected_tests(name, files, proven, selected)?,
+        None => lower_to_mir(name, files, proven)?,
+    };
+    mir.bind_origins(
+        db.codegen_bindings()
+            .map_err(|message| trout_mir::LowerError { message })?,
+    );
+    Ok(mir)
+}
+
 fn mir_proven_map(reports: &[VerificationReport]) -> BTreeMap<String, bool> {
     reports
         .iter()

@@ -481,7 +481,11 @@ impl WorkspaceIndex {
                     }
                     TopItemKind::ExternBlock(ex) => {
                         for sig in &ex.fns {
-                            idx.extern_fns.insert(sig.name.clone(), sig.clone());
+                            let mut abi = sig.clone();
+                            if let Some(name) = ex.link_names.get(&sig.name) {
+                                abi.name.clone_from(name);
+                            }
+                            idx.extern_fns.insert(sig.name.clone(), abi);
                         }
                     }
                     TopItemKind::Spec(sp) => {
@@ -523,7 +527,6 @@ impl WorkspaceIndex {
         }
 
         // Pass 2: collect functions and `impl` methods
-        let mut statics = Vec::new();
         for f in files {
             for item in &f.items {
                 if trout_check::is_test_attrs(&item.attrs) && !tests.any() {
@@ -574,10 +577,14 @@ impl WorkspaceIndex {
                             }
                             if let ImplMemberKind::Fn(decl) = &m.kind {
                                 let has_recv = trout_check::callable_keys::has_receiver(&decl.sig);
-                                let fn_key = trout_check::callable_keys::member_key(
-                                    target_struct.as_deref(),
-                                    &decl.sig,
-                                );
+                                let fn_key = if has_recv {
+                                    trout_check::callable_keys::member_key(
+                                        target_struct.as_deref(),
+                                        &decl.sig,
+                                    )
+                                } else {
+                                    idx.names.static_member_linkage(imp, &decl.sig.name)
+                                };
                                 let export = format!("trout_{fn_key}");
                                 if !specialized_exports.contains(&export)
                                     && is_general_lowerable(decl)
@@ -609,17 +616,16 @@ impl WorkspaceIndex {
                                         exported: trout_check::is_test_attrs(&m.attrs)
                                             || (f.std_module.is_none() && m.is_pub),
                                     };
-                                    if has_recv {
-                                        idx.fns.insert(fn_key, template);
-                                    } else {
+                                    if !has_recv {
                                         // Calls name a static by its source path.
                                         let call_path =
                                             trout_check::callable_keys::static_call_path(
                                                 imp,
                                                 &decl.sig.name,
                                             );
-                                        statics.push((call_path, template));
+                                        idx.qualified_fns.insert(call_path, fn_key.clone());
                                     }
+                                    idx.fns.insert(fn_key, template);
                                 }
                             }
                         }
@@ -627,19 +633,6 @@ impl WorkspaceIndex {
                     _ => {}
                 }
             }
-        }
-
-        // Keep the existing bare export where possible. A qualified call must
-        // reach the body whose contract was checked even when names overlap, and a
-        // top-level function's name is its own even when it is not lowered.
-        for (i, (call_path, t)) in statics.into_iter().rev().enumerate() {
-            let mut key = t.decl.sig.name.clone();
-            if idx.fns.contains_key(&key) || idx.names.is_free(&key) {
-                // A dot keeps internal symbols outside the source identifier space.
-                key = format!("static.{i}.{key}");
-            }
-            idx.qualified_fns.insert(call_path, key.clone());
-            idx.fns.insert(key, t);
         }
 
         // Also match structural spec implementors (structs implementing every method in `spec`).
@@ -718,7 +711,7 @@ impl WorkspaceIndex {
     }
 
     fn function_key(&self, path: &Path) -> Result<String, LowerError> {
-        self.callable_key(&path.display_str())
+        self.callable_key(&path.owner_key())
     }
 
     /// The function key a reference (a bare name or a path) reaches, by the resolver the
@@ -727,10 +720,6 @@ impl WorkspaceIndex {
     /// reference with several candidates, or to a declaration or test code the build does
     /// not define, is refused rather than resolved to some other body.
     fn callable_key(&self, reference: &str) -> Result<String, LowerError> {
-        // A static's internal key (`static.{i}.name`) is already resolved.
-        if reference.starts_with("static.") && self.fns.contains_key(reference) {
-            return Ok(reference.to_owned());
-        }
         match self.names.resolve(reference) {
             Resolution::Free(name) => Ok(name.to_owned()),
             Resolution::Path(path) => self.qualified_fns.get(path).cloned().ok_or_else(|| {
@@ -5408,7 +5397,7 @@ impl<'a> FnLowerer<'a> {
                     {
                         let key = self.index.callable_key(fname)?;
                         closure_bindings
-                            .insert(name.clone(), self.closure_from_fn_ref(&key, a.span)?);
+                            .insert(name.clone(), self.closure_from_fn_ref(&key, &a.expr)?);
                     }
                     ExprKind::Path(p)
                         if self
@@ -5418,7 +5407,7 @@ impl<'a> FnLowerer<'a> {
                     {
                         let key = self.index.function_key(p)?;
                         closure_bindings
-                            .insert(name.clone(), self.closure_from_fn_ref(&key, a.span)?);
+                            .insert(name.clone(), self.closure_from_fn_ref(&key, &a.expr)?);
                     }
                     _ => {
                         return Err(err(format!(
