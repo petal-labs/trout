@@ -78,12 +78,13 @@ fn physical_name(path: &Path, source: &str, canonical_root: Option<&Path>) -> Op
 }
 #[derive(Default)]
 struct Library {
+    directory_entries: crate::manifest::DirectoryEntries,
     root: Option<PathBuf>,
     modules: BTreeMap<String, SourceUnit>,
     explicit: BTreeMap<String, usize>,
 }
 impl Library {
-    fn source_path(&self, name: &str) -> Result<Option<PathBuf>, ManifestError> {
+    fn source_path(&mut self, name: &str) -> Result<Option<PathBuf>, ManifestError> {
         let suffix = name
             .strip_prefix("std::")
             .ok_or_else(|| error("expected std::module"))?;
@@ -94,7 +95,7 @@ impl Library {
             return Err(error("invalid standard module path"));
         }
         if let Some(root) = &self.root {
-            return crate::manifest::locate_module(suffix, root);
+            return self.directory_entries.locate_module(suffix, root);
         }
         let rel = suffix.replace("::", "/");
         let mut found = None;

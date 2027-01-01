@@ -1142,3 +1142,24 @@ fn moving_the_exported_type_changes_only_the_library_facade() {
         assert!(db.check(Default::default()).diagnostics.is_empty());
     }
 }
+
+#[test]
+fn only_exact_file_and_directory_spellings_bind_a_facade() {
+    let root = NativeScratch::create().unwrap();
+    write(&root, "trout.toml", &manifest("lib"));
+    write(
+        &root,
+        "src/api/router.tr",
+        "pub struct Router { pub n: i64 }",
+    );
+    for import in ["Api::router", "api::Router", "api::router"] {
+        write(&root, "src/main.tr", &format!("pub use {import}::Router"));
+        let result = resolve_project(&root);
+        if import == "api::router" {
+            assert!(result.is_ok(), "{result:?}");
+        } else {
+            let err = result.expect_err("Trout import paths are case-sensitive");
+            assert!(err.message.contains(import), "{err}");
+        }
+    }
+}

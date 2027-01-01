@@ -1300,6 +1300,7 @@ pub fn discover_loose_files(
 }
 
 struct ModuleLoader<'a> {
+    directory_entries: DirectoryEntries,
     forwarded: BTreeMap<String, ModuleRequests>,
     sources: &'a BTreeMap<PathBuf, &'a str>,
     source_reads: usize,
@@ -1325,6 +1326,7 @@ impl<'a> ModuleLoader<'a> {
             entry,
             aliases,
             forwarded: Default::default(),
+            directory_entries: Default::default(),
             visited: Default::default(),
             visiting: Vec::new(),
             ordered: Vec::new(),
@@ -1378,8 +1380,8 @@ impl<'a> ModuleLoader<'a> {
         Ok(&unit.1)
     }
 
-    fn locate(&self, name: &str) -> Result<Option<PathBuf>, ManifestError> {
-        let disk = locate_module(name, self.base)?;
+    fn locate(&mut self, name: &str) -> Result<Option<PathBuf>, ManifestError> {
+        let disk = self.directory_entries.locate_module(name, self.base)?;
         if self.sources.is_empty() {
             return Ok(disk);
         }
@@ -1594,7 +1596,10 @@ impl<'a> ModuleLoader<'a> {
                 continue;
             }
             if self.aliases.contains_key(head) {
-                if self.locate(head)?.is_some() || self.base.join(head).is_dir() {
+                if self.locate(head)?.is_some()
+                    || (self.base.join(head).is_dir()
+                        && self.directory_entries.matches(self.base, Path::new(head))?)
+                {
                     return Err(crate::stdlib::error(format!(
                         "local module {head} conflicts with a dependency at {}:{}",
                         path.display(),
@@ -1624,48 +1629,88 @@ impl<'a> ModuleLoader<'a> {
     }
 }
 
-/// The manifest entry's directory is the sole source base for this package.
-pub(crate) fn locate_module(name: &str, root: &Path) -> Result<Option<PathBuf>, ManifestError> {
-    let rel = name.replace("::", "/");
-    let direct = root.join(format!("{rel}.tr"));
-    let directory = root.join(rel).join("mod.tr");
-    let mut found = None;
-    for path in [&direct, &directory] {
-        match std::fs::metadata(path) {
-            Ok(m) if m.is_file() => {
-                if found.is_some() {
+/// A host filesystem may find `router.tr` when asked for `Router.tr`. Check the
+/// actual component spellings for successful file probes and reuse each listing
+/// throughout this discovery. Names alone never trigger parsing or recursion.
+#[derive(Default)]
+pub(crate) struct DirectoryEntries(BTreeMap<PathBuf, BTreeSet<std::ffi::OsString>>);
+
+impl DirectoryEntries {
+    fn matches(&mut self, root: &Path, relative: &Path) -> Result<bool, ManifestError> {
+        let mut parent = root.to_owned();
+        for component in relative.iter() {
+            if !self.0.contains_key(&parent) {
+                let entries = std::fs::read_dir(&parent)
+                    .and_then(|entries| entries.map(|entry| entry.map(|e| e.file_name())).collect())
+                    .map_err(|e| {
+                        crate::stdlib::error(format!(
+                            "reading module directory {}: {e}",
+                            parent.display()
+                        ))
+                    })?;
+                self.0.insert(parent.clone(), entries);
+            }
+            if !self.0[&parent].contains(component) {
+                return Ok(false);
+            }
+            parent.push(component);
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn locate_module(
+        &mut self,
+        name: &str,
+        root: &Path,
+    ) -> Result<Option<PathBuf>, ManifestError> {
+        let rel = name.replace("::", "/");
+        let direct = root.join(format!("{rel}.tr"));
+        let directory = root.join(rel).join("mod.tr");
+        let mut found = None;
+        for path in [&direct, &directory] {
+            match std::fs::metadata(path) {
+                Ok(m) => {
+                    if !self
+                        .matches(root, path.strip_prefix(root).expect("candidate under root"))?
+                    {
+                        continue;
+                    }
+                    if !m.is_file() {
+                        return Err(crate::paths::invalid(path));
+                    }
+                    if found.is_some() {
+                        return Err(crate::stdlib::error(format!(
+                            "competing module files for {name}: {} and {}",
+                            direct.display(),
+                            directory.display()
+                        )));
+                    }
+                    let canon = path
+                        .canonicalize()
+                        .map_err(|_| crate::paths::invalid(path))?;
+                    if !canon.starts_with(
+                        root.canonicalize()
+                            .map_err(|_| crate::paths::invalid(root))?,
+                    ) {
+                        return Err(crate::paths::invalid(path));
+                    }
+                    found = Some(canon);
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(e) => {
                     return Err(crate::stdlib::error(format!(
-                        "competing module files for {name}: {} and {}",
-                        direct.display(),
-                        directory.display()
+                        "resolving {}: {e}",
+                        path.display()
                     )));
                 }
-                let canon = path
-                    .canonicalize()
-                    .map_err(|_| crate::paths::invalid(path))?;
-                if !canon.starts_with(
-                    root.canonicalize()
-                        .map_err(|_| crate::paths::invalid(root))?,
-                ) {
-                    return Err(crate::paths::invalid(path));
-                }
-                found = Some(canon);
-            }
-            Ok(_) => return Err(crate::paths::invalid(path)),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) => {}
-            Err(e) => {
-                return Err(crate::stdlib::error(format!(
-                    "resolving {}: {e}",
-                    path.display()
-                )));
             }
         }
+        Ok(found)
     }
-    Ok(found)
 }
 
 /// Normalize only path values in local manifest leaves. Reformatting the entire
