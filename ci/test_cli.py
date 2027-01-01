@@ -186,6 +186,22 @@ class CliContracts(unittest.TestCase):
         leaf.write_text(contract)
         check(4, 0)
 
+    def test_new_callable_invalidates_an_earlier_missing_lookup(self):
+        main = self.tmp / "main.tr"
+        other = self.tmp / "other.tr"
+        main.write_text("fn caller(x: i64) -> i64 ens ret == x { x }\n")
+        other.write_text("fn spare() -> i64 { 1 }\n")
+        args = ("verify", "--strict", main, other, "--cache-dir", self.tmp / "shared")
+        self.assertEqual(invoke(*args)["disk_proof_hits"], 0)
+        self.assertEqual(invoke(*args)["disk_proof_hits"], 2)
+        with other.open("a") as out:
+            out.write("fn x(v: i64) -> i64 req v > 1 { v }\n")
+        changed = invoke(*args)
+        self.assertEqual(changed["disk_proof_hits"], 1)
+        self.assertEqual(changed["disk_proof_writes"], 2)
+        clean = invoke("verify", "--strict", main, other, "--cache-dir", self.tmp / "empty")
+        self.assertEqual(changed["reports"], clean["reports"])
+
     def test_private_spec_helper_replays_its_own_contract(self):
         path = self.tmp / "helper.tr"
         path.write_text("spec Api { pub fn public_value() -> i64 ens ret == 7 }\n"
