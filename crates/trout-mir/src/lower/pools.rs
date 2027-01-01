@@ -100,7 +100,8 @@ impl FnLowerer<'_> {
             })
         })?;
         if let LoweredVal::AggregatePtr { ptr_local, .. } = &result {
-            self.regions.mark(ptr_local, self.regions.scopes.len());
+            let owner = self.regions.scope_origin("a split pool");
+            self.regions.mark(ptr_local, owner);
         }
         Ok(result)
     }

@@ -1760,6 +1760,8 @@ impl<I: Iterator<Item = Token>> Parser<I> {
                                     | TokenKind::Comma
                                     | TokenKind::RBracket
                             ))
+                        // A tuple cannot index anything, so before a call it is a type.
+                        || (specialization && self.at_tuple())
                     {
                         items.push(BracketItem::Type(self.parse_type()?));
                     } else {
@@ -1804,6 +1806,27 @@ impl<I: Iterator<Item = Token>> Parser<I> {
             }
             i += 1;
         }
+    }
+
+    /// Whether the next tokens are a parenthesized list with a top-level comma.
+    fn at_tuple(&mut self) -> bool {
+        if !self.at(&TokenKind::LParen) {
+            return false;
+        }
+        let mut depth = 0;
+        for i in 0.. {
+            match self.peek_nth(i).kind {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => depth -= 1,
+                TokenKind::Comma if depth == 1 => return true,
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+            if depth == 0 {
+                return false;
+            }
+        }
+        false
     }
 
     fn looks_like_strict_type_arg(&self) -> bool {

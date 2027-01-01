@@ -1372,10 +1372,8 @@ impl<'a> ModuleLoader<'a> {
                 let ast = parse_document(path, &src).map_err(|e| ManifestError {
                     code: "E0101",
                     message: format!(
-                        "parse error in {}:{}..{} ({}): {}",
-                        path.display(),
-                        e.span.start,
-                        e.span.end,
+                        "parse error in {} ({}): {}",
+                        trout_syntax::location(path.display(), &src, e.span),
                         e.code,
                         e.message
                     ),

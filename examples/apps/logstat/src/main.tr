@@ -1,0 +1,213 @@
+use stats
+
+use std::cli
+
+use std::env
+
+use std::fmt
+
+use std::fs
+
+use std::io
+
+const MAX_LINE: i64 = 1024
+
+const READ_BUFFER: i64 = 16_384
+
+enum ScanError {
+    Device,
+    NoMemory,
+}
+
+/// Reads to the end of `input`, one line at a time, in constant memory. A bad line is counted
+/// and skipped. Only a failing device stops the scan.
+fn scan[R: io::Read](mut keys: @stack, mut input: io::BufReader[R], mut totals: stats::Stats) -> Result[bool, ScanError] ! Alloc(keys) {
+    while true {
+        pool scratch = StackPool::fixed(4096)
+        let line = match input.read_line(mut scratch, MAX_LINE) {
+            Ok(Some(s)) => s,
+            Ok(None) => return Ok(true),
+            Err(io::Kind(io::LineTooLong)) => {
+                totals.too_long += 1
+                continue
+            },
+            Err(io::Kind(io::InvalidData)) => {
+                totals.not_text += 1
+                continue
+            },
+            Err(_) => return Err(Device),
+        }
+        match stats::parse_line(line) {
+            Some(entry) => totals.record(mut keys, entry),
+            None => {
+                totals.malformed += 1
+            },
+        }
+    }
+    Ok(true)
+}
+
+fn scan_stdin(mut keys: @stack, mut totals: stats::Stats) -> Result[bool, ScanError] ! Alloc(keys), IO {
+    pool buffer = StackPool::fixed(17000)
+    let mut input = match io::buf_reader[io::Stdin](mut buffer, move io::stdin_stream(), READ_BUFFER) {
+        Ok(r) => r,
+        Err(_) => return Err(NoMemory),
+    }
+    scan(mut keys, mut input, mut totals)
+}
+
+fn scan_file(mut keys: @stack, path: Str, mut totals: stats::Stats) -> Result[bool, ScanError] ! Alloc(keys), FS {
+    pool buffer = StackPool::fixed(17000)
+    let file = match fs::open(mut buffer, path) {
+        Ok(f) => f,
+        Err(_) => return Err(Device),
+    }
+    let mut input = match io::buf_reader[fs::File](mut buffer, move file, READ_BUFFER) {
+        Ok(r) => r,
+        Err(_) => return Err(NoMemory),
+    }
+    scan(mut keys, mut input, mut totals)
+}
+
+fn write_count(mut out: io::BufferedWriter, label: Str, n: i64) ! IO {
+    pool scratch = StackPool::fixed(64)
+    let text = match fmt::format_i64(mut scratch, n) {
+        Ok(s) => s,
+        Err(_) => "?",
+    }
+    let _ = out.write_str(label)
+    let _ = out.write_line(text)
+}
+
+fn report(totals: stats::Stats, limit: i64) -> bool ! IO {
+    pool p = StackPool::fixed(16384)
+    let mut out = match io::buffered_writer(mut p, 4096) {
+        Ok(w) => w,
+        Err(_) => return false,
+    }
+    write_count(mut out, "requests  ", totals.requests)
+    write_count(mut out, "bytes     ", totals.bytes)
+    write_count(mut out, "skipped   ", totals.malformed + totals.not_text + totals.too_long)
+    for i in 0..5 {
+        if totals.class_count(i) > 0 {
+            let _ = out.write_str(stats::class_name(i))
+            write_count(mut out, "       ", totals.class_count(i))
+        }
+    }
+    let top = match totals.top(mut p, limit) {
+        Ok(t) => t,
+        Err(_) => return false,
+    }
+    let _ = out.write_line("\ntop paths")
+    for i in 0..top.len {
+        match core::get(top, i) {
+            Some((path, n)) => {
+                if n > 0 {
+                    let _ = out.write_str("  ")
+                    let _ = out.write_str(path)
+                    write_count(mut out, "  ", n)
+                }
+            },
+            None => {
+            },
+        }
+    }
+    if totals.other_paths > 0 {
+        write_count(mut out, "  (other)  ", totals.other_paths)
+    }
+    out.flush()
+}
+
+fn help() -> Str {
+    "logstat - summarize a web access log\n\nUsage: logstat [-n COUNT] [FILE]\n\n  FILE             a log in Common Log Format, or - for standard input\n                   (default: sample/access.log)\n  -n, --top COUNT  how many paths to list, from 1 to 50 (default: 5)\n  -h, --help       show this text\n"
+}
+
+fn fail(message: Str, code: i64) -> i64 ! Env, IO {
+    let _ = io::stderr_text("logstat: ")
+    let _ = io::eprintln(message)
+    env::exit_code(code)
+}
+
+pub fn main() -> i64 ! Env, FS, IO, Mem {
+    pool p = StackPool::virtual(4_194_304)
+    let argv = match env::args(mut p, 4096) {
+        Ok(a) => a,
+        Err(_) => return fail("can't read the arguments", 2),
+    }
+    let args = match cli::parse_known(mut p, argv, ["-h", "--help"], ["-n", "--top"]) {
+        Ok(a) => a,
+        Err(_) => return fail("unknown option or missing value (see --help)", 2),
+    }
+    if cli::has_flag(args, "h", "help") {
+        let _ = io::stdout_text(help())
+        return env::exit_code(0)
+    }
+    let limit = match cli::option_str(args, "n", "top") {
+        Some(raw) => match fmt::parse_i64(raw) {
+            Some(n) => n,
+            None => 0,
+        },
+        None => 5,
+    }
+    if limit < 1 || limit > 50 {
+        return fail("--top must be from 1 to 50", 2)
+    }
+    let path = match core::get(cli::positionals(args), 0) {
+        Some(s) => s,
+        None => "sample/access.log",
+    }
+    let mut totals = match stats::empty(mut p) {
+        Ok(s) => s,
+        Err(_) => return fail("out of memory", 1),
+    }
+    let scanned = if path.eq("-") {
+        scan_stdin(mut p, mut totals)
+    } else {
+        scan_file(mut p, path, mut totals)
+    }
+    match scanned {
+        Ok(_) => {
+        },
+        Err(Device) => return fail("can't read the log", 1),
+        Err(NoMemory) => return fail("out of memory", 1),
+    }
+    if report(totals, limit) {
+        env::exit_code(0)
+    } else {
+        fail("can't write the report", 1)
+    }
+}
+
+@test
+fn a_bad_line_is_skipped() {
+    pool p = StackPool::fixed(65536)
+    let text = "x - - [t] \"GET /a HTTP/1.1\" 200 5\nnonsense\n\u{fffd}\nx - - [t] \"GET /a HTTP/1.1\" 404 6"
+    let data = match Bytes::from_str(mut p, text) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut totals = match stats::empty(mut p) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut input = match io::buf_reader[io::BytesCursor](mut p, move io::cursor(data), 16) {
+        Ok(r) => r,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match scan(mut p, mut input, mut totals) {
+        Ok(_) => true,
+        Err(_) => false,
+    })
+    assert_eq(totals.requests, 2)
+    assert_eq(totals.malformed, 2)
+    assert_eq(totals.bytes, 11)
+}

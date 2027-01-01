@@ -33,7 +33,7 @@ use trout_check::{CheckOptions, VerifierPolicy};
 use trout_core::JsonVal;
 use trout_db::TroutDb;
 use trout_syntax::ast::*;
-use trout_syntax::{Span, format_file, parse_source};
+use trout_syntax::{Span, format_source, parse_source};
 use trout_verify::{VerificationReport, verify_workspace};
 
 #[derive(Debug, Clone)]
@@ -1113,7 +1113,7 @@ pub(crate) fn build_formatting_edits(raw_docs: &BTreeMap<String, String>, uri: &
     let Ok(ast) = parse_source(src) else {
         return JsonVal::Array(vec![]);
     };
-    let formatted = format_file(&ast);
+    let formatted = format_source(&ast, src);
     if &formatted == src {
         return JsonVal::Array(vec![]);
     }

@@ -1,0 +1,57 @@
+use std::clock
+
+use std::fmt
+
+use std::json
+
+fn time_elements(n: i64) -> i64 ! Clock, Mem {
+    pool p = StackPool::virtual(4_194_304)
+    let mut w = match json::writer(mut p, 1_000_000) {
+        Ok(v) => v,
+        Err(_) => return -1,
+    }
+    let _ = w.begin_array()
+    for i in 0..n {
+        let _ = w.write_i64(i)
+    }
+    let _ = w.end_array()
+    let text = match w.finish(mut p) {
+        Ok(s) => s,
+        Err(_) => return -1,
+    }
+    let v = match json::parse(mut p, text) {
+        Ok(x) => x,
+        Err(_) => return -1,
+    }
+    let start = clock::now_ms()
+    let mut sum = 0
+    let mut cursor = match json::array_cursor(v) {
+        Some(c) => c,
+        None => return -1,
+    }
+    while true {
+        let item = match json::next_element(mut cursor) {
+            Some(x) => x,
+            None => break,
+        }
+        match item.as_i64() {
+            Some(x) => {
+                sum = sum +% x
+            },
+            None => {
+            },
+        }
+    }
+    if sum != n * (n - 1) / 2 {
+        return -1
+    }
+    clock::now_ms() - start
+}
+
+fn main() -> i64 ! Clock, Mem, IO {
+    println(time_elements(10000))
+    println(time_elements(20000))
+    println(time_elements(40000))
+    println(time_elements(80000))
+    0
+}

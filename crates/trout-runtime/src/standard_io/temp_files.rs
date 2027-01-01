@@ -148,15 +148,48 @@ impl FileTable {
         result
     }
 
+    /// Gives the temporary the permission bits of the file it will replace. This is the last
+    /// step before the rename, so the contents are never readable by anyone that the final
+    /// file excludes. Renaming over a symbolic link would detach it from its target, so that
+    /// is refused, as it is on Windows.
+    fn keep_target_mode(&self, id: i64, target: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        if self.virtual_fs.is_none() {
+            use std::os::unix::fs::PermissionsExt;
+            let current = match fs::symlink_metadata(target) {
+                Ok(md) => md,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            if current.is_symlink() {
+                return Err(ErrorKind::Unsupported.into());
+            }
+            if current.is_file()
+                && let Some((_, OpenFile::Host(file))) = self.files.get(&id)
+            {
+                // Set-user-ID and set-group-ID would apply to a different owner.
+                let mode = current.permissions().mode() & 0o777;
+                file.set_permissions(fs::Permissions::from_mode(mode))?;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (id, target);
+        Ok(())
+    }
+
     fn install_temp(&mut self, id: i64, source: &Path, target: &[u8]) -> io::Result<()> {
         self.check_temp(id, source)?;
         let target = Self::path(target).ok_or(ErrorKind::InvalidInput)?;
         if Self::requires_directory(target) {
             return Err(ErrorKind::IsADirectory.into());
         }
+        self.keep_target_mode(id, target)?;
         self.sync_io(id, false)?;
         if let Some(vfs) = &self.virtual_fs {
             let dest = vfs.resolve_path(target, false)?;
+            if vfs.symlinks.contains_key(&dest) {
+                return Err(ErrorKind::Unsupported.into());
+            }
             self.temporary.remove(&id);
             self.close(id);
             let vfs = self.virtual_fs.as_mut().expect("virtual filesystem");

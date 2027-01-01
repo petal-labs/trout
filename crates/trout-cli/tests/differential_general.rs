@@ -189,7 +189,7 @@ fn three_way_differential_general_ast_lowering_interp_cranelift_llvm_o3() {
     let ll_art = compile_mir_to_o3_object(&mir, &tmp).expect("LLVM O3 failed");
 
     // Verify MVS `mut stock` carries `noalias` and struct/enum return carries `noalias` in LLVM IR
-    assert!(ll_art.llvm_ir.contains("ptr noalias %stock"));
+    assert!(ll_art.llvm_ir.contains("ptr noalias %arg.stock"));
     assert!(ll_art.llvm_ir.contains("ptr noalias %out_ret"));
 
     let driver_c = tmp.join("driver.c");

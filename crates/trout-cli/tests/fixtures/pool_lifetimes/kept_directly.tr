@@ -1,0 +1,21 @@
+struct Keep {
+    s: Str,
+}
+
+fn put(mut k: Keep, s: Str) {
+    k.s = s
+}
+
+fn main() -> i64 ! IO {
+    let mut k = Keep { s: "" }
+    for i in 0..1 {
+        pool inner = StackPool::fixed(64)
+        match Str::from_lit(mut inner, "dangling") {
+            Ok(s) => put(mut k, s),
+            Err(_) => {
+            },
+        }
+    }
+    println(k.s)
+    0
+}

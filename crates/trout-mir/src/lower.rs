@@ -36,6 +36,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use trout_check::callable_keys::{CallableNames, Resolution};
 use trout_check::checker::{cannot_infer, explicit_bindings, infer_type_arguments};
 use trout_syntax::ast::*;
+use trout_syntax::span::Span;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IntKind {
@@ -294,6 +295,8 @@ struct FnTemplate {
     proven: bool,
     receiver_type: Option<TypeExpr>,
     channel_library: bool,
+    /// Position of the declaring file in the lowered workspace, for error locations.
+    file: usize,
     /// Declared in a std file: its bare variant names never resolve to user enums.
     std_code: bool,
     /// Root-file `pub fn` or an included test: eligible for external linkage.
@@ -367,6 +370,8 @@ struct WorkspaceIndex {
     next_closure_tag: usize,
     runtime_fns: BTreeMap<String, MirExternFn>,
     helper_fns: BTreeMap<String, MirFn>,
+    /// View flow of every lowered function, checked once all of them are known.
+    tapes: Vec<regions::Tape>,
 }
 
 impl WorkspaceIndex {
@@ -449,6 +454,7 @@ impl WorkspaceIndex {
             next_closure_tag: 0,
             runtime_fns: BTreeMap::new(),
             helper_fns: BTreeMap::new(),
+            tapes: Vec::new(),
         };
 
         // Pass 1: collect structs, enums, consts, specs, and extern FFI declarations.
@@ -518,7 +524,7 @@ impl WorkspaceIndex {
         }
 
         // Pass 2: collect functions and `impl` methods
-        for f in files {
+        for (file, f) in files.iter().enumerate() {
             for item in &f.items {
                 if trout_check::is_test_attrs(&item.attrs) && !tests.any() {
                     continue;
@@ -537,6 +543,7 @@ impl WorkspaceIndex {
                                     receiver_type: None,
                                     channel_library: f.bundled_std
                                         && f.std_module.as_deref() == Some("std::channel"),
+                                    file,
                                     std_code: f.std_module.is_some(),
                                     exported: (trout_check::is_test_attrs(&item.attrs)
                                         && tests.selects(&decl.sig.name))
@@ -609,6 +616,7 @@ impl WorkspaceIndex {
                                         receiver_type: recv.map(|_| receiver_type.clone()),
                                         channel_library: f.bundled_std
                                             && f.std_module.as_deref() == Some("std::channel"),
+                                        file,
                                         std_code: f.std_module.is_some(),
                                         exported: trout_check::is_test_attrs(&m.attrs)
                                             || (f.std_module.is_none() && m.visibility.is_public()),
@@ -1193,7 +1201,10 @@ pub(crate) fn lower_general_functions(
             &key.closure_bindings,
             &mut index,
         )
-        .map_err(|e| err(format!("{}: {}", tmpl.qname, e.message)))?;
+        .map_err(|e| LowerError {
+            message: format!("{}: {}", tmpl.qname, e.message),
+            at: e.at,
+        })?;
         let mut mfn = mfn;
         // Monomorphized instances are never exported: C callers cannot name them.
         mfn.exported = mfn.export_name == "trout_main"
@@ -1206,6 +1217,8 @@ pub(crate) fn lower_general_functions(
         }
         out.push(mfn);
     }
+
+    regions::solve(&index.tapes)?;
 
     // Emit C ABI imports and compiler-synthesized executable `req`/`ens` FFI wrappers.
     let mut extern_fns = Vec::new();
@@ -1286,9 +1299,9 @@ impl<'a> FnLowerer<'a> {
         let name = format!("{prefix}_{}", self.tmp_id);
         self.tmp_id += 1;
         self.locals.insert(name.clone(), ty);
-        self.regions
-            .slots
-            .insert(name.clone(), self.regions.scopes.len());
+        if matches!(ty, MirType::PtrI64 | MirType::PtrF64 | MirType::PoolPtr) {
+            self.regions.fresh(&name);
+        }
         name
     }
 
@@ -1299,6 +1312,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn emit(&mut self, stmt: MirStmt) {
+        self.regions.follow(&stmt, &self.locals);
         if !self.terminated {
             self.cur_stmts.push(stmt);
         }
@@ -1373,9 +1387,18 @@ impl<'a> FnLowerer<'a> {
         dst_ptr: &str,
         base_word_offset: u64,
     ) -> Result<(), LowerError> {
-        let depth = self.value_region(val);
-        Regions::check(depth, self.regions.slots.get(dst_ptr).copied().unwrap_or(0))?;
-        self.regions.mark(dst_ptr, depth);
+        let src = self.value_region(val);
+        let why = if self.ret_out_ptr.as_deref() == Some(dst_ptr) {
+            "it is returned"
+        } else {
+            "it is stored in a variable that lives longer"
+        };
+        let slot = self.regions.slot(dst_ptr);
+        self.regions.check_depth(src, slot, why);
+        if src != regions::Origin::Static {
+            let holds_views = self.index.holds_views(&val.ty());
+            self.regions.mark_value(dst_ptr, src, holds_views);
+        }
         match val {
             LoweredVal::Unit => Ok(()),
             LoweredVal::StrConst(text) => {
@@ -1555,7 +1578,9 @@ impl<'a> FnLowerer<'a> {
             }
             _ if ty.is_aggregate() => {
                 let dst = self.alloc_aggregate("agg_cp", ty)?;
-                self.regions.mark(&dst, self.regions.origin(src_ptr));
+                let src = self.regions.origin(src_ptr);
+                let holds_views = self.index.holds_views(ty);
+                self.regions.mark_value(&dst, src, holds_views);
                 if matches!(
                     ty,
                     ResolvedTy::Slice(_) | ResolvedTy::Str | ResolvedTy::Bytes
@@ -1672,11 +1697,16 @@ impl<'a> FnLowerer<'a> {
         let saved_closures = self.closures.clone();
         self.regions.scopes.push(None);
         self.regions.file_owners.push(Vec::new());
+        let at = self.regions.at;
         for st in &blk.stmts {
             if self.terminated {
                 break;
             }
+            self.regions.at = st.span;
             self.lower_stmt(st)?;
+        }
+        if let Some(tail) = &blk.tail {
+            self.regions.at = tail.span;
         }
         let res = if self.terminated {
             LoweredVal::Unit
@@ -1689,9 +1719,12 @@ impl<'a> FnLowerer<'a> {
         self.closures = saved_closures;
         let outer = self.regions.scopes.len() - 1;
         if !self.terminated {
-            Regions::check(self.value_region(&res), outer)?;
+            let src = self.value_region(&res);
+            self.regions
+                .check_depth(src, outer, "it is the value of the block that owns it");
             self.drop_scopes_from(outer);
         }
+        self.regions.at = at;
         self.regions.scopes.pop();
         self.regions.file_owners.pop();
         Ok(res)
@@ -1741,7 +1774,8 @@ impl<'a> FnLowerer<'a> {
                     });
                     self.init_stack_header(&ptr_local, base, cap.clone());
                     self.own_stack_resources(&ptr_local, cap);
-                    self.regions.mark(&ptr_local, self.regions.scopes.len());
+                    let owner = self.regions.scope_origin(&format!("pool `{name}`"));
+                    self.regions.mark(&ptr_local, owner);
                     self.vars.insert(
                         name.clone(),
                         VarBinding {
@@ -1763,7 +1797,8 @@ impl<'a> FnLowerer<'a> {
                     buf_words,
                     cap_bytes,
                 });
-                self.regions.mark(&pool_dst, self.regions.scopes.len());
+                let owner = self.regions.scope_origin(&format!("pool `{name}`"));
+                self.regions.mark(&pool_dst, owner);
                 self.own_stack_resources(&pool_dst, MirOperand::ConstI64(cap_bytes as i64));
                 self.vars.insert(
                     name.clone(),
@@ -2024,10 +2059,7 @@ impl<'a> FnLowerer<'a> {
                         return Err(err("aggregate element requires simple assignment"));
                     };
                     Self::check_element_type(&elem_ty, &final_val)?;
-                    Regions::check(
-                        self.value_region(&final_val),
-                        self.expression_region(slice_expr),
-                    )?;
+                    self.store_through(slice_expr, &final_val, Some(value));
                     return self.store_val_into_words(&final_val, &addr, 0);
                 }
                 let rhs = self.lower_expr(value, Some(&elem_ty))?;
@@ -2295,8 +2327,22 @@ impl<'a> FnLowerer<'a> {
         expr: &Expr,
         expected: Option<&ResolvedTy>,
     ) -> Result<LoweredVal, LowerError> {
-        let value = self.lower_expr_inner(expr, expected)?;
+        let at = std::mem::replace(&mut self.regions.at, expr.span);
+        let mut value = self.lower_expr_inner(expr, expected)?;
         self.record_region(expr, &value)?;
+        // Wherever a `dyn` is expected, a struct must become a fat pointer before it is stored.
+        if let Some(ResolvedTy::DynSpec(spec)) = expected
+            && matches!(value.ty(), ResolvedTy::Struct { .. })
+        {
+            value = self.coerce_to_dyn(value, spec, false)?;
+            if let LoweredVal::AggregatePtr { ptr_local, .. } = &value {
+                let id = self.regions.id(ptr_local);
+                self.regions
+                    .expressions
+                    .insert((expr.span.start, expr.span.end), id);
+            }
+        }
+        self.regions.at = at;
         if !self.terminated
             && let Some(ty) = expected
         {
@@ -2633,7 +2679,10 @@ impl<'a> FnLowerer<'a> {
                 let mut vals = Vec::with_capacity(elems.len());
                 let mut tys = Vec::with_capacity(elems.len());
                 for (i, e) in elems.iter().enumerate() {
-                    let ev = self.lower_expr(e, expected_elems.and_then(|ts| ts.get(i)))?;
+                    let mut ev = self.lower_expr(e, expected_elems.and_then(|ts| ts.get(i)))?;
+                    if let LoweredVal::StrConst(text) = &ev {
+                        ev = self.materialize_str_const(text)?;
+                    }
                     tys.push(ev.ty());
                     vals.push(ev);
                 }
@@ -3969,6 +4018,7 @@ impl<'a> FnLowerer<'a> {
 
         self.terminate(MirTerminator::Jump(hdr_bb.clone()));
         self.start_block(hdr_bb.clone());
+        self.regions.loop_start();
         let cval = self.lower_expr(cond, Some(&ResolvedTy::Int(IntKind::Bool)))?;
         let LoweredVal::Scalar { op: cop, .. } = cval else {
             return Err(err("`while` condition must be scalar/bool"));
@@ -3989,6 +4039,7 @@ impl<'a> FnLowerer<'a> {
         if !self.terminated {
             self.terminate(MirTerminator::Jump(hdr_bb));
         }
+        self.regions.loop_end();
         self.loop_stack.pop();
 
         self.start_block(exit_bb);
@@ -4049,12 +4100,14 @@ impl<'a> FnLowerer<'a> {
         );
         self.loop_stack
             .push((step_bb.clone(), exit_bb.clone(), self.regions.scopes.len()));
+        self.regions.loop_start();
         self.start_block(body_bb);
         self.emit_coop_checkpoint();
         let _ = self.lower_block(body, None)?;
         if !self.terminated {
             self.terminate(MirTerminator::Jump(step_bb.clone()));
         }
+        self.regions.loop_end();
         self.loop_stack.pop();
         self.vars = saved_vars;
 
@@ -4206,117 +4259,8 @@ impl<'a> FnLowerer<'a> {
                         else_bb: fail_bb.clone(),
                     });
 
-                    // Enter body_bb and bind payload patterns (including nested variant patterns!)
                     self.start_block(body_bb.clone());
-                    let mut off = 1u64;
-                    let mut nested_mismatch = false;
-                    for (subpat, fty) in args.iter().zip(field_tys.iter()) {
-                        let fval = self.load_val_from_words(ptr_local, off, fty)?;
-                        off += self.index.word_count(fty)?;
-                        match subpat {
-                            Pattern::Wildcard(_) => {}
-                            Pattern::Ident(..) | Pattern::MutIdent(..) | Pattern::Tuple(..) => {
-                                self.bind_pattern(subpat, fval, Some(fty))?;
-                            }
-                            Pattern::Variant {
-                                path: spath,
-                                args: sargs,
-                                ..
-                            } => {
-                                // Support nested variant pattern like `Err(ReserveErr::Insufficient(a))`
-                                if let LoweredVal::AggregatePtr {
-                                    ptr_local: inner_ptr,
-                                    ty:
-                                        ResolvedTy::Enum {
-                                            name: iname,
-                                            type_args: itargs,
-                                        },
-                                } = fval
-                                {
-                                    let ivname = spath.last_ident();
-                                    let ivars = self.index.enum_variants(&iname, &itargs)?;
-                                    let (itag, _, iftys) = ivars
-                                        .into_iter()
-                                        .find(|(_, vn, _)| vn == ivname)
-                                        .ok_or_else(|| {
-                                            err(format!("enum `{iname}` has no variant `{ivname}`"))
-                                        })?;
-                                    let ltag = self.fresh_local("ntag", MirType::I64);
-                                    self.emit(MirStmt::LoadI64 {
-                                        dst: ltag.clone(),
-                                        base: inner_ptr.clone(),
-                                        idx: MirOperand::ConstI64(0),
-                                        bounds_proven: true,
-                                    });
-                                    let ok_nested = self.fresh_bb("nested_ok");
-                                    self.terminate(MirTerminator::BranchCmp {
-                                        lhs: MirOperand::Local(ltag),
-                                        cmp: MirCmp::Eq,
-                                        rhs: MirOperand::ConstI64(itag),
-                                        then_bb: ok_nested.clone(),
-                                        else_bb: fail_bb.clone(),
-                                    });
-                                    self.start_block(ok_nested);
-                                    let mut ioff = 1u64;
-                                    for (np, nfty) in sargs.iter().zip(iftys.iter()) {
-                                        let nfval =
-                                            self.load_val_from_words(&inner_ptr, ioff, nfty)?;
-                                        ioff += self.index.word_count(nfty)?;
-                                        self.bind_pattern(np, nfval, Some(nfty))?;
-                                    }
-                                    nested_mismatch = true;
-                                } else {
-                                    return Err(err("nested variant pattern on non-enum"));
-                                }
-                            }
-                            Pattern::IntLit(s, _) => {
-                                if fval.ty().is_int128() {
-                                    let lit = self.lower_i128_literal(s, fval.ty())?;
-                                    let eq = self.lower_i128_cmp(MirCmp::Eq, &fval, &lit)?;
-                                    let LoweredVal::Scalar { op: eq_op, .. } = eq else {
-                                        unreachable!()
-                                    };
-                                    let ok_n = self.fresh_bb("lit_ok");
-                                    self.terminate(MirTerminator::BranchCmp {
-                                        lhs: eq_op,
-                                        cmp: MirCmp::Ne,
-                                        rhs: MirOperand::ConstI64(0),
-                                        then_bb: ok_n.clone(),
-                                        else_bb: fail_bb.clone(),
-                                    });
-                                    self.start_block(ok_n);
-                                    nested_mismatch = true;
-                                } else if let LoweredVal::Scalar { op: fop, .. } = fval {
-                                    let n = s.replace('_', "").parse::<i64>().unwrap_or(0);
-                                    let ok_n = self.fresh_bb("lit_ok");
-                                    self.terminate(MirTerminator::BranchCmp {
-                                        lhs: fop,
-                                        cmp: MirCmp::Eq,
-                                        rhs: MirOperand::ConstI64(n),
-                                        then_bb: ok_n.clone(),
-                                        else_bb: fail_bb.clone(),
-                                    });
-                                    self.start_block(ok_n);
-                                    nested_mismatch = true;
-                                }
-                            }
-                            Pattern::BoolLit(b, _) => {
-                                if let LoweredVal::Scalar { op: fop, .. } = fval {
-                                    let ok_b = self.fresh_bb("bool_ok");
-                                    self.terminate(MirTerminator::BranchCmp {
-                                        lhs: fop,
-                                        cmp: MirCmp::Eq,
-                                        rhs: MirOperand::ConstI64(if *b { 1 } else { 0 }),
-                                        then_bb: ok_b.clone(),
-                                        else_bb: fail_bb.clone(),
-                                    });
-                                    self.start_block(ok_b);
-                                    nested_mismatch = true;
-                                }
-                            }
-                        }
-                    }
-                    let _ = nested_mismatch;
+                    self.match_payload(args, ptr_local, &field_tys, &fail_bb)?;
                     let arm_val = self.lower_expr(&arm.body, res_ty.as_ref())?;
                     self.store_match_arm_result(
                         arm_val,
@@ -4347,8 +4291,14 @@ impl<'a> FnLowerer<'a> {
             self.vars = saved_vars;
         }
 
-        // Fallthrough unreachable block (if exhaustive match fell through, jump to join)
+        // No arm matched. There is no result to read, so this must not reach the join block.
         self.start_block(next_test_bb);
+        if !matches!(
+            arms.last().map(|arm| &arm.pattern),
+            Some(Pattern::Wildcard(_) | Pattern::Ident(..) | Pattern::MutIdent(..))
+        ) {
+            self.emit(MirStmt::Trap { code: 108 });
+        }
         if any_reaches_join {
             self.terminate(MirTerminator::Jump(join_bb.clone()));
             self.start_block(join_bb);
@@ -4369,6 +4319,80 @@ impl<'a> FnLowerer<'a> {
         } else {
             Ok(LoweredVal::Unit)
         }
+    }
+
+    /// Tests and binds the payload of a variant whose tag already matched, at any depth, as in
+    /// `Err(Kind(LineTooLong))`. A mismatch jumps to `fail_bb`; otherwise lowering continues in
+    /// a block where every name is bound.
+    fn match_payload(
+        &mut self,
+        patterns: &[Pattern],
+        payload: &str,
+        types: &[ResolvedTy],
+        fail_bb: &str,
+    ) -> Result<(), LowerError> {
+        let mut off = 1u64;
+        for (pattern, ty) in patterns.iter().zip(types) {
+            let value = self.load_val_from_words(payload, off, ty)?;
+            off += self.index.word_count(ty)?;
+            let matched = match pattern {
+                Pattern::Wildcard(_) => continue,
+                Pattern::Ident(..) | Pattern::MutIdent(..) | Pattern::Tuple(..) => {
+                    self.bind_pattern(pattern, value, Some(ty))?;
+                    continue;
+                }
+                Pattern::Variant { path, args, .. } => {
+                    let LoweredVal::AggregatePtr {
+                        ptr_local,
+                        ty: ResolvedTy::Enum { name, type_args },
+                    } = value
+                    else {
+                        return Err(err("nested variant pattern on non-enum"));
+                    };
+                    let variant = path.last_ident();
+                    let (tag, _, fields) = self
+                        .index
+                        .enum_variants(&name, &type_args)?
+                        .into_iter()
+                        .find(|(_, v, _)| v == variant)
+                        .ok_or_else(|| err(format!("enum `{name}` has no variant `{variant}`")))?;
+                    let actual = self.word(&ptr_local, 0);
+                    let same = self.compare(actual, MirCmp::Eq, MirOperand::ConstI64(tag));
+                    let inner = self.fresh_bb("nested_ok");
+                    self.branch(same, &inner, fail_bb);
+                    self.start_block(inner);
+                    self.match_payload(args, &ptr_local, &fields, fail_bb)?;
+                    continue;
+                }
+                Pattern::IntLit(raw, _) if value.ty().is_int128() => {
+                    let literal = self.lower_i128_literal(raw, value.ty())?;
+                    let LoweredVal::Scalar { op, .. } =
+                        self.lower_i128_cmp(MirCmp::Eq, &value, &literal)?
+                    else {
+                        unreachable!()
+                    };
+                    op
+                }
+                Pattern::IntLit(..) | Pattern::BoolLit(..) => {
+                    let LoweredVal::Scalar { op, .. } = value else {
+                        return Err(err("literal pattern requires a scalar payload"));
+                    };
+                    let expected = match pattern {
+                        Pattern::IntLit(raw, _) => raw
+                            .replace('_', "")
+                            .parse::<i64>()
+                            .map_err(|_| err(format!("invalid int pattern `{raw}`")))?,
+                        Pattern::BoolLit(b, _) => i64::from(*b),
+                        _ => unreachable!(),
+                    };
+                    self.compare(op, MirCmp::Eq, MirOperand::ConstI64(expected))
+                }
+            };
+            let next = self.fresh_bb("lit_ok");
+            self.branch(matched, &next, fail_bb);
+            self.start_block(next);
+        }
+        Ok(())
     }
 
     fn store_match_arm_result(
@@ -4470,6 +4494,12 @@ impl<'a> FnLowerer<'a> {
             && let Some(err_ty) = type_args.get(1)
         {
             let err_words = self.index.word_count(err_ty)?;
+            if self.index.contains_view(err_ty) {
+                let src = self.regions.failure(&ptr_local);
+                self.regions
+                    .check_depth(src, self.regions.slot(&out_ptr), "`?` returns it");
+                self.regions.mark(&out_ptr, src);
+            }
             for w in 0..err_words {
                 let tmp = self.fresh_local("err_cp", MirType::I64);
                 self.emit(MirStmt::LoadI64 {
@@ -4664,7 +4694,17 @@ impl<'a> FnLowerer<'a> {
                 Some(value) => value,
                 None => self.lower_expr(&a.expr, Some(fty))?,
             };
+            if enum_name == "Result" {
+                // A nested `Result` keeps its own `Err`, so only a plain payload is exempt.
+                let plain = variant_name == "Ok" && !self.index.holds_result(fty);
+                self.regions.wrap = Some(if plain {
+                    regions::Wrap::Ok
+                } else {
+                    regions::Wrap::Err
+                });
+            }
             self.store_val_into_words(&av, &ptr, off)?;
+            self.regions.wrap = None;
             off += self.index.word_count(fty)?;
         }
         Ok(LoweredVal::AggregatePtr {
@@ -4679,6 +4719,7 @@ impl<'a> FnLowerer<'a> {
         args: &[CallArg],
         expected: Option<&ResolvedTy>,
     ) -> Result<LoweredVal, LowerError> {
+        let call_site = (self.regions.at.start, self.regions.at.end);
         // 0. Zero-allocation inline closure invocation (`let f = |x| ...; f(a)`)
         if let ExprKind::Ident(fname) = &callee.kind
             && let Some(closure) = self.closures.get(fname).cloned()
@@ -4704,6 +4745,7 @@ impl<'a> FnLowerer<'a> {
             self.std_code = saved_std;
             self.vars = saved_vars;
             self.closures = saved_closures;
+            self.regions.resolved.insert(call_site);
             return res;
         }
 
@@ -4806,6 +4848,11 @@ impl<'a> FnLowerer<'a> {
                 return self.lower_expr(recv_expr, expected);
             }
 
+            // A box read from a slice, `table[i].run(n)` or `table[i].cmd.run(n)`.
+            if let Some(ResolvedTy::DynSpec(spec_name)) = self.peek_element_ty(recv_expr) {
+                return self.lower_dyn_method_call(recv_expr, &spec_name, &method_name, args);
+            }
+
             // Fixed pool (`ArenaPool` / `SlicePool` / `SlotPool`), `Bytes`/`Str`, and `dyn Spec` methods
             if let Some(rty) = self.peek_expr_resolved_ty(recv_expr) {
                 match rty {
@@ -4813,6 +4860,7 @@ impl<'a> FnLowerer<'a> {
                         let (base, offset, _) = self.resolve_field_lvalue(recv_expr)?;
                         let header =
                             self.ptr_offset(&base, MirOperand::ConstI64((offset * 8) as i64));
+                        self.regions.alias(&header, &base);
                         return self.pool_method(&header, kind, &elem, typed, &method_name, args);
                     }
                     ResolvedTy::Str | ResolvedTy::Bytes
@@ -4915,7 +4963,6 @@ impl<'a> FnLowerer<'a> {
                         ..
                     })
                 );
-                let mut receiver_slot = None;
                 let mut scalar_writeback = None;
                 let normalized_recv_ty = if recv_ty == ResolvedTy::StrLit {
                     ResolvedTy::Str
@@ -4924,15 +4971,9 @@ impl<'a> FnLowerer<'a> {
                 };
                 let ptr = if mutable && temporary.is_none() && normalized_recv_ty.is_aggregate() {
                     let (base, offset, _) = self.resolve_field_lvalue(recv_expr)?;
-                    if self.index.contains_view(&normalized_recv_ty)
-                        && !matches!(
-                            &normalized_recv_ty,
-                            ResolvedTy::Struct { name, .. } if trout_check::linear_handle(name)
-                        )
-                    {
-                        receiver_slot = Some(self.regions.slots.get(&base).copied().unwrap_or(0));
-                    }
-                    self.ptr_offset(&base, MirOperand::ConstI64((offset * 8) as i64))
+                    let ptr = self.ptr_offset(&base, MirOperand::ConstI64((offset * 8) as i64));
+                    self.regions.alias(&ptr, &base);
+                    ptr
                 } else if mutable && temporary.is_none() {
                     if let ExprKind::Ident(vname) = &recv_expr.kind
                         && let Some(b) = self.vars.get(vname).cloned()
@@ -4970,16 +5011,10 @@ impl<'a> FnLowerer<'a> {
                     args,
                     &method_type_args,
                     &Self::call_effects(callee),
-                    Some((ptr, normalized_recv_ty)),
+                    Some((ptr, normalized_recv_ty, regions::value_name(recv_expr))),
                 )?;
                 if let Some((b, slot)) = scalar_writeback {
                     self.write_back(vec![(b, slot)])?;
-                }
-                // Like a named mutable aggregate, self can retain a view passed to the call.
-                if let Some(depth) = receiver_slot {
-                    for arg in args {
-                        Regions::check(self.expression_region(&arg.expr), depth)?;
-                    }
                 }
                 return Ok(result);
             }
@@ -5245,14 +5280,18 @@ impl<'a> FnLowerer<'a> {
         match &callee.kind {
             ExprKind::Ident(n) => {
                 if let Some(ename) = self.index.variant_enum(n, expected, self.std_code)? {
-                    return self.construct_variant(&ename, n, args, expected);
+                    let value = self.construct_variant(&ename, n, args, expected);
+                    self.regions.resolved.insert(call_site);
+                    return value;
                 }
             }
             ExprKind::Path(p) if p.segments.len() == 2 => {
                 let ename = &p.segments[p.segments.len() - 2].name;
                 let vname = &p.segments[p.segments.len() - 1].name;
                 if ename == "Option" || ename == "Result" || self.index.enums.contains_key(ename) {
-                    return self.construct_variant(ename, vname, args, expected);
+                    let value = self.construct_variant(ename, vname, args, expected);
+                    self.regions.resolved.insert(call_site);
+                    return value;
                 }
             }
             _ => {}
@@ -5287,6 +5326,27 @@ impl<'a> FnLowerer<'a> {
         )
     }
 
+    fn flow_arg(
+        &mut self,
+        local: &str,
+        ty: &ResolvedTy,
+        mutable: bool,
+        name: Option<String>,
+    ) -> regions::Arg {
+        let place = if *ty == ResolvedTy::StackPool {
+            regions::Place::Opaque
+        } else if mutable {
+            regions::Place::Slot
+        } else {
+            regions::Place::Copy
+        };
+        regions::Arg {
+            local: self.index.contains_view(ty).then(|| self.regions.id(local)),
+            place,
+            name,
+        }
+    }
+
     fn call_effects(callee: &Expr) -> Vec<String> {
         match &callee.kind {
             ExprKind::Bracket { items, .. } => items
@@ -5306,8 +5366,9 @@ impl<'a> FnLowerer<'a> {
         args: &[CallArg],
         explicit: &[ResolvedTy],
         explicit_effects: &[String],
-        receiver: Option<(String, ResolvedTy)>,
+        receiver: Option<(String, ResolvedTy, Option<String>)>,
     ) -> Result<LoweredVal, LowerError> {
+        let call_site = (self.regions.at.start, self.regions.at.end);
         let tmpl = self
             .index
             .fns
@@ -5326,7 +5387,9 @@ impl<'a> FnLowerer<'a> {
         let mut call_subst =
             explicit_bindings(fn_name, sig.declared_generics(), explicit).map_err(err)?;
         let mut mir_args = Vec::new();
-        if let (Some(formal), Some((ptr, actual))) = (&tmpl.receiver_type, receiver) {
+        // One entry per MIR argument, describing what the callee could keep in it.
+        let mut flow: Vec<regions::Arg> = Vec::new();
+        if let (Some(formal), Some((ptr, actual, name))) = (&tmpl.receiver_type, receiver) {
             infer_type_arguments(
                 formal,
                 &actual,
@@ -5340,6 +5403,14 @@ impl<'a> FnLowerer<'a> {
                     "receiver type does not match impl for `{fn_name}`"
                 )));
             }
+            let mutable = matches!(
+                sig.params.first(),
+                Some(Param::Receiver {
+                    mode: ParamMode::Mut,
+                    ..
+                })
+            );
+            flow.push(self.flow_arg(&ptr, &actual, mutable, name));
             mir_args.push((MirOperand::Local(ptr), MirType::PtrI64));
         }
 
@@ -5426,6 +5497,12 @@ impl<'a> FnLowerer<'a> {
                         && matches!(pb.ty, ResolvedTy::StackPool | ResolvedTy::Chunk)
                     {
                         let header = self.pool_header(&pb);
+                        flow.push(self.flow_arg(
+                            &header,
+                            &ResolvedTy::StackPool,
+                            true,
+                            Some(pvar.clone()),
+                        ));
                         mir_args.push((MirOperand::Local(header), MirType::PoolPtr));
                         continue;
                     }
@@ -5444,6 +5521,7 @@ impl<'a> FnLowerer<'a> {
                                 .cloned()
                                 .ok_or_else(|| err(format!("unknown mut arg `{vname}`")))?;
                             Self::validate_type(&pty, &b.ty)?;
+                            flow.push(self.flow_arg(&b.mir_name, &pty, true, Some(vname.clone())));
                             if let ResolvedTy::DynSpec(ref spec_name) = pty
                                 && !matches!(b.ty, ResolvedTy::DynSpec(_))
                             {
@@ -5501,8 +5579,11 @@ impl<'a> FnLowerer<'a> {
                             // MVS value semantics: pass fresh stack copy for `in` aggregate!
                             let copy_ptr = self.alloc_aggregate("arg_cp", &pty)?;
                             self.store_val_into_words(&av, &copy_ptr, 0)?;
+                            let name = regions::value_name(&a.expr);
+                            flow.push(self.flow_arg(&copy_ptr, &pty, false, name));
                             mir_args.push((MirOperand::Local(copy_ptr), MirType::PtrI64));
                         } else if let LoweredVal::Scalar { op, .. } = self.snapshot(av)? {
+                            flow.push(regions::Arg::scalar());
                             mir_args.push((op, pty.scalar_mir_type()));
                         } else {
                             return Err(err("expected scalar argument"));
@@ -5568,20 +5649,24 @@ impl<'a> FnLowerer<'a> {
                     span,
                 };
             }
+            let file = std::mem::replace(&mut self.regions.file, tmpl.file);
             let library = std::mem::replace(&mut self.channel_library, tmpl.channel_library);
             let std_code = std::mem::replace(&mut self.std_code, tmpl.std_code);
             let result =
                 self.inline_async(&decl, call_subst, mir_args, closure_bindings, callee_ret_ty);
             self.std_code = std_code;
             self.channel_library = library;
+            self.regions.file = file;
+            self.regions.resolved.insert(call_site);
             let result = result?;
             self.write_back(mut_scalar_writebacks)?;
             return Ok(result);
         }
-        let capture_depth = self.pass_captures(
+        self.pass_captures(
             &mut closure_bindings,
             args,
             &mut mir_args,
+            &mut flow,
             &mut mut_scalar_writebacks,
         )?;
         let closure_tag = if closure_bindings.is_empty() {
@@ -5598,6 +5683,7 @@ impl<'a> FnLowerer<'a> {
                 .enqueue_mono(fn_name.to_owned(), type_args, closure_bindings, closure_tag);
 
         self.pass_mapping_owner(&callee_ret_ty, &mut mir_args);
+        let callee_name = callee_export.clone();
         let result_val = if callee_ret_ty.is_aggregate() {
             let out_ptr = self.alloc_aggregate("call_ret", &callee_ret_ty)?;
             mir_args.push((MirOperand::Local(out_ptr.clone()), MirType::PtrI64));
@@ -5632,11 +5718,20 @@ impl<'a> FnLowerer<'a> {
         };
 
         self.write_back(mut_scalar_writebacks)?;
+        let mut result = None;
         if let LoweredVal::AggregatePtr { ptr_local, ty } = &result_val
             && self.index.contains_view(ty)
         {
-            self.regions.mark(ptr_local, capture_depth);
+            result = Some(ptr_local.as_str());
+            // Mappings a result owns are released by the scope that receives it.
+            if self.index.owns_pool(ty) && !self.index.owns_pool(&self.ret_ty) {
+                let owner = self.regions.scope_origin("");
+                self.regions.mark(ptr_local, owner);
+            }
         }
+        self.regions
+            .call(&callee_name, &tmpl.decl.sig.name, flow, result);
+        self.regions.resolved.insert(call_site);
         Ok(result_val)
     }
 
@@ -5726,7 +5821,12 @@ impl<'a> FnLowerer<'a> {
         let init_val = self.lower_expr(&args[1].expr, type_args.first())?;
         let elem_ty = type_args.first().cloned().unwrap_or_else(|| init_val.ty());
         Self::check_element_type(&elem_ty, &init_val)?;
-        Regions::check(self.value_region(&init_val), self.regions.origin(pool_mir))?;
+        let src = self.value_region(&init_val);
+        self.regions.check_backing(
+            src,
+            pool_mir,
+            "it initializes a slice whose pool lives longer",
+        );
         let width = self.element_bytes(&elem_ty)?;
         let len_loc = self.fresh_local("al_len", MirType::I64);
         self.emit(MirStmt::Assign {
@@ -5931,6 +6031,28 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    /// The type of an expression that reads a slice element. Unlike a place, it cannot be
+    /// assigned through, so callers that need an address must not use this.
+    fn peek_element_ty(&self, expr: &Expr) -> Option<ResolvedTy> {
+        match &expr.kind {
+            ExprKind::Grouped(inner) => self.peek_element_ty(inner),
+            ExprKind::Bracket { target, .. } => match self
+                .peek_expr_resolved_ty(target)
+                .or_else(|| self.peek_element_ty(target))?
+            {
+                ResolvedTy::Slice(elem) => Some(*elem),
+                _ => None,
+            },
+            ExprKind::Field { target, name } => {
+                let parent = self.peek_element_ty(target)?;
+                self.field_offset_and_ty(&parent, name)
+                    .ok()
+                    .map(|(_, ty)| ty)
+            }
+            _ => None,
+        }
+    }
+
     fn argument_type(&self, expr: &Expr) -> Option<ResolvedTy> {
         match &expr.kind {
             ExprKind::Grouped(x) => self.argument_type(x),
@@ -5986,10 +6108,18 @@ impl<'a> FnLowerer<'a> {
             };
             let copy = self.alloc_aggregate("dyn_val", &sty)?;
             self.store_val_into_words(&LoweredVal::AggregatePtr { ptr_local, ty: sty }, &copy, 0)?;
+            // The copy is a stack slot of this function, whichever block it is made in.
+            let owner = self
+                .regions
+                .scope_origin_at(1, "a copy on this function's stack");
+            self.regions.mark(&copy, owner);
             copy
         };
         let dty = ResolvedTy::DynSpec(spec_name.to_string());
         let fat = self.alloc_aggregate("dyn_fat", &dty)?;
+        if in_place {
+            self.regions.alias(&fat, &data_ptr);
+        }
         self.emit(MirStmt::StoreI64 {
             base: fat.clone(),
             idx: MirOperand::ConstI64(0),
@@ -6150,6 +6280,7 @@ impl<'a> FnLowerer<'a> {
         method_name: &str,
         args: &[CallArg],
     ) -> Result<LoweredVal, LowerError> {
+        let call_site = (self.regions.at.start, self.regions.at.end);
         let impls = self.index.dyn_implementors(spec_name);
         if impls.is_empty() {
             return Err(err(format!(
@@ -6180,6 +6311,12 @@ impl<'a> FnLowerer<'a> {
         };
         let tag_loc = self.fresh_local("dyn_tag", MirType::I64);
         let data_ptr = self.fresh_local("dyn_data", MirType::PtrI64);
+        self.regions.alias(&data_ptr, &fat_ptr);
+        let mut flow = vec![regions::Arg {
+            local: Some(self.regions.id(&fat_ptr)),
+            place: regions::Place::Copy,
+            name: regions::value_name(recv_expr),
+        }];
         self.emit(MirStmt::LoadI64 {
             dst: tag_loc.clone(),
             base: fat_ptr.clone(),
@@ -6201,6 +6338,7 @@ impl<'a> FnLowerer<'a> {
             match ty {
                 ParamType::StackPool => {
                     let pmir = self.extract_pool_arg(a, method_name)?;
+                    flow.push(self.flow_arg(&pmir, &ResolvedTy::StackPool, true, None));
                     extra_args.push((MirOperand::Local(pmir), MirType::PoolPtr));
                 }
                 ParamType::Type(te) => {
@@ -6210,6 +6348,7 @@ impl<'a> FnLowerer<'a> {
                             && let Some(b) = self.vars.get(vname).cloned()
                         {
                             Self::validate_type(&pty, &b.ty)?;
+                            flow.push(self.flow_arg(&b.mir_name, &pty, true, Some(vname.clone())));
                             extra_args.push((MirOperand::Local(b.mir_name), MirType::PtrI64));
                         } else {
                             return Err(err("`mut` argument in dyn call must be a variable"));
@@ -6219,8 +6358,11 @@ impl<'a> FnLowerer<'a> {
                         if pty.is_aggregate() {
                             let cp = self.alloc_aggregate("darg_cp", &pty)?;
                             self.store_val_into_words(&av, &cp, 0)?;
+                            let name = regions::value_name(&a.expr);
+                            flow.push(self.flow_arg(&cp, &pty, false, name));
                             extra_args.push((MirOperand::Local(cp), MirType::PtrI64));
                         } else if let LoweredVal::Scalar { op, .. } = av {
+                            flow.push(regions::Arg::scalar());
                             extra_args.push((op, pty.scalar_mir_type()));
                         }
                     }
@@ -6261,6 +6403,11 @@ impl<'a> FnLowerer<'a> {
             let callee_export = self
                 .index
                 .enqueue_mono(fn_key, Vec::new(), BTreeMap::new(), None);
+            let result = agg_ret_ptr
+                .as_deref()
+                .filter(|_| self.index.contains_view(&ret_ty));
+            self.regions
+                .call(&callee_export, method_name, flow.clone(), result);
             let call_bb = self.fresh_bb(&format!("dyn_call_{sname}"));
             let fail_bb = self.fresh_bb(&format!("dyn_chk_{}", i + 1));
 
@@ -6307,6 +6454,7 @@ impl<'a> FnLowerer<'a> {
         self.terminate(MirTerminator::Jump(join_bb.clone()));
 
         self.start_block(join_bb);
+        self.regions.resolved.insert(call_site);
         if let Some(ptr) = agg_ret_ptr {
             Ok(LoweredVal::AggregatePtr {
                 ptr_local: ptr,
@@ -6547,6 +6695,9 @@ fn lower_single_fn(
         None => ResolvedTy::Unit,
     };
 
+    // A dot cannot occur in a source identifier, so a parameter never takes the name of a
+    // generated local or block label.
+    let arg = |name: &str| format!("arg.{name}");
     let mut params = Vec::new();
     let mut vars = BTreeMap::new();
     let mut locals = BTreeMap::new();
@@ -6589,7 +6740,7 @@ fn lower_single_fn(
             } => {
                 let is_mut = *mode == ParamMode::Mut;
                 params.push(MirParam {
-                    name: name.clone(),
+                    name: arg(name),
                     ty: MirType::PoolPtr,
                     readonly: !is_mut,
                     noalias: NoAliasJustification::DisjointStackPool,
@@ -6597,7 +6748,7 @@ fn lower_single_fn(
                 vars.insert(
                     name.clone(),
                     VarBinding {
-                        mir_name: name.clone(),
+                        mir_name: arg(name),
                         ty: ResolvedTy::StackPool,
                         is_ptr_to_scalar: false,
                     },
@@ -6616,7 +6767,7 @@ fn lower_single_fn(
                 if pty.is_aggregate() {
                     let is_mut = *mode == ParamMode::Mut;
                     params.push(MirParam {
-                        name: name.clone(),
+                        name: arg(name),
                         ty: MirType::PtrI64,
                         readonly: !is_mut,
                         noalias: if is_mut {
@@ -6628,14 +6779,14 @@ fn lower_single_fn(
                     vars.insert(
                         name.clone(),
                         VarBinding {
-                            mir_name: name.clone(),
+                            mir_name: arg(name),
                             ty: pty,
                             is_ptr_to_scalar: false,
                         },
                     );
                 } else if *mode == ParamMode::Mut {
                     params.push(MirParam {
-                        name: name.clone(),
+                        name: arg(name),
                         ty: MirType::PtrI64,
                         readonly: false,
                         noalias: NoAliasJustification::MvsExclusiveMut,
@@ -6643,7 +6794,7 @@ fn lower_single_fn(
                     vars.insert(
                         name.clone(),
                         VarBinding {
-                            mir_name: name.clone(),
+                            mir_name: arg(name),
                             ty: pty,
                             is_ptr_to_scalar: true,
                         },
@@ -6651,7 +6802,7 @@ fn lower_single_fn(
                 } else {
                     let mty = pty.scalar_mir_type();
                     params.push(MirParam {
-                        name: name.clone(),
+                        name: arg(name),
                         ty: mty,
                         readonly: true,
                         noalias: NoAliasJustification::None,
@@ -6660,7 +6811,7 @@ fn lower_single_fn(
                     locals.insert(loc.clone(), mty);
                     entry_stmts.push(MirStmt::Assign {
                         dst: loc.clone(),
-                        val: MirOperand::Local(name.clone()),
+                        val: MirOperand::Local(arg(name)),
                     });
                     vars.insert(
                         name.clone(),
@@ -6732,18 +6883,35 @@ fn lower_single_fn(
         loop_stack: Vec::new(),
     };
 
-    if regions::is_std_aead_copy(&sig.name) {
-        for param in sig.params.iter().skip(1) {
-            if let Param::Named { name, .. } = param {
-                lowerer.regions.mark(name, 1);
+    lowerer.regions.file = tmpl.file;
+    for (i, p) in params.iter().enumerate() {
+        lowerer.regions.id(&p.name);
+        let ty = lowerer
+            .vars
+            .values()
+            .find(|v| v.mir_name == p.name)
+            .map(|v| v.ty.clone());
+        if let Some(ty) = ty {
+            if !lowerer.index.holds_views(&ty) {
+                lowerer.regions.seal(i);
+            }
+            if !lowerer.index.owns_resources(&ty) {
+                lowerer.regions.disown(i);
             }
         }
     }
-    let body_val = lowerer.lower_block(&tmpl.decl.body, Some(&ret_ty))?;
+    let body = &tmpl.decl.body;
+    lowerer.regions.at = body.tail.as_ref().map_or(body.span, |tail| tail.span);
+    let body_val = lowerer.lower_block(body, Some(&ret_ty))?;
     if !lowerer.terminated {
         lowerer.emit_return_val(body_val)?;
     }
     let locals_out = lowerer.locals.clone();
+    let result = lowerer.ret_out_ptr.clone();
+    let tape = lowerer
+        .regions
+        .finish(export_name, &tmpl.qname, &params, result.as_deref());
+    lowerer.index.tapes.push(tape);
     let blocks = lowerer.finish();
 
     Ok(MirFn {
@@ -6783,6 +6951,7 @@ fn assign_to_binop(op: AssignOp) -> BinOp {
 fn err(msg: impl Into<String>) -> LowerError {
     LowerError {
         message: msg.into(),
+        at: None,
     }
 }
 

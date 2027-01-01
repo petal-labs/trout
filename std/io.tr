@@ -19,6 +19,7 @@ pub enum ErrorKind {
     UnexpectedEof,
     Unsupported,
     PoolFull,
+    LineTooLong,
     Other,
 }
 
@@ -563,6 +564,10 @@ impl[R: Read] BufReader[R] {
         Ok(n)
     }
 
+    /// Reads one line, without its LF or CRLF. `max_len` counts bytes.
+    /// `Kind(LineTooLong)` and `Kind(InvalidData)` mean this line was consumed and
+    /// the next call starts at the next one. `IoPoolFull` may have consumed it too.
+    /// Any other error came from the device, so repeating the call may not help.
     pub fn read_line(mut self, mut p: @stack, max_len: i64) -> Result[Option[Str], IoError] @p ! Alloc(p) {
         if max_len < 0 {
             return Err(Kind(InvalidInput))
@@ -583,7 +588,7 @@ impl[R: Read] BufReader[R] {
                 }
                 self.pos = i + 1
                 if end - first > max_len {
-                    return Err(IoFailed)
+                    return Err(Kind(LineTooLong))
                 }
                 return match decode_text(mut p, self.buffer, first, end) {
                     Ok(s) => Ok(Some(s)),
@@ -638,12 +643,14 @@ impl[R: Read] BufReader[R] {
             next = self.next_byte()?
         }
         if too_long {
-            return Err(IoFailed)
+            return Err(Kind(LineTooLong))
         }
         let s = decode_text(mut p, line, 0, used)?
         Ok(Some(s))
     }
 
+    /// Like `read_line`, but copies the bytes to `dst` without checking that they are
+    /// UTF-8. `Kind(LineTooLong)` leaves the reader at the start of the next line.
     pub fn read_line_into(mut self, mut dst: Bytes) -> Result[Option[i64], IoError] {
         let mut next = self.next_byte()?
         match next {
@@ -685,7 +692,7 @@ impl[R: Read] BufReader[R] {
             next = self.next_byte()?
         }
         if too_long {
-            return Err(IoFailed)
+            return Err(Kind(LineTooLong))
         }
         Ok(Some(used))
     }
@@ -879,7 +886,7 @@ fn decode_text(mut p: @stack, data: Bytes, start: i64, end: i64) -> Result[Str, 
     match Str::from_bytes(mut p, used) {
         Ok(s) => Ok(s),
         Err(e) => match e {
-            Utf8Error::InvalidUtf8 => Err(IoFailed),
+            Utf8Error::InvalidUtf8 => Err(Kind(InvalidData)),
             Utf8Error::PoolFull => Err(IoPoolFull),
         },
     }
@@ -913,8 +920,9 @@ pub fn next_byte(mut r: Reader) -> Result[Option[u8], IoError] ! IO {
     r.next_byte()
 }
 
-// max_len counts UTF-8 bytes, excluding LF or CRLF. On overflow consume the
-// remainder of this line so the next call starts at the next line.
+/// Reads one line of standard input. `max_len` counts UTF-8 bytes, excluding LF or
+/// CRLF. `Kind(LineTooLong)` and `Kind(InvalidData)` consume the whole line, so the
+/// next call starts at the next one.
 pub fn read_line(mut p: @stack, mut r: Reader, max_len: i64) -> Result[Option[Str], IoError] @p ! IO, Alloc(p) {
     r.read_line(mut p, max_len)
 }
@@ -925,7 +933,7 @@ impl Reader {
             let mut b = self.buffer
             let n = core::io_stdin(mut b, 0)
             if n < 0 {
-                return Err(IoFailed)
+                return Err(error_from_code(n))
             }
             if n == 0 {
                 return Ok(None)
@@ -959,7 +967,7 @@ impl Reader {
                 }
                 self.pos = i + 1
                 if end - first > max_len {
-                    return Err(IoFailed)
+                    return Err(Kind(LineTooLong))
                 }
                 return match decode_text(mut p, self.buffer, first, end) {
                     Ok(s) => Ok(Some(s)),
@@ -968,7 +976,7 @@ impl Reader {
                             self.pos = first
                             Err(IoPoolFull)
                         },
-                        _ => Err(IoFailed),
+                        _ => Err(e),
                     },
                 }
             }
@@ -1014,7 +1022,7 @@ impl Reader {
             next = self.next_byte()?
         }
         if too_long {
-            return Err(IoFailed)
+            return Err(Kind(LineTooLong))
         }
         let s = decode_text(mut p, line, 0, used)?
         Ok(Some(s))

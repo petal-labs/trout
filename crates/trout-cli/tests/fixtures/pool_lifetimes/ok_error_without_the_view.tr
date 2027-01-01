@@ -1,0 +1,25 @@
+struct Fail {
+    what: Str,
+    code: i64,
+}
+
+fn checked[T](what: Str, r: Result[T, PoolFull]) -> Result[T, Fail] {
+    match r {
+        Ok(v) => Ok(v),
+        Err(_) => Err(Fail { what: what, code: 1 }),
+    }
+}
+
+fn size() -> Result[i64, Fail] {
+    pool p = StackPool::fixed(128)
+    let xs = checked("slice", p.try_alloc_slice[i64](3, 0))?
+    Ok(xs.len)
+}
+
+fn main() -> i64 ! IO {
+    match size() {
+        Ok(n) => println(n),
+        Err(e) => println(e.what),
+    }
+    0
+}

@@ -83,7 +83,7 @@ The starter program prints `hello:100`.
 
 ## Examples
 
-Explore [single-file programs](examples/runnable/) or try a starter app. [tgrep](examples/apps/tgrep/) searches files, [tjson](examples/apps/tjson/) filters JSON logs, [imgfilter](examples/apps/imgfilter/) processes images, and [sim_client](examples/apps/sim_client/) reproduces network failures with a fixed seed.
+Explore [single-file programs](examples/runnable/) or try a starter app. [tgrep](examples/apps/tgrep/) searches files, [tjson](examples/apps/tjson/) filters JSON logs, [imgfilter](examples/apps/imgfilter/) processes images, and [sim_client](examples/apps/sim_client/) reproduces network failures with a fixed seed. [todo](examples/apps/todo/) keeps a list in a JSON file, [logstat](examples/apps/logstat/) summarizes a web log, [uuids](examples/apps/uuids/) prints identifiers, [snip](examples/apps/snip/) shortens web addresses over HTTP, and [snake](examples/apps/snake/) is a terminal game.
 
 With a [development build](CONTRIBUTING.md#build-from-source), you can call a Trout function from Node.js or a browser (`wasm32-unknown-unknown`) or run a command with WASI Preview 1 (`wasm32-wasip1`). The same example runs both ways. [Run the WebAssembly examples](examples/wasm/)
 

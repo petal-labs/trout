@@ -296,10 +296,10 @@ impl FnLowerer<'_> {
         closures: &mut BTreeMap<String, Closure>,
         args: &[CallArg],
         params: &mut Vec<(MirOperand, MirType)>,
+        flow: &mut Vec<regions::Arg>,
         writebacks: &mut Vec<(VarBinding, String)>,
-    ) -> Result<usize, LowerError> {
+    ) -> Result<(), LowerError> {
         let mut slots = BTreeMap::new();
-        let mut depth = 0;
         let mut idx = 0usize;
         let mut err_out: Option<LowerError> = None;
         for c in closures.values_mut() {
@@ -316,7 +316,7 @@ impl FnLowerer<'_> {
                     ));
                     return;
                 }
-                depth = depth.max(self.regions.origin(&capture.mir_name));
+                flow.push(self.flow_arg(&capture.mir_name, &capture.ty, true, None));
                 let param = if capture.ty.is_aggregate()
                     || capture.is_ptr_to_scalar
                     || capture.ty == ResolvedTy::StackPool
@@ -349,6 +349,6 @@ impl FnLowerer<'_> {
                 return Err(e);
             }
         }
-        Ok(depth)
+        Ok(())
     }
 }

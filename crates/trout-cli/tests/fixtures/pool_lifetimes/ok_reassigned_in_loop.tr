@@ -1,0 +1,23 @@
+fn main() -> i64 {
+    let mut total = 0
+    let mut out = ""
+    for i in 0..3 {
+        let mut a = "lit"
+        out = a
+        pool q = StackPool::fixed(64)
+        let t = txt(mut q)
+        total = total + t.len
+        if i == 7 {
+            a = t
+            total = total + a.len
+        }
+    }
+    total + out.len
+}
+
+fn txt(mut q: @stack) -> Str @q ! Alloc(q) {
+    match Str::from_lit(mut q, "dangling") {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+}

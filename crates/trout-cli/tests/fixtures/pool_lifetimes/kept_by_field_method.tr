@@ -1,0 +1,31 @@
+struct In {
+    s: Str,
+}
+
+impl In {
+    fn put(mut self, s: Str) {
+        self.s = s
+    }
+}
+
+struct Out {
+    a: i64,
+    i: In,
+}
+
+fn main() -> i64 {
+    let mut o = Out { a: 1, i: In { s: "" } }
+    if true {
+        pool q = StackPool::fixed(64)
+        let t = txt(mut q)
+        o.i.put(t)
+    }
+    o.i.s.len
+}
+
+fn txt(mut q: @stack) -> Str @q ! Alloc(q) {
+    match Str::from_lit(mut q, "dangling") {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+}

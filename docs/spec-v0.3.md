@@ -203,6 +203,23 @@ To prevent inherently blocking host calls (such as `getaddrinfo` hostname resolu
 
 ---
 
+### 1.10 String escapes and argument lifetimes
+
+A string literal accepts these escapes. Any other character after a backslash is `E0002`.
+
+| Escape | Character |
+| --- | --- |
+| `\n`, `\r`, `\t` | Line feed, carriage return, tab |
+| `\\`, `\"` | Backslash, double quote |
+| `\xNN` | The character with this two-digit hexadecimal code, from `00` to `7F` |
+| `\u{H...}` | The Unicode scalar value with one to six hexadecimal digits: at most `10FFFF`, and not a surrogate |
+
+`\x` stops at `7F` so that a `Str` is always valid UTF-8. `trout fmt` keeps `\x` and `\u` as they are written.
+
+A call extends the required lifetime of an argument only if its callee retains that argument. The compiler infers this from the callee's body after specialization, through helpers, recursion and callbacks. A `dyn` call retains what any implementation retains. Three things count as retaining: returning the value, storing it in a `mut` parameter or a captured variable, and writing it to memory that another parameter points to. Copying it into a pool does not.
+
+---
+
 ## 2. Cross-OS Standalone Binary Linking (`trout build --bin --target`)
 
 Spec v0.2 supported cross-target object and LLVM IR emission (`trout build --target <triple>`). Spec v0.3 extends `trout build --bin --target <triple>` to full cross-OS standalone executable linking using `lld` (`ld.lld` / `ld64.lld`), freestanding target entry-stub compilation, and managed target sysroots + prebuilt `libtrout_rt.a`.

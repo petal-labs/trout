@@ -231,6 +231,58 @@ pub struct LexError {
     pub span: Span,
 }
 
+/// Decodes the `\u{...}` or `\xNN` escape whose backslash is at `start`. Returns the character
+/// and the offset just past the escape. `\x` stops at 7F so that a string stays valid UTF-8.
+fn code_point_escape(src: &str, start: usize) -> Result<(char, usize), LexError> {
+    let body = start + 2;
+    let rest = &src[body..];
+    let error = |len: usize, message: &str| LexError {
+        code: "E0002",
+        message: message.to_string(),
+        span: Span::new(start, body + len),
+    };
+    if src.as_bytes()[start + 1] == b'x' {
+        let len = rest
+            .bytes()
+            .take(2)
+            .take_while(u8::is_ascii_hexdigit)
+            .count();
+        return match u8::from_str_radix(&rest[..len], 16) {
+            Ok(n) if len == 2 && n <= 0x7F => Ok((n as char, body + 2)),
+            Ok(_) if len == 2 => Err(error(
+                2,
+                "`\\x` accepts 00 to 7F; use `\\u{...}` for other characters",
+            )),
+            _ => Err(error(len, "`\\x` needs exactly two hexadecimal digits")),
+        };
+    }
+    let digits = rest
+        .strip_prefix('{')
+        .map(|r| r.bytes().take_while(u8::is_ascii_hexdigit).count());
+    match digits {
+        Some(len) if (1..=6).contains(&len) && rest.as_bytes().get(len + 1) == Some(&b'}') => {
+            u32::from_str_radix(&rest[1..=len], 16)
+                .ok()
+                .and_then(char::from_u32)
+                .map(|ch| (ch, body + len + 2))
+                .ok_or_else(|| {
+                    error(
+                        len + 2,
+                        "`\\u{...}` needs a Unicode scalar value: at most 10FFFF and not a surrogate",
+                    )
+                })
+        }
+        Some(len) => Err(error(
+            len + 1,
+            "`\\u` needs one to six hexadecimal digits in braces, as in `\\u{1b}`",
+        )),
+        None => Err(error(
+            0,
+            "`\\u` needs one to six hexadecimal digits in braces, as in `\\u{1b}`",
+        )),
+    }
+}
+
 pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
     tokens(src).collect()
 }
@@ -495,11 +547,17 @@ fn scan(src: &str, offset: &mut usize) -> Result<Token, LexError> {
                             b't' => val.push('\t'),
                             b'\\' => val.push('\\'),
                             b'"' => val.push('"'),
-                            other => {
+                            b'u' | b'x' => {
+                                let (ch, end) = code_point_escape(src, i - 1)?;
+                                val.push(ch);
+                                i = end - 1;
+                            }
+                            _ => {
+                                let other = src[i..].chars().next().unwrap_or('\\');
                                 return Err(LexError {
                                     code: "E0002",
-                                    message: format!("unknown string escape `\\{}`", other as char),
-                                    span: Span::new(i - 1, i + 1),
+                                    message: format!("unknown string escape `\\{other}`"),
+                                    span: Span::new(i - 1, i + other.len_utf8()),
                                 });
                             }
                         }

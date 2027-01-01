@@ -8,13 +8,13 @@ pub mod parser;
 pub mod span;
 
 pub use ast::SourceFile;
-pub use fmt::format_file;
+pub use fmt::{format_file, format_source};
 pub use lexer::{ALL_KEYWORDS, Keyword, LexError, Token, TokenKind, lex};
 pub use parser::{
     CAST_LEFT_BP, PREFIX_RIGHT_BP, ParseError, bin_op_binding_power, is_primitive_type,
     parse_source,
 };
-pub use span::{LineCol, SourceFileMap, Span};
+pub use span::{LineCol, SourceFileMap, Span, location};
 
 #[cfg(test)]
 mod tests {

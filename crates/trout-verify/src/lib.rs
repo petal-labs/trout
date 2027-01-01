@@ -3,6 +3,7 @@
 
 pub mod cache;
 pub mod cache_key;
+mod constants;
 mod ghost;
 mod inputs;
 use inputs::Callees;
@@ -351,6 +352,8 @@ pub fn verify_reports(
     mut report: impl FnMut(VerificationInput<'_>) -> Option<VerificationReport>,
 ) -> Vec<VerificationReport> {
     let lock = compute_spec_lock(files, trust_modules, policy);
+    let inlined = constants::inline(files);
+    let files = inlined.as_deref().unwrap_or(files);
 
     // Non-test code is verified against non-test code only: test code is stripped from
     // non-test builds, so it must never serve as a callee.

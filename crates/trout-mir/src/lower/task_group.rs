@@ -389,7 +389,12 @@ impl FnLowerer<'_> {
         self.closures = closures;
 
         if !self.terminated {
-            Regions::check(self.value_region(&result), scope_depth)?;
+            let src = self.value_region(&result);
+            self.regions.check_depth(
+                src,
+                scope_depth,
+                "it is the value of the task scope that owns it",
+            );
             self.drop_scopes_from(scope_depth);
             if self.task.as_ref().is_some_and(|p| p.budget.is_some()) {
                 self.call_coop_budget_sync(C(-1));
@@ -911,9 +916,9 @@ impl FnLowerer<'_> {
             executor: exec_id_local.map(|eid| (eid, poll_fn_name)),
         });
         // Mark the returned Result[TaskGroup, GroupError] with the scope's region depth so
-        // `Regions::check` rejects returning `TaskGroup` out of `async scope`.
-        let depth = self.regions.scopes.len();
-        self.regions.mark(&out_ptr, depth);
+        // the region check rejects returning `TaskGroup` out of `async scope`.
+        let owner = self.regions.scope_origin("the task group");
+        self.regions.mark(&out_ptr, owner);
 
         Ok(LoweredVal::AggregatePtr {
             ptr_local: out_ptr,
@@ -1451,6 +1456,10 @@ impl FnLowerer<'_> {
             proven_verified: false,
             exported: false,
         };
+        let tape = child_lowerer
+            .regions
+            .finish(&fn_name, &fn_name, &mfn.params, None);
+        child_lowerer.index.tapes.push(tape);
         let total_words = lift_coroutine_frame(&mut mfn, header_words, &finished_child.sites);
         self.index.helper_fns.insert(fn_name.clone(), mfn);
 
@@ -2173,8 +2182,8 @@ impl FnLowerer<'_> {
         self.terminate(MirTerminator::Jump(done_bb.clone()));
 
         self.start_block(done_bb);
-        let depth = self.regions.scopes.len();
-        self.regions.mark(&out_ptr, depth);
+        let owner = self.regions.scope_origin("the task group");
+        self.regions.mark(&out_ptr, owner);
         Ok(LoweredVal::AggregatePtr {
             ptr_local: out_ptr,
             ty: res_ty,
@@ -2244,8 +2253,8 @@ impl FnLowerer<'_> {
         self.terminate(MirTerminator::Jump(done_bb.clone()));
 
         self.start_block(done_bb);
-        let depth = self.regions.scopes.len();
-        self.regions.mark(&out_ptr, depth);
+        let owner = self.regions.scope_origin("the task group");
+        self.regions.mark(&out_ptr, owner);
         Ok(LoweredVal::AggregatePtr {
             ptr_local: out_ptr,
             ty: res_ty,

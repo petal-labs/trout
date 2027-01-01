@@ -1,0 +1,188 @@
+use std::str
+
+pub const MAX_LINKS: i64 = 1024
+
+pub const MAX_URL: i64 = 512
+
+pub const CODE_LEN: i64 = 4
+
+const ALPHABET: Str = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+/// Every link the server knows, in memory that is reserved once. All the state is behind
+/// slices, so each copy of the table sees the same links.
+pub struct Table @p {
+    text: Bytes,
+    lengths: Slice[i64],
+    visits: Slice[i64],
+    count: Slice[i64],
+}
+
+pub enum LinkError {
+    BadUrl,
+    TableFull,
+}
+
+/// Where a link's text starts.
+pub fn offset(index: i64) -> i64
+  ens ret >= 0
+  ens ret <= 523_776
+{
+    if index < 0 || index >= MAX_LINKS {
+        0
+    } else {
+        index * MAX_URL
+    }
+}
+
+pub fn table(mut p: @stack) -> Result[Table, PoolFull] @p ! Alloc(p) {
+    let text = match Bytes::try_alloc(mut p, MAX_LINKS * MAX_URL, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(PoolFull),
+    }
+    let lengths = p.try_alloc_slice[i64](MAX_LINKS, 0)?
+    let visits = p.try_alloc_slice[i64](MAX_LINKS, 0)?
+    let count = p.try_alloc_slice[i64](1, 0)?
+    Ok(Table { text: text, lengths: lengths, visits: visits, count: count })
+}
+
+fn at(xs: Slice[i64], index: i64) -> i64 {
+    match core::get(xs, index) {
+        Some(n) => n,
+        None => 0,
+    }
+}
+
+/// Only web addresses, and nothing that could end the `Location` header early.
+pub fn is_web_url(url: Str) -> bool {
+    if !str::starts_with(url, "https://") && !str::starts_with(url, "http://") {
+        return false
+    }
+    for i in 0..url.len {
+        let c = core::octet(url, i)
+        if c <= 32 || c >= 127 || c == 34 || c == 60 || c == 62 {
+            return false
+        }
+    }
+    url.len > 8 && url.len <= MAX_URL
+}
+
+impl Table {
+    pub fn len(self) -> i64 {
+        at(self.count, 0)
+    }
+
+    pub fn url(self, index: i64) -> Option[Bytes] {
+        if index < 0 || index >= self.len() {
+            return None
+        }
+        let start = offset(index)
+        core::view(self.text, start, start + at(self.lengths, index))
+    }
+
+    pub fn visits(self, index: i64) -> i64 {
+        at(self.visits, index)
+    }
+
+    pub fn visit(self, index: i64) {
+        let mut visits = self.visits
+        let _ = core::set(mut visits, index, at(visits, index) + 1)
+    }
+
+    fn matches(self, index: i64, url: Str) -> bool {
+        if at(self.lengths, index) != url.len {
+            return false
+        }
+        let start = offset(index)
+        for i in 0..url.len {
+            if core::octet(self.text, start + i) != core::octet(url, i) {
+                return false
+            }
+        }
+        true
+    }
+
+    /// Copies `url` into the table and returns its position. A known address keeps its link.
+    pub fn add(self, url: Str) -> Result[i64, LinkError] {
+        if !is_web_url(url) {
+            return Err(BadUrl)
+        }
+        let n = self.len()
+        for i in 0..n {
+            if self.matches(i, url) {
+                return Ok(i)
+            }
+        }
+        if n >= MAX_LINKS {
+            return Err(TableFull)
+        }
+        let start = offset(n)
+        let mut text = self.text
+        for i in 0..url.len {
+            let _ = core::set(mut text, start + i, core::octet(url, i) as u8)
+        }
+        let mut lengths = self.lengths
+        let _ = core::set(mut lengths, n, url.len)
+        let mut count = self.count
+        let _ = core::set(mut count, 0, n + 1)
+        Ok(n)
+    }
+}
+
+/// A short code is the link's position in base 36, always four characters.
+pub fn encode(mut p: @stack, index: i64) -> Result[Str, PoolFull] @p ! Alloc(p) {
+    let mut code = match Bytes::try_alloc(mut p, CODE_LEN, 48) {
+        Ok(b) => b,
+        Err(_) => return Err(PoolFull),
+    }
+    let mut rest = index
+    for i in 0..CODE_LEN {
+        let _ = core::set(mut code, CODE_LEN - 1 - i, core::octet(ALPHABET, rest % 36) as u8)
+        rest = rest / 36
+    }
+    match Str::from_bytes(mut p, code) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(PoolFull),
+    }
+}
+
+/// The position a code stands for, or -1.
+pub fn decode(code: Str) -> i64 {
+    if code.len != CODE_LEN {
+        return -1
+    }
+    let mut n = 0
+    for i in 0..CODE_LEN {
+        let c = core::octet(code, i)
+        let digit = if c >= 48 && c <= 57 {
+            c - 48
+        } else if c >= 97 && c <= 122 {
+            c - 87
+        } else {
+            return -1
+        }
+        n = n * 36 + digit
+    }
+    n
+}
+
+@test
+fn codes_round_trip() {
+    for i in 0..MAX_LINKS {
+        pool p = StackPool::fixed(128)
+        assert(match encode(mut p, i) {
+            Ok(code) => decode(code) == i,
+            Err(_) => false,
+        })
+    }
+    assert_eq(decode("zzz"), -1)
+    assert_eq(decode("00A0"), -1)
+}
+
+@test
+fn addresses() {
+    assert(is_web_url("https://trout.sh/book?x=1#top"))
+    assert(!is_web_url("javascript:alert(1)"))
+    assert(!is_web_url("https://"))
+    assert(!is_web_url("https://a.b/\r\nSet-Cookie: x=1"))
+    assert(!is_web_url("https://a.b/\u{e9}"))
+}

@@ -213,6 +213,7 @@ pub fn trap(code: i64) -> ! {
         102 => "FFI postcondition (ens) violated",
         103 => "invalid dyn Spec tag",
         104 => "stack pool exhausted (Box allocation)",
+        108 => "no match arm matched",
         _ => "runtime trap",
     };
     let mut digits = [0u8; 20];

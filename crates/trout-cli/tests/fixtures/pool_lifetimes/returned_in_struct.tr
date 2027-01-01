@@ -1,0 +1,28 @@
+struct P {
+    a: Str,
+    b: Str,
+}
+
+fn mk(a: Str, b: Str) -> Option[P] {
+    Some(P { a: a, b: b })
+}
+
+fn bad() -> Str {
+    pool q = StackPool::fixed(64)
+    let t = txt(mut q)
+    match mk("x", t) {
+        Some(p) => p.b,
+        None => "",
+    }
+}
+
+fn main() -> i64 {
+    bad().len
+}
+
+fn txt(mut q: @stack) -> Str @q ! Alloc(q) {
+    match Str::from_lit(mut q, "dangling") {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+}

@@ -1,0 +1,20 @@
+fn apply(f: fn(i64) -> Str) -> Str {
+    f(1)
+}
+
+fn bad() -> Str {
+    pool q = StackPool::fixed(64)
+    let t = txt(mut q)
+    apply(|n| t)
+}
+
+fn main() -> i64 {
+    bad().len
+}
+
+fn txt(mut q: @stack) -> Str @q ! Alloc(q) {
+    match Str::from_lit(mut q, "dangling") {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+}

@@ -1,0 +1,18 @@
+use std::cli
+
+fn first_word(mut p: @stack, argv: Slice[Str]) -> Str @p ! Alloc(p) {
+    let switches: Slice[Str] = ["-h", "--help"]
+    let options: Slice[Str] = []
+    match cli::parse_known(mut p, argv, switches, options) {
+        Ok(args) => match core::get(cli::positionals(args), 0) {
+            Some(word) => word,
+            None => "",
+        },
+        Err(_) => "",
+    }
+}
+
+fn main() -> i64 {
+    pool p = StackPool::fixed(1024)
+    first_word(mut p, ["app", "hello"]).len
+}

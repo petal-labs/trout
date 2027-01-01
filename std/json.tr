@@ -522,7 +522,9 @@ fn view_value(s: Str, start: i64, end: i64) -> Option[Value] {
     }
 }
 
-// Object children, like array children, are indexed in source order.
+/// The child at `index` in source order, for an array or an object. This scans from the
+/// start on every call, so a loop over `child` takes quadratic time: use `array_cursor` or
+/// `object_cursor` to visit every child.
 pub fn child(v: Value, index: i64) -> Option[Value] {
     let s = v.source
     let c = core::octet(s, 0)
@@ -848,6 +850,45 @@ pub fn next_field(mut c: ObjectCursor) -> Option[(Key, Value)] {
         s.len
     }
     Some((Key { source: s, start: at, end: key_end }, value))
+}
+
+/// Walks an array's elements in source order in one pass, without allocating. `at` is the
+/// offset of the next element; `s.len` marks the end.
+pub struct ArrayCursor @p {
+    source: Str,
+    at: i64,
+}
+
+/// A cursor at an array's first element, or `None` if `v` isn't an array.
+pub fn array_cursor(v: Value) -> Option[ArrayCursor] {
+    let s = v.source
+    if core::octet(s, 0) != 91 {
+        return None
+    }
+    Some(ArrayCursor { source: s, at: skip(s, 1) })
+}
+
+/// The next element, or `None` at the end and on every call after it.
+pub fn next_element(mut c: ArrayCursor) -> Option[Value] {
+    let s = c.source
+    let at = c.at
+    c.at = s.len
+    if at <= 0 || at >= s.len {
+        return None
+    }
+    let (_, start, end) = match entry(s, at, false) {
+        Some(parts) => parts,
+        None => return None,
+    }
+    let value = match view_value(s, start, end) {
+        Some(part) => part,
+        None => return None,
+    }
+    let next = next_entry(s, end)
+    if next > at {
+        c.at = next
+    }
+    Some(value)
 }
 
 pub fn key_is(k: Key, name: Str) -> bool {
@@ -1421,6 +1462,49 @@ impl Value {
     pub fn serialize(self, mut p: @stack) -> Result[Str, JsonError] @p ! Alloc(p) {
         serialize(mut p, self)
     }
+}
+
+fn cursor_matches_child(text: Str, expected: i64) -> bool {
+    pool p = StackPool::fixed(1024)
+    let v = match parse(mut p, text) {
+        Ok(x) => x,
+        Err(_) => return false,
+    }
+    let mut c = match array_cursor(v) {
+        Some(x) => x,
+        None => return expected < 0,
+    }
+    let mut n = 0
+    while true {
+        let item = match next_element(mut c) {
+            Some(x) => x,
+            None => break,
+        }
+        match v.child(n) {
+            Some(x) => {
+                if !x.source.eq(item.source) {
+                    return false
+                }
+            },
+            None => return false,
+        }
+        n += 1
+    }
+    match next_element(mut c) {
+        Some(_) => false,
+        None => n == expected,
+    }
+}
+
+@test
+fn array_cursor_visits_each_element_once() {
+    assert(cursor_matches_child("[]", 0))
+    assert(cursor_matches_child("[ \t\n ]", 0))
+    assert(cursor_matches_child("[1]", 1))
+    assert(cursor_matches_child("[1,[2,[3,4]],{\"a\":[5,6]},\"x,]\",null]", 5))
+    assert(cursor_matches_child(" [ 1 ,\n\t2 , [ ] , { } ] ", 4))
+    assert(cursor_matches_child("{\"a\":1}", -1))
+    assert(cursor_matches_child("7", -1))
 }
 
 @test

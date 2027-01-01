@@ -66,3 +66,9 @@ impl SourceFileMap {
         }
     }
 }
+
+/// `path:line:col` of the start of `span` in `src`.
+pub fn location(path: impl std::fmt::Display, src: &str, span: Span) -> String {
+    let at = SourceFileMap::new("", src).line_col(span.start);
+    format!("{path}:{}:{}", at.line, at.col)
+}

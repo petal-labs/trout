@@ -1,0 +1,204 @@
+use game
+
+use std::clock
+
+use std::env
+
+use std::io
+
+use std::process
+
+const STEP_MS: i64 = 120
+
+const DEMO_STEPS: i64 = 200
+
+/// Draws a whole frame in one write, so it doesn't flicker.
+fn draw(g: game::Game, in_place: bool) -> bool ! IO {
+    pool p = StackPool::fixed(4096)
+    let mut out = match io::buffered_writer(mut p, 2048) {
+        Ok(w) => w,
+        Err(_) => return false,
+    }
+    if in_place {
+        let _ = out.write_str("\u{1b}[H")
+    }
+    border(mut out)
+    for row in 0..game::HEIGHT {
+        let _ = out.write_str("|")
+        for column in 0..game::WIDTH {
+            let cell = row * game::WIDTH + column
+            let _ = out.write_str(if cell == g.head() {
+                "@"
+            } else if g.covers(cell) {
+                "o"
+            } else if cell == g.food_cell() {
+                "*"
+            } else {
+                " "
+            })
+        }
+        let _ = out.write_str("|\n")
+    }
+    border(mut out)
+    out.flush()
+}
+
+fn border(mut out: io::BufferedWriter) ! IO {
+    let _ = out.write_str("+")
+    for i in 0..game::WIDTH {
+        let _ = out.write_str("-")
+    }
+    let _ = out.write_str("+\n")
+}
+
+fn say_score(score: i64) ! IO {
+    let _ = io::stdout_text("score: ")
+    println(score)
+}
+
+/// `stty` acts on its standard input, and `output` gives a child none unless asked.
+fn stty(mut p: @stack, args: Slice[Str]) -> Option[Str] @p ! Alloc(p), Process {
+    let command = match process::command("stty").stdin(process::Inherit).args(mut p, args) {
+        Ok(c) => c,
+        Err(_) => return None,
+    }
+    let result = match command.output(mut p, 512) {
+        Ok(r) => r,
+        Err(_) => return None,
+    }
+    if result.status != 0 {
+        return None
+    }
+    match Str::from_bytes(mut p, result.stdout) {
+        Ok(s) => Some(s),
+        Err(_) => None,
+    }
+}
+
+/// Applies a key. Arrow keys arrive as ESC, `[` and a letter, and only the letter matters.
+/// Returns `false` to quit.
+fn press(mut g: game::Game, key: i64) -> bool {
+    if key == 119 || key == 65 {
+        g.turn(game::Up)
+    } else if key == 115 || key == 66 {
+        g.turn(game::Down)
+    } else if key == 97 || key == 68 {
+        g.turn(game::Left)
+    } else if key == 100 || key == 67 {
+        g.turn(game::Right)
+    }
+    key != 113
+}
+
+fn play(mut g: game::Game) -> Str ! Clock, IO {
+    pool p = StackPool::fixed(256)
+    let mut keys = match io::reader(mut p, 32) {
+        Ok(r) => r,
+        Err(_) => return "can't read keys",
+    }
+    let mut last = clock::now_ms()
+    while true {
+        // The terminal returns no byte after a tenth of a second without a key.
+        match keys.next_byte() {
+            Ok(Some(key)) => {
+                if !press(mut g, key as i64) {
+                    return "bye"
+                }
+            },
+            Ok(None) => {
+            },
+            Err(_) => return "can't read keys",
+        }
+        if clock::now_ms() - last >= STEP_MS {
+            last = clock::now_ms()
+            match g.step() {
+                game::Playing => {
+                },
+                game::Crashed => return "crashed",
+                game::Won => return "you win",
+            }
+            let _ = draw(g, true)
+        }
+    }
+    "bye"
+}
+
+/// Plays by itself, for a run without a terminal.
+fn demo(mut g: game::Game) ! IO {
+    for i in 0..DEMO_STEPS {
+        g.autopilot()
+        match g.step() {
+            game::Playing => {
+            },
+            _ => break,
+        }
+    }
+    let _ = draw(g, false)
+    say_score(g.score)
+}
+
+pub fn main() -> i64 ! Clock, Env, IO, Process {
+    pool p = StackPool::fixed(32768)
+    let interactive = io::is_tty_stdin() && io::is_tty_stdout()
+    let seed = if interactive {
+        clock::now_ms() % 65_537
+    } else {
+        42
+    }
+    let mut g = match game::start(mut p, seed) {
+        Ok(x) => x,
+        Err(_) => return env::exit_code(1),
+    }
+    if !interactive {
+        demo(mut g)
+        return env::exit_code(0)
+    }
+    let saved = match stty(mut p, ["-g"]) {
+        Some(s) => text_line(s),
+        None => {
+            let _ = io::eprintln("snake: can't read the terminal settings; is stty installed?")
+            return env::exit_code(1)
+        },
+    }
+    let _ = stty(mut p, ["-echo", "-icanon", "min", "0", "time", "1"])
+    let _ = io::stdout_text("\u{1b}[2J\u{1b}[?25l")
+    let ending = play(mut g)
+    let _ = io::stdout_text("\u{1b}[?25h")
+    let _ = stty(mut p, [saved])
+    println(ending)
+    say_score(g.score)
+    env::exit_code(0)
+}
+
+/// The text before the first newline.
+fn text_line(s: Str) -> Str {
+    for i in 0..s.len {
+        if core::octet(s, i) == 10 {
+            return match core::view(s, 0, i) {
+                Some(line) => line,
+                None => s,
+            }
+        }
+    }
+    s
+}
+
+@test
+fn arrow_keys() {
+    pool p = StackPool::fixed(16384)
+    let mut g = match game::start(mut p, 1) {
+        Ok(x) => x,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let head = g.head()
+    // The Up arrow.
+    assert(press(mut g, 27))
+    assert(press(mut g, 91))
+    assert(press(mut g, 65))
+    let _ = g.step()
+    assert_eq(g.head(), head - game::WIDTH)
+    assert(!press(mut g, 113))
+}

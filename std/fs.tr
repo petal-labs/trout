@@ -688,12 +688,12 @@ pub fn write_str_file(mut p: @stack, path: Str, text: Str) -> Result[i64, FsErro
     write_result(n, closed)
 }
 
-// Invalid UTF-8 is a read error. Only allocation exhaustion yields FsPoolFull.
+// Invalid UTF-8 is InvalidData, not a failed read. Only allocation exhaustion yields FsPoolFull.
 fn checked_text(mut p: @stack, data: Bytes) -> Result[Str, FsError] @p ! Alloc(p) {
     match Str::from_bytes(mut p, data) {
         Ok(s) => Ok(s),
         Err(e) => match e {
-            Utf8Error::InvalidUtf8 => Err(ReadFailed),
+            Utf8Error::InvalidUtf8 => Err(InvalidData),
             Utf8Error::PoolFull => Err(FsPoolFull),
         },
     }
@@ -882,6 +882,10 @@ impl io::Seek for TempFile {
     }
 }
 
+/// Replaces `path` with `data` by renaming a private temporary file over it. An
+/// existing file keeps its permission bits; a new file is readable and writable
+/// only by its owner. Returns `Unsupported` if `path` is a symbolic link, because
+/// the rename would replace the link: pass the result of `canonicalize` instead.
 pub fn write_atomic(mut p: @stack, path: Str, data: Bytes) -> Result[i64, FsError] ! FS, Rand, Alloc(p) {
     let name = paths::basename(path)
     if name.len == 0 || name.eq(".") || name.eq("..") || paths::is_separator(core::octet(path, path.len - 1)) {

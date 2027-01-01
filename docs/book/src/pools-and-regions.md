@@ -42,6 +42,52 @@ fn test_stack_pool_formatting_and_slices() {
 }
 ```
 
+### What a call may keep
+
+A pool-backed value can't outlive its pool, including when another function stores it. Trout works out from each function's body which arguments it keeps, in its result or in another argument. An argument that the function only reads or copies can come from a shorter-lived pool:
+
+```trout
+use std::fmt
+
+fn write_numbers(mut w: fmt::Writer, count: i64) -> bool {
+    for i in 0..count {
+        // `line` is gone after each iteration. `write_line` copies the text.
+        pool line = StackPool::fixed(64)
+        let text = match fmt::format_i64(mut line, i) {
+            Ok(s) => s,
+            Err(_) => return false,
+        }
+        if !w.write_line(text) {
+            return false
+        }
+    }
+    true
+}
+
+@test
+fn test_short_lived_lines() {
+    pool p = StackPool::fixed(1024)
+    match fmt::writer(mut p, 400) {
+        Ok(w) => {
+            let mut out = w
+            assert(write_numbers(mut out, 3))
+            assert_eq(out.written(), 6)
+        },
+        Err(_) => assert(false),
+    }
+}
+```
+
+If a function does keep the value, the error names the value, its pool, the function and the place it would end up:
+
+```text
+main.tr:14:22: main: pool-backed value `s` escapes its owner's lexical scope: it belongs to pool `inner`, and `put` keeps it in `k`, which lives longer
+```
+
+To fix it, copy the value into the longer-lived pool first, for example with `Str::from_lit(mut p, s)`. `HashMap::insert` keeps the key you pass, also when it replaces a value.
+
+`trout build`, `run` and `test` report these errors. `trout check` doesn't yet ([#368](https://github.com/petal-labs/trout/issues/368)).
+
 ## Typed Pools (`ArenaPool`, `SlicePool`, `SlotPool`) & Scoped `dyn Spec`
 
 Beyond bump-allocated `@stack` scratch pools, Trout provides fixed-capacity typed pools and zero-GC dynamic dispatch via 2-word static vtables (`dyn Spec` and `Box[dyn Spec] @p`):

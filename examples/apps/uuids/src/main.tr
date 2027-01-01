@@ -1,0 +1,178 @@
+use std::cli
+
+use std::env
+
+use std::fmt
+
+use std::io
+
+use std::uuid
+
+const MAX_COUNT: i64 = 10_000
+
+enum Kind {
+    Random,
+    Ordered,
+}
+
+struct Options {
+    kind: Kind,
+    upper: bool,
+    count: i64,
+}
+
+enum Outcome @p {
+    Run(Options),
+    ShowHelp,
+    UsageError(Str),
+}
+
+/// How many identifiers to print for a requested count.
+fn clamp_count(n: i64) -> i64
+  ens ret >= 1
+  ens ret <= MAX_COUNT
+{
+    if n < 1 {
+        1
+    } else if n > MAX_COUNT {
+        MAX_COUNT
+    } else {
+        n
+    }
+}
+
+fn parse_args(mut p: @stack, argv: Slice[Str]) -> Outcome @p ! Alloc(p) {
+    let args = match cli::parse_known(mut p, argv, ["-u", "--upper", "-h", "--help"], ["-k", "--kind"]) {
+        Ok(a) => a,
+        Err(cli::MissingValue) => return UsageError("--kind needs a value: v4 or v7"),
+        Err(cli::UnknownFlag) => return UsageError("unknown option"),
+        Err(_) => return UsageError("too many arguments"),
+    }
+    if cli::has_flag(args, "h", "help") {
+        return ShowHelp
+    }
+    let kind = match cli::option_str(args, "k", "kind") {
+        None => Random,
+        Some(name) => {
+            if name.eq("v4") {
+                Random
+            } else if name.eq("v7") {
+                Ordered
+            } else {
+                return UsageError("--kind must be v4 or v7")
+            }
+        },
+    }
+    let words = cli::positionals(args)
+    if words.len > 1 {
+        return UsageError("expected at most one count")
+    }
+    let mut count = 1
+    if words.len == 1 {
+        count = match fmt::parse_i64(words[0]) {
+            Some(n) => n,
+            None => return UsageError("the count must be a number"),
+        }
+        if count != clamp_count(count) {
+            return UsageError("the count must be from 1 to 10000")
+        }
+    }
+    Run(Options { kind: kind, upper: cli::has_flag(args, "u", "upper"), count: count })
+}
+
+fn next_id(kind: Kind) -> Result[uuid::Uuid, uuid::UuidError] ! Clock, Rand {
+    match kind {
+        Random => uuid::new_v4(),
+        Ordered => uuid::new_v7(),
+    }
+}
+
+/// Each identifier is formatted in a pool of its own, then copied to the output buffer.
+fn print_ids(options: Options) -> bool ! Clock, IO, Rand {
+    pool p = StackPool::fixed(4096)
+    let mut out = match io::buffered_writer(mut p, 2048) {
+        Ok(w) => w,
+        Err(_) => return false,
+    }
+    for i in 0..options.count {
+        pool line = StackPool::fixed(256)
+        let id = match next_id(options.kind) {
+            Ok(x) => x,
+            Err(_) => return false,
+        }
+        let text = match if options.upper {
+            id.format_upper(mut line)
+        } else {
+            id.format(mut line)
+        } {
+            Ok(s) => s,
+            Err(_) => return false,
+        }
+        if !out.write_line(text) {
+            return false
+        }
+    }
+    out.flush()
+}
+
+fn help() -> Str {
+    "uuids - print UUIDs, one per line\n\nUsage: uuids [-k v4|v7] [-u] [COUNT]\n\n  -k, --kind KIND   v4 (random, the default) or v7 (ordered by time)\n  -u, --upper       use capital letters\n  -h, --help        show this text\n"
+}
+
+pub fn main() -> i64 ! Clock, Env, IO, Rand {
+    pool p = StackPool::fixed(16384)
+    let argv = match env::args(mut p, 4096) {
+        Ok(a) => a,
+        Err(_) => {
+            let _ = io::eprintln("uuids: can't read the arguments")
+            return env::exit_code(2)
+        },
+    }
+    match parse_args(mut p, argv) {
+        ShowHelp => {
+            let _ = io::stdout_text(help())
+            env::exit_code(0)
+        },
+        UsageError(message) => {
+            let _ = io::stderr_text("uuids: ")
+            let _ = io::eprintln(message)
+            env::exit_code(2)
+        },
+        Run(options) => {
+            if print_ids(options) {
+                env::exit_code(0)
+            } else {
+                let _ = io::eprintln("uuids: can't generate or write an identifier")
+                env::exit_code(1)
+            }
+        },
+    }
+}
+
+@test
+fn arguments() {
+    pool p = StackPool::fixed(8192)
+    assert(match parse_args(mut p, ["uuids"]) {
+        Run(o) => o.count == 1 && !o.upper,
+        _ => false,
+    })
+    assert(match parse_args(mut p, ["uuids", "-u", "--kind=v7", "12"]) {
+        Run(o) => o.count == 12 && o.upper && match o.kind {
+            Ordered => true,
+            Random => false,
+        },
+        _ => false,
+    })
+    assert(match parse_args(mut p, ["uuids", "0"]) {
+        UsageError(_) => true,
+        _ => false,
+    })
+    assert(match parse_args(mut p, ["uuids", "--kind", "v9"]) {
+        UsageError(m) => m.eq("--kind must be v4 or v7"),
+        _ => false,
+    })
+    assert(match parse_args(mut p, ["uuids", "-h"]) {
+        ShowHelp => true,
+        _ => false,
+    })
+}

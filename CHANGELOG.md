@@ -12,6 +12,19 @@
 
 ### Changes
 
+- Passing a short-lived value to a function no longer fails when the function doesn't keep it. The compiler now works out from each function's body which arguments it keeps in its result or in another argument, through helpers, generics, callbacks and `dyn` calls. The check is stricter in some places, so a few programs that built before may now need to copy a value into a longer-lived pool first. The error names the value, its pool, the function that keeps it, and the line. [What a call may keep](docs/book/src/pools-and-regions.md#what-a-call-may-keep) (#371)
+- An HTTP handler for `serve_tcp` can hold slices, which share state between connections. The [snip example](examples/apps/snip/) keeps its links this way. Plain fields still start fresh on each connection, and `serve_tcp_concurrent` still needs a handler without views. (#367)
+- Added five example apps: [uuids](examples/apps/uuids/), [todo](examples/apps/todo/), [logstat](examples/apps/logstat/), [snip](examples/apps/snip/) and [snake](examples/apps/snake/). (#377)
+- `trout run [FILES] -- ARGS` passes `ARGS` to the program. Before, everything after `--` was read as a source file. (#370)
+- A program under `trout run` now uses the caller's standard input, output and error. Its input used to be empty, and its output appeared only after it ended. `--json` still captures the output. (#414)
+- String literals accept `\u{...}` and `\xNN`. Errors from the lexer and parser now give the file, line and column instead of byte offsets. (#376)
+- The verifier uses the value of a named integer or Boolean constant in contracts and bodies, including one imported from another module. It used to treat the name as an unknown input and could refute a correct contract. (#369)
+- `if` and `match` can return tuples that contain `Str`, `Bytes`, slices and structs (#378). Tuple types work as explicit type arguments, as in `try_alloc_slice[(i64, i64)]` (#379). `table[i].run(n)` works for boxed `dyn` values (#386). Variant and literal patterns nest to any depth (#417). A parameter named `entry` builds with LLVM (#416).
+- `fs::write_atomic` and `TempFile::persist` keep the permission bits of a file they replace on Unix. Both return `Unsupported` for a symbolic link instead of replacing the link. New files are still private to their owner. (#373)
+- **Changed errors.** `fs::read_to_str`, `read_link`, `canonicalize` and directory listings return `InvalidData` for invalid UTF-8, not `ReadFailed` (#374). `io` line readers return `Kind(LineTooLong)` for an over-long line and `Kind(InvalidData)` for invalid UTF-8, not `IoFailed` (#380). Update code that matches on the old errors, and any exhaustive `match` on `io::ErrorKind`.
+- Added `Vec::remove`, `Vec::insert` and `Vec::retain`, which keep items in order (#375), and `json::array_cursor` with `json::next_element`, which visit an array in linear time (#372).
+- Documented which standard streams `process::Command::status` and `output` give the child. (#382)
+
 - Project queries can list child modules, filter public declarations by module, and find references and implementations by qualified name. CLI and MCP return the same declaration IDs across re-exports. Editor navigation follows those IDs and distinguishes a local alias rename from a declaration rename.
 
 - Imports and re-exports can list names from a shared path, for example `pub use web::router::{Router, Route as Endpoint}`. Each member keeps its own source location for diagnostics and navigation.

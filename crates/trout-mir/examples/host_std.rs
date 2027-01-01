@@ -5,6 +5,18 @@ use trout_runtime::standard_io::FileTable;
 use trout_syntax::{ast::TopItemKind, parse_source};
 
 fn main() {
+    // Debug builds lower the standard library recursively. Use the CLI's stack size
+    // on every host, because Windows gives the main thread only 1 MiB.
+    std::thread::Builder::new()
+        .name("host-std".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(run)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn run() {
     let modules = ["fs", "path", "io", "env", "process", "time", "rand"];
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../std");
     let inputs = modules

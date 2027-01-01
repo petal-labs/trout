@@ -1,0 +1,285 @@
+use std::collections
+
+pub const WIDTH: i64 = 24
+
+pub const HEIGHT: i64 = 12
+
+pub const CELLS: i64 = 288
+
+pub enum Direction {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+pub enum Outcome {
+    Playing,
+    Crashed,
+    Won,
+}
+
+/// A cell is `row * WIDTH + column`. The snake's head is the last cell of `body`.
+pub struct Game @p {
+    body: collections::RingBuf[i64],
+    heading: Direction,
+    moved: Direction,
+    food: i64,
+    seed: i64,
+    pub score: i64,
+}
+
+/// The next value of a small generator, which keeps games repeatable.
+pub fn next_seed(seed: i64) -> i64
+  ens ret >= 0
+  ens ret < 65_537
+{
+    if seed < 0 || seed >= 65_537 {
+        0
+    } else {
+        (seed * 75 + 74) % 65_537
+    }
+}
+
+fn same(a: Direction, b: Direction) -> bool {
+    code(a) == code(b)
+}
+
+/// Opposite directions differ by one and share a half.
+fn code(d: Direction) -> i64 {
+    match d {
+        Up => 0,
+        Down => 1,
+        Left => 2,
+        Right => 3,
+    }
+}
+
+fn opposite(a: Direction, b: Direction) -> bool {
+    !same(a, b) && code(a) / 2 == code(b) / 2
+}
+
+/// The cell next to `cell`, or -1 past a wall.
+pub fn neighbour(cell: i64, d: Direction) -> i64 {
+    let row = cell / WIDTH
+    let column = cell % WIDTH
+    match d {
+        Up => if row == 0 {
+            -1
+        } else {
+            cell - WIDTH
+        },
+        Down => if row == HEIGHT - 1 {
+            -1
+        } else {
+            cell + WIDTH
+        },
+        Left => if column == 0 {
+            -1
+        } else {
+            cell - 1
+        },
+        Right => if column == WIDTH - 1 {
+            -1
+        } else {
+            cell + 1
+        },
+    }
+}
+
+pub fn start(mut p: @stack, seed: i64) -> Result[Game, PoolFull] @p ! Alloc(p) {
+    let mut body = collections::ring_buf[i64](mut p, CELLS)?
+    let row = HEIGHT / 2 * WIDTH
+    for column in 3..6 {
+        let _ = body.push_back(row + column)
+    }
+    let start_seed = if seed < 0 {
+        0
+    } else {
+        seed % 65_537
+    }
+    let mut game = Game { body: body, heading: Right, moved: Right, food: 0, seed: start_seed, score: 0 }
+    let _ = game.place_food()
+    Ok(game)
+}
+
+impl Game {
+    pub fn covers(self, cell: i64) -> bool {
+        for i in 0..self.body.len() {
+            match self.body.get(i) {
+                Some(c) => {
+                    if c == cell {
+                        return true
+                    }
+                },
+                None => {
+                },
+            }
+        }
+        false
+    }
+
+    pub fn head(self) -> i64 {
+        match self.body.peek_back() {
+            Some(c) => c,
+            None => 0,
+        }
+    }
+
+    pub fn food_cell(self) -> i64 {
+        self.food
+    }
+
+    /// Puts food on a free cell. Returns `false` when there is none.
+    fn place_food(mut self) -> bool {
+        self.seed = next_seed(self.seed)
+        for i in 0..CELLS {
+            let cell = (self.seed + i) % CELLS
+            if !self.covers(cell) {
+                self.food = cell
+                return true
+            }
+        }
+        false
+    }
+
+    pub fn turn(mut self, d: Direction) {
+        if !opposite(d, self.moved) {
+            self.heading = d
+        }
+    }
+
+    pub fn step(mut self) -> Outcome {
+        self.moved = self.heading
+        let next = neighbour(self.head(), self.heading)
+        if next < 0 {
+            return Crashed
+        }
+        let eats = next == self.food
+        // The tail leaves its cell first, so the head may move into it.
+        if !eats {
+            let _ = self.body.pop_front()
+        }
+        if self.covers(next) {
+            return Crashed
+        }
+        let _ = self.body.push_back(next)
+        if eats {
+            self.score += 1
+            if !self.place_food() {
+                return Won
+            }
+        }
+        Playing
+    }
+
+    fn safe(self, d: Direction) -> bool {
+        let next = neighbour(self.head(), d)
+        next >= 0 && !self.covers(next)
+    }
+
+    /// Steers toward the food, avoiding an immediate crash when it can.
+    pub fn autopilot(mut self) {
+        let head = self.head()
+        let want = if self.food / WIDTH < head / WIDTH {
+            Up
+        } else if self.food / WIDTH > head / WIDTH {
+            Down
+        } else if self.food % WIDTH < head % WIDTH {
+            Left
+        } else {
+            Right
+        }
+        let choices: Slice[Direction] = [want, Up, Right, Down, Left]
+        for i in 0..choices.len {
+            let d = match core::get(choices, i) {
+                Some(x) => x,
+                None => return,
+            }
+            if !opposite(d, self.moved) && self.safe(d) {
+                self.heading = d
+                return
+            }
+        }
+    }
+}
+
+fn playing(o: Outcome) -> bool {
+    match o {
+        Playing => true,
+        _ => false,
+    }
+}
+
+@test
+fn walls_and_reversal() {
+    pool p = StackPool::fixed(16384)
+    let mut g = match start(mut p, 1) {
+        Ok(x) => x,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    g.food = 0
+    let head = g.head()
+    // Turning back is ignored, also by way of another key before the next step.
+    g.turn(Left)
+    assert(playing(g.step()))
+    assert_eq(g.head(), head + 1)
+    g.turn(Up)
+    g.turn(Left)
+    assert(playing(g.step()))
+    assert_eq(g.head(), head + 1 - WIDTH)
+    let mut steps = 0
+    while playing(g.step()) {
+        steps += 1
+    }
+    assert_eq(steps, HEIGHT / 2 - 1)
+}
+
+@test
+fn eating_grows_the_snake() {
+    pool p = StackPool::fixed(16384)
+    let mut g = match start(mut p, 1) {
+        Ok(x) => x,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    g.food = g.head() + 1
+    assert(playing(g.step()))
+    assert_eq(g.score, 1)
+    assert_eq(g.body.len(), 4)
+    assert(!g.covers(g.food))
+    // A snake of four can chase its own tail in a square.
+    g.food = 0
+    g.turn(Down)
+    assert(playing(g.step()))
+    g.turn(Left)
+    assert(playing(g.step()))
+    g.turn(Up)
+    assert(playing(g.step()))
+    g.turn(Right)
+    assert(playing(g.step()))
+}
+
+@test
+fn autopilot_finds_food() {
+    pool p = StackPool::fixed(16384)
+    let mut g = match start(mut p, 42) {
+        Ok(x) => x,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    for i in 0..200 {
+        g.autopilot()
+        if !playing(g.step()) {
+            break
+        }
+    }
+    assert(g.score >= 5)
+}

@@ -644,6 +644,7 @@ fn lower_scoped_async_fn(decl: &FnDecl) -> Result<(AsyncFrameSpec, MirFn, MirFn)
 
     let scope_body = scope_block.ok_or_else(|| LowerError {
         message: "expected `async scope` block in scoped async function".into(),
+        at: None,
     })?;
 
     // Extract the 2 sibling `s.spawn(...)` expressions (plus any pre-spawn lets inside the scope).
@@ -667,6 +668,7 @@ fn lower_scoped_async_fn(decl: &FnDecl) -> Result<(AsyncFrameSpec, MirFn, MirFn)
                 "`async scope` lowering requires 2 `s.spawn(...)` siblings, found {}",
                 spawn_args.len()
             ),
+            at: None,
         });
     }
 
@@ -1523,6 +1525,7 @@ fn lower_sequential_async_fn(decl: &FnDecl) -> Result<(AsyncFrameSpec, MirFn, Mi
                     _ => {
                         return Err(LowerError {
                             message: "async state machine requires identifier let-binding".into(),
+                            at: None,
                         });
                     }
                 };
@@ -1739,6 +1742,7 @@ fn lower_sequential_async_fn(decl: &FnDecl) -> Result<(AsyncFrameSpec, MirFn, Mi
                 AsyncStep::SyncAssign { name, op, expr } => {
                     let slot = *slot_map.get(name).ok_or_else(|| LowerError {
                         message: format!("unknown async local `{name}`"),
+                        at: None,
                     })?;
                     let rhs = eval_frame_expr(
                         expr,
@@ -1927,6 +1931,7 @@ fn eval_frame_expr(
         ExprKind::IntLit(s) => {
             let n = s.replace('_', "").parse::<i64>().map_err(|_| LowerError {
                 message: format!("invalid int literal `{s}` in async expr"),
+                at: None,
             })?;
             Ok(MirOperand::ConstI64(n))
         }
@@ -1934,6 +1939,7 @@ fn eval_frame_expr(
         ExprKind::Ident(name) => {
             let slot = *slot_map.get(name).ok_or_else(|| LowerError {
                 message: format!("unknown variable `{name}` in async state machine"),
+                at: None,
             })?;
             let dst = fresh_i64("fr", locals, tmp_id);
             stmts.push(MirStmt::LoadI64 {
@@ -1954,6 +1960,7 @@ fn eval_frame_expr(
             }
             Err(LowerError {
                 message: format!("unsupported call in async state machine: {:?}", expr.kind),
+                at: None,
             })
         }
         ExprKind::Unary {
@@ -2003,6 +2010,7 @@ fn eval_frame_expr(
                 _ => {
                     return Err(LowerError {
                         message: format!("unsupported binary op `{op:?}` in async state machine"),
+                        at: None,
                     });
                 }
             };
@@ -2018,6 +2026,7 @@ fn eval_frame_expr(
         }
         _ => Err(LowerError {
             message: format!("unsupported expr in async state machine: {:?}", expr.kind),
+            at: None,
         }),
     }
 }

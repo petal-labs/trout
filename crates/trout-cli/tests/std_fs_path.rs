@@ -36,7 +36,7 @@ fn exercise() -> i64 ! FS {
     if !equal(got, "é🐟") { return 24 }
     let invalid = match Bytes::try_alloc(mut p, 1, 255) { Ok(b) => b, Err(_) => return 25 }
     if !match fs::write_file(mut p, first, invalid) { Ok(n) => n == 1, Err(_) => false } { return 26 }
-    if !match fs::read_to_str(mut p, first) { Err(fs::ReadFailed) => true, _ => false } { return 27 }
+    if !match fs::read_to_str(mut p, first) { Err(fs::InvalidData) => true, _ => false } { return 27 }
     if !match fs::remove_file(first) { Ok(v) => v, Err(_) => false } { return 28 }
     if !match fs::remove_dir("tree/sub/z") { Ok(v) => v, Err(_) => false } { return 29 }
     if !match fs::remove_dir(dir) { Ok(v) => v, Err(_) => false } { return 30 }
