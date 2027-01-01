@@ -19,7 +19,7 @@ def capture(roots, rounds):
                      f"mismatched {field} across checkouts")
     original, _ = bench.workflow()
     edited, _ = bench.workflow("body")
-    inputs = [path for path in original if path != "test.tr"]
+    inputs = [path for path in original if path != "main.spec.tr"]
     args = ["verify", "--strict", "--json", "--cache-dir", "proofs", *inputs]
     orders = list(itertools.permutations(lanes))
     random.Random(bench.SEED).shuffle(orders)
