@@ -24,6 +24,8 @@ With a loose source file, `trout check main.tr` follows its imports. For example
 
 A `use` inside a `spec` follows the same discovery rules and introduces its alias only inside that spec. For example, `use rules::allowed as predicate` inside a spec loads the sibling `rules` module. The spec lock covers the selected declaration and its transitive dependencies. Renaming the alias keeps the lock stable. Selecting an identically defined helper from a different module changes it.
 
+A spec lock includes the original module of imported constants, records, enums and named specs. This applies when `main.tr` discovers only the selected provider. A named spec in a sibling module has an owner-qualified key in the lock. Review the changes against the approved lock before updating the baseline.
+
 ## Check code and contracts
 
 | Command | What it does |

@@ -351,7 +351,8 @@ impl Symbols {
     }
 
     fn nested_type(&self, module: &str, spec: &str, leaf: &str) -> String {
-        if builtin_type(leaf)
+        if (module.contains("::") && package(module) != "std")
+            || builtin_type(leaf)
             || self.shared_type_names.contains(leaf)
             || self.modules[module].dependency
         {
@@ -371,19 +372,12 @@ impl Symbols {
         } else if package(module) == "std" {
             qualified(module, name)
         } else if m.dependency
-            || (space == Space::Type && builtin_type(name))
-            || (space == Space::Value
-                && declarations.is_some_and(|ds| ds.iter().any(|d| d.kind == Kind::Ghost)))
-            || (module.contains("::")
-                && declarations.is_some_and(|ds| {
-                    ds.iter().any(|d| {
-                        d.kind.space() == space
-                            && (matches!(
-                                d.kind,
-                                Kind::Struct | Kind::Enum | Kind::Alias | Kind::Constant
-                            ) || (d.kind != Kind::Variant && self.shared_names.contains(name)))
-                    })
-                }))
+            // Lockable declarations keep the same owner even if only one provider is loaded.
+            || (space == Space::Type && (module.contains("::") || builtin_type(name)))
+            || declarations.is_some_and(|ds| ds.iter().any(|d| {
+                d.kind.space() == space && (d.kind == Kind::Ghost || (module.contains("::")
+                    && (d.kind == Kind::Constant || (d.kind != Kind::Variant && self.shared_names.contains(name)))))
+            }))
         {
             crate::pkg::qualified_pkg_symbol(module, name)
         } else {

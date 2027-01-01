@@ -304,7 +304,9 @@ class CliContracts(unittest.TestCase):
         self.assertEqual(original, locks(7, reverse=True))
         changed = locks(8)
         self.assertEqual(original["Unrelated"], changed["Unrelated"])
-        for name in ("A", "B", "C"):
+        self.assertEqual(set(original), {"Unrelated", "A", "pkg__7x3c6c6f6f73653e__mid__B",
+                                         "pkg__7x3c6c6f6f73653e__leaf__C"})
+        for name in original.keys() - {"Unrelated"}:
             self.assertNotEqual(original[name], changed[name], name)
 
     def test_lock_uses_the_same_std_surface_for_item_and_module_aliases(self):
@@ -324,21 +326,20 @@ class CliContracts(unittest.TestCase):
         lock = self.tmp / "api.lock"
         for module in ("left", "right"):
             (self.tmp / f"{module}.tr").write_text(
-                "pub struct Packet { n: i64 }\npub const LIMIT: i64 = 3\n")
+                "pub struct Packet { n: i64 }\npub const LIMIT: i64 = 3\nspec Reader { struct Context { n: i64 }\nfn get(self) -> i64 }\n")
 
-        def surface(module, kind, alias="Selected", extra=()):
-            name, contract = (("Packet", f"fn read(x: {alias}) -> i64") if kind == "type"
-                              else ("LIMIT", f"fn read() -> i64 ens ret == {alias}"))
-            main.write_text(f"use {module}::{name} as {alias}\nspec Api {{ {contract} }}\n")
+        def surface(module, name, contract, alias="Selected", extra=()):
+            main.write_text(f"use {module}::{name} as {alias}\nspec Api {{ {contract.format(alias)} }}\n")
             run("spec", "lock", main, *extra, "-o", lock)
-            return lock.read_bytes()
+            return tomllib.loads(lock.read_text())["spec"]["Api"]
 
-        for kind in ("type", "value"):
+        for name, contract in [("Packet", "fn read(x: {}) -> i64"), ("LIMIT", "fn read() -> i64 ens ret == {}"),
+                               ("Reader", "fn read(x: dyn {}) -> i64"), ("Reader", "fn read(x: {}::Context) -> i64")]:
             for first, second in (("left", "right"), ("right", "left")):
-                baseline = surface(first, kind)
-                self.assertEqual(baseline, surface(first, kind, "Renamed"))
-                self.assertEqual(baseline, surface(first, kind, extra=[self.tmp / f"{second}.tr"]))
-                self.assertNotEqual(baseline, surface(second, kind))
+                baseline = surface(first, name, contract)
+                self.assertEqual(baseline, surface(first, name, contract, "Renamed"))
+                self.assertEqual(baseline, surface(first, name, contract, extra=[self.tmp / f"{second}.tr"]))
+                self.assertNotEqual(baseline, surface(second, name, contract))
 
     def test_lock_follows_selected_constants_and_nested_layouts(self):
         project = self.tmp / "transitive"

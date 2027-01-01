@@ -17,7 +17,7 @@
 
 - Persisted verification reports and certificate keys now include the original declaration owner and resolved import references. Identical checkouts can share disk proofs after relocation. Unrelated edits now preserve reports whose declaration, diagnostic locations, and verifier lookups still match. The first verification after upgrading rebuilds entries from earlier versions.
 
-- Spec locks distinguish identical constants and type layouts from different imported modules, even when loose-file discovery loads only one provider. Refer to sibling types and constants through their module or an explicit item import.
+- Spec locks distinguish identical constants, type layouts and named specs from different imported modules, even when loose-file discovery loads only one provider. Refer to sibling types and constants through their module or an explicit item import. Review regenerated locks for projects with these imports.
 
 - Spec locks now follow constants used by other constants and the field types of nested records and enums. Projects using these dependencies must review and approve the updated closure hashes.
 
