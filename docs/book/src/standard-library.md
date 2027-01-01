@@ -1,21 +1,21 @@
 # Standard Library by Example
 
-Import a standard module with `use std::name`. Use a file-local alias when it makes calls easier to read. The examples below are standalone Trout tests.
+Import a standard module with `use std::name`. A grouped import brings selected names into the file. Here `clean_text` names `std::str::trim`, while `coll` names the collections module. The examples below are standalone Trout tests.
 
 ## Count entries with a vector and a map
 
 Give the collection its type arguments at construction. Method calls then use the receiver's element and key types.
 
 ```trout
-use std::str as text
+use std::str::{trim as clean_text, starts_with}
 
 use std::collections as coll
 
 @test
 fn count_entries() {
-    let clean = text::trim("  hello-trout  ")
+    let clean = clean_text("  hello-trout  ")
     assert_eq(clean, "hello-trout")
-    assert(text::starts_with(clean, "hello"))
+    assert(starts_with(clean, "hello"))
     pool p = StackPool::fixed(8192)
     let mut vec = match coll::vector[i64](mut p, 4) {
         Ok(v) => v,

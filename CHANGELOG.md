@@ -4,6 +4,7 @@
 
 ### What to try first
 
+- **Explore file modules.** Check a package from its entry file, then query a module’s public declarations and references. [Book example](docs/book/src/packages-and-workspaces.md#file-modules-and-imports) · [CLI commands](docs/cli.md#querying-resolved-namespaces)
 - **Ask your compiler.** Run `trout describe syntax contracts` to look up a rule, `trout describe diagnostics V0104` to understand a verdict, or `trout describe features wasm` to see target restrictions. The reference works offline. [CLI reference](docs/cli.md#inspect-the-compiler-offline-trout-describe)
 - **Call Trout from a browser.** Compile a function to WebAssembly and call it from JavaScript. The same [numbers example](examples/wasm/) also builds as a WASI Preview 1 command.
 - **Replay a dropped connection.** Run the [sim_client example](examples/apps/sim_client/) with `trout test --seed 42 --trace` and watch two tasks cancel and recover on a virtual clock.

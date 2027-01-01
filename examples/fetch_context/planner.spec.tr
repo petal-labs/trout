@@ -1,4 +1,11 @@
 // Benchmark 4: fetch_context specification with disjoint subpools & modeled HTTP
+pub enum FetchErr {
+    PoolFull,
+    DeadlineExceeded,
+    NetFault(Str),
+    Cancelled,
+}
+
 spec agent.planner {
     pub struct Context @p {
         pub profile: Str @p,

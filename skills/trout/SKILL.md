@@ -22,6 +22,8 @@ When `trout mcp` is connected, query semantic structure directly instead of grep
 | `trout_layout` | Struct byte sizes/alignments and `! Async` `FutureFrame` sizes |
 | `trout_trust_audit` | Lists all `trusted extern`, `@unverified`, `[trust]`, FFI libs, and transitive taint |
 
+Start with `trout_namespace` and `query="modules"` on the target manifest. Pass a child’s public path to `query="surface"` as `module`, then its qualified declaration path to `query="references"` as `symbol`. Compare `declaration_id` when two names may be aliases. For a change behind a public re-export, use the canonical definition to edit the implementation and the public path to check the consumer.
+
 ### Edit-Verify-Test Tools (Run After Every Edit)
 
 1. **`trout_fmt`** — Canonicalize formatting (`check: false, write: true` or in-memory `source`).

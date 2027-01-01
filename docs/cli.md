@@ -28,19 +28,22 @@ A library entry can publish a stable import path with `pub use router::Router` o
 
 A `use` inside a `spec` follows the same discovery rules and introduces its alias only inside that spec. For example, `use rules::allowed as predicate` inside a spec loads the sibling `rules` module. The spec lock covers the selected declaration and its transitive dependencies. Renaming the alias keeps the lock stable. Selecting an identically defined helper from a different module changes it.
 
-A spec lock includes the original module of imported constants, records, enums and named specs. This applies when `main.tr` discovers only the selected provider. A named spec in a sibling module has an owner-qualified key in the lock. Review the changes against the approved lock before updating the baseline.
+A spec lock includes the original module of imported constants, records, enums and named specs. This applies when `main.tr` discovers only the selected provider. A named spec in a sibling module has an owner-qualified key in the lock. When an owner or a dependency in a contract changes, generate a candidate with `trout spec lock` and review the diff before replacing the approved lock. Verify against the approved file with `trout verify --lock-baseline`. Versioned proof and object caches rebuild on demand.
+
+A duplicate callable in the same module, or a duplicate method on the same owner, reports `E0319`. Check the owner before changing the function name. Matching names in separate modules can be selected by importing each under its own alias.
 
 ### Querying resolved namespaces
 
-For a package named `web`, these queries operate on its manifest and the modules reachable from its entry file.
+From the repository root, change into [the image filter example](../examples/apps/imgfilter) and run the queries. The first two list package roots and child modules. The declaration and reference queries follow a function in `src/filters.tr`. The final query finds the enum `FilterMode` and returns an empty `locations` array because the example defines no implementation block for it.
 
 ```sh
+cd examples/apps/imgfilter
 trout query modules --manifest trout.toml --json
-trout query modules --module web --manifest trout.toml --json
-trout query surface --module web::router --manifest trout.toml --json
-trout query declaration --symbol web::router::Client --manifest trout.toml --json
-trout query references --symbol web::router::Client --manifest trout.toml --json
-trout query implementations --symbol web::Service --manifest trout.toml --json
+trout query modules --module imgfilter --manifest trout.toml --json
+trout query surface --module imgfilter::filters --manifest trout.toml --json
+trout query declaration --symbol imgfilter::filters::invert_channel --manifest trout.toml --json
+trout query references --symbol imgfilter::filters::invert_channel --manifest trout.toml --json
+trout query implementations --symbol imgfilter::filters::FilterMode --manifest trout.toml --json
 ```
 
 Start with `modules` to list package roots. Pass a returned path to `--module` to list its immediate children, including public module aliases. A loose project has the root `<loose>` (quote it in a shell). Filtered surface lists public declarations directly in the requested module. The unfiltered surface retains its existing function-signature array.

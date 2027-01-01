@@ -1,5 +1,22 @@
 # Capability-Gated Packages & Workspaces
 
+## File modules and imports
+
+The manifest’s entry file is the package root. In [the project demo](../../../examples/project_demo/src/main.tr), `use ledger::Account` brings the type from `src/ledger.tr` into scope, and `use math` lets the entry call `math::gcd`. Both items are declared `pub(package)`, so another file in the package can use them. A dependency needs a `pub` declaration. A declaration with no visibility modifier belongs to its file module, including its paired `.spec.tr`.
+
+Nested paths start at the entry file’s directory. For example, `use a::b` selects `a/b.tr` or `a/b/mod.tr`. Providing both files gives the module two owners and fails the check. Two modules can each define a function with the same name. Import them under separate aliases to call both in one file. A library can give consumers a stable name with `pub use`; if the defining file moves, update that binding.
+
+From the repository root, check the demo either through its manifest or through its loose entry. Both commands discover its imports.
+
+```sh
+trout check --manifest examples/project_demo/trout.toml
+trout check examples/project_demo/src/main.tr
+```
+
+[File module rules](../../spec-module-namespaces.md) · [Inspect public declarations](../../cli.md#querying-resolved-namespaces)
+
+## Package capabilities
+
 Trout's package manager (`trout add`, `remove`, `update`, `fetch`, `vendor`, `trout.toml`, `trout.lock`) is designed around supply-chain safety and reproducibility:
 
 - **Zero build scripts (`E0163`):** Packages cannot execute arbitrary install or compile-time scripts.
