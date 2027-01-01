@@ -148,6 +148,44 @@ class CliContracts(unittest.TestCase):
             self.assertEqual(mixed["disk_proof_hits"], len(mixed["reports"]) - 1)
             self.assertEqual(mixed["disk_proof_writes"], 0)
 
+    def test_proof_replay_after_local_edits_matches_a_clean_verification(self):
+        root = self.tmp / "edits"
+        root.mkdir()
+        main = root / "main.tr"
+        leaf = root / "leaf.tr"
+        other = root / "other.tr"
+        source = ("use leaf::identity as pick\n"
+                  "fn caller() -> i64 ens ret == 0 { pick(0) }\n")
+        main.write_text(source)
+        contract = "pub fn identity(x: i64) -> i64 req x == 0 ens ret == x { x }\n"
+        leaf.write_text(contract)
+        other.write_text("fn independent() -> i64 ens ret == 4 { 4 }\n")
+        args = ("verify", "--strict", main, leaf, other)
+
+        def check(hits, writes, status=0):
+            edited = invoke(*args, "--cache-dir", root / "shared", status=status)
+            with tempfile.TemporaryDirectory() as empty:
+                fresh = invoke(*args, "--cache-dir", empty, status=status)
+            self.assertEqual(edited["reports"], fresh["reports"])
+            self.assertEqual(edited["disk_proof_hits"], hits)
+            self.assertEqual(edited["disk_proof_writes"], writes)
+            return {r["symbol"]: r["status"] for r in edited["reports"]}
+
+        check(0, 3)
+        check(3, 0)
+        main.write_text(source.replace("pick", "read"))
+        check(3, 0)
+        main.write_text(source.replace("pick", "renamed"))
+        check(2, 1)  # caller's diagnostic spans shifted
+        with other.open("a") as out:
+            out.write("fn extra() -> i64 { 5 }\n")
+        check(3, 1)
+        leaf.write_text(contract.replace("x == 0", "x == 1"))
+        self.assertEqual(check(2, 1, status=1)["caller"], "refuted")
+        self.assertEqual(check(3, 0, status=1)["caller"], "refuted")
+        leaf.write_text(contract)
+        check(4, 0)
+
     def test_private_spec_helper_replays_its_own_contract(self):
         path = self.tmp / "helper.tr"
         path.write_text("spec Api { pub fn public_value() -> i64 ens ret == 7 }\n"

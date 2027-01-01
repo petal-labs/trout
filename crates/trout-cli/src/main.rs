@@ -488,46 +488,6 @@ fn cmd_check(args: &[String]) -> ExitCode {
     }
 }
 
-/// Caches the verdict of every report whose obligations are all proven, together with those
-/// obligations (`trout_verify::cache`). A key shared by a report that may not be cached is
-/// never answered from the cache.
-fn store_proven_reports(
-    db: &mut TroutDb,
-    reports: &[VerificationReport],
-    ws_fp: &str,
-    owners: &BTreeMap<String, String>,
-) {
-    let encoded: Vec<Option<String>> = reports
-        .iter()
-        .map(|r| {
-            r.overall
-                .is_proven()
-                .then(|| trout_verify::cache::encode_obligations(&r.obligations))
-                .flatten()
-        })
-        .collect();
-    let mut cacheable: BTreeMap<(&str, &str), bool> = BTreeMap::new();
-    for (r, enc) in reports.iter().zip(&encoded) {
-        *cacheable
-            .entry((r.symbol.as_str(), r.spec_closure_hash.as_str()))
-            .or_insert(true) &= enc.is_some();
-    }
-    for (r, enc) in reports.iter().zip(&encoded) {
-        if let Some(obligations) = enc
-            && cacheable[&(r.symbol.as_str(), r.spec_closure_hash.as_str())]
-            && let Some(owner) = owners.get(&r.symbol)
-        {
-            db.store_cached_verified_symbol(
-                owner,
-                &r.spec_closure_hash,
-                ws_fp,
-                &r.overall,
-                obligations,
-            );
-        }
-    }
-}
-
 /// Replay each authenticated local result only after the verifier has selected
 /// its declaration and contract. Check missing functions and all spec gaps.
 pub(crate) fn verify_with_cache(
@@ -539,35 +499,50 @@ pub(crate) fn verify_with_cache(
         return verify_workspace_with_bindings(files, &db.trust_modules, &db.policy, &owners);
     }
     let fp = db.workspace_fingerprint();
-    let mut cached = Vec::new();
-    let mut reports = trout_verify::verify_selected(
+    let trace_rechecks = std::env::var_os("TROUT_TRACE_PROOF_RECHECKS").is_some();
+    let mut reports = trout_verify::verify_reports(
         files,
         &db.trust_modules.clone(),
         &db.policy.clone(),
         &owners,
-        |symbol, closure, package| {
-            let hit = owners
-                .get(symbol)
-                .and_then(|owner| db.load_cached_verified_symbol(owner, closure, &fp))
-                .and_then(|(status, text)| {
-                    Some((status, trout_verify::cache::decode_obligations(&text)?))
-                });
-            let Some((overall, obligations)) = hit else {
-                return true;
+        |input| {
+            let Some(owner) = owners.get(input.symbol) else {
+                if trace_rechecks {
+                    eprintln!("proof-recheck\t{}", input.symbol);
+                }
+                return Some(input.verify());
             };
-            cached.push(VerificationReport {
-                symbol: symbol.into(),
-                spec_closure_hash: closure.into(),
-                package: package.into(),
-                spec_gap: None,
-                obligations,
-                overall,
-            });
-            false
+            let key = input.declaration_hash();
+            if let Some((overall, obligations)) =
+                db.replay_cached_verified_symbol(owner, input.closure, &key, |text| {
+                    input.replay(text, &fp)
+                })
+            {
+                return Some(VerificationReport {
+                    symbol: input.symbol.into(),
+                    spec_closure_hash: input.closure.into(),
+                    package: input.package.into(),
+                    spec_gap: None,
+                    obligations,
+                    overall,
+                });
+            }
+            if trace_rechecks {
+                eprintln!("proof-recheck\t{}", input.symbol);
+            }
+            let (report, payload) = input.verify_for_cache(&fp);
+            if let Some(payload) = payload {
+                db.store_cached_verified_symbol(
+                    owner,
+                    input.closure,
+                    &key,
+                    &report.overall,
+                    &payload,
+                );
+            }
+            Some(report)
         },
     );
-    store_proven_reports(db, &reports, &fp, &owners);
-    reports.extend(cached);
     trout_verify::sort_reports(&mut reports);
     reports
 }

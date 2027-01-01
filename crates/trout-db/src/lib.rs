@@ -614,18 +614,33 @@ impl TroutDb {
         spec_closure_hash: &str,
         workspace_fp: &str,
     ) -> Option<(ProofStatus, String)> {
-        let key = self.symbol_disk_key(symbol, spec_closure_hash, workspace_fp);
-        if let Some(cached) = self.proof_cache.get(&key) {
+        self.replay_cached_verified_symbol(symbol, spec_closure_hash, workspace_fp, |text| {
+            Some(text.to_owned())
+        })
+    }
+
+    /// Count a hit only after the caller has validated the recorded dependency
+    /// reads and decoded the obligations for the current verification.
+    pub fn replay_cached_verified_symbol<T>(
+        &mut self,
+        symbol: &str,
+        spec_closure_hash: &str,
+        input_hash: &str,
+        replay: impl FnOnce(&str) -> Option<T>,
+    ) -> Option<(ProofStatus, T)> {
+        let key = self.symbol_disk_key(symbol, spec_closure_hash, input_hash);
+        if let Some((status, text)) = self.proof_cache.get(&key) {
+            let value = replay(text)?;
             self.metrics.proof_cache_hits += 1;
-            return Some(cached.clone());
+            return Some((status.clone(), value));
         }
-        if let Some(entry) = self.load_disk_proof(&key) {
-            self.metrics.proof_cache_hits += 1;
-            self.metrics.disk_proof_hits += 1;
-            self.proof_cache.insert(key, entry.clone());
-            return Some(entry);
-        }
-        None
+        let entry = self.load_disk_proof(&key)?;
+        let value = replay(&entry.1)?;
+        let status = entry.0.clone();
+        self.proof_cache.insert(key, entry);
+        self.metrics.proof_cache_hits += 1;
+        self.metrics.disk_proof_hits += 1;
+        Some((status, value))
     }
 
     /// Persists a verified `ProofStatus::Proven` verdict for `(symbol, spec_closure_hash,
@@ -667,7 +682,13 @@ impl TroutDb {
         // Tier 0 verdicts are stored. v10 binds the policy directly, even if
         // a caller supplies a workspace fingerprint from a different target.
         // v11 binds CLI verdicts to the encoded declaration ID in the resolved snapshot.
-        h.update(b"trout-sym-proof-v11\0");
+        // v12 validates the inputs read by the verifier for this declaration.
+        h.update(b"trout-sym-proof-v12\0");
+        for trusted in &self.trust_modules {
+            h.update(trusted.as_bytes());
+            h.update(b"\0");
+        }
+        h.update(b"\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
         h.update(self.policy.canonical_str().as_bytes());
@@ -1160,7 +1181,13 @@ mod tests {
     #[test]
     fn symbol_disk_key_is_versioned_v11() {
         let mut h = Sha256::new();
-        h.update(b"trout-sym-proof-v11\0");
+        // v12 validates the inputs read by the verifier for this declaration.
+        h.update(b"trout-sym-proof-v12\0");
+        for trusted in &self.trust_modules {
+            h.update(trusted.as_bytes());
+            h.update(b"\0");
+        }
+        h.update(b"\0");
         h.update(KERNEL_VERSION.as_bytes());
         let db = TroutDb::new();
         h.update(b"\0");

@@ -42,7 +42,7 @@ def sample(binary, root, sources, phase):
     write_sources(root, sources)
     args = ["verify", "--strict", "--json", "--cache-dir", "cache", "main.tr",
             *sorted(name for name in sources if name != "main.tr")]
-    result = measure_command([str(binary), *args], cwd=root, env=os.environ)
+    result = measure_command([str(binary), *args], cwd=root, env={**os.environ, "TROUT_TRACE_PROOF_RECHECKS": "1"})
     if result["returncode"] != int(phase == "retarget"):
         raise ValueError(f"{phase}: {result['stderr']} {result['stdout'][:800]}")
     report = json.loads(result["stdout"])
@@ -56,9 +56,16 @@ def sample(binary, root, sources, phase):
     if phase == "retarget" and verdicts["caller"] != "refuted":
         raise ValueError("retargeted precondition must produce a counterexample")
     hits = report["disk_proof_hits"]
-    # The public CLI exposes aggregate hits. All-hit and all-miss runs identify
-    # their complete recheck set; a mixed result cannot identify specific misses.
-    rechecked = [] if hits == len(verdicts) else sorted(verdicts) if hits == 0 else None
+    # Older compilers expose only aggregate hits. The opt-in verifier trace
+    # identifies individual rechecks in a mixed run without changing CLI JSON.
+    traced = sorted(line.split("\t", 1)[1] for line in result["stderr"].splitlines()
+                    if line.startswith("proof-recheck\t"))
+    if traced and (len(traced) != len(verdicts) - hits or set(traced) - verdicts.keys()):
+        raise ValueError(f"{phase}: recheck trace disagrees with reports or disk hits")
+    if traced or hits == len(verdicts):
+        rechecked = traced
+    else:
+        rechecked = sorted(verdicts) if hits == 0 else None
     return {
         "rechecked_symbols": rechecked, "reports_without_a_disk_hit": len(verdicts) - hits,
         "wall_ms": result["wall_ms"], "maxrss_kib": result["maxrss_kib"],

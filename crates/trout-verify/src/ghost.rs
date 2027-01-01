@@ -203,7 +203,7 @@ fn predicate(e: &Expr, env: &Bindings) -> Option<String> {
 pub(super) fn verify(
     sig: &FnSig,
     decl: &FnDecl,
-    files: &[SourceFile],
+    callees: &Callees<'_>,
     hash: &str,
     policy: &VerifierPolicy,
 ) -> Option<ObligationResult> {
@@ -235,7 +235,7 @@ pub(super) fn verify(
     if params != parameters(&decl.sig)? || params.contains(&alias.as_str()) {
         return None;
     }
-    let helper = imported(sig, alias, files)?;
+    let helper = imported(sig, alias, callees.files())?;
     let formal = parameters(&helper.sig)?;
     if formal.len() != args.len()
         || !helper.sig.contracts.is_empty()

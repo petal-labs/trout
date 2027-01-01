@@ -4,6 +4,9 @@
 pub mod cache;
 pub mod cache_key;
 mod ghost;
+mod inputs;
+use inputs::Callees;
+pub use inputs::VerificationInput;
 mod moving_avg;
 pub mod vc_gen;
 
@@ -233,8 +236,10 @@ impl ObligationResult {
 }
 
 /// A named implementation supplies the body, but its spec supplies the contract.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct Callee<'a> {
+    owner: Option<&'a str>,
+    spec_closure: Option<&'a str>,
     sig: &'a FnSig,
     body: Option<&'a Block>,
     inline: &'a [ContractClause],
@@ -247,33 +252,6 @@ impl<'a> Callee<'a> {
             .iter()
             .chain(self.inline)
             .filter(|c| c.kind == ContractKind::Req)
-    }
-}
-
-#[derive(Default)]
-struct Callees<'a> {
-    direct: BTreeMap<String, Callee<'a>>,
-    methods: BTreeMap<String, Callee<'a>>,
-    records: BTreeMap<String, &'a StructDecl>,
-    unit_variants: BTreeSet<String>,
-    /// Verified top-level functions by name.
-    free: BTreeMap<String, Callee<'a>>,
-    /// The resolver lowering and the checker share, over every file (test code included).
-    names: trout_check::callable_keys::CallableNames,
-}
-
-impl<'a> Callees<'a> {
-    // A reference resolves as lowering resolves it: to the top-level function that owns a
-    // bare name, else to the one candidate it names (a spec's declaration or the verified
-    // impl defining it, or an impl's static). An excluded function (`@unverified` or test
-    // code) has no entry, so a call that reaches one has no contract, never another's.
-    fn get(&self, name: &str) -> Option<&Callee<'a>> {
-        use trout_check::callable_keys::Resolution;
-        match self.names.resolve(name) {
-            Resolution::Free(n) => self.free.get(n),
-            Resolution::Path(p) => self.direct.get(p),
-            Resolution::Ambiguous | Resolution::NotCallable => None,
-        }
     }
 }
 
@@ -295,11 +273,12 @@ impl<'a> Contracts<'a> {
         files: &'a [SourceFile],
         all_files: &[SourceFile],
         owners: &'a BTreeMap<String, String>,
+        closures: &'a BTreeMap<String, String>,
     ) -> Self {
         // Collect specs first so an implementation can precede its spec in any file.
         let items = files.iter().flat_map(|f| &f.items);
         let mut specs = BTreeMap::new();
-        for item in items.clone() {
+        for item in items {
             if let TopItemKind::Spec(sp) = &item.kind {
                 for m in &sp.members {
                     if let SpecMemberKind::FnSig(sig) = &m.kind {
@@ -309,86 +288,7 @@ impl<'a> Contracts<'a> {
             }
         }
 
-        // A declaration alone still imposes obligations on its callers.
-        let mut callees = Callees {
-            names: trout_check::callable_keys::CallableNames::index(all_files),
-            ..Callees::default()
-        };
-        for (name, &sig) in &specs {
-            if !matches!(sig.params.first(), Some(Param::Receiver { .. })) {
-                callees.direct.insert(
-                    name.clone(),
-                    Callee {
-                        sig,
-                        body: None,
-                        inline: &[],
-                    },
-                );
-            }
-        }
-        // As in MIR, a free function takes priority over a bare member alias.
-        let mut free = BTreeMap::new();
-        for item in items.filter(|i| {
-            !i.attrs
-                .iter()
-                .any(|a| matches!(a.name.as_str(), "unverified" | "test" | "sim_test"))
-        }) {
-            match &item.kind {
-                TopItemKind::Enum(decl) => {
-                    callees.unit_variants.extend(
-                        decl.variants
-                            .iter()
-                            .filter(|v| v.fields.is_empty())
-                            .map(|v| format!("{}::{}", decl.name, v.name)),
-                    );
-                }
-                TopItemKind::Struct(record)
-                    if record.generics.is_empty()
-                        && record.invariants.is_empty()
-                        && record.region.is_none() =>
-                {
-                    callees.records.insert(record.name.clone(), record);
-                }
-                TopItemKind::Fn(f) => {
-                    free.insert(
-                        f.sig.name.clone(),
-                        Callee {
-                            sig: &f.sig,
-                            body: Some(&f.body),
-                            inline: &[],
-                        },
-                    );
-                }
-                TopItemKind::Impl(imp) => {
-                    for m in &imp.members {
-                        if let ImplMemberKind::Fn(f) = &m.kind
-                            && !m.attrs.iter().any(|a| a.name == "unverified")
-                        {
-                            let qname = member_key(&imp.path, &f.sig.name);
-                            let (sig, inline) = match specs.get(&qname) {
-                                Some(sig) => (*sig, f.sig.contracts.as_slice()),
-                                None => (&f.sig, &[][..]),
-                            };
-                            let callee = Callee {
-                                sig,
-                                body: Some(&f.body),
-                                inline,
-                            };
-                            if matches!(sig.params.first(), Some(Param::Receiver { .. })) {
-                                let ty = imp.receiver_key().unwrap_or_else(|| imp.path.owner_key());
-                                callees
-                                    .methods
-                                    .insert(format!("{ty}::{}", sig.name), callee);
-                            } else {
-                                callees.direct.insert(qname, callee);
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        callees.free = free;
+        let callees = Callees::index(files, all_files, owners, &specs, closures);
         Self {
             specs,
             callees,
@@ -437,6 +337,19 @@ pub fn verify_selected(
     owners: &BTreeMap<String, String>,
     mut include: impl FnMut(&str, &str, &str) -> bool,
 ) -> Vec<VerificationReport> {
+    verify_reports(files, trust_modules, policy, owners, |input| {
+        include(input.symbol, input.closure, input.package).then(|| input.verify())
+    })
+}
+
+/// Visit the exact inputs chosen for each report. Spec gaps bypass the cache.
+pub fn verify_reports(
+    files: &[SourceFile],
+    trust_modules: &[String],
+    policy: &VerifierPolicy,
+    owners: &BTreeMap<String, String>,
+    mut report: impl FnMut(VerificationInput<'_>) -> Option<VerificationReport>,
+) -> Vec<VerificationReport> {
     let lock = compute_spec_lock(files, trust_modules, policy);
 
     // Non-test code is verified against non-test code only: test code is stripped from
@@ -444,7 +357,7 @@ pub fn verify_selected(
     let all_files = files;
     let non_test = trout_check::strip_test_items(files);
     let files = non_test.as_slice();
-    let contracts = Contracts::index(files, all_files, owners);
+    let contracts = Contracts::index(files, all_files, owners, &lock.spec_closures);
     // Specs that declare at least one function signature.
     let indexed_specs: std::collections::BTreeSet<String> = files
         .iter()
@@ -471,23 +384,15 @@ pub fn verify_selected(
             }
             match &item.kind {
                 TopItemKind::Fn(decl) => {
-                    if !include(&decl.sig.name, &lock.manifest_hash, package) {
-                        continue;
-                    }
-                    let eff_policy = effective_policy(&item.attrs, policy);
-                    let rep = verify_fn(
-                        &decl.sig.name,
-                        &decl.sig,
+                    reports.extend(report(VerificationInput {
+                        symbol: &decl.sig.name,
+                        closure: &lock.manifest_hash,
+                        package,
+                        sig: &decl.sig,
                         decl,
-                        &lock.manifest_hash,
-                        &contracts,
-                        files,
-                        &eff_policy,
-                    );
-                    reports.push(VerificationReport {
-                        package: package.to_string(),
-                        ..rep
-                    });
+                        contracts: &contracts,
+                        policy: effective_policy(&item.attrs, policy),
+                    }));
                 }
                 TopItemKind::Impl(imp) => {
                     let sp_name = imp.path.display_str();
@@ -528,15 +433,15 @@ pub fn verify_selected(
                                 ),
                                 None => (&decl.sig, &lock.manifest_hash),
                             };
-                            if !include(&qname, shash, package) {
-                                continue;
-                            }
-                            let rep =
-                                verify_fn(&qname, sig, decl, shash, &contracts, files, &eff_policy);
-                            reports.push(VerificationReport {
-                                package: package.to_string(),
-                                ..rep
-                            });
+                            reports.extend(report(VerificationInput {
+                                symbol: &qname,
+                                closure: shash,
+                                package,
+                                sig,
+                                decl,
+                                contracts: &contracts,
+                                policy: eff_policy,
+                            }));
                         }
                     }
                 }
@@ -723,7 +628,6 @@ fn verify_fn(
     impl_decl: &FnDecl,
     spec_hash: &str,
     contracts: &Contracts<'_>,
-    files: &[SourceFile],
     policy: &VerifierPolicy,
 ) -> VerificationReport {
     let mut obligations = Vec::new();
@@ -856,7 +760,7 @@ fn verify_fn(
         spec_sig,
         impl_decl,
         &req_facts,
-        files,
+        &contracts.callees,
         &proof_context,
         policy,
         &mut obligations,
@@ -868,7 +772,6 @@ fn verify_fn(
         spec_sig,
         impl_decl,
         &contracts.callees,
-        files,
         &proof_context,
         policy,
         &mut obligations,
@@ -1021,7 +924,7 @@ fn check_overflow_obligations(
     spec_sig: &FnSig,
     impl_decl: &FnDecl,
     req_facts: &ReqFacts,
-    files: &[SourceFile],
+    callees: &Callees<'_>,
     spec_hash: &str,
     policy: &VerifierPolicy,
     obligations: &mut Vec<ObligationResult>,
@@ -1120,7 +1023,7 @@ fn check_overflow_obligations(
         } else {
             // Independently validate overflow counterexample in trout-lir!
             let witness = Val::Slice(vec![Val::Int(i64::MAX), Val::Int(1)]);
-            let mut exec = ExecContext::from_files(files, 10_000);
+            let mut exec = ExecContext::from_files(callees.files(), 10_000);
             let mut pool = StackPoolRuntime::new(layout_of_slice("i64", 2).unwrap());
             let run = exec.call_fn(&impl_decl.sig.name, vec![witness.clone()], Some(&mut pool));
             if let Err(RuntimeTrap::IntegerOverflow(detail)) = run {
@@ -1159,7 +1062,6 @@ fn check_postcondition_obligations(
     spec_sig: &FnSig,
     impl_decl: &FnDecl,
     callees: &Callees<'_>,
-    files: &[SourceFile],
     spec_hash: &str,
     policy: &VerifierPolicy,
     obligations: &mut Vec<ObligationResult>,
@@ -1293,7 +1195,7 @@ fn check_postcondition_obligations(
                 continue; // violates prefix_sums req
             }
             let mut pool = StackPoolRuntime::new(pool_cap);
-            let mut exec = ExecContext::from_files(files, 50_000);
+            let mut exec = ExecContext::from_files(callees.files(), 50_000);
             let call_res = exec.call_fn(&impl_decl.sig.name, vec![xs_val.clone()], Some(&mut pool));
             match call_res {
                 Ok(ret_val) => {
@@ -1397,7 +1299,7 @@ fn check_postcondition_obligations(
         obligations.extend(moving_avg::verify(
             spec_sig,
             impl_decl,
-            files,
+            callees.files(),
             spec_hash,
             policy,
             ens_clauses[0].span,
@@ -1405,7 +1307,7 @@ fn check_postcondition_obligations(
         return;
     }
 
-    if let Some(ob) = ghost::verify(spec_sig, impl_decl, files, spec_hash, policy) {
+    if let Some(ob) = ghost::verify(spec_sig, impl_decl, callees, spec_hash, policy) {
         obligations.push(ob);
         return;
     }

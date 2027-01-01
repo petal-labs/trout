@@ -338,7 +338,7 @@ impl Engine<'_> {
                                 &mut s,
                                 &range(&LinExpr::from_const(0), &n, &LinExpr::from_const(2))?,
                             )?;
-                        } else if let Some(record) = self.callees.records.get(ty) {
+                        } else if let Some(record) = self.callees.record(ty) {
                             for field in &record.fields {
                                 let key = format!("{name}.{}", field.name);
                                 let value = LinExpr::from_var(&key);

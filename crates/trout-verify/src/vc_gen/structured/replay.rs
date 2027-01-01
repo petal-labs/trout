@@ -46,7 +46,7 @@ impl Engine<'_> {
                 }) => (name.clone(), path.last_ident()),
                 _ => return None,
             };
-            if let Some(record) = self.callees.records.get(kind) {
+            if let Some(record) = self.callees.record(kind) {
                 for field in &record.fields {
                     let TypeKind::Named { path, .. } = &field.ty.kind else {
                         return None;

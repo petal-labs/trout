@@ -2688,7 +2688,7 @@ fn eval_expr_concrete(
                     && *span == expr.span
                     && callee.rsplit_once("::")?.1 == name
                 {
-                    let f = callees.methods.get(*callee)?;
+                    let f = callees.method(callee)?;
                     let prefix = format!("{}.", expr_place_key(target)?);
                     for (key, &v) in env.iter() {
                         if let Some(field) = key.strip_prefix(&prefix) {
