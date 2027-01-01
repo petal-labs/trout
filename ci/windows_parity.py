@@ -37,7 +37,7 @@ REQUIRED = {
                  'three_way_differential_bounded_reuse_fifo_and_capacities',
                  'cancellation_fault_injection_fail_fast_reuse_early_return_and_outer_race'],
     'packages': ['workspace_mvs_cli_commands_update_and_offline_vendor_build'],
-    'editors': ['trout_lsp_binary_end_to_end_v02_intelligence', 'trout_mcp_binary_end_to_end_all_12_tools'],
+    'editors': ['trout_lsp_binary_end_to_end_v02_intelligence', 'trout_mcp_binary_end_to_end_all_tools'],
 }
 
 

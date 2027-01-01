@@ -7,7 +7,7 @@ Trout treats both human editors and AI coding agents as first-class clients of t
 - **Tree-sitter Grammar (`editors/tree-sitter-trout/`):** Full Spec v0.2 grammar with `highlights.scm`, `indents.scm`, and `locals.scm` queries for Neovim, Helix, Zed, and Emacs.
 - **VS Code & Cursor Extension (`editors/vscode/`):** Launches `trout lsp` with multi-file `trout.toml` workspace sync, semantic tokens, inlay hints (inferred types, `@p` regions, `FutureFrame` sizes, inline `proven`/`refuted`/`unknown` badges), go-to-definition, find references, workspace rename, quick-fix code actions, and live proof status decorations.
 
-## 12-Tool MCP Server (`trout mcp`) & Official Agent Skill
+## MCP Server (`trout mcp`) & Official Agent Skill
 
 Configure your agent to launch `trout mcp` over standard input and output. For clients that use `mcpServers`, add this entry to the client configuration.
 
@@ -26,7 +26,7 @@ Load `skills/trout/SKILL.md` from the repository or run `trout guide agents` for
 
 | Category | MCP Tools |
 | :--- | :--- |
-| **Semantic Introspection (6)** | `trout_surface`, `trout_verify`, `trout_effects`, `trout_layout`, `trout_trust_audit`, `trout_definition` |
+| **Semantic Introspection (7)** | `trout_surface`, `trout_verify`, `trout_effects`, `trout_layout`, `trout_trust_audit`, `trout_definition`, `trout_namespace` |
 | **Edit-Verify-Test Loop (6)** | `trout_check`, `trout_test`, `trout_run`, `trout_sim`, `trout_fmt`, `trout_spec_lock` |
 
 ## Offline Compiler Self-Description (`trout describe`)

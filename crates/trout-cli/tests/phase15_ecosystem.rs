@@ -66,7 +66,7 @@ fn extract_tool_json(responses: &[JsonVal], id: i128) -> JsonVal {
 }
 
 #[test]
-fn trout_mcp_binary_end_to_end_all_12_tools() {
+fn trout_mcp_binary_end_to_end_all_tools() {
     let root = repo_root();
     let demo_manifest = root.join("examples/project_demo/trout.toml");
     let stdlib_test_file = root.join("examples/runnable/stdlib_dyn_and_tests.tr");
@@ -122,21 +122,36 @@ fn trout_mcp_binary_end_to_end_all_12_tools() {
             trout_check::paths::file_uri(&prefix_spec),
             trout_check::paths::file_uri(&prefix_impl)
         ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{{"name":"trout_namespace","arguments":{{"manifest":"{}","query":"modules","module":"project_demo"}}}}}}"#,
+            trout_check::paths::file_uri(&demo_manifest)
+        ),
     ];
 
     let responses = run_mcp_cli(&requests);
 
-    // tools/list returns all 12 tools
+    // Verify the catalog and unique tool names.
     let list_res = json_obj_get(&responses[1], "result").unwrap();
     let JsonVal::Array(tools) = json_obj_get(list_res, "tools").unwrap() else {
         panic!("expected tools array");
     };
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 13);
     let tool_names: BTreeSet<&str> = tools
         .iter()
         .filter_map(|t| json_obj_get(t, "name").and_then(json_str))
         .collect();
-    assert_eq!(tool_names.len(), 12);
+    assert_eq!(tool_names.len(), 13);
+
+    let namespace = extract_tool_json(&responses, 15);
+    let Some(JsonVal::Array(modules)) = json_obj_get(&namespace, "results") else {
+        panic!("expected child modules: {namespace:?}");
+    };
+    assert!(
+        modules
+            .iter()
+            .any(|m| json_obj_get(m, "public_path").and_then(json_str)
+                == Some("project_demo::ledger"))
+    );
 
     // 1. trout_surface
     let surface = extract_tool_json(&responses, 3);
@@ -250,7 +265,7 @@ fn official_trout_agent_skill_is_well_formed_and_code_examples_verify_and_test()
         "SKILL.md must stay concise (<500 lines), got {line_count}"
     );
 
-    // 2. Documents all 12 trout mcp tools
+    // 2. Documents every MCP tool
     for tool in [
         "trout_surface",
         "trout_verify",
@@ -258,6 +273,7 @@ fn official_trout_agent_skill_is_well_formed_and_code_examples_verify_and_test()
         "trout_layout",
         "trout_trust_audit",
         "trout_definition",
+        "trout_namespace",
         "trout_check",
         "trout_test",
         "trout_run",

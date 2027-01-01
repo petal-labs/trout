@@ -107,7 +107,7 @@ fn mcp_exposes_all_13_tools_and_executes_in_process_tools() {
 
     let msgs = call_mcp_lines(&requests);
 
-    // 1. Verify exact 12 MCP tools listed
+    // 1. Verify the complete MCP catalog
     let list_res = json_obj_get(&msgs[1], "result").unwrap();
     let JsonVal::Array(tools) = json_obj_get(list_res, "tools").unwrap() else {
         panic!("expected tools array");
