@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use trout_core::Sha256;
 use trout_syntax::ast::{ImplMemberKind, SourceFile, TopItem, TopItemKind};
-use trout_syntax::{format_file, parse_source};
+use trout_syntax::parse_source;
 
 #[derive(Clone)]
 pub struct ResolveOptions {
@@ -1550,7 +1550,7 @@ fn spec_closure_for_files(
                     items: vec![stripped],
                     trailing_comments: Vec::new(),
                 };
-                h.update(format_file(&sf).as_bytes());
+                h.update(trout_syntax::fmt::format_expanded_imports(&sf).as_bytes());
                 h.update(b"\0");
             }
         }

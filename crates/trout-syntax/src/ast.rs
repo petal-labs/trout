@@ -118,8 +118,18 @@ pub struct ResolvedImport {
     pub member: Option<String>,
 }
 
+/// Syntax shared by the explicit bindings expanded from a single import group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportGroup {
+    pub prefix: Path,
+    pub span: Span,
+    pub comments: Vec<String>,
+    pub trailing_comments: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Import {
+    pub group: Option<std::sync::Arc<ImportGroup>>,
     /// A file-level public path to the original module or declaration.
     pub reexport: bool,
     pub resolved: Option<Box<ResolvedImport>>,
@@ -217,6 +227,16 @@ pub enum SpecMemberKind {
     Const(ConstDecl),
 }
 
+impl SpecMemberKind {
+    pub fn as_import(&self) -> Option<&Import> {
+        if let Self::Import(i) = self {
+            Some(i)
+        } else {
+            None
+        }
+    }
+}
+
 impl SpecMember {
     pub fn name(&self) -> Option<&str> {
         Some(match &self.kind {
@@ -309,6 +329,16 @@ pub enum ImplMemberKind {
     Fn(FnDecl),
     GhostFn(FnDecl),
     Const(ConstDecl),
+}
+
+impl ImplMemberKind {
+    pub fn as_import(&self) -> Option<&Import> {
+        if let Self::Import(i) = self {
+            Some(i)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

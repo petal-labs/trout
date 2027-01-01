@@ -67,7 +67,7 @@ mod tests {
             "spec S { pub use owner::f }",
             "impl S { pub use owner::f }",
             "pub use owner::*",
-            "pub use owner::{a, b}",
+            "pub use owner::{a, *}",
         ] {
             assert!(parse_source(invalid).is_err(), "{invalid}");
         }

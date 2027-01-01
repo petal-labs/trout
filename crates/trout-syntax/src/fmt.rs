@@ -3,12 +3,33 @@
 use crate::ast::*;
 
 pub fn format_file(file: &SourceFile) -> String {
-    let mut f = Formatter::new();
-    for (idx, imp) in file.imports.iter().enumerate() {
+    format_import_style(file, true)
+}
+
+/// Canonical semantic text for hashes. Grouping is a source-layout choice.
+pub fn format_expanded_imports(file: &SourceFile) -> String {
+    format_import_style(file, false)
+}
+
+fn same_group(a: Option<&Import>, b: Option<&Import>) -> bool {
+    matches!((a.and_then(|i| i.group.as_ref()), b.and_then(|i| i.group.as_ref())),
+             (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a, b))
+}
+
+fn format_import_style(file: &SourceFile, groups: bool) -> String {
+    let mut f = Formatter {
+        groups,
+        ..Formatter::new()
+    };
+    for (idx, imports) in file
+        .imports
+        .chunk_by(|a, b| groups && same_group(Some(a), Some(b)))
+        .enumerate()
+    {
         if idx > 0 {
             f.out.push('\n');
         }
-        f.fmt_import(imp);
+        f.fmt_imports(&imports[0], imports.iter());
     }
     if !file.imports.is_empty() && !file.items.is_empty() {
         f.out.push('\n');
@@ -37,6 +58,7 @@ pub fn format_type(ty: &TypeExpr) -> String {
 struct Formatter {
     out: String,
     indent: usize,
+    groups: bool,
 }
 
 impl Formatter {
@@ -44,6 +66,7 @@ impl Formatter {
         Self {
             out: String::new(),
             indent: 0,
+            groups: true,
         }
     }
 
@@ -80,17 +103,70 @@ impl Formatter {
         }
     }
 
-    fn fmt_import(&mut self, imp: &Import) {
-        self.fmt_comments(&imp.comments);
-        self.write_indent();
-        self.out
-            .push_str(if imp.reexport { "pub use " } else { "use " });
-        self.out.push_str(&imp.path.display_str());
+    fn fmt_imports<'a>(
+        &mut self,
+        first: &Import,
+        members: impl Iterator<Item = &'a Import> + Clone,
+    ) {
+        let keyword = if first.reexport { "pub use " } else { "use " };
+        if let Some(g) = first.group.as_ref().filter(|_| self.groups) {
+            self.fmt_comments(&g.comments);
+            self.write_indent();
+            let prefix = g.prefix.display_str();
+            self.out.push_str(keyword);
+            self.out.push_str(&prefix);
+            self.out.push_str("::{");
+            let width = self.indent * 4
+                + keyword.len()
+                + prefix.len()
+                + 2
+                + members
+                    .clone()
+                    .map(|m| {
+                        m.path.last_ident().len() + m.alias.as_ref().map_or(0, |a| a.len() + 4) + 2
+                    })
+                    .sum::<usize>();
+            let multiline = width > 88
+                || !g.trailing_comments.is_empty()
+                || members.clone().any(|m| !m.comments.is_empty());
+            if multiline {
+                self.out.push('\n');
+                self.indent += 1;
+            }
+            for (n, member) in members.enumerate() {
+                if multiline {
+                    self.fmt_comments(&member.comments);
+                    self.write_indent();
+                } else if n != 0 {
+                    self.out.push_str(", ");
+                }
+                self.out.push_str(member.path.last_ident());
+                self.fmt_alias(member);
+                if multiline {
+                    self.out.push_str(",\n");
+                }
+            }
+            if multiline {
+                self.fmt_comments(&g.trailing_comments);
+                self.indent -= 1;
+                self.write_indent();
+            }
+            self.out.push_str("}\n");
+        } else {
+            self.fmt_comments(&first.comments);
+            self.write_indent();
+            self.out.push_str(keyword);
+            self.out.push_str(&first.path.display_str());
+            self.fmt_alias(first);
+            self.out.push('\n');
+        }
+    }
+
+    fn fmt_alias(&mut self, imp: &Import) {
         if let Some(alias) = &imp.alias {
             self.out.push_str(" as ");
             self.out.push_str(alias);
         }
-        self.out.push('\n');
     }
 
     fn fmt_top_item(&mut self, item: &TopItem) {
@@ -153,7 +229,13 @@ impl Formatter {
         }
         self.out.push_str(" {\n");
         self.indent += 1;
-        for (idx, m) in spec.members.iter().enumerate() {
+        let groups = self.groups;
+        for (idx, chunk) in spec
+            .members
+            .chunk_by(|a, b| groups && same_group(a.kind.as_import(), b.kind.as_import()))
+            .enumerate()
+        {
+            let m = &chunk[0];
             if idx > 0 {
                 self.out.push('\n');
             }
@@ -161,7 +243,7 @@ impl Formatter {
             self.fmt_attrs(&m.attrs);
             match &m.kind {
                 SpecMemberKind::Import(imp) => {
-                    self.fmt_import(imp);
+                    self.fmt_imports(imp, chunk.iter().filter_map(|m| m.kind.as_import()));
                     continue;
                 }
                 _ => {
@@ -197,7 +279,13 @@ impl Formatter {
         }
         self.out.push_str(" {\n");
         self.indent += 1;
-        for (idx, m) in imp.members.iter().enumerate() {
+        let groups = self.groups;
+        for (idx, chunk) in imp
+            .members
+            .chunk_by(|a, b| groups && same_group(a.kind.as_import(), b.kind.as_import()))
+            .enumerate()
+        {
+            let m = &chunk[0];
             if idx > 0 {
                 self.out.push('\n');
             }
@@ -205,7 +293,7 @@ impl Formatter {
             self.fmt_attrs(&m.attrs);
             match &m.kind {
                 ImplMemberKind::Import(im) => {
-                    self.fmt_import(im);
+                    self.fmt_imports(im, chunk.iter().filter_map(|m| m.kind.as_import()));
                     continue;
                 }
                 _ => {

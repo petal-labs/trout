@@ -8,7 +8,7 @@ use crate::identity::{DeclarationId, DeclarationName, IndexContext, Kind, Space}
 use crate::{
     manifest::ManifestError,
     pkg::bind::BoundUnit,
-    stdlib::{error, fmt_member, import_path},
+    stdlib::{error, fmt_member},
 };
 use std::{
     cell::RefCell,
@@ -489,10 +489,15 @@ impl Symbols {
         Ok(declaration)
     }
 
-    fn absolute_import(&self, unit: &BoundUnit, i: &Import) -> Result<String, ManifestError> {
+    fn absolute_import(
+        &self,
+        unit: &BoundUnit,
+        path: &trout_syntax::ast::Path,
+        span: Span,
+    ) -> Result<String, ManifestError> {
         let pkg = package(&unit.module_key);
-        let path = import_path(i);
-        let head = &i.path.segments[0].name;
+        let head = &path.segments[0].name;
+        let path = path.owner_key();
         let root = if head == "std" {
             "std"
         } else if let Some(target) = unit.dep_aliases.get(head) {
@@ -505,7 +510,7 @@ impl Symbols {
             {
                 return Err(error(format!(
                     "ambiguous local and dependency name {head} at {}",
-                    format_args!("{}:{}..{}", unit.path.display(), i.span.start, i.span.end)
+                    format_args!("{}:{}..{}", unit.path.display(), span.start, span.end)
                 )));
             }
             target
@@ -513,7 +518,7 @@ impl Symbols {
             pkg
         };
         Ok(if head == "std" {
-            path.clone()
+            path.into_owned()
         } else if unit.dep_aliases.contains_key(head) {
             format!("{root}{}", &path[head.len()..])
         } else {
@@ -552,8 +557,53 @@ impl Symbols {
             use_span: span,
         })
     }
-    fn import_target(&self, unit: &BoundUnit, i: &Import) -> Result<ImportTarget, ManifestError> {
-        let full = self.absolute_import(unit, i)?;
+    /// Parsing expands a group into contiguous explicit bindings. Keep its absolute
+    /// prefix (and, after export collection, its final module) for the next member.
+    fn group_path(
+        &self,
+        unit: &BoundUnit,
+        i: &Import,
+        group: &ImportGroup,
+        cached: &mut Option<(Span, String)>,
+        resolve_exports: bool,
+    ) -> Result<String, ManifestError> {
+        if cached.as_ref().is_none_or(|(span, _)| *span != group.span) {
+            let mut prefix = self.absolute_import(unit, &group.prefix, group.prefix.span)?;
+            if resolve_exports && !self.exports.is_empty() {
+                prefix = self
+                    .expand_exports(&prefix, |_| false)
+                    .expect("complete export index")
+                    .into_owned();
+            }
+            *cached = Some((group.span, prefix));
+        }
+        let (_, prefix) = cached.as_ref().expect("initialized group prefix");
+        Ok(format!("{prefix}::{}", i.path.last_ident()))
+    }
+
+    fn import_target(
+        &self,
+        unit: &BoundUnit,
+        i: &Import,
+        cached: &mut Option<(Span, String)>,
+    ) -> Result<ImportTarget, ManifestError> {
+        if i.reexport {
+            let alias = i.alias.as_deref().unwrap_or(i.path.last_ident());
+            return Ok(self.exports[&format!("{}::{alias}", unit.module_key)]
+                .target
+                .clone());
+        }
+        if let Some(group) = &i.group {
+            let full = self.group_path(unit, i, group, cached, true)?;
+            if let Some(export) = self.exports.get(&full) {
+                return Ok(ImportTarget {
+                    use_span: i.span,
+                    ..export.target.clone()
+                });
+            }
+            return self.lookup(&unit.module_key, &full, i.span);
+        }
+        let full = self.absolute_import(unit, &i.path, i.span)?;
         if self.exports.is_empty() {
             return self.lookup(&unit.module_key, &full, i.span);
         }
@@ -570,6 +620,7 @@ impl Symbols {
         file_scope: bool,
     ) -> Result<FileImports, ManifestError> {
         let mut bindings: FileImports = BTreeMap::new();
+        let mut group_prefix = None;
         for i in imports {
             if i.span.end == 0 {
                 continue;
@@ -580,7 +631,7 @@ impl Symbols {
                 return Err(error(format!("reserved import alias {alias} at {}", at())));
             }
             let target = self
-                .import_target(unit, i)
+                .import_target(unit, i, &mut group_prefix)
                 .map_err(|e| error(format!("{} at {}", e.message, at())))?;
             let declaration = target.declaration.as_ref();
             let kind = declaration.map(|d| d.kind);
