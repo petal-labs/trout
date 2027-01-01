@@ -845,6 +845,9 @@ impl Bind<'_> {
                 )));
             };
             if let Some(spec) = scope {
+                if spec != &self.spec_scope {
+                    self.read_lock_name(Space::Type, &self.symbols.linked(self.module, spec));
+                }
                 p.segments[0].name = self.symbols.nested_type(self.module, spec, &first.name);
                 return Ok(());
             }

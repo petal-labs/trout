@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tomllib
 import tempfile
 import unittest
 
@@ -255,6 +256,26 @@ class CliContracts(unittest.TestCase):
         bad = subprocess.run([TROUT, "check", main, left, right], capture_output=True, text=True)
         self.assertEqual(bad.returncode, 1)
         self.assertIn("missing", bad.stderr)
+
+    def test_spec_import_chain_is_lexical_and_transitive(self):
+        main, mid, leaf = (self.tmp / f"{s}.tr" for s in ("main", "mid", "leaf"))
+        main.write_text("spec A { use mid::B as dependency }\n"
+                        "spec Unrelated { ghost fn helper() -> i64 { 7 } }\n")
+        mid.write_text("spec B { use leaf::C as dependency }\n")
+
+        def locks(value, reverse=False):
+            leaf.write_text(f"spec C {{ ghost fn helper() -> i64 {{ {value} }} }}\n")
+            path = self.tmp / "closure.lock"
+            extra = [leaf, mid] if reverse else []
+            run("spec", "lock", main, *extra, "-o", path)
+            return tomllib.loads(path.read_text())["spec"]
+
+        original = locks(7)
+        self.assertEqual(original, locks(7, reverse=True))
+        changed = locks(8)
+        self.assertEqual(original["Unrelated"], changed["Unrelated"])
+        for name in ("A", "B", "C"):
+            self.assertNotEqual(original[name], changed[name], name)
 
     def test_lock_follows_selected_constants_and_nested_layouts(self):
         project = self.tmp / "transitive"

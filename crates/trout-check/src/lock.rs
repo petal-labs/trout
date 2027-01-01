@@ -154,7 +154,19 @@ fn standard_closures(files: &[SourceFile], policy: &str) -> BTreeMap<String, Str
                 continue;
             }
             if let Some(f) = standard.get(&n) {
-                queue.extend(f.imports.iter().map(crate::stdlib::import_path));
+                queue.extend(f.module_imports().map(|i| {
+                    if let Some(b) = &i.resolved {
+                        return b.module.clone();
+                    }
+                    let path = crate::stdlib::import_path(i);
+                    if !standard.contains_key(&path)
+                        && let Some((parent, _)) = path.rsplit_once("::")
+                        && standard.contains_key(parent)
+                    {
+                        return parent.to_owned();
+                    }
+                    path
+                }));
             }
         }
         for n in refs {
@@ -218,6 +230,11 @@ pub fn compute_spec_lock(
     sorted_trust.dedup();
 
     let mut spec_closures = standard_closures(files, &policy_str);
+    let spec_names: BTreeMap<_, _> = specs
+        .iter()
+        .map(|(name, (sp, _, _))| (sp.path.owner_key().into_owned(), name.clone()))
+        .collect();
+    let mut spec_edges = BTreeMap::<String, BTreeSet<String>>::new();
     for (spec_name, (sp, item, file)) in specs {
         // The spec text already covers its own declarations. External definitions
         // are looked up by linked name. Never index another spec's private members.
@@ -246,6 +263,15 @@ pub fn compute_spec_lock(
         while let Some(read) = queue.pop() {
             if !visited.insert(read.clone()) {
                 continue;
+            }
+            if let LockRead::Type(name) = &read
+                && let Some(target) = spec_names.get(name)
+                && target != &spec_name
+            {
+                spec_edges
+                    .entry(spec_name.clone())
+                    .or_default()
+                    .insert(target.clone());
             }
             let selected = match &read {
                 LockRead::Type(n) => types.get(n).map(|d| ("type", n, d)),
@@ -284,6 +310,31 @@ pub fn compute_spec_lock(
         }
         spec_closures.insert(spec_name.clone(), format!("sha256:{}", h.finalize_hex()));
     }
+
+    // Pin each reachable spec's own hash once. A diamond or a cycle has the
+    // same closure in either traversal order.
+    let mut transitive = BTreeMap::new();
+    for (name, edges) in &spec_edges {
+        let mut seen = BTreeSet::from([name]);
+        let mut pending: Vec<_> = edges.iter().collect();
+        while let Some(dep) = pending.pop() {
+            if seen.insert(dep)
+                && let Some(next) = spec_edges.get(dep)
+            {
+                pending.extend(next);
+            }
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"trout-linked-spec-closure-v1\0");
+        for dep in seen {
+            hash.update(dep.as_bytes());
+            hash.update(b"\0");
+            hash.update(spec_closures[dep].as_bytes());
+            hash.update(b"\0");
+        }
+        transitive.insert(name.clone(), format!("sha256:{}", hash.finalize_hex()));
+    }
+    spec_closures.extend(transitive);
 
     let mut root = Sha256::new();
     root.update(b"trout-lock-manifest-v1\0");
