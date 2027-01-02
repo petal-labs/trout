@@ -645,13 +645,12 @@ impl LowerError {
 /// whatever they call. The files must have passed `trout_check`.
 pub fn check_lowering(files: &[SourceFile]) -> Vec<CheckDiagnostic> {
     let mut errors = Vec::new();
-    let result = lower_to_mir_internal(
-        "check",
-        files,
-        &BTreeMap::new(),
-        Tests::All,
-        Some(&mut errors),
-    );
+    let tests = if files.iter().all(|f| f.std_module.is_some()) {
+        Tests::All
+    } else {
+        Tests::Program
+    };
+    let result = lower_to_mir_internal("check", files, &BTreeMap::new(), tests, Some(&mut errors));
     if let Err(e) = result {
         errors.push(e);
     }
@@ -716,6 +715,8 @@ pub fn lower_to_mir_with_selected_tests(
 pub(crate) enum Tests<'a> {
     None,
     All,
+    /// All but the standard library's, which nobody checking a program needs.
+    Program,
     Only(&'a BTreeSet<String>),
 }
 
@@ -728,6 +729,7 @@ impl Tests<'_> {
         match self {
             Tests::None => false,
             Tests::All => true,
+            Tests::Program => !name.starts_with("std__"),
             Tests::Only(names) => names.contains(name),
         }
     }
