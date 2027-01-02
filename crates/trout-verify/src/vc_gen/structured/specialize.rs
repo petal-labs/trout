@@ -56,7 +56,7 @@ pub(crate) fn call_target(callee: &Expr) -> (&Expr, &[BracketItem]) {
 
 /// Only an exact forwarding closure is equivalent to a function reference.
 pub(in crate::vc_gen) fn forwarded_target(value: &Expr) -> Option<&Expr> {
-    let ExprKind::Closure { params, body } = &unwrap_grouped(value).kind else {
+    let ExprKind::Closure { params, body, .. } = &unwrap_grouped(value).kind else {
         return None;
     };
     let ExprKind::Call { callee, args } = &unwrap_grouped(body).kind else {

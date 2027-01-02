@@ -144,6 +144,13 @@ Each generated obligation has a verdict of `proven`, `refuted` (validated counte
 
 Use `trout verify --strict --json` and read `has_obligations`, `obligation_count`, and the individual `obligations` alongside the symbol's status. Report symbols with and without obligations separately. Strict verification fails on an unknown or refuted obligation. An index bound that a contract-free function cannot prove is reported as `proven (N obligations, K runtime-checked)` (`V0104 index_bounds_runtime_checked`); it traps with code 105 at run time (only for `Slice`, `MutSlice`, `Str` and `Bytes` indexing; fixed arrays and indexes out of range on every path stay `unknown`), and the JSON obligation carries `"runtime_checked": true`.
 
+### Sharing State Between HTTP Requests and Tasks
+
+- `http::Handler::handle` takes `self`. Each connection has its own copy of the handler, so keep shared data in a `std::state::State` field.
+- Change it with `self.app.with(|mut app| { ... })`. The closure can't use `.await`. Call `with` again after waiting.
+- Copy request text into a longer-lived pool before you store it in the state (`E0323`).
+- A method that takes `self` can't assign to its own fields (`E0328`). Take `mut self` if the caller should see the change.
+
 ### Contract Rules That Verify Smoothly
 
 1. **Keep preconditions satisfiable (`V0201`)**: contradictory `req` clauses (e.g., `req x > 5 && x < 3`) fail anti-vacuity checks.

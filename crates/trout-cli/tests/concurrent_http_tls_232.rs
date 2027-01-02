@@ -219,7 +219,7 @@ struct AppHandler {
 }
 
 impl http::Handler for AppHandler {
-    pub fn handle(mut self, mut p: @stack, request_msg: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
+    pub fn handle(self, mut p: @stack, request_msg: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
         if request_msg.target.eq("/large") {
             let mut body = match Bytes::try_alloc(mut p, 8192, 65) {
                 Ok(b) => b,
@@ -420,7 +420,7 @@ struct TlsAppHandler {
 }
 
 impl http::Handler for TlsAppHandler {
-    pub fn handle(mut self, mut p: @stack, request_msg: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
+    pub fn handle(self, mut p: @stack, request_msg: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
         if request_msg.target.eq("/fast2") {
             return http::response_text(mut p, http::status_ok(), "tls-fast-2")
         }
@@ -1206,7 +1206,7 @@ use std::net
 
 struct Dummy { tag: i64 }
 impl http::Handler for Dummy {
-    pub fn handle(mut self, mut p: @stack, _req: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
+    pub fn handle(self, mut p: @stack, _req: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
         http::response_text(mut p, http::status_ok(), "ok")
     }
 }
@@ -1287,7 +1287,7 @@ struct SimHandler {
 }
 
 impl http::Handler for SimHandler {
-    pub fn handle(mut self, mut p: @stack, request_msg: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
+    pub fn handle(self, mut p: @stack, request_msg: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
         if request_msg.target.eq("/slow") {
             return http::response_text(mut p, http::status_ok(), "sim-slow")
         }

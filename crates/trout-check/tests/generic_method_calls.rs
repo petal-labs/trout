@@ -105,17 +105,21 @@ fn a_pure_generic_method_never_hides_a_same_name_io_method() {
 
 const APPLY: &str = "fn apply(s: S, f: fn(S) -> i64) -> i64 {\n    f(s)\n}\n\n";
 const CLOSURE_CALLER: &str =
-    "pub fn caller(s: S) -> i64 {\n    apply(s, |x| {\n        x.m(1)\n    })\n}\n";
+    "pub fn caller(s: S) -> i64 {\n    let f = |x| {\n        x.m(1)\n    }\n    apply(s, f)\n}\n";
 const LOOP_CALLER: &str =
     "pub fn caller(xs: Slice[S]) -> i64 {\n    for x in xs {\n        x.m(1)\n    }\n    0\n}\n";
 
-/// A `.m()` call whose receiver type the checker does not know (a closure parameter, a
+/// A `.m()` call whose receiver type the checker does not know (the parameter of a
+/// closure with a name, a
 /// loop variable) is not rewritten. It still answers for every generic method named `m`.
 #[test]
 fn an_unknown_receiver_call_answers_for_the_generic_methods_of_its_name() {
     let mut accepted = Vec::new();
     for (what, caller) in [
-        ("closure parameter", format!("{APPLY}{CLOSURE_CALLER}")),
+        (
+            "named closure parameter",
+            format!("{APPLY}{CLOSURE_CALLER}"),
+        ),
         ("loop variable", LOOP_CALLER.to_owned()),
     ] {
         let io = codes(&format!("{TYPES}{LOUD_GENERIC}{caller}"));
@@ -142,7 +146,7 @@ fn an_unknown_receiver_call_adds_generic_effects_to_the_first_method() {
     let types = "struct S {\n    v: i64,\n}\n\nstruct U {\n    v: i64,\n}\n\n";
     let quiet = "impl U {\n    pub fn m(self, x: i64) -> i64 {\n        2\n    }\n}\n\n";
     let apply = "fn apply(u: U, f: fn(U) -> i64) -> i64 {\n    f(u)\n}\n\n";
-    let caller = "pub fn caller(u: U) -> i64 {\n    apply(u, |x| {\n        x.m(1)\n    })\n}\n";
+    let caller = "pub fn caller(u: U) -> i64 {\n    let f = |x| {\n        x.m(1)\n    }\n    apply(u, f)\n}\n";
     let alone = codes(&format!("{types}{quiet}{apply}{caller}"));
     assert!(alone.is_empty(), "{alone:?}");
     for impls in [
