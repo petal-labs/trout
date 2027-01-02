@@ -175,6 +175,19 @@ struct Symbols {
     project_types: BTreeSet<String>,
     fractional_clock_types: BTreeSet<String>,
     struct_aliases: BTreeMap<String, String>,
+    /// Types and functions whose linked name is the name in the source. Later phases find them
+    /// by that name from any module.
+    bare_types: BTreeSet<String>,
+    bare_functions: BTreeSet<String>,
+}
+
+/// Ends the linked name of a type parameter or callback that would otherwise have the name of
+/// a type or function. It can't appear in source, and messages leave it out.
+const SHADOW: char = '\u{e000}';
+
+/// A message or name as the user wrote it.
+pub fn without_shadow_marks(text: &str) -> String {
+    text.replace(SHADOW, "")
 }
 
 fn item_name(i: &TopItemKind) -> Option<&str> {
@@ -433,6 +446,28 @@ impl Symbols {
             }
         }
         Ok(result)
+    }
+
+    fn find_bare_names(&mut self) {
+        let mut types = BTreeSet::new();
+        let mut functions = BTreeSet::new();
+        for (key, module) in &self.modules {
+            for (name, declarations) in &module.names {
+                for d in declarations {
+                    let space = d.kind.space();
+                    let names = match (space, d.kind) {
+                        (Space::Type, _) => &mut types,
+                        (_, Kind::Function | Kind::Extern) => &mut functions,
+                        _ => continue,
+                    };
+                    if self.linked(key, name, space) == *name {
+                        names.insert(name.clone());
+                    }
+                }
+            }
+        }
+        self.bare_types = types;
+        self.bare_functions = functions;
     }
 
     fn linked(&self, module: &str, name: &str, space: Space) -> String {
@@ -786,6 +821,7 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
         .collect::<Result<Vec<_>, ManifestError>>()?;
     check_cycles(units, &scopes, &item_scopes)?;
     symbols.struct_aliases = struct_aliases(units, &scopes, &symbols)?;
+    symbols.find_bare_names();
     let has_specs = units.iter().any(|u| {
         u.ast
             .items
@@ -820,6 +856,7 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
             symbols: &symbols,
             locals: BTreeSet::new(),
             type_params: BTreeSet::new(),
+            shadows: BTreeSet::new(),
             dependencies: &u.dep_aliases,
             member_scope: BTreeMap::new(),
             spec_scope: String::new(),
@@ -962,6 +999,7 @@ fn struct_aliases(
             references: Default::default(),
             locals: BTreeSet::new(),
             type_params: BTreeSet::new(),
+            shadows: BTreeSet::new(),
         };
         for item in &file.items {
             match &item.kind {
@@ -1017,6 +1055,8 @@ struct Bind<'a> {
     local_member_reads: RefCell<BTreeMap<(usize, usize), Arc<SpecItem>>>,
     locals: BTreeSet<String>,
     type_params: BTreeSet<String>,
+    /// Locals of the current function that hold a callback and have the name of a function.
+    shadows: BTreeSet<String>,
     imports: &'a FileImports,
     scoped_imports: Option<&'a FileImports>,
     /// What `Self` means in the current impl.
@@ -1148,7 +1188,12 @@ impl Bind<'_> {
         let Some(first) = p.segments.first() else {
             return Ok(());
         };
-        if space == Space::Type && self.type_params.contains(&first.name) {
+        let names_type = space == Space::Type
+            || p.segments.get(1).is_some_and(|s| {
+                s.sep == PathSep::ColonColon || !self.locals.contains(&first.name)
+            });
+        if names_type && self.type_params.contains(&first.name) {
+            self.mark_type(&mut p.segments[0].name);
             return Ok(());
         }
         let module = &self.symbols.modules[self.module];

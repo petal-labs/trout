@@ -1,7 +1,71 @@
 //! Bind names in declarations, lexical scopes, contracts, patterns, and executable expressions.
 use super::*;
 
+/// Names that a function calls or passes on as callbacks: parameters with a function type,
+/// closures with a name, and anything in front of an argument list. A pool also gives its name to regions and effects, so it keeps it.
+fn callbacks(sig: &FnSig, body: Option<&Block>) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let mut fixed = BTreeSet::new();
+    for p in &sig.params {
+        if let Param::Named { name, ty, .. } = p {
+            match ty {
+                ParamType::Type(TypeExpr {
+                    kind: TypeKind::Fn { .. },
+                    ..
+                }) => found.insert(name.clone()),
+                ParamType::Type(_) => false,
+                _ => fixed.insert(name.clone()),
+            };
+        }
+    }
+    if let Some(body) = body {
+        trout_syntax::visit::blocks(body, &mut |b| {
+            for st in &b.stmts {
+                match &st.kind {
+                    StmtKind::Let {
+                        pattern: Pattern::Ident(name, _) | Pattern::MutIdent(name, _),
+                        value,
+                        ..
+                    } if matches!(value.kind, ExprKind::Closure { .. }) => {
+                        found.insert(name.clone());
+                    }
+                    StmtKind::Pool { name, .. } => {
+                        fixed.insert(name.clone());
+                    }
+                    _ => {}
+                }
+            }
+        });
+        trout_syntax::visit::block(body, &mut |e| match &e.kind {
+            ExprKind::AsyncScope { scope_var, .. } => {
+                fixed.insert(scope_var.clone());
+            }
+            ExprKind::Call { callee, .. } => {
+                if let ExprKind::Ident(name) = &callee.kind {
+                    found.insert(name.clone());
+                }
+            }
+            _ => {}
+        });
+    }
+    &found - &fixed
+}
+
 impl Bind<'_> {
+    /// Keeps a type parameter apart from a type with the same name.
+    pub(super) fn mark_type(&self, name: &mut String) {
+        if self.symbols.bare_types.contains(name.as_str()) {
+            name.push(SHADOW);
+        }
+    }
+
+    /// Keeps a callback apart from a function with the same name.
+    fn mark_local(&self, name: &mut String) {
+        if self.shadows.contains(name.as_str()) {
+            name.push(SHADOW);
+        }
+    }
+
     fn ty(&mut self, t: &mut TypeExpr) -> Result<(), ManifestError> {
         if let TypeKind::Named { path, args, .. } = &t.kind
             && args.is_empty()
@@ -65,6 +129,7 @@ impl Bind<'_> {
             .extend(gs.iter().filter(|g| !g.is_effect).map(|g| g.name.clone()));
         for g in gs {
             if !g.is_effect {
+                self.mark_type(&mut g.name);
                 for bound in &mut g.bounds {
                     self.path(bound, Space::Type)?;
                 }
@@ -75,12 +140,11 @@ impl Bind<'_> {
     fn sig(&mut self, s: &mut FnSig) -> Result<(), ManifestError> {
         self.generics(&mut s.generics)?;
         for p in &mut s.params {
-            if let Param::Named {
-                ty: ParamType::Type(t),
-                ..
-            } = p
-            {
-                self.ty(t)?;
+            if let Param::Named { name, ty, .. } = p {
+                self.mark_local(name);
+                if let ParamType::Type(t) = ty {
+                    self.ty(t)?;
+                }
             }
         }
         if let Some(t) = &mut s.ret_type {
@@ -96,10 +160,14 @@ impl Bind<'_> {
             }
         }
         let params = self.type_params.clone();
+        let mut shadows = callbacks(s, body.as_deref());
+        shadows.retain(|n| self.symbols.bare_functions.contains(n));
+        let outer = std::mem::replace(&mut self.shadows, shadows);
         self.sig(s)?;
         if let Some(body) = body {
             self.block(body)?;
         }
+        self.shadows = outer;
         self.type_params = params;
         self.locals = saved;
         Ok(())
@@ -111,6 +179,7 @@ impl Bind<'_> {
         match p {
             Pattern::Ident(n, _) | Pattern::MutIdent(n, _) => {
                 self.locals.insert(n.clone());
+                self.mark_local(n);
             }
             Pattern::Variant { path, args, .. } => {
                 self.path(path, Space::Value)?;
@@ -440,6 +509,7 @@ impl Bind<'_> {
                 }
                 if self.locals.contains(n) {
                     self.local_values.insert(e.span.start);
+                    self.mark_local(n);
                 } else {
                     let spec_member = self.local_spec_member(n, Space::Value, e.span);
                     if let Some(owner) = self.member_scope.get(n) {
@@ -506,6 +576,12 @@ impl Bind<'_> {
                 self.expr(target)?;
                 for it in items {
                     match it {
+                        BracketItem::Expr(Expr {
+                            kind: ExprKind::Ident(n),
+                            ..
+                        }) if self.type_params.contains(n) && !self.locals.contains(n) => {
+                            self.mark_type(n);
+                        }
                         BracketItem::Expr(e) => {
                             self.expr(e)?;
                         }
@@ -544,6 +620,7 @@ impl Bind<'_> {
                 self.expr(iter)?;
                 let saved = self.locals.clone();
                 self.locals.insert(var.clone());
+                self.mark_local(var);
                 self.clauses(contracts)?;
                 self.block(body)?;
                 self.locals = saved;
@@ -560,6 +637,7 @@ impl Bind<'_> {
             ExprKind::Closure { params, body, .. } => {
                 let saved = self.locals.clone();
                 self.locals.extend(params.iter().cloned());
+                params.iter_mut().for_each(|p| self.mark_local(p));
                 self.expr(body)?;
                 self.locals = saved;
             }
@@ -574,11 +652,11 @@ impl Bind<'_> {
                 var, domain, body, ..
             } => {
                 self.expr(domain)?;
-                let inserted = self.locals.insert(var.clone());
+                let saved = self.locals.clone();
+                self.locals.insert(var.clone());
+                self.mark_local(var);
                 self.expr(body)?;
-                if inserted {
-                    self.locals.remove(var);
-                }
+                self.locals = saved;
             }
             ExprKind::Binary { lhs, rhs, .. } => {
                 self.expr(lhs)?;

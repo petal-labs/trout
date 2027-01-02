@@ -1435,6 +1435,7 @@ struct FnLowerer<'a> {
 
 impl<'a> FnLowerer<'a> {
     fn fresh_local(&mut self, prefix: &str, ty: MirType) -> String {
+        let prefix = trout_check::without_shadow_marks(prefix);
         let name = format!("{prefix}_{}", self.tmp_id);
         self.tmp_id += 1;
         self.locals.insert(name.clone(), ty);
@@ -1970,7 +1971,7 @@ impl<'a> FnLowerer<'a> {
         match &expr.kind {
             ExprKind::IntLit(s) => s.replace('_', "").parse::<u64>().ok(),
             ExprKind::Grouped(inner) => self.eval_const_u64(inner),
-            ExprKind::Ident(n) => self
+            ExprKind::Ident(n) if !self.vars.contains_key(n) => self
                 .index
                 .consts
                 .get(n)
@@ -5698,8 +5699,9 @@ impl<'a> FnLowerer<'a> {
                         closure_bindings.insert(name.clone(), self.closures[cname].clone());
                     }
                     ExprKind::Ident(fname)
-                        if self.index.fns.contains_key(fname)
-                            || self.index.names.resolve(fname) != Resolution::NotCallable =>
+                        if !self.vars.contains_key(fname)
+                            && (self.index.fns.contains_key(fname)
+                                || self.index.names.resolve(fname) != Resolution::NotCallable) =>
                     {
                         let key = self.index.callable_key(fname)?;
                         closure_bindings

@@ -489,17 +489,25 @@ impl VerificationInput<'_> {
     }
 
     pub fn verify(&self) -> VerificationReport {
-        VerificationReport {
-            package: self.package.to_owned(),
-            ..verify_fn(
-                self.symbol,
-                self.sig,
-                self.decl,
-                self.closure,
-                self.contracts,
-                &self.policy,
-            )
+        let mut report = verify_fn(
+            self.symbol,
+            self.sig,
+            self.decl,
+            self.closure,
+            self.contracts,
+            &self.policy,
+        );
+        report.package = self.package.to_owned();
+        for o in &mut report.obligations {
+            o.message = trout_check::without_shadow_marks(&o.message);
+            if let ProofStatus::Unknown { detail, .. } = &mut o.status {
+                *detail = trout_check::without_shadow_marks(detail);
+            }
         }
+        if let ProofStatus::Unknown { detail, .. } = &mut report.overall {
+            *detail = trout_check::without_shadow_marks(detail);
+        }
+        report
     }
 
     /// Keep the read set and its fingerprint inside the authenticated report.

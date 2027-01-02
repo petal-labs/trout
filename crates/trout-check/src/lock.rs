@@ -455,7 +455,7 @@ fn canonical_top_item(item: &TopItem) -> String {
         items: vec![stripped],
         trailing_comments: Vec::new(),
     };
-    trout_syntax::fmt::format_expanded_imports(&sf)
+    crate::without_shadow_marks(&trout_syntax::fmt::format_expanded_imports(&sf))
 }
 
 /// Linked inputs carry the reads observed in the declaration's lexical scope.

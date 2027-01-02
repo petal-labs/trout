@@ -20,6 +20,7 @@ pub use checker::{
     CheckDiagnostic, CheckOptions, CheckOutput, SurfaceFn, TransferClass, TrustAuditEntry,
     check_workspace, check_workspace_with_policy,
 };
+pub use imports::without_shadow_marks;
 pub use layout::{
     AsyncFrameLayout, COROUTINE_POOL_HEADER_BYTES, ExternalResourceBudgets,
     MAX_TASK_GROUP_CAPACITY, POOL_SLICE_OVERHEAD, StructLayoutInfo, TARGET_ARITH_PROFILE,
