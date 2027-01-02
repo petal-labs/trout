@@ -1650,3 +1650,281 @@ pub fn canonicalize_with_limits(mut p: @stack, input: Str, limits: ParseLimits) 
         },
     }
 }
+
+fn count_hyphen_items(s: Str) -> i64 {
+    if s.len == 0 {
+        return 0
+    }
+    let mut n = 1
+    for i in 0..s.len {
+        if core::octet(s, i) == 45 {
+            n += 1
+        }
+    }
+    n
+}
+
+fn resolve_grandfathered_view(raw: Str, parsed: LocaleTag, apply_aliases: bool, limits: ParseLimits) -> LocaleTag {
+    if !apply_aliases {
+        return parsed
+    }
+    match parsed.form {
+        GrandfatheredIrregular => {
+            let pref = grandfathered_preferred(raw)
+            if pref.len > 0 {
+                match parse_with_limits(pref, limits) {
+                    Ok(t) => t,
+                    Err(_) => parsed,
+                }
+            } else {
+                parsed
+            }
+        },
+        GrandfatheredRegular => {
+            let pref = grandfathered_preferred(raw)
+            if pref.len > 0 {
+                match parse_with_limits(pref, limits) {
+                    Ok(t) => t,
+                    Err(_) => parsed,
+                }
+            } else {
+                parsed
+            }
+        },
+        _ => parsed,
+    }
+}
+
+fn normal_resolved_lang_and_ext(parsed: LocaleTag, apply_aliases: bool) -> (Str, bool) {
+    if !apply_aliases {
+        return (parsed.language, true)
+    }
+    if parsed.extlang_count == 1 {
+        let ext_pref = extlang_preferred(parsed.language, parsed.extlangs)
+        if ext_pref.len > 0 {
+            return (ext_pref, false)
+        }
+    }
+    let lp = language_preferred(parsed.language)
+    if lp.len > 0 {
+        return (lp, true)
+    }
+    (parsed.language, true)
+}
+
+fn subtag_count_parsed(parsed: LocaleTag, apply_aliases: bool) -> i64 {
+    match parsed.form {
+        Normal => {
+            let (_, keep_ext) = normal_resolved_lang_and_ext(parsed, apply_aliases)
+            let mut n = 1
+            if keep_ext {
+                n += parsed.extlang_count as i64
+            }
+            if parsed.script.len > 0 {
+                n += 1
+            }
+            if parsed.region.len > 0 {
+                n += 1
+            }
+            n += parsed.variant_count as i64
+            n += count_hyphen_items(parsed.extensions)
+            if parsed.private_use.len > 0 {
+                n += 1 + (parsed.private_use_count as i64)
+            }
+            n
+        },
+        _ => count_hyphen_items(parsed.raw),
+    }
+}
+
+fn subtag_at_parsed(parsed: LocaleTag, index: i64, apply_aliases: bool) -> Option[Str] {
+    if index < 0 {
+        return None
+    }
+    match parsed.form {
+        Normal => {
+            let (lang, keep_ext) = normal_resolved_lang_and_ext(parsed, apply_aliases)
+            let mut cursor = index
+            if cursor == 0 {
+                return Some(lang)
+            }
+            cursor -= 1
+            if keep_ext {
+                let ec = parsed.extlang_count as i64
+                if cursor < ec {
+                    return nth_hyphen_item(parsed.extlangs, cursor)
+                }
+                cursor -= ec
+            }
+            if parsed.script.len > 0 {
+                if cursor == 0 {
+                    return Some(parsed.script)
+                }
+                cursor -= 1
+            }
+            if parsed.region.len > 0 {
+                if cursor == 0 {
+                    if apply_aliases {
+                        let rp = region_preferred(parsed.region)
+                        if rp.len > 0 {
+                            return Some(rp)
+                        }
+                    }
+                    return Some(parsed.region)
+                }
+                cursor -= 1
+            }
+            let vc = parsed.variant_count as i64
+            if cursor < vc {
+                return match parsed.variant_at(cursor) {
+                    Some(v) => {
+                        if apply_aliases {
+                            let vp = variant_preferred(v)
+                            if vp.len > 0 {
+                                Some(vp)
+                            } else {
+                                Some(v)
+                            }
+                        } else {
+                            Some(v)
+                        }
+                    },
+                    None => None,
+                }
+            }
+            cursor -= vc
+            let ext_items = count_hyphen_items(parsed.extensions)
+            if cursor < ext_items {
+                return nth_hyphen_item(parsed.extensions, cursor)
+            }
+            cursor -= ext_items
+            if parsed.private_use.len > 0 {
+                if cursor == 0 {
+                    return Some("x")
+                }
+                return parsed.private_use_at(cursor - 1)
+            }
+            None
+        },
+        _ => nth_hyphen_item(parsed.raw, index),
+    }
+}
+
+/// Returns true if applying the pinned IANA Language Subtag Registry aliases
+/// rewrites any subtag of `raw` (zero allocation).
+pub fn has_registry_alias(raw: Str, limits: ParseLimits) -> bool {
+    let parsed = match parse_with_limits(raw, limits) {
+        Ok(t) => t,
+        Err(_) => return false,
+    }
+    match parsed.form {
+        PrivateUse => false,
+        GrandfatheredIrregular => grandfathered_preferred(raw).len > 0,
+        GrandfatheredRegular => grandfathered_preferred(raw).len > 0,
+        Normal => {
+            if parsed.extlang_count == 1 && extlang_preferred(parsed.language, parsed.extlangs).len > 0 {
+                return true
+            }
+            if language_preferred(parsed.language).len > 0 {
+                return true
+            }
+            if parsed.region.len > 0 && region_preferred(parsed.region).len > 0 {
+                return true
+            }
+            let vc = parsed.variant_count as i64
+            for i in 0..vc {
+                match parsed.variant_at(i) {
+                    Some(v) => {
+                        if variant_preferred(v).len > 0 {
+                            return true
+                        }
+                    },
+                    None => {
+                    },
+                }
+            }
+            false
+        },
+    }
+}
+
+/// Returns the number of canonical subtags in `raw` after optional IANA alias
+/// resolution, or `0` if `raw` is not a valid BCP 47 tag (zero allocation).
+pub fn canonical_subtag_count(raw: Str, apply_aliases: bool, limits: ParseLimits) -> i64 {
+    let parsed = match parse_with_limits(raw, limits) {
+        Ok(t) => resolve_grandfathered_view(raw, t, apply_aliases, limits),
+        Err(_) => return 0,
+    }
+    subtag_count_parsed(parsed, apply_aliases)
+}
+
+/// Returns true if `a` and `b` represent the same canonical BCP 47 tag after
+/// case-folding and optional pinned IANA alias resolution (zero allocation).
+pub fn tags_match_canonical(a: Str, b: Str, apply_aliases: bool, limits: ParseLimits) -> bool {
+    let pa = match parse_with_limits(a, limits) {
+        Ok(t) => resolve_grandfathered_view(a, t, apply_aliases, limits),
+        Err(_) => return false,
+    }
+    let pb = match parse_with_limits(b, limits) {
+        Ok(t) => resolve_grandfathered_view(b, t, apply_aliases, limits),
+        Err(_) => return false,
+    }
+    let na = subtag_count_parsed(pa, apply_aliases)
+    let nb = subtag_count_parsed(pb, apply_aliases)
+    if na != nb || na <= 0 {
+        return false
+    }
+    for i in 0..na {
+        let sa = match subtag_at_parsed(pa, i, apply_aliases) {
+            Some(s) => s,
+            None => return false,
+        }
+        let sb = match subtag_at_parsed(pb, i, apply_aliases) {
+            Some(s) => s,
+            None => return false,
+        }
+        if !eq_ignore_ascii_case(sa, sb) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true if `prefix` is an RFC 4647 §3.3.1 basic language-range prefix
+/// of `target` (exact match or subtag-boundary prefix) after case-folding and
+/// optional pinned IANA alias resolution (zero allocation).
+pub fn tag_is_prefix_canonical(prefix: Str, target: Str, apply_aliases: bool, limits: ParseLimits) -> bool {
+    let pa = match parse_with_limits(prefix, limits) {
+        Ok(t) => resolve_grandfathered_view(prefix, t, apply_aliases, limits),
+        Err(_) => return false,
+    }
+    let pb = match parse_with_limits(target, limits) {
+        Ok(t) => resolve_grandfathered_view(target, t, apply_aliases, limits),
+        Err(_) => return false,
+    }
+    let na = subtag_count_parsed(pa, apply_aliases)
+    let nb = subtag_count_parsed(pb, apply_aliases)
+    if na <= 0 || na > nb {
+        return false
+    }
+    for i in 0..na {
+        let sa = match subtag_at_parsed(pa, i, apply_aliases) {
+            Some(s) => s,
+            None => return false,
+        }
+        let sb = match subtag_at_parsed(pb, i, apply_aliases) {
+            Some(s) => s,
+            None => return false,
+        }
+        if !eq_ignore_ascii_case(sa, sb) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns the pinned IANA preferred replacement for a grandfathered tag,
+/// or `""` if `raw` is not a grandfathered tag with a replacement.
+pub fn grandfathered_replacement(raw: Str) -> Str {
+    grandfathered_preferred(raw)
+}
