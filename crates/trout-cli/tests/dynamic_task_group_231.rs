@@ -137,7 +137,7 @@ fn run_cap(cap: i64, total: i64) -> Result[i64, i64] ! Async {
     let status: i64 = async scope(mut tasks) |s| {
         let mut g = match s.group(mut frames, cap, square_worker) {
             Ok(group) => group,
-            Err(_) => return -1000,
+            Err(_) => return Err(-1000),
         }
         let mut i: i64 = 1
         while i <= total {
@@ -159,17 +159,17 @@ fn run_cap(cap: i64, total: i64) -> Result[i64, i64] ! Async {
                         },
                         Ok(None) => {
                             let _ = g.drain().await
-                            return -1001
+                            return Err(-1001)
                         },
                         Err(_) => {
                             let _ = g.drain().await
-                            return -1002
+                            return Err(-1002)
                         },
                     }
                 },
                 Err(_) => {
                     let _ = g.drain().await
-                    return -1003
+                    return Err(-1003)
                 },
             }
         }
@@ -189,7 +189,7 @@ fn run_cap(cap: i64, total: i64) -> Result[i64, i64] ! Async {
                 },
                 Err(e) => {
                     let _ = g.drain().await
-                    return -e
+                    return Err(-e)
                 },
             }
         }
@@ -828,6 +828,9 @@ fn main() -> i64 ! Async, Net, IO {
                     let _ = net::close_stream(move rejected)
                 },
                 Err(task::SpawnCancelled(rejected)) => {
+                    let _ = net::close_stream(move rejected)
+                },
+                Err(task::SpawnBudgetExceeded(rejected)) => {
                     let _ = net::close_stream(move rejected)
                 },
             }

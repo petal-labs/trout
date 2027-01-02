@@ -36,7 +36,7 @@ use trout_core::JsonVal;
 use trout_db::TroutDb;
 use trout_kernel::ProofStatus;
 use trout_runtime::run_canonical_planner_sim;
-use trout_syntax::{SourceFileMap, format_file, parse_source};
+use trout_syntax::{SourceFileMap, format_source, parse_source};
 use trout_verify::{VerificationSummary, verify_workspace};
 
 pub fn run_mcp(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(), String> {
@@ -680,7 +680,7 @@ fn dispatch_fmt(args: Option<&JsonVal>) -> Result<JsonVal, String> {
     {
         let ast =
             parse_source(src).map_err(|e| format!("parse error ({}): {}", e.code, e.message))?;
-        let formatted = format_file(&ast);
+        let formatted = format_source(&ast, src);
         let changed = formatted != src;
         let mut o = BTreeMap::new();
         o.insert("formatted_ok".into(), JsonVal::Bool(!changed));
@@ -741,7 +741,7 @@ fn dispatch_fmt(args: Option<&JsonVal>) -> Result<JsonVal, String> {
                 e.message
             )
         })?;
-        let formatted = format_file(&ast);
+        let formatted = format_source(&ast, &src);
         if formatted != src {
             changed_files.push(path.display().to_string());
             if !check_only && write_back {
@@ -886,11 +886,10 @@ fn dispatch_tool(name: &str, args: Option<&JsonVal>) -> Result<JsonVal, String> 
                 .and_then(|a| json_obj_get(a, "strict"))
                 .and_then(json_bool)
                 .unwrap_or(true);
-            let checked = db.check(CheckOptions {
+            let options = CheckOptions {
                 strict_verify: strict,
-            });
-            let diag_arr: Vec<JsonVal> = checked
-                .diagnostics
+            };
+            let diag_arr: Vec<JsonVal> = crate::check_program(&db, options)
                 .iter()
                 .map(|d| {
                     let mut o = BTreeMap::new();
@@ -898,6 +897,9 @@ fn dispatch_tool(name: &str, args: Option<&JsonVal>) -> Result<JsonVal, String> 
                     o.insert("severity".into(), JsonVal::Str(d.severity.into()));
                     o.insert("symbol".into(), JsonVal::Str(d.symbol.clone()));
                     o.insert("message".into(), JsonVal::Str(d.message.clone()));
+                    if let Some(location) = crate::diagnostic_location(&db, d) {
+                        o.insert("location".into(), JsonVal::Str(location));
+                    }
                     JsonVal::Object(o)
                 })
                 .collect();

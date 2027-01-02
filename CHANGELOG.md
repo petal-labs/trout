@@ -12,6 +12,12 @@
 
 ### Changes
 
+- `trout check`, the editor and MCP now report what only a build used to find: wrong struct fields (`E0322`), values that outlive their pool (`E0323`), type mismatches (`E0324`), and anything else the compiler can't build (`E0325`). Diagnostics show the file, line and column, and `--json` adds `location`. (#368)
+- **Stricter types.** Every argument, return value, field, element, assignment, condition and branch must have the expected type, and a method called through `dyn` must match its `spec`. Integer types still convert implicitly. Some programs that built before now need a fix. (#368)
+- **Matches must cover every value.** The error shows a pattern that no arm covers (`E0326`). A `match` on a number needs a `_` arm. (#368)
+- Async methods called through `dyn` wait correctly in tasks: `try_join`, `race`, task groups and the concurrent HTTP server. In a task, an async `dyn` method can't call the same `dyn` method again, directly or through a wrapper, because the task's size would have no limit. The compiler reports this. (#385)
+- Type aliases, such as `type Score = i64`, now build. They used to pass `trout check` and then fail. (#368)
+- `trout fmt` keeps every comment. It used to delete comments before a block's last expression, match arms, fields and variants, and at the end of a block. The MCP formatter also keeps comments and `\u`/`\x` escapes. (#420)
 - Passing a short-lived value to a function no longer fails when the function doesn't keep it. The compiler now works out from each function's body which arguments it keeps in its result or in another argument, through helpers, generics, callbacks and `dyn` calls. The check is stricter in some places, so a few programs that built before may now need to copy a value into a longer-lived pool first. The error names the value, its pool, the function that keeps it, and the line. [What a call may keep](docs/book/src/pools-and-regions.md#what-a-call-may-keep) (#371)
 - An HTTP handler for `serve_tcp` can hold slices, which share state between connections. The [snip example](examples/apps/snip/) keeps its links this way. Plain fields still start fresh on each connection, and `serve_tcp_concurrent` still needs a handler without views. (#367)
 - Added five example apps: [uuids](examples/apps/uuids/), [todo](examples/apps/todo/), [logstat](examples/apps/logstat/), [snip](examples/apps/snip/) and [snake](examples/apps/snake/). (#377)

@@ -218,6 +218,12 @@ A string literal accepts these escapes. Any other character after a backslash is
 
 A call extends the required lifetime of an argument only if its callee retains that argument. The compiler infers this from the callee's body after specialization, through helpers, recursion and callbacks. A `dyn` call retains what any implementation retains. Three things count as retaining: returning the value, storing it in a `mut` parameter or a captured variable, and writing it to memory that another parameter points to. Copying it into a pool does not.
 
+### 1.11 Dynamic calls in tasks and exhaustive matches
+
+An async method called through `dyn` inside a spawned task suspends that task, as a direct call does. The task's frame has room for every implementation, so it needs no declared maximum. An implementation therefore can't wait on a `dyn` call that could reach itself again. The compiler rejects that with `E0325`.
+
+The arms of a `match` must cover every value of the matched type, at any nesting depth (`E0326`). Number patterns never cover every number, so such a match needs `_` or a name.
+
 ---
 
 ## 2. Cross-OS Standalone Binary Linking (`trout build --bin --target`)

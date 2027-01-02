@@ -272,6 +272,7 @@ pub(super) fn check(
                 if intrinsic || call.is_some_and(|s| s.effects.iter().any(|eff| eff.name == effect))
                 {
                     out.push(CheckDiagnostic {
+                        file: None,
                         code: "E0316",
                         severity: "error",
                         symbol: owner.into(),
@@ -312,6 +313,7 @@ pub(super) fn check(
 
             let mut report = |code: &'static str, msg: String, span: Span| {
                 out.push(CheckDiagnostic {
+                    file: None,
                     code,
                     severity: "error",
                     symbol: f.sig.name.clone(),

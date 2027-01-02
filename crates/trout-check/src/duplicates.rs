@@ -201,6 +201,7 @@ fn ambiguous_references(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnos
             if ambiguous || names.unknown_qualifier(&reference) {
                 let place = pkg.map_or_else(String::new, |p| format!(" in package `{p}`"));
                 diagnostics.push(CheckDiagnostic {
+                    file: None,
                     code: "E0319",
                     severity: "error",
                     symbol: owner.to_owned(),
@@ -233,6 +234,7 @@ fn duplicate(key: &str, pkg: Option<&str>, span: Span) -> CheckDiagnostic {
     };
     let place = pkg.map_or_else(String::new, |p| format!(" in package `{p}`"));
     CheckDiagnostic {
+        file: None,
         code: "E0319",
         severity: "error",
         symbol: key.to_string(),

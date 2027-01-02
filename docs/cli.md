@@ -58,8 +58,8 @@ The MCP tool `trout_namespace` accepts `query`, `module` or `symbol`, and the us
 
 | Command | What it does |
 | --- | --- |
-| `trout fmt [--check]` | Format source files, or report differences without writing them. |
-| `trout check [--strict]` | Check types, mutation, memory pools, effects and permissions. |
+| `trout fmt [--check]` | Format source files, or report differences without writing them. Every comment is kept. One inside an expression moves to the line above it. |
+| `trout check [--strict]` | Check types, mutation, memory pools, effects and permissions. Also reports everything that would stop a build, in each function and test that needs no type arguments. With `--json`, a diagnostic has a `location` (`path:line:col`) when its position is known. |
 | `trout verify [--json]` | Check the code and prove its contracts. JSON output includes individual checks and counterexamples. |
 | `trout verify --cache-dir DIR` | Reuse proof results on disk. |
 | `trout spec lock -o trout.lock.spec` | Record named specs, their dependencies, trust settings and verifier policy. Omit `-o` to print the lock. |

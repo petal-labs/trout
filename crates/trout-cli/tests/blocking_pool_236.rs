@@ -313,7 +313,7 @@ fn sibling_unrelated_work(gate_id: i64) -> Result[i64, i64] ! Async, Clock, Net,
     let exec_ok = async scope(mut etasks) |es| {
         let mut eg = match es.group_on(mut eframes, 4, exec, exec_worker) {
             Ok(g) => g,
-            Err(_) => return false,
+            Err(_) => return Err(-1),
         }
         let mut ok_e = true
         for i in 1..5 {
@@ -523,7 +523,7 @@ fn main() -> i64 ! Async, IO {
     let sat_ok = async scope(mut tasks) |s| {
         let mut g = match s.group_with(mut frames, 4, gate_id, gate_worker) {
             Ok(gr) => gr,
-            Err(_) => return false,
+            Err(_) => return 1,
         }
         // Spawn W=2 + Q=2 = 4 jobs.
         let mut ok_spawn = true
@@ -720,7 +720,7 @@ fn main() -> i64 ! Async, Clock, IO {
     let cancelled_ok = async scope(mut tasks) |s| {
         let mut g = match s.group_with(mut frames, 4, gate1, gate_worker) {
             Ok(gr) => gr,
-            Err(_) => return false,
+            Err(_) => return 1,
         }
         // Spawn 3 jobs: 2 enter the barrier (RUNNING), 1 waits in the queue (QUEUED).
         let mut ok_spawn = true
@@ -887,7 +887,7 @@ fn main() -> i64 ! Async, Net, FS, IO {{
     let ok = async scope(mut tasks) |s| {{
         let mut g = match s.group(mut frames, 4, read_worker) {{
             Ok(gr) => gr,
-            Err(_) => return false,
+            Err(_) => return 1,
         }}
         let mut ok_spawn = true
         for i in 0..4 {{

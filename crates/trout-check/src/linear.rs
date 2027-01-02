@@ -245,6 +245,7 @@ impl Check<'_> {
     }
     fn fail(&mut self, span: Span, msg: &str) {
         self.out.push(CheckDiagnostic {
+            file: None,
             code: "E0320",
             severity: "error",
             symbol: self.symbol.into(),

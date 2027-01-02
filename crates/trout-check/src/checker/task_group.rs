@@ -260,6 +260,7 @@ impl CallChecker<'_> {
                 message,
             }) => {
                 self.diagnostics.push(CheckDiagnostic {
+                    file: None,
                     code: "E0321",
                     severity: "error",
                     symbol: self.symbol.into(),

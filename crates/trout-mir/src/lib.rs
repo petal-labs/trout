@@ -20,8 +20,8 @@ pub use async_lower::{
 pub use interp::{run_mir_frame_init, run_mir_frame_poll};
 
 use std::collections::{BTreeMap, BTreeSet};
-use trout_check::{POOL_SLICE_OVERHEAD, layout_of_slice};
-use trout_syntax::ast::*;
+use trout_check::{CheckDiagnostic, POOL_SLICE_OVERHEAD, layout_of_slice};
+use trout_syntax::{Span, ast::*};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MirType {
@@ -553,11 +553,112 @@ impl MirModule {
     }
 }
 
+/// Boxed because lowering is recursive and every frame has room for an error.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LowerError {
+pub struct LowerError(Box<LowerFailure>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LowerFailure {
+    /// The diagnostic code `trout check` reports.
+    pub code: &'static str,
+    /// The function with the error, which also starts `message`. Empty when unknown.
+    pub symbol: String,
     pub message: String,
     /// Where the error is, when known: the file's position in the lowered workspace and a span.
     pub at: Option<(usize, trout_syntax::span::Span)>,
+}
+
+impl std::ops::Deref for LowerError {
+    type Target = LowerFailure;
+
+    fn deref(&self) -> &LowerFailure {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for LowerError {
+    fn deref_mut(&mut self) -> &mut LowerFailure {
+        &mut self.0
+    }
+}
+
+impl LowerError {
+    /// Code that no more specific code describes.
+    pub const OTHER: &'static str = "E0325";
+    pub(crate) const FIELD: &'static str = "E0322";
+    pub(crate) const LIFETIME: &'static str = "E0323";
+    pub(crate) const TYPE: &'static str = "E0324";
+    pub(crate) const MATCH: &'static str = "E0326";
+
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(Box::new(LowerFailure {
+            code: Self::OTHER,
+            symbol: String::new(),
+            message: message.into(),
+            at: None,
+        }))
+    }
+
+    pub(crate) fn code(mut self, code: &'static str) -> Self {
+        self.code = code;
+        self
+    }
+
+    /// Names the function with the error.
+    pub(crate) fn within(mut self, symbol: &str) -> Self {
+        self.message = format!("{symbol}: {}", self.message);
+        self.symbol = symbol.to_string();
+        self
+    }
+
+    /// Sets the position unless something inside already did.
+    pub(crate) fn or_at(mut self, file: usize, span: Span) -> Self {
+        self.at.get_or_insert((file, span));
+        self
+    }
+
+    fn into_diagnostic(self) -> CheckDiagnostic {
+        let LowerFailure {
+            code,
+            symbol,
+            message,
+            at,
+        } = *self.0;
+        let (file, span) = at.unzip();
+        let message = message
+            .strip_prefix(&format!("{}: ", symbol))
+            .unwrap_or(&message)
+            .to_string();
+        CheckDiagnostic {
+            file,
+            code,
+            severity: "error",
+            symbol,
+            message,
+            span: span.unwrap_or_default(),
+        }
+    }
+}
+
+/// Errors in `files` that only lowering finds, such as a value that outlives its pool.
+/// Covers every function and test that needs no type arguments, and
+/// whatever they call. The files must have passed `trout_check`.
+pub fn check_lowering(files: &[SourceFile]) -> Vec<CheckDiagnostic> {
+    let mut errors = Vec::new();
+    let tests = if files.iter().all(|f| f.std_module.is_some()) {
+        Tests::All
+    } else {
+        Tests::Program
+    };
+    let result = lower_to_mir_internal("check", files, &BTreeMap::new(), tests, Some(&mut errors));
+    if let Err(e) = result {
+        errors.push(e);
+    }
+    errors.sort_by_key(|e| e.at.map(|(file, span)| (file, span.start)));
+    errors
+        .into_iter()
+        .map(LowerError::into_diagnostic)
+        .collect()
 }
 
 impl std::fmt::Display for LowerError {
@@ -579,7 +680,7 @@ pub fn lower_to_mir(
     files: &[SourceFile],
     proven_symbols: &BTreeMap<String, bool>,
 ) -> Result<MirModule, LowerError> {
-    lower_to_mir_internal(module_name, files, proven_symbols, Tests::None)
+    lower_to_mir_internal(module_name, files, proven_symbols, Tests::None, None)
 }
 
 /// Lowers Trout source files into a `MirModule`, also including `@test` functions as
@@ -589,7 +690,7 @@ pub fn lower_to_mir_with_tests(
     files: &[SourceFile],
     proven_symbols: &BTreeMap<String, bool>,
 ) -> Result<MirModule, LowerError> {
-    lower_to_mir_internal(module_name, files, proven_symbols, Tests::All)
+    lower_to_mir_internal(module_name, files, proven_symbols, Tests::All, None)
 }
 
 /// Like [`lower_to_mir_with_tests`], but compiles only the test functions named in `selected`
@@ -600,7 +701,13 @@ pub fn lower_to_mir_with_selected_tests(
     proven_symbols: &BTreeMap<String, bool>,
     selected: &BTreeSet<String>,
 ) -> Result<MirModule, LowerError> {
-    lower_to_mir_internal(module_name, files, proven_symbols, Tests::Only(selected))
+    lower_to_mir_internal(
+        module_name,
+        files,
+        proven_symbols,
+        Tests::Only(selected),
+        None,
+    )
 }
 
 /// Which `@test` and `@sim_test` functions a build compiles as entry points.
@@ -608,6 +715,8 @@ pub fn lower_to_mir_with_selected_tests(
 pub(crate) enum Tests<'a> {
     None,
     All,
+    /// All but the standard library's, which nobody checking a program needs.
+    Program,
     Only(&'a BTreeSet<String>),
 }
 
@@ -620,6 +729,7 @@ impl Tests<'_> {
         match self {
             Tests::None => false,
             Tests::All => true,
+            Tests::Program => !name.starts_with("std__"),
             Tests::Only(names) => names.contains(name),
         }
     }
@@ -630,6 +740,7 @@ fn lower_to_mir_internal(
     files: &[SourceFile],
     proven_symbols: &BTreeMap<String, bool>,
     tests: Tests<'_>,
+    errors: Option<&mut Vec<LowerError>>,
 ) -> Result<MirModule, LowerError> {
     let mut functions = Vec::new();
     let linked;
@@ -643,10 +754,7 @@ fn lower_to_mir_internal(
             .map(|(i, ast)| (format!("<input-{i}>").into(), String::new(), ast))
             .collect();
         linked = trout_check::stdlib::link(units)
-            .map_err(|e| LowerError {
-                message: e.message,
-                at: None,
-            })?
+            .map_err(|e| LowerError::new(e.message))?
             .into_iter()
             .map(|(_, _, ast)| ast)
             .collect::<Vec<_>>();
@@ -657,10 +765,7 @@ fn lower_to_mir_internal(
     let mut conflicts = Vec::new();
     trout_check::check_definitions(files, &mut conflicts);
     if let Some(d) = conflicts.first() {
-        return Err(LowerError {
-            message: format!("{}: {}", d.code, d.message),
-            at: None,
-        });
+        return Err(LowerError::new(format!("{}: {}", d.code, d.message)));
     }
     // Non-test builds do not contain test code: a reference to it from non-test code
     // (which the checker refuses with E0318) then fails to resolve here.
@@ -706,7 +811,7 @@ fn lower_to_mir_internal(
     }
 
     let (general_fns, mut extern_fns) =
-        lower::lower_general_functions(files, proven_symbols, &specialized_exports, tests)?;
+        lower::lower_general_functions(files, proven_symbols, &specialized_exports, tests, errors)?;
     functions.extend(general_fns);
     functions.sort_by(|a, b| a.export_name.cmp(&b.export_name));
     extern_fns.sort_by(|a, b| a.name.cmp(&b.name));

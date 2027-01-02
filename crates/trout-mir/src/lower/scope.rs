@@ -97,8 +97,13 @@ fn join_shape<'a>(body: &'a Block, scope: &str) -> Result<JoinShape<'a>, LowerEr
     })
 }
 impl FnLowerer<'_> {
+    pub(super) fn inlining(&self, key: &str) -> bool {
+        self.inline.iter().any(|r| r.name == key)
+    }
+
     pub(super) fn inline_async(
         &mut self,
+        key: &str,
         decl: &FnDecl,
         subst: BTreeMap<String, ResolvedTy>,
         args: Vec<(MirOperand, MirType)>,
@@ -107,14 +112,14 @@ impl FnLowerer<'_> {
     ) -> Result<LoweredVal, LowerError> {
         // Inlining re-enters by name, so any recursion here would inline without bound,
         // whatever callbacks it forwards; closure re-wrapping is bounded before this call.
-        if self.inline.iter().any(|r| r.name == decl.sig.name) {
+        if self.inlining(key) {
             return Err(err(format!(
                 "recursive function `{}` suspends inside an `async scope` task, which would need an unbounded future frame; rewrite the recursion as a loop",
                 decl.sig.name
             )));
         }
         let vars = self.frame_parameters(&decl.sig, &subst, args)?;
-        let (dst, scalar, label) = self.frame_return(&decl.sig.name, &ret)?;
+        let (dst, scalar, label) = self.frame_return(key, &ret)?;
         let vars = std::mem::replace(&mut self.vars, vars);
         let subst = std::mem::replace(&mut self.subst, subst);
         let closures = std::mem::replace(&mut self.closures, closures);

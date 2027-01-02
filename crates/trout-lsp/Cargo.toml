@@ -9,6 +9,7 @@ trout-check = { path = "../trout-check" }
 trout-db = { path = "../trout-db" }
 trout-core = { path = "../trout-core" }
 trout-kernel = { path = "../trout-kernel" }
+trout-mir = { path = "../trout-mir" }
 trout-runtime = { path = "../trout-runtime" }
 trout-syntax = { path = "../trout-syntax" }
 trout-verify = { path = "../trout-verify" }
