@@ -123,5 +123,6 @@ pub extern "C" fn trout_rt_release_files(owner: *const u8, extent: i64) {
     process(|p| p.release(owner as usize, usize::try_from(extent).unwrap_or(0)));
 }
 
+forward!(trout_rt_blocking_register_ffi(id: i64, f: extern "C" fn(i64) -> i64) -> i64 = trout_runtime::blocking::register_blocking_ffi);
 forward!(trout_rt_sim_run(seed: u64, test: extern "C" fn() -> i64) -> ReplayResult = trout_runtime::standard_io::replay);
 forward!(trout_rt_print_sim_trace() -> () = trout_runtime::standard_io::print_trace);

@@ -443,3 +443,129 @@ p2|tag=1|op=0|val=182|state=-1
     assert_eq!(ll_out, expected);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+const FFI_ASYNC_SRC: &str = r#"
+trusted extern "C" {
+    fn dirty_i8() -> i8 ! FFI
+    fn dirty_u16() -> u16 ! FFI
+    fn guarded(x: i32) -> i32 ! FFI
+      req x >= 0
+      ens ret > 0
+}
+
+@unverified
+pub fn ffi_pipeline(x: i64) -> i64 ! Async, FFI {
+    let a = dirty_i8()
+    let b = dirty_u16()
+    let s = fetch_score(a).await
+    let g = guarded(x)
+    a + b + s + g
+}
+"#;
+
+const FFI_ASYNC_DRIVER_C: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <setjmp.h>
+
+static jmp_buf trap_env;
+static int c_calls;
+void trout_rt_trap(int64_t code) { printf("trap|%lld\n", (long long)code); longjmp(trap_env, 1); }
+
+int64_t dirty_i8(void) { return INT64_C(0x1234567812345680); }
+int64_t dirty_u16(void) { return INT64_C(0x123456789ABCFFFF); }
+int64_t guarded(int64_t x) { c_calls++; return (int32_t)x == 100 ? 0 : (int32_t)x + 1; }
+
+extern void trout_ffi_pipeline_init(int64_t *frame, int64_t x);
+extern void trout_ffi_pipeline_poll(int64_t *frame, int64_t resume_val, int64_t *out_poll);
+
+int main(void) {
+    int64_t frame[8] = {0};
+    int64_t poll[3] = {0};
+    trout_ffi_pipeline_init(frame, 6);
+    trout_ffi_pipeline_poll(frame, 0, poll);
+    printf("p0|tag=%lld|op=%lld|val=%lld\n", (long long)poll[0], (long long)poll[1], (long long)poll[2]);
+    trout_ffi_pipeline_poll(frame, 1000, poll);
+    printf("p1|tag=%lld|val=%lld|state=%lld\n", (long long)poll[0], (long long)poll[2], (long long)frame[0]);
+
+    int before = c_calls;
+    if (!setjmp(trap_env)) {
+        trout_ffi_pipeline_init(frame, -1);
+        trout_ffi_pipeline_poll(frame, 0, poll);
+        trout_ffi_pipeline_poll(frame, 1, poll);
+    }
+    printf("req|c_calls=%d\n", c_calls - before);
+    if (!setjmp(trap_env)) {
+        trout_ffi_pipeline_init(frame, 100);
+        trout_ffi_pipeline_poll(frame, 0, poll);
+        trout_ffi_pipeline_poll(frame, 1, poll);
+    }
+    printf("ens|c_calls=%d\n", c_calls - before);
+    return 0;
+}
+"#;
+
+#[test]
+fn async_frames_call_guarded_c_with_exact_scalar_abi_on_both_backends() {
+    let file = parse_source(FFI_ASYNC_SRC).expect("parse");
+    let lowered = lower_async_to_mir("ffi_async", &[file]).expect("async FFI lowering");
+
+    let wrapper_symbols: Vec<_> = lowered
+        .mir
+        .functions
+        .iter()
+        .map(|f| f.export_name.as_str())
+        .filter(|n| n.starts_with("trout.ffi."))
+        .collect();
+    assert_eq!(
+        wrapper_symbols,
+        [
+            "trout.ffi.dirty_i8",
+            "trout.ffi.dirty_u16",
+            "trout.ffi.guarded"
+        ]
+    );
+    let guarded = lowered
+        .mir
+        .functions
+        .iter()
+        .find(|f| f.export_name == "trout.ffi.guarded")
+        .unwrap();
+    let trap_codes: Vec<i64> = guarded
+        .blocks
+        .iter()
+        .flat_map(|b| b.stmts.iter())
+        .filter_map(|s| match s {
+            trout_mir::MirStmt::Trap { code } => Some(*code),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(trap_codes, [101, 102]);
+    assert_eq!(lowered.mir.extern_fns.len(), 3);
+    assert!(lowered.mir.extern_fns.iter().all(|e| e.c_abi.is_some()));
+
+    let tmp = std::env::temp_dir().join(format!("trout_diff_ffi_async_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cl = compile_mir_to_object(&lowered.mir).expect("Cranelift");
+    let ll = compile_mir_to_o3_object(&lowered.mir, &tmp).expect("LLVM O3");
+    let (cl_out, ll_out) = driver::run_pair(
+        &tmp,
+        FFI_ASYNC_DRIVER_C,
+        &cl.object_bytes,
+        &ll.object_bytes,
+        LtoMode::None,
+    );
+    // i8 0x80 sign-extends to -128, u16 0xFFFF zero-extends to 65535, guarded(6) = 7.
+    let expected = "\
+p0|tag=0|op=0|val=-128
+p1|tag=1|val=66414|state=-1
+trap|101
+req|c_calls=0
+trap|102
+ens|c_calls=1
+";
+    assert_eq!(cl_out, expected);
+    assert_eq!(cl_out, ll_out);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

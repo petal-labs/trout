@@ -18,7 +18,8 @@ use crate::{
     LowerError, MirBinOp, MirBlock, MirCmp, MirFn, MirModule, MirOperand, MirParam, MirStmt,
     MirTerminator, MirType, NoAliasJustification,
 };
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use trout_check::POOL_SLICE_OVERHEAD;
 use trout_syntax::ast::*;
 
@@ -66,6 +67,72 @@ pub fn lower_async_to_mir(
     module_name: impl Into<String>,
     files: &[SourceFile],
 ) -> Result<LoweredAsyncModule, LowerError> {
+    ASYNC_EXTERNS.with(|c| {
+        *c.borrow_mut() = AsyncExterns {
+            sigs: collect_scalar_externs(files),
+            used: BTreeSet::new(),
+        };
+    });
+    let lowered = lower_async_files(module_name.into(), files);
+    let used = ASYNC_EXTERNS.with(|c| std::mem::take(&mut c.borrow_mut().used));
+    let mut lowered = lowered?;
+    if !used.is_empty() {
+        // Calls into C reuse the synchronous guard wrappers: `req` traps 101 before the
+        // foreign call and `ens` traps 102 after it, inside `poll`.
+        let (externs, wrappers) = crate::lower::lower_ffi_wrappers(files, &used)?;
+        lowered.mir.extern_fns.extend(externs);
+        lowered.mir.functions.extend(wrappers);
+        lowered
+            .mir
+            .functions
+            .sort_by(|a, b| a.export_name.cmp(&b.export_name));
+    }
+    Ok(lowered)
+}
+
+#[derive(Default)]
+struct AsyncExterns {
+    /// `trusted extern` functions callable from a frame: name -> arity.
+    sigs: BTreeMap<String, usize>,
+    used: BTreeSet<String>,
+}
+
+thread_local! {
+    static ASYNC_EXTERNS: RefCell<AsyncExterns> = RefCell::new(AsyncExterns::default());
+}
+
+/// Externs whose parameters and result are integer-class C scalars. Frame slots are 64-bit
+/// words, so floating-point and unit signatures are not callable from an async frame.
+fn collect_scalar_externs(files: &[SourceFile]) -> BTreeMap<String, usize> {
+    fn is_int(t: &TypeExpr) -> bool {
+        matches!(&t.kind, TypeKind::Named { path, .. }
+            if matches!(path.last_ident(),
+                "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "bool"))
+    }
+    let mut out = BTreeMap::new();
+    for f in files {
+        for item in &f.items {
+            let TopItemKind::ExternBlock(b) = &item.kind else {
+                continue;
+            };
+            for sig in &b.fns {
+                let params_ok = sig
+                    .params
+                    .iter()
+                    .all(|p| matches!(p, Param::Named { ty: ParamType::Type(t), .. } if is_int(t)));
+                if params_ok && sig.ret_type.as_ref().is_some_and(is_int) {
+                    out.insert(sig.name.clone(), sig.params.len());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn lower_async_files(
+    module_name: String,
+    files: &[SourceFile],
+) -> Result<LoweredAsyncModule, LowerError> {
     let mut fn_map: BTreeMap<String, &FnDecl> = BTreeMap::new();
     for f in files {
         for item in &f.items {
@@ -99,7 +166,7 @@ pub fn lower_async_to_mir(
     Ok(LoweredAsyncModule {
         mir: MirModule {
             origins: Default::default(),
-            name: module_name.into(),
+            name: module_name,
             functions,
             extern_fns: Vec::new(),
             pool_slice_overhead: POOL_SLICE_OVERHEAD,
@@ -1949,6 +2016,29 @@ fn eval_frame_expr(
                 && name == "remaining"
             {
                 return eval_frame_expr(target, slot_map, locals, stmts, tmp_id);
+            }
+            if let ExprKind::Ident(name) = &callee.kind
+                && let Some(arity) = ASYNC_EXTERNS.with(|c| c.borrow().sigs.get(name).copied())
+            {
+                if arity != args.len() {
+                    return Err(LowerError::new(format!(
+                        "FFI call to `{name}` passes {} arguments but the C signature takes {arity}",
+                        args.len()
+                    )));
+                }
+                let mut mir_args = Vec::with_capacity(args.len());
+                for a in args {
+                    let v = eval_frame_expr(&a.expr, slot_map, locals, stmts, tmp_id)?;
+                    mir_args.push((v, MirType::I64));
+                }
+                ASYNC_EXTERNS.with(|c| c.borrow_mut().used.insert(name.clone()));
+                let dst = fresh_i64("ffi", locals, tmp_id);
+                stmts.push(MirStmt::Call {
+                    dst: Some(dst.clone()),
+                    callee: crate::lower::ffi_wrapper_name(name).into(),
+                    args: mir_args,
+                });
+                return Ok(MirOperand::Local(dst));
             }
             Err(LowerError::new(format!(
                 "unsupported call in async state machine: {:?}",

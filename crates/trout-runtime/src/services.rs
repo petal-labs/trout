@@ -1023,6 +1023,10 @@ impl Services {
                             }
                             param
                         }
+                        // Simulation never runs foreign code.
+                        m if m >= crate::blocking::BLOCKING_MODE_FFI_BASE => {
+                            BLOCKING_ERR_UNSUPPORTED
+                        }
                         _ => BLOCKING_ERR_INVALID,
                     };
                 }
@@ -1048,7 +1052,10 @@ impl Services {
                             }
                             BLOCKING_MODE_WAIT_GATE => 1,
                             BLOCKING_MODE_ECHO => param,
-                            _ => BLOCKING_ERR_INVALID,
+                            m => match crate::blocking::blocking_ffi_for_mode(m) {
+                                Some(f) => f(param),
+                                None => BLOCKING_ERR_INVALID,
+                            },
                         };
                     }
                     self.drive(

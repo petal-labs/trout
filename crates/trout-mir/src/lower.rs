@@ -1289,6 +1289,49 @@ fn type_uses_unlowerable_runtime_type(te: &TypeExpr) -> bool {
     }
 }
 
+fn emit_ffi_wrappers(
+    index: &mut WorkspaceIndex,
+) -> Result<(Vec<MirExternFn>, Vec<MirFn>), LowerError> {
+    let mut extern_fns = Vec::new();
+    let mut wrappers = Vec::new();
+    let extern_sigs: Vec<FnSig> = index
+        .used_externs
+        .iter()
+        .filter_map(|name| index.extern_fns.get(name).cloned())
+        .collect();
+    let mut imported = BTreeSet::new();
+    for sig in &extern_sigs {
+        let symbol = index
+            .extern_symbols
+            .get(&sig.name)
+            .cloned()
+            .unwrap_or_else(|| sig.name.clone());
+        let (ext_decl, wrapper_fn) = synthesize_ffi_wrapper(sig, &symbol, index)?;
+        // Several Trout names may bind one C symbol; it is imported once.
+        if imported.insert(symbol) {
+            extern_fns.push(ext_decl);
+        }
+        wrappers.push(wrapper_fn);
+    }
+    Ok((extern_fns, wrappers))
+}
+
+/// The C imports and guarded wrappers for the named `trusted extern` functions, for lowerings
+/// (such as async frames) that emit their own calls.
+pub(crate) fn lower_ffi_wrappers(
+    files: &[SourceFile],
+    used: &BTreeSet<String>,
+) -> Result<(Vec<MirExternFn>, Vec<MirFn>), LowerError> {
+    let none = BTreeMap::new();
+    let mut index = WorkspaceIndex::new(files, &none, &BTreeSet::new(), Tests::None);
+    index.used_externs.extend(used.iter().cloned());
+    emit_ffi_wrappers(&mut index)
+}
+
+pub(crate) fn ffi_wrapper_name(name: &str) -> String {
+    ffi_wrapper_symbol(name)
+}
+
 pub(crate) fn lower_general_functions(
     files: &[SourceFile],
     proven_symbols: &BTreeMap<String, bool>,
@@ -1372,26 +1415,8 @@ pub(crate) fn lower_general_functions(
     }
 
     // Emit C ABI imports and compiler-synthesized executable `req`/`ens` FFI wrappers.
-    let mut extern_fns = Vec::new();
-    let extern_sigs: Vec<FnSig> = index
-        .used_externs
-        .iter()
-        .filter_map(|name| index.extern_fns.get(name).cloned())
-        .collect();
-    let mut imported = BTreeSet::new();
-    for sig in &extern_sigs {
-        let symbol = index
-            .extern_symbols
-            .get(&sig.name)
-            .cloned()
-            .unwrap_or_else(|| sig.name.clone());
-        let (ext_decl, wrapper_fn) = synthesize_ffi_wrapper(sig, &symbol, &mut index)?;
-        // Several Trout names may bind one C symbol; it is imported once.
-        if imported.insert(symbol) {
-            extern_fns.push(ext_decl);
-        }
-        out.push(wrapper_fn);
-    }
+    let (mut extern_fns, wrappers) = emit_ffi_wrappers(&mut index)?;
+    out.extend(wrappers);
 
     out.extend(index.helper_fns.into_values());
     index.helper_fns = BTreeMap::new();

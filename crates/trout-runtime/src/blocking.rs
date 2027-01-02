@@ -95,6 +95,33 @@ pub const BLOCKING_QUERY_GATE_WAITERS: i64 = 12;
 pub const BLOCKING_MODE_SLEEP_MS: i64 = 0;
 pub const BLOCKING_MODE_WAIT_GATE: i64 = 1;
 pub const BLOCKING_MODE_ECHO: i64 = 2;
+/// Modes `BLOCKING_MODE_FFI_BASE + id` run the C function registered under `id` on a worker,
+/// with `param` as its only argument and its return value as the result.
+pub const BLOCKING_MODE_FFI_BASE: i64 = 1024;
+/// Highest registrable blocking FFI id.
+pub const BLOCKING_FFI_MAX_ID: i64 = 255;
+
+/// A host-registered blocking C function: one `int64_t` in, one `int64_t` out.
+pub type BlockingFfiFn = extern "C" fn(i64) -> i64;
+
+static FFI_REGISTRY: Mutex<BTreeMap<i64, BlockingFfiFn>> = Mutex::new(BTreeMap::new());
+
+/// Registers `f` for blocking offload under `id`; returns 0, or `BLOCKING_ERR_INVALID` for an
+/// id outside `0..=BLOCKING_FFI_MAX_ID`. Re-registering an id replaces the function for
+/// later submissions; jobs already admitted keep the function they captured.
+pub fn register_blocking_ffi(id: i64, f: BlockingFfiFn) -> i64 {
+    if !(0..=BLOCKING_FFI_MAX_ID).contains(&id) {
+        return BLOCKING_ERR_INVALID;
+    }
+    FFI_REGISTRY.lock().unwrap().insert(id, f);
+    0
+}
+
+/// The function registered for a blocking mode, if `mode` names one.
+pub(crate) fn blocking_ffi_for_mode(mode: i64) -> Option<BlockingFfiFn> {
+    let id = mode.checked_sub(BLOCKING_MODE_FFI_BASE)?;
+    FFI_REGISTRY.lock().unwrap().get(&id).copied()
+}
 
 /// Validated configuration for the bounded native blocking worker pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -774,6 +801,17 @@ impl BlockingPool {
                     tel,
                 )
             }
+            m if m >= BLOCKING_MODE_FFI_BASE => {
+                let Some(f) = blocking_ffi_for_mode(m) else {
+                    return Err(BLOCKING_ERR_INVALID);
+                };
+                self.submit_fn(
+                    64,
+                    deadline,
+                    Box::new(move || BlockingPayload::Int(Ok(f(param)))),
+                    tel,
+                )
+            }
             _ => Err(BLOCKING_ERR_INVALID),
         }
     }
@@ -1341,6 +1379,92 @@ mod tests {
         assert_eq!(report.detached_workers, 0);
         assert_eq!(report.joined_workers, 2);
         assert_eq!(pool.active_workers(), 0);
+    }
+
+    static FFI_GATE: AtomicBool = AtomicBool::new(false);
+    static FFI_STARTED: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn ffi_block_until_released(x: i64) -> i64 {
+        FFI_STARTED.fetch_add(1, Ordering::SeqCst);
+        let start = Instant::now();
+        while !FFI_GATE.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        x * 2
+    }
+
+    #[test]
+    fn blocking_ffi_does_not_starve_siblings_and_cancel_keeps_accounting() {
+        assert_eq!(register_blocking_ffi(7, ffi_block_until_released), 0);
+        assert_eq!(
+            register_blocking_ffi(BLOCKING_FFI_MAX_ID + 1, ffi_block_until_released),
+            BLOCKING_ERR_INVALID
+        );
+        let cfg = BlockingConfig::validate(2, 4, 4096, 5_000).unwrap();
+        let mut pool = BlockingPool::new(cfg);
+        let mut tel = SchedulerTelemetry::disabled();
+
+        // Unregistered ids are refused rather than guessed.
+        assert_eq!(
+            pool.submit_controlled(BLOCKING_MODE_FFI_BASE + 200, 1, None, &mut tel),
+            Err(BLOCKING_ERR_INVALID)
+        );
+
+        let blocked = pool
+            .submit_controlled(BLOCKING_MODE_FFI_BASE + 7, 21, None, &mut tel)
+            .unwrap();
+        let start = Instant::now();
+        while FFI_STARTED.load(Ordering::SeqCst) < 1 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // A sibling completes while the foreign call still blocks its worker.
+        let sibling = pool
+            .submit_controlled(BLOCKING_MODE_ECHO, 5, None, &mut tel)
+            .unwrap();
+        let wake = pool.wake_sink();
+        let start = Instant::now();
+        while !pool.is_complete(sibling) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            wake.wait_until(Some(Instant::now() + Duration::from_millis(20)));
+        }
+        assert!(!pool.is_complete(blocked));
+        assert!(matches!(
+            pool.take_ready(sibling, &mut tel),
+            Some(BlockingPayload::Int(Ok(5)))
+        ));
+
+        // Cancelling the running foreign call detaches it; its storage stays accounted for.
+        assert_eq!(
+            pool.cancel(blocked, &mut tel),
+            CancelOutcome::DetachedRunning
+        );
+        assert_eq!(pool.detached_running(), 1);
+        assert_eq!(pool.outstanding_bytes(), 64);
+        FFI_GATE.store(true, Ordering::SeqCst);
+        let start = Instant::now();
+        while pool.late_discards() < 1 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(pool.take_ready(blocked, &mut tel).is_none());
+        assert_eq!(pool.detached_running(), 0);
+        assert_eq!(pool.outstanding_bytes(), 0);
+
+        // A finished foreign call returns its value through the owned payload.
+        let done = pool
+            .submit_controlled(BLOCKING_MODE_FFI_BASE + 7, 4, None, &mut tel)
+            .unwrap();
+        let start = Instant::now();
+        while !pool.is_complete(done) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            wake.wait_until(Some(Instant::now() + Duration::from_millis(20)));
+        }
+        assert!(matches!(
+            pool.take_ready(done, &mut tel),
+            Some(BlockingPayload::Int(Ok(8)))
+        ));
+        pool.shutdown(Some(Duration::from_secs(5)), &mut tel);
     }
 
     #[test]

@@ -58,6 +58,10 @@ int64_t trout_rt_thread_pair(void (*a)(int64_t *), int64_t *x, void (*b)(int64_t
 int64_t trout_rt_executor_submit(int64_t exec_id, int64_t slot_id,
                                  int64_t (*func)(int64_t *, int64_t), int64_t *frame);
 void trout_rt_print_sim_trace(void);
+/* Registers a blocking C function for worker-pool offload under `id` (0..=255). Returns 0,
+   or -1 for an invalid id. `core::blocking_run(1024 + id, arg, timeout_ms)` then runs `f(arg)`
+   on a bounded blocking worker instead of the calling scheduler thread. */
+int64_t trout_rt_blocking_register_ffi(int64_t id, int64_t (*f)(int64_t));
 TroutReplayResult trout_rt_sim_run(uint64_t seed, int64_t (*test)(void));
 int64_t trout_rt_utf8(const uint8_t *data, int64_t length);
 void *trout_rt_vm_map(void **owner, int64_t bytes);

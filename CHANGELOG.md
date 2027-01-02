@@ -2,6 +2,11 @@
 
 ## Unreleased (v0.3.0-dev)
 
+### FFI in async frames and blocking offload (F07)
+
+- `! Async, FFI` frames can call integer-scalar `trusted extern` functions through the guarded wrappers (exact C widths, `req` trap 101, `ens` trap 102), identically on Cranelift and LLVM `-O3`.
+- `trout_rt_blocking_register_ffi(id, f)` plus `core::blocking_run(1024 + id, arg, timeout_ms)` offloads a blocking C call to the bounded worker pool; cancellation detaches the worker without losing accounting.
+
 ### FFI headers and opaque handles (F06)
 
 - `trout build --emit-header PATH` writes a deterministic C header with the exact prototypes of `trusted extern` imports and scalar `trout_*` exports.
