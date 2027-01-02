@@ -33,6 +33,12 @@
 
 ### Changes
 
+- **Shared state for HTTP handlers and tasks.** `std::state::State` holds one value that every connection or task can read and change, including handlers that wait between two accesses. It works with `serve_tcp` and `serve_tcp_concurrent`. [How to use it](docs/book/src/async-and-dst.md#sharing-state-between-tasks-and-requests) (#367)
+- **`http::Handler::handle` takes `self`.** Change `mut self` to `self` in your handlers, and move data that requests share into a `State`. Changes to plain fields used to be lost when the connection closed. (#367)
+- **Lost changes are errors.** A method that takes `self` can't change its own fields, and an implementation can't take `mut self` where its `spec` declares `self` (`E0328`). Such changes compiled before and had no effect. (#367)
+- Callbacks can take `mut` parameters: `fn(mut T) -> U`, `|mut x| ...` and `f(mut value)`. A type parameter that appears only in a callback's result no longer has to be written out. (#367, part of #192)
+- **`return` and `?` in a closure now leave only the closure.** They used to end the function that called it, which skipped the rest of that function. (#367)
+- A call through a callback must match the callback's declared types. (#367)
 - **Proofs about recursion.** A recursive function can use its own contract if a `dec` clause shows that the recursion ends. Without `dec`, a recursive function with an `ens` is `unknown`. [How to write one](docs/book/src/formal-verification.md#recursion). (#377)
 - **Proofs build on methods.** A caller can now use the contract of a method it calls with a dot, for `self` and `mut self`, and the contract of a spec for calls through a type parameter or `dyn`. The result used to be `unknown`. (#387)
 - A function without a contract builds even if the verifier has no model for part of it. Its indexes are checked at run time. When the verifier gives up on a function with a contract, it names the expression. `verify`, `build`, `run` and `test` print the file, line and column of each claim without a proof. (#415)
@@ -48,7 +54,7 @@
 - Type aliases, such as `type Score = i64`, now build. They used to pass `trout check` and then fail. (#368)
 - `trout fmt` keeps every comment. It used to delete comments before a block's last expression, match arms, fields and variants, and at the end of a block. The MCP formatter also keeps comments and `\u`/`\x` escapes. (#420)
 - Passing a short-lived value to a function no longer fails when the function doesn't keep it. The compiler now works out from each function's body which arguments it keeps in its result or in another argument, through helpers, generics, callbacks and `dyn` calls. The check is stricter in some places, so a few programs that built before may now need to copy a value into a longer-lived pool first. The error names the value, its pool, the function that keeps it, and the line. [What a call may keep](docs/book/src/pools-and-regions.md#what-a-call-may-keep) (#371)
-- An HTTP handler for `serve_tcp` can hold slices, which share state between connections. The [snip example](examples/apps/snip/) keeps its links this way. Plain fields still start fresh on each connection, and `serve_tcp_concurrent` still needs a handler without views. (#367)
+- An HTTP handler for `serve_tcp` can hold slices. (#367)
 - Added five example apps: [uuids](examples/apps/uuids/), [todo](examples/apps/todo/), [logstat](examples/apps/logstat/), [snip](examples/apps/snip/) and [snake](examples/apps/snake/). (#377)
 - `trout run [FILES] -- ARGS` passes `ARGS` to the program. Before, everything after `--` was read as a source file. (#370)
 - A program under `trout run` now uses the caller's standard input, output and error. Its input used to be empty, and its output appeared only after it ended. `--json` still captures the output. (#414)
@@ -96,7 +102,7 @@
 
 - Fixed `std::io::stdin` returning only the first piece of piped input. It now reads to the end of the input or the limit, and returns an error if a read fails part-way. A program that used it to get one line from a terminal should use `io::reader` and `read_line`, because `stdin` now waits for the end of the input. (#403)
 
-- Hardened `trusted extern "C"`: `trout check` now rejects unknown ABI strings, generic, receiver, `mut`/`move`, pool, closure, aggregate and other non-scalar C signatures, reserved `trout_` symbol names, and wrong call arity, argument types or passing modes (`E0328`, `E0216`) before any object is emitted. WebAssembly targets refuse `trusted extern`. Only externs a program calls are imported, guarded wrappers use a collision-free `trout.ffi.<name>` symbol, and packages may bind the same C symbol when they agree on its signature. `@link_name("c_symbol")` binds a C symbol under a different Trout name.
+- Hardened `trusted extern "C"`: `trout check` now rejects unknown ABI strings, generic, receiver, `mut`/`move`, pool, closure, aggregate and other non-scalar C signatures, reserved `trout_` symbol names, and wrong call arity, argument types or passing modes (`E0329`, `E0216`) before any object is emitted. WebAssembly targets refuse `trusted extern`. Only externs a program calls are imported, guarded wrappers use a collision-free `trout.ffi.<name>` symbol, and packages may bind the same C symbol when they agree on its signature. `@link_name("c_symbol")` binds a C symbol under a different Trout name.
 
 - `trusted extern "C"` calls now use the exact C types. `i8`, `i16`, `i32`, `u8`, `u16`, `u32` and `bool` are declared at their real width with `signext`/`zeroext`, passed narrowed, and extended from the return value before `ens` runs. A C `int32_t` returning `-1` is now `-1`, not `4294967295`. `isize` is accepted.
 

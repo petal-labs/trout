@@ -200,13 +200,14 @@ mod tests {
 
 mod linear;
 mod mapped_views;
-pub use checker::group_connection_handle;
 pub use checker::thread_handle;
+pub use checker::{group_connection_handle, state_handle};
 pub use linear::linear_handle;
 mod duplicates;
 pub use duplicates::check_definitions;
 mod extern_abi;
 pub use extern_abi::check_target as check_extern_target;
+mod receivers;
 pub mod stored_functions;
 mod system_effects;
 pub mod test_items;

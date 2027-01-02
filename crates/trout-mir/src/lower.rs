@@ -2022,11 +2022,15 @@ impl<'a> FnLowerer<'a> {
                 pattern, ty, value, ..
             } => {
                 // Zero-allocation inline closure binding: `let f = |x| expr`
-                if let ExprKind::Closure { params, body } = &value.kind
+                if let ExprKind::Closure {
+                    params,
+                    modes,
+                    body,
+                } = &value.kind
                     && let Pattern::Ident(name, _) | Pattern::MutIdent(name, _) = pattern
                 {
                     self.closures
-                        .insert(name.clone(), self.capture(params, body));
+                        .insert(name.clone(), self.capture(params, modes, body));
                     return Ok(());
                 }
                 let annot = match ty {
@@ -2162,6 +2166,15 @@ impl<'a> FnLowerer<'a> {
                     val = self.coerce_to_dyn(val, spec_name, false)?;
                 }
                 if effective_ty == ResolvedTy::Unit {
+                    // There is nothing to keep, but generic code can still name the value.
+                    self.vars.insert(
+                        name.clone(),
+                        VarBinding {
+                            mir_name: String::new(),
+                            ty: ResolvedTy::Unit,
+                            is_ptr_to_scalar: false,
+                        },
+                    );
                     return Ok(());
                 }
                 // Bind fixed-capacity pools directly without redundant stack-to-stack copy.
@@ -2504,6 +2517,9 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn read_var(&mut self, b: &VarBinding) -> LoweredVal {
+        if b.ty == ResolvedTy::Unit {
+            return LoweredVal::Unit;
+        }
         if b.ty.is_aggregate() {
             LoweredVal::AggregatePtr {
                 ptr_local: b.mir_name.clone(),
@@ -5044,16 +5060,34 @@ impl<'a> FnLowerer<'a> {
                 )));
             }
             let mut arg_vals = Vec::with_capacity(args.len());
-            for a in args {
-                arg_vals.push(self.lower_expr(&a.expr, None)?);
+            for (i, (a, mode)) in args.iter().zip(&closure.modes).enumerate() {
+                closures::check_mode(fname, i, *mode, a.mode)?;
+                let ty = closure.declared.as_ref().map(|(params, _)| &params[i]);
+                arg_vals.push(if *mode == ParamMode::Mut {
+                    closures::Passed::Place(self.mut_argument(a, &closure, ty)?)
+                } else {
+                    let value = self.lower_expr(&a.expr, ty)?;
+                    closures::Passed::Value(match ty {
+                        Some(ty) => self.convert(value, ty)?,
+                        None => value,
+                    })
+                });
             }
             let saved_vars = std::mem::replace(&mut self.vars, closure.captures);
             let saved_closures = std::mem::replace(&mut self.closures, closure.captured_closures);
-            for (pname, aval) in closure.params.iter().zip(arg_vals) {
-                self.bind_pattern(&Pattern::Ident(pname.clone(), callee.span), aval, None)?;
+            for (pname, passed) in closure.params.iter().zip(arg_vals) {
+                match passed {
+                    closures::Passed::Value(v) => {
+                        self.bind_pattern(&Pattern::Ident(pname.clone(), callee.span), v, None)?;
+                    }
+                    closures::Passed::Place(binding) => {
+                        self.vars.insert(pname.clone(), binding);
+                    }
+                }
             }
             let saved_std = std::mem::replace(&mut self.std_code, closure.std_code);
-            let res = self.lower_expr(&closure.body, expected);
+            let ret = closure.declared.map(|(_, ret)| ret);
+            let res = self.closure_body(&closure.body, ret, expected);
             self.std_code = saved_std;
             self.vars = saved_vars;
             self.closures = saved_closures;
@@ -5799,8 +5833,12 @@ impl<'a> FnLowerer<'a> {
             } = p
             {
                 match &a.expr.kind {
-                    ExprKind::Closure { params, body } => {
-                        closure_bindings.insert(name.clone(), self.capture(params, body));
+                    ExprKind::Closure {
+                        params,
+                        modes,
+                        body,
+                    } => {
+                        closure_bindings.insert(name.clone(), self.capture(params, modes, body));
                     }
                     ExprKind::Ident(cname) if self.closures.contains_key(cname) => {
                         closure_bindings.insert(name.clone(), self.closures[cname].clone());
@@ -5830,6 +5868,7 @@ impl<'a> FnLowerer<'a> {
                 }
             }
         }
+        closures::check_modes(params, &closure_bindings)?;
         closures::check_closure_growth(&sig.name, &closure_bindings)?;
 
         let mut mut_scalar_writebacks: Vec<(VarBinding, String)> = Vec::new();
@@ -5918,6 +5957,7 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
+        self.infer_from_callbacks(params, &sig.generics, &closure_bindings, &mut call_subst)?;
         let type_args: Vec<ResolvedTy> = sig
             .generics
             .iter()
@@ -5954,6 +5994,7 @@ impl<'a> FnLowerer<'a> {
             Some(rt) => self.index.resolve_type(rt, &call_subst)?,
             None => ResolvedTy::Unit,
         };
+        self.declare_types(params, &call_subst, &mut closure_bindings)?;
 
         if self.in_task() && self.call_may_suspend(&tmpl.decl, explicit_effects, &closure_bindings)
         {

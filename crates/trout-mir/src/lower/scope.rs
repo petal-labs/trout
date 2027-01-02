@@ -194,7 +194,7 @@ impl FnLowerer<'_> {
         }
         Ok(vars)
     }
-    fn frame_return(
+    pub(super) fn frame_return(
         &mut self,
         name: &str,
         ret: &ResolvedTy,

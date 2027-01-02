@@ -2,10 +2,11 @@
 //! per-instance path-dependent pool identity, sync-only effect polymorphism,
 //! executable contract subset, and transitive `@unverified` trust auditing.
 
+mod callbacks;
 mod privacy;
 mod task_group;
 mod threads;
-pub use task_group::{TransferClass, group_connection_handle};
+pub use task_group::{TransferClass, group_connection_handle, state_handle};
 pub use threads::thread_handle;
 
 use crate::layout::{
@@ -126,6 +127,7 @@ pub fn check_workspace_with_policy(
 ) -> CheckOutput {
     let mut diagnostics = Vec::new();
     let (checked_files, resolved_calls) = resolve_calls(files, &mut diagnostics);
+    crate::receivers::check(files, &resolved_calls, &mut diagnostics);
     let files = &checked_files[..];
     let mut surface = Vec::new();
     let mut struct_layouts = BTreeMap::new();
@@ -1789,6 +1791,10 @@ struct CallChecker<'a> {
     resolved_calls: &'a mut ResolvedCalls,
     diagnostics: &'a mut Vec<CheckDiagnostic>,
     scope_var: Option<String>,
+    /// How the function's own callback parameters pass their arguments.
+    callback_modes: BTreeMap<String, Vec<ParamMode>>,
+    /// Parameter types of closure arguments, by the closure's position.
+    closure_params: HashMap<Span, Vec<Option<ValueType>>>,
 }
 
 /// A bare use of a variant name that more than one enum declares.
@@ -2496,6 +2502,9 @@ impl<'a> CallChecker<'a> {
         {
             return self.check_task_group_call(call_span, name, explicit, args);
         }
+        if let ExprKind::Ident(n) = &target.kind {
+            self.check_callback_call(n, args)?;
+        }
         let receiver = match &target.kind {
             ExprKind::Field { target, .. } => self.types.get(&target.span).cloned(),
             _ => None,
@@ -2664,6 +2673,11 @@ impl<'a> CallChecker<'a> {
                 let ParamType::Type(formal) = ty else {
                     continue;
                 };
+                if let Some(shape) = callbacks::shape(formal) {
+                    self.infer_callback_result(formal, &a.expr, &decl.sig.generics, &mut bindings);
+                    unknown.push(shape);
+                    continue;
+                }
                 if let Some(actual) = self.types.get(&a.expr.span) {
                     let expected = ValueType::from_ast(formal, &bindings);
                     let actual = expected
@@ -2944,10 +2958,16 @@ impl visit::VisitMut for CallChecker<'_> {
                 self.expr(&mut arm.body);
                 self.locals = outer;
             }
-        } else if let ExprKind::Closure { params, body } = &mut e.kind {
+        } else if let ExprKind::Call { callee, args } = &mut e.kind
+            && (args.iter()).any(|a| matches!(a.expr.kind, ExprKind::Closure { .. }))
+        {
+            self.call_with_closures(callee, args);
+        } else if let ExprKind::Closure { params, body, .. } = &mut e.kind {
             let outer = self.locals.clone();
-            for p in params {
-                self.locals.insert(p.clone(), None);
+            let types = self.closure_params.remove(&e.span).unwrap_or_default();
+            for (i, p) in params.iter().enumerate() {
+                let ty = types.get(i).cloned().flatten();
+                self.locals.insert(p.clone(), ty);
             }
             let outer_ret = self.ret.take();
             self.expr(body);
@@ -3348,6 +3368,8 @@ fn resolve_calls<'a>(
             resolved_calls: &mut resolved_calls,
             diagnostics,
             scope_var: None,
+            callback_modes: callbacks::modes(params),
+            closure_params: Default::default(),
         };
         match expressions {
             Expressions::Initializer(expr) => checker.expr(expr),

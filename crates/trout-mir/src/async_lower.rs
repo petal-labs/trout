@@ -356,7 +356,7 @@ fn try_expand_poly_call(
             })
         ) {
             match &arg.expr.kind {
-                ExprKind::Closure { params, body } => {
+                ExprKind::Closure { params, body, .. } => {
                     cb_subst.insert(name.clone(), (params.clone(), body.as_ref().clone()));
                 }
                 ExprKind::Ident(fn_ref) if fn_map.contains_key(fn_ref) => {

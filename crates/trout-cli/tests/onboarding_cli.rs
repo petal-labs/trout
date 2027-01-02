@@ -907,7 +907,7 @@ fn trout_describe_diagnostics_catalogs_codes_variants_and_round_trips_real_emiss
     let results = json_obj_get(&doc, "results").unwrap();
     assert!(matches!(
         json_obj_get(results, "diagnostics"),
-        Some(JsonVal::Array(ds)) if ds.len() == 98
+        Some(JsonVal::Array(ds)) if ds.len() == 99
     ));
     assert!(matches!(
         json_obj_get(results, "retired_exclusions"),

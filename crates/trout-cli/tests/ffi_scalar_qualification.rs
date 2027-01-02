@@ -300,7 +300,7 @@ fn invalid_externs_and_calls_emit_no_object_on_any_target() {
         (
             "unknown ABI",
             "trusted extern \"bogus\" {\n    fn f() -> i32 ! FFI\n}\n@unverified pub fn go() -> i32 ! FFI { f() }\n",
-            "E0328",
+            "E0329",
         ),
         (
             "arity mismatch",
@@ -315,17 +315,17 @@ fn invalid_externs_and_calls_emit_no_object_on_any_target() {
         (
             "stack pool",
             "trusted extern \"C\" {\n    fn f(p: StackPool) -> i32 ! FFI\n}\n@unverified pub fn go() -> i32 ! FFI { 0 }\n",
-            "E0328",
+            "E0329",
         ),
         (
             "function parameter",
             "trusted extern \"C\" {\n    fn f(cb: fn(i32) -> i32) -> i32 ! FFI\n}\n@unverified pub fn go() -> i32 ! FFI { 0 }\n",
-            "E0328",
+            "E0329",
         ),
         (
             "aggregate",
             "pub struct P { a: i32, b: i32 }\ntrusted extern \"C\" {\n    fn f(p: P) -> i32 ! FFI\n}\n@unverified pub fn go() -> i32 ! FFI { 0 }\n",
-            "E0328",
+            "E0329",
         ),
     ];
     let dir = scratch("neg");

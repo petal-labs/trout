@@ -118,7 +118,7 @@ const fn simple_diag(
 }
 
 /// Non-registry active diagnostics (67 entries); combined with the 22 `ErrorKind::ALL`
-/// registry diagnostics (`E0500`–`E0521`) to form all 98 audited active codes.
+/// registry diagnostics (`E0500`–`E0521`) to form all 99 audited active codes.
 const CORE_DIAGNOSTICS: &[DiagnosticEntry] = &[
     // --- Lexer (E0001-E0003) ---
     simple_diag(
@@ -775,7 +775,7 @@ pub fn good_split(mut p: @stack) -> Result[(i64, i64), PoolFull] ! Async, Alloc(
         &["E0106", "E0317", "L0102"],
     ),
     simple_diag(
-        "E0328",
+        "E0329",
         "checker",
         "check",
         "Invalid `trusted extern` declaration or target.",
@@ -1040,6 +1040,25 @@ pub fn good_group() -> i64 ! Async {\n\
             "A type or an expression stores a function.",
         )],
         &["E0325"],
+    ),
+    simple_diag(
+        "E0328",
+        "checker",
+        "check",
+        "A method changes a `self` that it can't change.",
+        "A method that takes `self` works on a copy. It assigns to one of its own fields, or calls a `mut self` method on one, and the change would be lost. An implementation also can't take `mut self` where its `spec` declares `self`.",
+        "Take `mut self` if the caller should see the change. Copy the field into a `let mut` variable to work on it locally. To share data between HTTP requests or tasks, use `std::state::State`.",
+        &[
+            single_error_variant(
+                "read_only_self",
+                "The change to a field of `self` would be lost.",
+            ),
+            single_error_variant(
+                "receiver_mismatch",
+                "The `spec` declares `self` and the implementation takes `mut self`.",
+            ),
+        ],
+        &["E0304"],
     ),
     // --- Runtime inline code (E0412) ---
     simple_diag(
@@ -1789,7 +1808,7 @@ mod tests {
     #[test]
     fn all_active_diagnostics_are_unique_cross_linked_and_exclude_retired_codes() {
         let all = all_diagnostics();
-        assert_eq!(all.len(), 98);
+        assert_eq!(all.len(), 99);
 
         let codes: BTreeSet<&str> = all.iter().map(|d| d.code).collect();
         assert_eq!(codes.len(), all.len(), "duplicate diagnostic code");

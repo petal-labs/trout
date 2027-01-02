@@ -1,4 +1,4 @@
-//! Validate `trusted extern` declarations (`E0328`): the ABI string, the C-ABI type
+//! Validate `trusted extern` declarations (`E0329`): the ABI string, the C-ABI type
 //! allowlist, parameter shapes, reserved symbol names, and the target.
 //!
 //! Call sites are checked against these signatures by the call checker, so an invalid
@@ -52,7 +52,7 @@ fn describe(ty: &TypeExpr) -> String {
 
 fn diag(sig: &FnSig, span: Span, message: String) -> CheckDiagnostic {
     CheckDiagnostic {
-        code: "E0328",
+        code: "E0329",
         severity: "error",
         symbol: sig.name.clone(),
         message,
@@ -343,7 +343,7 @@ pub(crate) fn check_contracts(
                     || (n == "ret" && is_ens && returns_value);
                 if !known && !ghosts.contains(n) {
                     bad.push((
-                        "E0328",
+                        "E0329",
                         e.span,
                         format!("unknown name `{n}` in extern guard"),
                     ));

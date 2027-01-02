@@ -16,6 +16,9 @@ pub enum TransferClass {
     /// Pure copied values (scalars, sealed `std::thread` sync primitives, and records/tuples/arrays/enums
     /// composed solely of `CopiedValue` fields). Eligible for task groups, scoped threads, and native workers.
     CopiedValue,
+    /// Contains a `std::state::State`, which refers to a value in a pool of the scheduler that
+    /// runs the group. Valid as the context of a task group, never on another thread.
+    SharedState,
     /// Uniquely owned connection handle (`TcpStream`, `TlsStream`, `UnixStream`) transferred via `move`.
     /// Eligible as a single-owner `TaskGroup` input on its owning scheduler; pinned to that scheduler's
     /// handle table for native cross-worker dispatch.
@@ -40,6 +43,11 @@ impl TransferClass {
         self == Self::CopiedValue
     }
 
+    /// Whether the workers of a group can share this as their context.
+    fn fits_context(self, on_executor: bool) -> bool {
+        self == Self::CopiedValue || self == Self::SharedState && !on_executor
+    }
+
     fn combine_nested(self, other: Self) -> Self {
         use TransferClass::*;
         match (self, other) {
@@ -48,9 +56,15 @@ impl TransferClass {
             (BorrowedFrameView, _) | (_, BorrowedFrameView) => BorrowedFrameView,
             (DisjointSubpool, _) | (_, DisjointSubpool) => DisjointSubpool,
             (SchedulerPinnedResource, _) | (_, SchedulerPinnedResource) => SchedulerPinnedResource,
-            (ExclusiveConnectionMove, ExclusiveConnectionMove) => NestedLinearHandle,
+            (ExclusiveConnectionMove, _) | (_, ExclusiveConnectionMove) => NestedLinearHandle,
+            (SharedState, SharedState) => SharedState,
         }
     }
+}
+
+/// Shared by tasks on one scheduler. Its pool has to outlive the task group.
+pub fn state_handle(name: &str) -> bool {
+    name == "std__state__State"
 }
 
 fn is_borrowed_view_name(name: &str) -> bool {
@@ -146,8 +160,12 @@ impl CallChecker<'_> {
             // concrete specializations are checked at each call site and again in MIR lowering.
             return TransferClass::CopiedValue;
         }
+        if state_handle(&ty.name) {
+            return TransferClass::SharedState;
+        }
         if let Some(s) = self.index.structs.get(&ty.name) {
-            if s.region.is_some() {
+            // The fields of a user's struct say what it holds. A std handle can hide a view.
+            if s.region.is_some() && ty.name.starts_with("std__") {
                 return TransferClass::BorrowedFrameView;
             }
             let bindings: BTreeMap<String, ValueType> = s
@@ -242,6 +260,10 @@ impl CallChecker<'_> {
                     )
                 }
             }
+            TransferClass::SharedState => format!(
+                "task group {role} `{}` shares a `std::state::State`, which works only in the context of a group on the scheduler that owns it",
+                ty.name
+            ),
             TransferClass::CopiedValue => String::new(),
         }
     }
@@ -362,7 +384,7 @@ impl CallChecker<'_> {
             let ct = self.types.get(&args[next_idx].expr.span).cloned();
             if let Some(t) = &ct {
                 let class = self.classify_transfer_type(t, 0);
-                if class != TransferClass::CopiedValue {
+                if !class.fits_context(on_executor) {
                     return Err(TaskGroupErr::transfer(Self::describe_transfer_violation(
                         "context", t, class,
                     )));
@@ -496,7 +518,16 @@ impl CallChecker<'_> {
                     merged_explicit,
                 )
             }
-            ExprKind::Closure { params, body } => {
+            ExprKind::Closure {
+                params,
+                modes,
+                body,
+            } => {
+                if modes.contains(&ParamMode::Mut) {
+                    return Err(TaskGroupErr::call(
+                        "task group worker parameters cannot be `mut`",
+                    ));
+                }
                 let expected_params = if with_ctx { 2 } else { 1 };
                 if params.len() != expected_params {
                     return Err(TaskGroupErr::call(format!(
@@ -569,6 +600,8 @@ impl CallChecker<'_> {
                     resolved_calls: &mut calls,
                     diagnostics: &mut diagnostics,
                     scope_var: None,
+                    callback_modes: Default::default(),
+                    closure_params: Default::default(),
                 };
                 visit::VisitMut::expr(&mut checker, &mut typed);
                 let mut ret_ty_opt = checker.types.get(&typed.span).cloned().or(expected_ret);
@@ -712,7 +745,7 @@ impl CallChecker<'_> {
                 TaskGroupErr::call("cannot resolve task group worker context type")
             })?;
             let ctx_class = self.classify_transfer_type(&resolved_ctx, 0);
-            if ctx_class != TransferClass::CopiedValue {
+            if !ctx_class.fits_context(on_executor) {
                 return Err(TaskGroupErr::transfer(Self::describe_transfer_violation(
                     "context",
                     &resolved_ctx,
@@ -854,7 +887,7 @@ fn find_outer_capture(
             inner.insert(scope_var.clone());
             find_outer_capture_block(body, outer_locals, &mut inner)
         }
-        ExprKind::Closure { params, body } => {
+        ExprKind::Closure { params, body, .. } => {
             let mut inner = bound.clone();
             for p in params {
                 inner.insert(p.clone());

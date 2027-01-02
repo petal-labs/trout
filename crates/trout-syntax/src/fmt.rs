@@ -781,14 +781,16 @@ impl Formatter<'_> {
             }
             TypeKind::Fn {
                 params,
+                modes,
                 ret,
                 effects,
             } => {
                 self.out.push_str("fn(");
-                for (i, p) in params.iter().enumerate() {
+                for (i, (p, mode)) in params.iter().zip(modes).enumerate() {
                     if i > 0 {
                         self.out.push_str(", ");
                     }
+                    self.out.push_str(mode.prefix());
                     self.fmt_type(p);
                 }
                 self.out.push(')');
@@ -1048,12 +1050,17 @@ impl Formatter<'_> {
                 self.out.push_str("| ");
                 self.fmt_block(body);
             }
-            ExprKind::Closure { params, body } => {
+            ExprKind::Closure {
+                params,
+                modes,
+                body,
+            } => {
                 self.out.push('|');
-                for (i, p) in params.iter().enumerate() {
+                for (i, (p, mode)) in params.iter().zip(modes).enumerate() {
                     if i > 0 {
                         self.out.push_str(", ");
                     }
+                    self.out.push_str(mode.prefix());
                     self.out.push_str(p);
                 }
                 self.out.push_str("| ");

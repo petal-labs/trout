@@ -247,6 +247,22 @@ fn steps(n: i64) -> i64
 
 A `dec` in a `spec` applies to every implementation, and takes the place of one on the implementation. A function with `dec` but no `ens` must still show that its recursion ends. A recursive function with neither promises nothing, and needs no `dec`.
 
+### 1.14 `mut` parameters of callbacks, and read-only `self`
+
+A callback type can take a parameter as `mut`, as in `fn(mut T) -> U`. The callback then works on the caller's own variable. `mut` has to appear in all three places: in the type, in the closure (`|mut x| ...`), and at the call (`f(mut value)`). A named function can be passed if its parameters have the same modes. A callback can't capture the variable it is given as `mut`.
+
+A type parameter that appears only in a callback's result is inferred from the callback's body. A body that uses `return` or `?` needs the type argument written out.
+
+`return` and `?` in a closure leave the closure, not the function that calls it.
+
+A method that takes `self` can't assign to a field of `self` or call a `mut self` method on one (`E0328`). Elements behind a slice are shared memory and can still be changed. An implementation can't take `mut self` if its `spec` declares `self`.
+
+### 1.15 Shared state
+
+`std::state::State[T]` refers to one value in a pool, and copies of it refer to the same value. `with(f)` passes the value to `f: fn(mut T) -> R ! E` with `[!E: Sync]`, so `f` can't suspend (`E0313`) and no other task sees a half-finished change. Using the same state inside `f` traps.
+
+A value kept in a state must live at least as long as the state's pool (`E0323`). A task group accepts a state in its context if the state's pool outlives the group. Groups on a persistent `Executor` and OS threads don't accept it (`E0321`).
+
 ---
 
 ## 2. Cross-OS Standalone Binary Linking (`trout build --bin --target`)
@@ -379,7 +395,7 @@ Interface enumeration returns typed addresses grouped by interface index. IPv6 m
 
 ## 8. `trusted extern` signatures and `@link_name`
 
-- A `trusted extern` block names the ABI `"C"` (no other ABI is accepted) and declares non-generic, receiverless functions whose parameters (passed by value) and return type are C scalars: `bool`, `i8`–`i64`, `u8`–`u64`, `usize`, `f32`, `f64`. Violations are `E0328`; wrong call arity, argument types or passing modes are `E0216`. `pub` is not allowed inside the block, and `trusted extern` is rejected on WebAssembly targets.
+- A `trusted extern` block names the ABI `"C"` (no other ABI is accepted) and declares non-generic, receiverless functions whose parameters (passed by value) and return type are C scalars: `bool`, `i8`–`i64`, `u8`–`u64`, `usize`, `f32`, `f64`. Violations are `E0329`; wrong call arity, argument types or passing modes are `E0216`. `pub` is not allowed inside the block, and `trusted extern` is rejected on WebAssembly targets.
 - By default a function binds the C symbol of its own name. `@link_name("c_symbol")` before a declaration binds that C symbol under the declared Trout name instead. The argument is one string literal naming a C identifier; no other attribute is accepted. Calls, duplicate detection (`E0319`) and effects use the Trout name; the linker sees the C symbol.
 - C symbols starting with `trout_` or `pkg__` are reserved. Packages may bind one C symbol, under the same or different Trout names, if they agree on its C signature; one Trout name may bind only one C symbol. `trout query trust-audit` reports the bound C symbol when it differs from the Trout name.
 - Only externs a program calls are imported. The compiler's guarded wrapper for a Trout name is exported as `trout.ffi.<name>`, which no Trout identifier can produce.
@@ -394,7 +410,7 @@ Interface enumeration returns typed addresses grouped by interface index. IPv6 m
 - `trout query trust-audit` lists a `reverse_caller` entry for every caller that transitively reaches a trusted or `@unverified` root (for example `c_sum` → `wrap` → `main`).
 - The spec lock hashes each extern block (`extern:<first fn>`), so changing a signature, `@link_name` or guard fails `spec lock --check` (`L0101` for a new block absent from the baseline). Workspaces without externs keep their existing lock hash.
 - Effects declared on an extern propagate to callers; a missing non-`FFI` effect is `E0316`. `FFI` is rejected in const and contract expressions.
-- Extern `req`/`ens` guards are runtime-checked (`req` traps 101 before the call, `ens` traps 102 after). They may use parameters, `ret` (in `ens` of a value-returning function), consts and ghost names; `old(..)` and quantifiers are `V0302`, and unknown names or other clause kinds are `E0328`.
+- Extern `req`/`ens` guards are runtime-checked (`req` traps 101 before the call, `ens` traps 102 after). They may use parameters, `ret` (in `ens` of a value-returning function), consts and ghost names; `old(..)` and quantifiers are `V0302`, and unknown names or other clause kinds are `E0329`.
 
 ### 8.3 Runtime-checked contracts on `@unverified` functions
 
@@ -418,6 +434,6 @@ Interface enumeration returns typed addresses grouped by interface index. IPv6 m
 
 - **Async frames.** A `! Async, FFI` function may call a `trusted extern` whose parameters and result are integer-class C scalars (`i8`–`i64`, `u8`–`u64`, `bool`). The call lowers to the same guarded `trout.ffi.<name>` wrapper the synchronous path uses, so exact C widths and extension rules apply, `req` traps `101` before C runs and `ens` traps `102` after it returns. The call executes inside `poll`, is never a suspension point, and leaves the frame layout unchanged. A call to a unit-returning extern is allowed as an expression statement. Floating-point and aggregate externs are rejected in frames (frame slots are 64-bit integer words; by-value aggregates have no portable C ABI, so pass scalars or pointers instead).
 - **Blocking offload.** A foreign call that may block must not run on the scheduler thread. A host registers a C function `int64_t f(int64_t)` with `trout_rt_blocking_register_ffi(id, f)` (`id` in `0..=255`), and `core::blocking_run(1024 + id, arg, timeout_ms)` (reachable through `std::task`) runs `f(arg)` on the bounded blocking pool (#236): admission is capped by workers, queue and owned bytes, and siblings keep running while a worker is blocked. Cancelling or timing out a running call detaches it: the caller is released immediately, the worker and its byte budget stay accounted until C returns, and the late result is discarded without touching a reused slot. A raw registered function skips `req`/`ens`; use `@blocking` (below) to keep the guards.
-- **`@blocking` externs.** `@blocking` on a `trusted extern` function (one integer or `bool` parameter, integer or `bool` result; otherwise `E0328`) makes the compiler export `int64_t trout_ffi_blocking_<name>(int64_t)`, the guarded wrapper under a C-callable name, and list it in the `--emit-header` output with `#define TROUT_BLOCKING_<NAME> <id>` (ids are the name-sorted ranks, at most 256). Registering that symbol with `trout_rt_blocking_register_ffi(id, fn)` runs the `req` (`101`) and `ens` (`102`) guards on the worker. In a `! Async, FFI` function, `let x = f(arg)` on a `@blocking` extern is a suspension point: `poll` returns `Pending(op = 1024 + id, arg)` and the host resumes the frame with the result. Calling a `@blocking` extern anywhere else in a frame is a lowering error, since it would block the executor.
+- **`@blocking` externs.** `@blocking` on a `trusted extern` function (one integer or `bool` parameter, integer or `bool` result; otherwise `E0329`) makes the compiler export `int64_t trout_ffi_blocking_<name>(int64_t)`, the guarded wrapper under a C-callable name, and list it in the `--emit-header` output with `#define TROUT_BLOCKING_<NAME> <id>` (ids are the name-sorted ranks, at most 256). Registering that symbol with `trout_rt_blocking_register_ffi(id, fn)` runs the `req` (`101`) and `ens` (`102`) guards on the worker. In a `! Async, FFI` function, `let x = f(arg)` on a `@blocking` extern is a suspension point: `poll` returns `Pending(op = 1024 + id, arg)` and the host resumes the frame with the result. Calling a `@blocking` extern anywhere else in a frame is a lowering error, since it would block the executor.
 - **Fallbacks and costs.** A guard trap on a worker reaches `trout_rt_trap` on that thread, so the host's trap handler must fail closed (abort); it cannot unwind into the scheduler. Offload is limited to one integer argument; wider signatures pack arguments behind a pointer in host code, which loses the typed guards. Under `@sim_test` offload is unsupported, so tests mock the call.
 - `@sim_test` never runs foreign code: unmocked `FFI` remains `E0316`, and a simulated `blocking_run` of an FFI mode reports unsupported.

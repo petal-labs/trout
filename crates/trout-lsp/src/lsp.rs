@@ -1200,8 +1200,14 @@ pub(crate) fn fmt_type(ty: &TypeExpr) -> String {
         }
         TypeKind::Dyn(p) => format!("dyn {}", p.display_str()),
         TypeKind::Array { elem, .. } => format!("[{}; _]", fmt_type(elem)),
-        TypeKind::Fn { params, ret, .. } => {
-            let ps: Vec<String> = params.iter().map(fmt_type).collect();
+        TypeKind::Fn {
+            params, modes, ret, ..
+        } => {
+            let ps: Vec<String> = params
+                .iter()
+                .zip(modes)
+                .map(|(t, mode)| format!("{}{}", mode.prefix(), fmt_type(t)))
+                .collect();
             let r = ret
                 .as_ref()
                 .map(|t| format!(" -> {}", fmt_type(t)))

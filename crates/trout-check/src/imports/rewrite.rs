@@ -559,7 +559,7 @@ impl Bind<'_> {
                 self.clauses(contracts)?;
                 self.block(body)?;
             }
-            ExprKind::Closure { params, body } => {
+            ExprKind::Closure { params, body, .. } => {
                 let saved = self.locals.clone();
                 self.locals.extend(params.iter().cloned());
                 self.expr(body)?;
