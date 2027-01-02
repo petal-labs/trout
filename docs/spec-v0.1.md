@@ -175,6 +175,7 @@ Trout has **no exceptions and no stack unwinding**. Fallible operations return `
     1. **Scoped parameter:** `x: dyn Spec` or `mut x: dyn Spec` (second-class non-escaping borrow for the duration of the call; zero allocation, zero `'a` annotation).
     2. **Pool-owned dynamic box:** `Box[dyn Spec] @p` allocated via `mut p: @stack` (single-region uniformity; if the underlying concrete type owns linear resources, `p` registers a deterministic cleanup entry executed before `p`'s O(1) rollback).
   - Unrooted or global-heap `dyn Spec` values are forbidden in v0.1.
+  - **Async methods in tasks:** a task's `FutureFrame` holds the state of the async `dyn` calls it waits on. If such a call makes the same `dyn` call again, the inner call's frame is allocated from the first `mut p: @stack` argument that the method has `Alloc(p)` for. It's released when the call ends, unless the call left other allocations above it in `p`. If `p` is full, the program traps with code `104`. Without such a parameter, the program is rejected (`E0325`).
 
 ---
 

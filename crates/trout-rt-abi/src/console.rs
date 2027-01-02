@@ -212,7 +212,7 @@ pub fn trap(code: i64) -> ! {
         101 => "FFI precondition (req) violated",
         102 => "FFI postcondition (ens) violated",
         103 => "invalid dyn Spec tag",
-        104 => "stack pool exhausted (Box allocation)",
+        104 => "stack pool exhausted (Box or async `dyn` call)",
         108 => "no match arm matched",
         _ => "runtime trap",
     };

@@ -1,0 +1,212 @@
+use std::clock
+
+use std::task
+
+spec Step {
+    fn run(self, mut p: @stack, n: i64) -> Result[i64, i64] ! Async, Clock, Alloc(p)
+}
+
+struct Slow {
+    ms: i64,
+}
+
+struct Add {
+    by: i64,
+    next: Box[dyn Step],
+}
+
+struct Both {
+    left: Box[dyn Step],
+    right: Box[dyn Step],
+}
+
+struct Spin {
+    next: Box[dyn Step],
+}
+
+impl Step for Slow {
+    fn run(self, mut p: @stack, n: i64) -> Result[i64, i64] ! Async, Clock, Alloc(p) {
+        clock::sleep_ms(self.ms).await
+        if n < 0 {
+            return Err(n)
+        }
+        Ok(n)
+    }
+}
+
+impl Step for Add {
+    fn run(self, mut p: @stack, n: i64) -> Result[i64, i64] ! Async, Clock, Alloc(p) {
+        pool mine = StackPool::fixed(64)
+        let copy = mine.try_alloc_slice[i64](4, n)
+        let before = clock::sleep_ms(0).await
+        let got = self.next.run(mut p, n).await?
+        let kept = match copy {
+            Ok(c) => c[3],
+            Err(_) => 0,
+        }
+        if kept != n {
+            return Err(-999)
+        }
+        Ok(got + self.by)
+    }
+}
+
+fn leaf(ms: i64, n: i64) -> Result[i64, i64] ! Async, Clock {
+    clock::sleep_ms(ms).await
+    Ok(n)
+}
+
+fn sub(ms: i64, n: i64) -> Result[i64, i64] ! Async, Clock {
+    pool q = StackPool::fixed(4096)
+    let s: Box[dyn Step] = q.alloc_box(Slow { ms: ms })
+    let t: Box[dyn Step] = q.alloc_box(Add { by: 1, next: s })
+    let u: Box[dyn Step] = q.alloc_box(Add { by: 1, next: t })
+    u.run(mut q, n).await
+}
+
+impl Step for Both {
+    fn run(self, mut p: @stack, n: i64) -> Result[i64, i64] ! Async, Clock, Alloc(p) {
+        let a = self.left.run(mut p, n).await?
+        let mut tasks = TaskPool::fixed(2)
+        let r = async scope(mut tasks) |s| {
+            let x = s.spawn(leaf(1, a))
+            let y = s.spawn(leaf(2, n))
+            s.try_join(x, y).await
+        }
+        let b = self.right.run(mut p, n).await?
+        match r {
+            Ok((x, y)) => Ok(x * 10000 + y * 100 + b),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl Step for Spin {
+    fn run(self, mut p: @stack, n: i64) -> Result[i64, i64] ! Async, Clock, Alloc(p) {
+        let mut i = 0
+        let mut total = 0
+        while i < 2000 {
+            total += self.next.run(mut p, 1).await?
+            i += 1
+        }
+        Ok(total)
+    }
+}
+
+fn worker(n: i64) -> Result[i64, i64] ! Async, Clock {
+    pool p = StackPool::fixed(8192)
+    let s: Box[dyn Step] = p.alloc_box(Slow { ms: 1 })
+    let a: Box[dyn Step] = p.alloc_box(Add { by: 3, next: s })
+    let b: Box[dyn Step] = p.alloc_box(Both { left: a, right: s })
+    let c: Box[dyn Step] = p.alloc_box(Add { by: 0, next: b })
+    c.run(mut p, n).await
+}
+
+fn spin(n: i64) -> Result[i64, i64] ! Async, Clock {
+    pool p = StackPool::fixed(8192)
+    let s: Box[dyn Step] = p.alloc_box(Slow { ms: 0 })
+    let a: Box[dyn Step] = p.alloc_box(Spin { next: s })
+    let c: Box[dyn Step] = p.alloc_box(Add { by: 0, next: a })
+    c.run(mut p, n).await
+}
+
+fn grouped(count: i64) -> Result[i64, i64] ! Async, Clock {
+    let mut tasks = TaskPool::fixed(4)
+    pool frames = StackPool::fixed(262144)
+    pool p = StackPool::fixed(8192)
+    let s: Box[dyn Step] = p.alloc_box(Slow { ms: 2 })
+    let a: Box[dyn Step] = p.alloc_box(Add { by: 3, next: s })
+    let b: Box[dyn Step] = p.alloc_box(Add { by: 4, next: a })
+    async scope(mut tasks) |s| {
+        let mut g = match s.group(mut frames, 4, worker) {
+            Ok(group) => group,
+            Err(_) => return Err(-1),
+        }
+        let mut i = 0
+        let mut sum = 0
+        while i < count {
+            match g.try_spawn(i) {
+                Ok(_) => {
+                    i += 1
+                },
+                Err(_) => {
+                    sum += b.run(mut p, 0).await?
+                    match g.next().await {
+                        Ok(Some(v)) => {
+                            sum += v
+                        },
+                        Ok(None) => break,
+                        Err(e) => return Err(e),
+                    }
+                },
+            }
+        }
+        let _ = g.close()
+        while true {
+            match g.next().await {
+                Ok(Some(v)) => {
+                    sum += v
+                },
+                Ok(None) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(sum)
+    }
+}
+
+fn late(ms: i64) -> Result[i64, i64] ! Async, Clock {
+    clock::sleep_ms(ms).await
+    Err(-77)
+}
+
+fn show(r: Result[i64, i64]) -> i64 {
+    match r {
+        Ok(n) => n,
+        Err(n) => n,
+    }
+}
+
+fn pair(r: Result[(i64, i64), i64]) -> i64 {
+    match r {
+        Ok((a, b)) => a + b,
+        Err(n) => n,
+    }
+}
+
+fn main() -> i64 ! Async, Clock, IO {
+    println(show(worker(5).await))
+    println(show(sub(1, 5).await))
+    println(show(grouped(6).await))
+    let mut tasks = TaskPool::fixed(4)
+    println(pair(async scope(mut tasks) |s| {
+        let a = s.spawn(worker(5))
+        let b = s.spawn(worker(-5))
+        s.try_join(a, b).await
+    }))
+    println(pair(async scope(mut tasks) |s| {
+        let a = s.spawn(grouped(6))
+        let b = s.spawn(worker(5))
+        s.try_join(a, b).await
+    }))
+    let mut t = 1
+    while t < 14 {
+        println(pair(async scope(mut tasks) |s| {
+            let a = s.spawn(grouped(6))
+            let b = s.spawn(late(t))
+            s.try_join(a, b).await
+        }))
+        println(pair(async scope(mut tasks) |s| {
+            let a = s.spawn(late(t))
+            let b = s.spawn(worker(6))
+            s.try_join(a, b).await
+        }))
+        t += 1
+    }
+    println(pair(async scope(mut tasks) |s| {
+        let a = s.spawn(spin(6))
+        let b = s.spawn(spin(6))
+        s.try_join(a, b).await
+    }))
+    0
+}

@@ -53,7 +53,7 @@ def check():
     with open("redirect.bin", "wb") as file:
         probe("text", 37, stdout=file)
     assert Path("redirect.bin").read_bytes() == expected
-    for code, reason in [(100, "assertion failed"), (104, "stack pool exhausted (Box allocation)"),
+    for code, reason in [(100, "assertion failed"), (104, "stack pool exhausted (Box or async `dyn` call)"),
                          (106, "runtime trap"), (357, "runtime trap")]:
         result = probe(code, code & 255)
         assert result.stdout == b""

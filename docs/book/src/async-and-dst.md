@@ -121,6 +121,69 @@ A slice that you take out of `with` still points to the shared memory, so anothe
 
 `handle` takes `self`, not `mut self`, because a change to a plain field would be lost when the connection closes. The same state works with `serve_tcp` and `serve_tcp_concurrent`. The [snip example](https://github.com/petal-labs/trout/tree/main/examples/apps/snip) keeps its links this way.
 
+## Wrappers that wait
+
+A wrapper, such as one that retries or logs, holds another value of its own `spec` and waits on it. The size of a task is fixed when it's compiled, but a wrapper can hold a wrapper, and so on. So the method takes a pool, and each inner call keeps its state there:
+
+```trout
+use std::clock
+
+spec Job {
+    fn run(self, mut p: @stack) -> bool ! Async, Clock, Alloc(p)
+}
+
+struct Wait {
+    ms: i64,
+}
+
+struct Retry {
+    times: i64,
+    inner: Box[dyn Job],
+}
+
+impl Job for Wait {
+    fn run(self, mut p: @stack) -> bool ! Async, Clock, Alloc(p) {
+        clock::sleep_ms(self.ms).await
+    }
+}
+
+impl Job for Retry {
+    fn run(self, mut p: @stack) -> bool ! Async, Clock, Alloc(p) {
+        for _ in 0..self.times {
+            if self.inner.run(mut p).await {
+                return true
+            }
+        }
+        false
+    }
+}
+
+fn task(ms: i64) -> Result[bool, i64] ! Async, Clock {
+    pool p = StackPool::fixed(1024)
+    let wait: Box[dyn Job] = p.alloc_box(Wait { ms: ms })
+    let retry: Box[dyn Job] = p.alloc_box(Retry { times: 3, inner: wait })
+    Ok(retry.run(mut p).await)
+}
+
+@sim_test(42)
+fn two_tasks_retry() ! Async, Clock {
+    let mut tasks = TaskPool::fixed(2)
+    let r = async scope(mut tasks) |s| {
+        let a = s.spawn(task(1))
+        let b = s.spawn(task(2))
+        s.try_join(a, b).await
+    }
+    match r {
+        Ok((a, b)) => assert(a && b),
+        Err(_) => assert(false),
+    }
+}
+```
+
+The state leaves the pool when the inner call ends, so a retry loop uses the same space each time. If the inner call allocates a result in `p`, that space and the call's state stay in use until `p` itself ends. A program that fills the pool stops with trap 104, so leave room for the longest chain of wrappers.
+
+If you know the inner type when you compile, hold it through a type parameter, as in `struct Retry[J: Job] { inner: J }`. That needs no pool.
+
 ## Disjoint Subpools Across `async scope` (`E0305`)
 
 Concurrent sibling tasks spawned inside `async scope(mut tasks) |s|` cannot share a single mutable `@stack` cursor. Split the pool first via `p.try_split(...)`:

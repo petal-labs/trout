@@ -23,12 +23,12 @@ use trout_runtime::{
 };
 use trout_syntax::span::Span;
 
-const TG_PENDING: i64 = 0;
-const TG_OK: i64 = 1;
+pub(super) const TG_PENDING: i64 = 0;
+pub(super) const TG_OK: i64 = 1;
 const TG_ERR: i64 = 2;
-const TG_CANCELLED: i64 = 3;
+pub(super) const TG_CANCELLED: i64 = 3;
 
-const PC_COMPLETE: i64 = -1;
+pub(super) const PC_COMPLETE: i64 = -1;
 const PC_FAILED: i64 = -2;
 const PC_CANCELLED: i64 = -3;
 
@@ -78,6 +78,8 @@ pub(super) struct GroupScopeCtx {
     pub(super) scope_depth: usize,
     pub(super) parent: Option<scope::Child>,
     pub(super) active: Option<ActiveGroup>,
+    /// A call with its state in a pool that the scope's body waits on.
+    pub(super) waiting: Option<dyn_async::PoolFrame>,
 }
 
 struct FrameLayout {
@@ -372,6 +374,7 @@ impl FnLowerer<'_> {
             scope_depth,
             parent,
             active: None,
+            waiting: None,
         });
 
         for stmt in &body.stmts {
@@ -469,8 +472,20 @@ impl FnLowerer<'_> {
         name: &str,
         params: Vec<(MirOperand, MirType)>,
     ) -> MirOperand {
+        self.pump_group_until_ready(IO_PENDING, |this| {
+            this.runtime_call(name, MirType::I64, params)
+        })
+    }
+
+    /// Repeats `call` in the body of a group's scope while it returns `pending`, and runs the
+    /// group's tasks in between.
+    pub(super) fn pump_group_until_ready(
+        &mut self,
+        pending: i64,
+        call: impl FnOnce(&mut Self) -> MirOperand,
+    ) -> MirOperand {
         let Some(active) = self.group_scope.as_ref().and_then(|g| g.active.clone()) else {
-            return self.runtime_call(name, MirType::I64, params);
+            return call(self);
         };
         let resume_bb = self.fresh_bb("tg_prod_resume");
         let pending_bb = self.fresh_bb("tg_prod_pending");
@@ -488,12 +503,12 @@ impl FnLowerer<'_> {
         self.terminate(MirTerminator::Jump(call_bb.clone()));
 
         self.start_block(call_bb);
-        let n = self.runtime_call(name, MirType::I64, params);
+        let n = call(self);
         self.emit(MirStmt::Assign {
             dst: res_local.clone(),
             val: n.clone(),
         });
-        let is_pending = self.compare(n, MirCmp::Eq, C(IO_PENDING));
+        let is_pending = self.compare(n, MirCmp::Eq, C(pending));
         let can_pump = self.compare(Local(active.active_flag.clone()), MirCmp::Ne, C(0));
         let should_pump = self.math(MirBinOp::BitAnd, is_pending, can_pump);
         self.branch(should_pump, &pending_bb, &ready_bb);
@@ -540,6 +555,10 @@ impl FnLowerer<'_> {
             self.terminate(MirTerminator::Jump(cont_bb.clone()));
 
             self.start_block(abort_bb);
+            if let Some(call) = self.group_scope.as_ref().and_then(|g| g.waiting.clone()) {
+                let _ = self.group_rt_call(Op::GroupSelectProducer, C(0));
+                self.poll_pool_frame(&call, -1);
+            }
             let _ = self.group_rt_call(Op::GroupCancelAll, C(0));
             self.emit(MirStmt::Call {
                 dst: None,
@@ -736,7 +755,9 @@ impl FnLowerer<'_> {
         self.index.check_group_by_value(&err_ty, false, 0)?;
 
         // Generate ONE reusable poll function + two tiny drive/cancel helpers for this specialization.
-        let spec_id = self.index.helper_fns.len();
+        // A worker can make groups of its own, so the number is taken before it is lowered.
+        let spec_id = self.index.next_group;
+        self.index.next_group += 1;
         let (poll_fn_name, layout) = self.build_group_poll_fn(
             spec_id,
             worker_kind,
@@ -1267,80 +1288,17 @@ impl FnLowerer<'_> {
         let out_off = in_off + in_words;
         let header_words = out_off + out_words;
 
-        let mut child_lowerer = FnLowerer {
-            index: self.index,
-            channel_library: false,
-            std_code: self.std_code,
-            variant_heads: self.variant_heads.clone(),
-            capture_context: fn_name.clone(),
-            subst: match &worker {
-                WorkerKind::Named { subst, .. } => subst.clone(),
-                WorkerKind::Closure { .. } => self.subst.clone(),
-            },
-            task: None,
-            inline: Vec::new(),
-            group_scope: None,
-            ret_ty: ResolvedTy::Int(IntKind::I64),
-            ret_out_ptr: None,
-            locals: BTreeMap::new(),
-            vars: BTreeMap::new(),
-            closures: BTreeMap::new(),
-            blocks: Vec::new(),
-            cur_label: "entry".into(),
-            cur_stmts: Vec::new(),
-            terminated: false,
-            tmp_id: 0,
-            bb_id: 0,
-            regions: Regions::default(),
-            loop_stack: Vec::new(),
+        let variant_heads = self.variant_heads.clone();
+        let subst = match &worker {
+            WorkerKind::Named { subst, .. } => subst.clone(),
+            WorkerKind::Closure { .. } => self.subst.clone(),
         };
-        child_lowerer.locals.insert("__tg_pc".into(), MirType::I64);
-        if !on_executor {
-            child_lowerer
-                .locals
-                .insert("__coop_rem".into(), MirType::I64);
-            child_lowerer.emit(MirStmt::Assign {
-                dst: "__coop_rem".into(),
-                val: Local("__cancel".into()),
-            });
-        }
-
-        // Entry block: dispatch on pc == 0 && cancel >= 0 -> tg_init, else tg_resume_reload
-        let pc_val = child_lowerer.word("__frame", 0);
-        child_lowerer.emit(MirStmt::Assign {
-            dst: "__tg_pc".into(),
-            val: pc_val.clone(),
-        });
-        let pc_is_zero = child_lowerer.compare(pc_val, MirCmp::Eq, C(0));
-        let not_cancel = child_lowerer.compare(Local("__cancel".into()), MirCmp::Ge, C(0));
-        let fresh_start = child_lowerer.math(MirBinOp::BitAnd, pc_is_zero, not_cancel);
-        child_lowerer.branch(fresh_start, "tg_init", "tg_resume_reload");
-
-        // Placeholder blocks populated after lowering the body & computing liveness
-        child_lowerer.start_block("tg_init".into());
-        child_lowerer.terminate(MirTerminator::Jump("tg_start".into()));
-
-        child_lowerer.start_block("tg_resume_reload".into());
-        child_lowerer.terminate(MirTerminator::Jump("tg_dispatch".into()));
-
-        // Start block: load ctx + input from __frame, lower worker body with `self.task` active
-        child_lowerer.start_block("tg_start".into());
-        child_lowerer.regions.scopes.push(None);
-        child_lowerer.regions.file_owners.push(Vec::new());
-
-        let child = scope::Child {
-            pc: "__tg_pc".into(),
-            dispatch: "tg_dispatch".into(),
-            start: "tg_start".into(),
-            next: "tg_yield".into(),
-            failed: "tg_cancelled".into(),
-            assembled: "tg_cancelled".into(),
-            depth: 0,
-            sites: Vec::new(),
-            budget: (!on_executor).then(|| "__coop_rem".into()),
-            budget_used: false,
-        };
-        child_lowerer.task = Some(child);
+        let std_code = self.std_code;
+        let mut child_lowerer = FnLowerer::coroutine(self.index, &fn_name, variant_heads);
+        child_lowerer.subst = subst;
+        child_lowerer.std_code = std_code;
+        // A group passes the turn's budget in place of the cancel flag.
+        child_lowerer.open_coroutine((!on_executor).then(|| Local("__cancel".into())));
 
         let ctx_val = if let Some(ct) = ctx_ty {
             Some(child_lowerer.load_val_from_words("__frame", ctx_off, ct)?)
@@ -1388,8 +1346,12 @@ impl FnLowerer<'_> {
             }
         };
 
-        let finished_child = child_lowerer.task.take().unwrap();
-        if on_executor && !finished_child.sites.is_empty() {
+        if on_executor
+            && child_lowerer
+                .task
+                .as_ref()
+                .is_some_and(|t| !t.sites.is_empty())
+        {
             return Err(err(
                 "persistent executor worker cannot suspend or await; keep async I/O and timers on the owning scheduler",
             ));
@@ -1410,75 +1372,9 @@ impl FnLowerer<'_> {
             child_lowerer.put_word("__frame", 0, C(PC_FAILED));
             child_lowerer.terminate(MirTerminator::ReturnVal(C(TG_ERR)));
         }
-        child_lowerer.regions.scopes.pop();
-        child_lowerer.regions.file_owners.pop();
-
-        // Yield block: write pc to __frame[0] (spill stores inserted by lift_coroutine_frame) and return TG_PENDING
-        child_lowerer.start_block("tg_yield".into());
-        child_lowerer.put_word("__frame", 0, Local("__tg_pc".into()));
-        child_lowerer.terminate(MirTerminator::ReturnVal(C(TG_PENDING)));
-
-        // Cancelled block: write pc = PC_CANCELLED and return TG_CANCELLED
-        child_lowerer.start_block("tg_cancelled".into());
-        child_lowerer.put_word("__frame", 0, C(PC_CANCELLED));
-        child_lowerer.terminate(MirTerminator::ReturnVal(C(TG_CANCELLED)));
-
-        // Dispatch block: branch on __cancel < 0 to cancel_dispatch or resume_dispatch
-        child_lowerer.start_block("tg_dispatch".into());
-        let cancel_disp = child_lowerer.fresh_bb("tg_cancel_disp");
-        let resume_disp = child_lowerer.fresh_bb("tg_resume_disp");
-        let is_cancel = child_lowerer.compare(Local("__cancel".into()), MirCmp::Lt, C(0));
-        child_lowerer.branch(is_cancel, &cancel_disp, &resume_disp);
-
-        child_lowerer.start_block(resume_disp);
-        for (i, (resume_bb, _)) in finished_child.sites.iter().enumerate() {
-            let matched =
-                child_lowerer.compare(Local("__tg_pc".into()), MirCmp::Eq, C(i as i64 + 1));
-            let next = child_lowerer.fresh_bb("tg_rnext");
-            child_lowerer.branch(matched, resume_bb, &next);
-            child_lowerer.start_block(next);
-        }
-        child_lowerer.terminate(MirTerminator::Jump("tg_cancelled".into()));
-
-        child_lowerer.start_block(cancel_disp);
-        for (i, (_, cancel_bb)) in finished_child.sites.iter().enumerate() {
-            let matched =
-                child_lowerer.compare(Local("__tg_pc".into()), MirCmp::Eq, C(i as i64 + 1));
-            let next = child_lowerer.fresh_bb("tg_cnext");
-            child_lowerer.branch(matched, cancel_bb, &next);
-            child_lowerer.start_block(next);
-        }
-        child_lowerer.terminate(MirTerminator::Jump("tg_cancelled".into()));
-
-        // Now lift all StackAllocWords, PoolInit, and live-across-yield locals into `__frame`!
-        let mut mfn = MirFn {
-            name: fn_name.clone(),
-            export_name: fn_name.clone(),
-            params: vec![
-                MirParam {
-                    name: "__frame".into(),
-                    ty: MirType::PtrI64,
-                    readonly: false,
-                    noalias: NoAliasJustification::None,
-                },
-                MirParam {
-                    name: "__cancel".into(),
-                    ty: MirType::I64,
-                    readonly: false,
-                    noalias: NoAliasJustification::None,
-                },
-            ],
-            ret_ty: MirType::I64,
-            locals: child_lowerer.locals,
-            blocks: child_lowerer.blocks,
-            proven_verified: false,
-            exported: false,
-        };
-        let tape = child_lowerer
-            .regions
-            .finish(&fn_name, &fn_name, &mfn.params, None);
-        child_lowerer.index.tapes.push(tape);
-        let total_words = lift_coroutine_frame(&mut mfn, header_words, &finished_child.sites);
+        let (mut mfn, sites, tape) = child_lowerer.close_coroutine(&fn_name);
+        self.index.tapes.push(tape);
+        let total_words = lift_coroutine_frame(&mut mfn, header_words, &sites);
         self.index.helper_fns.insert(fn_name.clone(), mfn);
 
         Ok((
@@ -2932,9 +2828,166 @@ fn infer_resolved_subst(
     }
 }
 
+impl<'a> FnLowerer<'a> {
+    /// A lowerer for a coroutine `name(__frame, __cancel)` that returns one of the `TG_` codes.
+    pub(super) fn coroutine(
+        index: &'a mut WorkspaceIndex,
+        name: &str,
+        variant_heads: BTreeMap<(usize, usize), String>,
+    ) -> Self {
+        FnLowerer {
+            index,
+            channel_library: false,
+            std_code: false,
+            variant_heads,
+            capture_context: name.into(),
+            subst: BTreeMap::new(),
+            task: None,
+            inline: Vec::new(),
+            group_scope: None,
+            ret_ty: ResolvedTy::Int(IntKind::I64),
+            ret_out_ptr: None,
+            locals: BTreeMap::new(),
+            vars: BTreeMap::new(),
+            closures: BTreeMap::new(),
+            blocks: Vec::new(),
+            cur_label: "entry".into(),
+            cur_stmts: Vec::new(),
+            terminated: false,
+            tmp_id: 0,
+            bb_id: 0,
+            regions: Regions::default(),
+            loop_stack: Vec::new(),
+        }
+    }
+
+    /// Starts the body of a coroutine. `budget` is what's left of the task's turn, or `None` if
+    /// the coroutine can't wait.
+    pub(super) fn open_coroutine(&mut self, budget: Option<MirOperand>) {
+        self.locals.insert("__tg_pc".into(), MirType::I64);
+        let budgeted = budget.is_some();
+        if let Some(val) = budget {
+            self.locals.insert("__coop_rem".into(), MirType::I64);
+            self.emit(MirStmt::Assign {
+                dst: "__coop_rem".into(),
+                val,
+            });
+        }
+
+        // Entry block: dispatch on pc == 0 && cancel >= 0 -> tg_init, else tg_resume_reload
+        let pc_val = self.word("__frame", 0);
+        self.emit(MirStmt::Assign {
+            dst: "__tg_pc".into(),
+            val: pc_val.clone(),
+        });
+        let pc_is_zero = self.compare(pc_val, MirCmp::Eq, C(0));
+        let not_cancel = self.compare(Local("__cancel".into()), MirCmp::Ge, C(0));
+        let fresh_start = self.math(MirBinOp::BitAnd, pc_is_zero, not_cancel);
+        self.branch(fresh_start, "tg_init", "tg_resume_reload");
+
+        // `lift_coroutine_frame` fills these two blocks.
+        self.start_block("tg_init".into());
+        self.terminate(MirTerminator::Jump("tg_start".into()));
+        self.start_block("tg_resume_reload".into());
+        self.terminate(MirTerminator::Jump("tg_dispatch".into()));
+
+        self.start_block("tg_start".into());
+        self.regions.scopes.push(None);
+        self.regions.file_owners.push(Vec::new());
+        self.task = Some(scope::Child {
+            pc: "__tg_pc".into(),
+            dispatch: "tg_dispatch".into(),
+            start: "tg_start".into(),
+            next: "tg_yield".into(),
+            failed: "tg_cancelled".into(),
+            assembled: "tg_cancelled".into(),
+            depth: 0,
+            sites: Vec::new(),
+            budget: budgeted.then(|| "__coop_rem".into()),
+            budget_used: false,
+        });
+    }
+
+    /// Ends a coroutine whose body has returned. `lift_coroutine_frame` then moves what lives
+    /// across a wait into the frame.
+    pub(super) fn close_coroutine(
+        mut self,
+        name: &str,
+    ) -> (MirFn, Vec<(String, String)>, regions::Tape) {
+        let task = self.task.take().unwrap();
+        self.regions.scopes.pop();
+        self.regions.file_owners.pop();
+
+        // Yield block: write pc to __frame[0] (spill stores inserted by lift_coroutine_frame) and return TG_PENDING
+        self.start_block("tg_yield".into());
+        self.put_word("__frame", 0, Local("__tg_pc".into()));
+        self.terminate(MirTerminator::ReturnVal(C(TG_PENDING)));
+
+        // Cancelled block: write pc = PC_CANCELLED and return TG_CANCELLED
+        self.start_block("tg_cancelled".into());
+        self.put_word("__frame", 0, C(PC_CANCELLED));
+        self.terminate(MirTerminator::ReturnVal(C(TG_CANCELLED)));
+
+        // Dispatch block: branch on __cancel < 0 to cancel_dispatch or resume_dispatch
+        self.start_block("tg_dispatch".into());
+        let cancel_disp = self.fresh_bb("tg_cancel_disp");
+        let resume_disp = self.fresh_bb("tg_resume_disp");
+        let is_cancel = self.compare(Local("__cancel".into()), MirCmp::Lt, C(0));
+        self.branch(is_cancel, &cancel_disp, &resume_disp);
+
+        self.start_block(resume_disp);
+        for (i, (resume_bb, _)) in task.sites.iter().enumerate() {
+            let matched = self.compare(Local("__tg_pc".into()), MirCmp::Eq, C(i as i64 + 1));
+            let next = self.fresh_bb("tg_rnext");
+            self.branch(matched, resume_bb, &next);
+            self.start_block(next);
+        }
+        self.terminate(MirTerminator::Jump("tg_cancelled".into()));
+
+        self.start_block(cancel_disp);
+        for (i, (_, cancel_bb)) in task.sites.iter().enumerate() {
+            let matched = self.compare(Local("__tg_pc".into()), MirCmp::Eq, C(i as i64 + 1));
+            let next = self.fresh_bb("tg_cnext");
+            self.branch(matched, cancel_bb, &next);
+            self.start_block(next);
+        }
+        self.terminate(MirTerminator::Jump("tg_cancelled".into()));
+
+        let mfn = MirFn {
+            name: name.into(),
+            export_name: name.into(),
+            params: vec![
+                MirParam {
+                    name: "__frame".into(),
+                    ty: MirType::PtrI64,
+                    readonly: false,
+                    noalias: NoAliasJustification::None,
+                },
+                MirParam {
+                    name: "__cancel".into(),
+                    ty: MirType::I64,
+                    readonly: false,
+                    noalias: NoAliasJustification::None,
+                },
+            ],
+            ret_ty: MirType::I64,
+            locals: self.locals,
+            blocks: self.blocks,
+            proven_verified: false,
+            exported: false,
+        };
+        let tape = self.regions.finish(name, name, &mfn.params, None);
+        (mfn, task.sites, tape)
+    }
+}
+
 /// Lifts every `StackAllocWords`, `PoolInit`, and live-across-yield local inside a child
 /// coroutine `MirFn` into static word offsets inside `__frame`, returning total frame words.
-fn lift_coroutine_frame(mfn: &mut MirFn, header_words: u64, sites: &[(String, String)]) -> u64 {
+pub(super) fn lift_coroutine_frame(
+    mfn: &mut MirFn,
+    header_words: u64,
+    sites: &[(String, String)],
+) -> u64 {
     let mut next_word = header_words;
 
     // Pass 1: Lift all `StackAllocWords` and `PoolInit` into fixed offsets inside `__frame`.
