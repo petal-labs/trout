@@ -112,7 +112,33 @@ fn stub_disabled_and_native_providers_swap_with_unchanged_consumer() {
         },
     }
     assert_eq(ja_cat, "other")
-    assert_eq(ja_price, "￥1,235")
+    // `default_currency_options()` uses `RoundHalfEven` (ties to even): 1234.50 -> ￥1,234.
+    assert_eq(ja_price, "￥1,234")
+    // With explicit `RoundHalfExpand` (ECMA-402 / CLDR default): 1234.50 -> ￥1,235.
+    let mut jpy_expand_opts = i18n::default_currency_options()
+    jpy_expand_opts.decimal.rounding = provider::RoundHalfExpand
+    let jpy_amt = match i18n::parse_decimal("1234.50") {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let jpy_money = match i18n::currency_amount(jpy_amt, "JPY") {
+        Ok(m) => m,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let ja_expand = match nat.format_currency(mut p, "ja-JP", jpy_money, jpy_expand_opts) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(ja_expand, "￥1,235")
 }
 
 fn main() -> i64 ! IO {

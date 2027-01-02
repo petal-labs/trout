@@ -8,11 +8,11 @@
 //   OS locale calls, and zero runtime network access.
 // - Rejects missing, truncated, corrupted, invalid-version, and unsupported-feature data
 //   deterministically with typed `I18nError` and zero partial state.
-use std::fmt
-
 use std::i18n::provider
 
 use std::i18n::tag
+
+use std::math
 
 use std::slice
 
@@ -21,6 +21,23 @@ pub const NATIVE_DATA_SCHEMA_MAJOR: u16 = 1
 
 /// Supported `TRLD1` native locale data schema minor version.
 pub const NATIVE_DATA_SCHEMA_MINOR: u16 = 0
+
+/// Maximum supported fractional digit count for bounded decimal formatting.
+pub const MAX_FRACTION_DIGITS: u8 = 18
+
+/// Maximum supported minimum-integer-digits padding width.
+pub const MAX_INTEGER_PADDING: u8 = 64
+
+/// Maximum absolute decimal exponent accepted for exact scaling without binary floats.
+pub const MAX_DECIMAL_EXPONENT: i32 = 32
+
+/// Explicit policy controlling sign display when a negative value is zero or rounds to zero.
+pub enum NegativeZeroPolicy {
+    /// Preserve the minus sign on negative zero under `SignAuto` (matches CLDR / ECMA-402).
+    NegZeroPreserveSign,
+    /// Normalize negative zero to unsigned zero under `SignAuto`.
+    NegZeroNormalizeToZero,
+}
 
 /// Immutable, validated native locale data bundle loaded from `.rodata` (`std::i18n::native_data`)
 /// or an explicit caller-supplied `TRLD1` string/buffer.
@@ -517,46 +534,75 @@ pub fn native_provider_disabled() -> NativeProvider {
     NativeProvider { bundle: empty_bundle, contract: provider::current_contract_version(), enabled_flags: provider::CAP_NONE, disabled: true }
 }
 
-fn write_hex_bytes(mut w: fmt::Writer, hex_str: Str) -> bool {
+/// Rejects non-finite IEEE-754 floats (`NaN`, `+inf`, `-inf`) deterministically
+/// with `Err(provider::InvalidDecimal)`.
+pub fn validate_finite_f64(value: f64) -> Result[f64, provider::I18nError] {
+    if math::is_nan(value) || math::is_infinite(value) {
+        return Err(provider::InvalidDecimal)
+    }
+    Ok(value)
+}
+
+fn put_byte(mut dst: Bytes, idx: i64, val: u8) {
+    let _ = core::set(mut dst, idx, val)
+}
+
+fn write_str_into_buf(mut dst: Bytes, pos: i64, s: Str) -> i64 {
+    for i in 0..s.len {
+        put_byte(mut dst, pos + i, core::octet(s, i) as u8)
+    }
+    pos + s.len
+}
+
+fn write_hex_into_buf(mut dst: Bytes, pos: i64, hex_str: Str) -> i64 {
+    let mut out_pos = pos
     let mut i = 0
     while i + 1 < hex_str.len {
         let hi = hex_nibble(core::octet(hex_str, i))
         let lo = hex_nibble(core::octet(hex_str, i + 1))
-        if hi < 0 || lo < 0 {
-            return false
-        }
-        if !w.write_byte((hi * 16 + lo) as u8) {
-            return false
-        }
+        put_byte(mut dst, out_pos, (hi * 16 + lo) as u8)
+        out_pos += 1
         i += 2
     }
-    true
+    out_pos
 }
 
-/// Writes the localized UTF-8 digit corresponding to ASCII digit `d` (`0..=9`)
-/// using the locale's 10-digit hex-encoded numbering system (`latn` or `arab`).
-fn write_localized_digit(mut w: fmt::Writer, digits_hex: Str, d: i64) -> bool {
+fn hex_byte_len(hex_str: Str) -> i64 {
+    hex_str.len / 2
+}
+
+fn localized_digit_byte_len(digits_hex: Str) -> i64 {
+    let total_bytes = digits_hex.len / 2
+    if total_bytes == 20 {
+        2
+    } else {
+        1
+    }
+}
+
+fn write_localized_digit_into_buf(mut dst: Bytes, pos: i64, digits_hex: Str, d: i64) -> i64 {
     let total_bytes = digits_hex.len / 2
     if total_bytes == 10 {
-        // 1-byte ASCII digits (e.g. `latn` 0..9).
         let base = d * 2
         let hi = hex_nibble(core::octet(digits_hex, base))
         let lo = hex_nibble(core::octet(digits_hex, base + 1))
-        if hi < 0 || lo < 0 {
-            return false
-        }
-        return w.write_byte((hi * 16 + lo) as u8)
+        put_byte(mut dst, pos, (hi * 16 + lo) as u8)
+        return pos + 1
     }
     if total_bytes == 20 {
-        // 2-byte UTF-8 digits (e.g. `arab` U+0660..U+0669).
         let base = d * 4
         let b0 = hex_nibble(core::octet(digits_hex, base)) * 16 + hex_nibble(core::octet(digits_hex, base + 1))
         let b1 = hex_nibble(core::octet(digits_hex, base + 2)) * 16 + hex_nibble(core::octet(digits_hex, base + 3))
-        return w.write_byte(b0 as u8) && w.write_byte(b1 as u8)
+        put_byte(mut dst, pos, b0 as u8)
+        put_byte(mut dst, pos + 1, b1 as u8)
+        return pos + 2
     }
-    w.write_byte((48 + d) as u8)
+    put_byte(mut dst, pos, (48 + d) as u8)
+    pos + 1
 }
 
+/// Evaluates CLDR 48.0 cardinal plural rules for the approved 6-locale subset
+/// (`en`, `fr`, `tr`, `ar`, `pl`, `ja`) using exact `PluralOperands`.
 fn select_cldr_cardinal(rule: Str, operands: provider::PluralOperands) -> provider::PluralCategory {
     let i_val = operands.i_val
     let v = operands.v
@@ -567,24 +613,28 @@ fn select_cldr_cardinal(rule: Str, operands: provider::PluralOperands) -> provid
         return provider::PluralOther
     }
     if rule == "en" {
+        // CLDR en cardinal: one => i = 1 and v = 0
         if !operands.i_overflows_u64 && i_val == 1 && v == 0 {
             return provider::PluralOne
         }
         return provider::PluralOther
     }
     if rule == "fr" {
-        if !operands.i_overflows_u64 && (i_val == 0 || i_val == 1) && v == 0 {
+        // CLDR fr cardinal: one => i = 0,1 (applies to 0, 1, 1.0, 1.5)
+        if !operands.i_overflows_u64 && (i_val == 0 || i_val == 1) {
             return provider::PluralOne
         }
         return provider::PluralOther
     }
     if rule == "tr" {
+        // CLDR tr cardinal: one => n = 1 (i = 1 and w = 0, so both 1 and 1.0 are one)
         if !operands.i_overflows_u64 && i_val == 1 && w == 0 {
             return provider::PluralOne
         }
         return provider::PluralOther
     }
     if rule == "pl" {
+        // CLDR pl cardinal: v = 0 required for one/few/many; decimals (v != 0) are other.
         if v != 0 {
             return provider::PluralOther
         }
@@ -597,13 +647,17 @@ fn select_cldr_cardinal(rule: Str, operands: provider::PluralOperands) -> provid
         return provider::PluralMany
     }
     if rule == "ar" {
-        if w == 0 && !operands.i_overflows_u64 && i_val == 0 {
+        // CLDR ar cardinal: all non-other categories require w = 0 (integer value).
+        if w != 0 {
+            return provider::PluralOther
+        }
+        if !operands.i_overflows_u64 && i_val == 0 {
             return provider::PluralZero
         }
-        if w == 0 && !operands.i_overflows_u64 && i_val == 1 {
+        if !operands.i_overflows_u64 && i_val == 1 {
             return provider::PluralOne
         }
-        if w == 0 && !operands.i_overflows_u64 && i_val == 2 {
+        if !operands.i_overflows_u64 && i_val == 2 {
             return provider::PluralTwo
         }
         if mod100 >= 3 && mod100 <= 10 {
@@ -639,37 +693,208 @@ fn should_group_at(rec: NativeLocaleRecord, int_len: i64, remaining_after: i64, 
     false
 }
 
-fn is_all_zero_digits(s: Str) -> bool {
-    for i in 0..s.len {
-        if core::octet(s, i) != 48 {
-            return false
+/// Validates a `DecimalAmount` and bounded scale exponent without touching floats.
+fn validate_decimal_amount(amount: provider::DecimalAmount) -> Result[bool, provider::I18nError] {
+    if amount.integer_digits.len == 0 {
+        return Err(provider::InvalidDecimal)
+    }
+    if amount.integer_digits.len + amount.fraction_digits.len > provider::MAX_DECIMAL_DIGITS {
+        return Err(provider::InvalidDecimal)
+    }
+    if amount.exponent < -MAX_DECIMAL_EXPONENT || amount.exponent > MAX_DECIMAL_EXPONENT {
+        return Err(provider::InvalidDecimal)
+    }
+    for i in 0..amount.integer_digits.len {
+        let b = core::octet(amount.integer_digits, i)
+        if b < 48 || b > 57 {
+            return Err(provider::InvalidDecimal)
         }
     }
-    true
+    for j in 0..amount.fraction_digits.len {
+        let b = core::octet(amount.fraction_digits, j)
+        if b < 48 || b > 57 {
+            return Err(provider::InvalidDecimal)
+        }
+    }
+    Ok(true)
 }
 
-fn write_formatted_number_core(mut w: fmt::Writer, rec: NativeLocaleRecord, amount: provider::DecimalAmount, min_frac: i64, max_frac: i64, grouping: provider::GroupingStrategy, sign_display: provider::SignDisplay) -> bool {
-    let is_zero = is_all_zero_digits(amount.integer_digits) && is_all_zero_digits(amount.fraction_digits)
-    // Determine effective fraction length (trim trailing zeros down to min_frac, clamp to max_frac).
-    let mut frac_len = amount.fraction_digits.len
-    if frac_len > max_frac {
-        frac_len = max_frac
+fn validate_decimal_options(options: provider::DecimalFormatOptions) -> Result[bool, provider::I18nError] {
+    if options.min_fraction_digits > options.max_fraction_digits {
+        return Err(provider::InvalidInput)
     }
-    while frac_len > min_frac && core::octet(amount.fraction_digits, frac_len - 1) == 48 {
-        frac_len -= 1
+    if options.max_fraction_digits > MAX_FRACTION_DIGITS {
+        return Err(provider::InvalidInput)
     }
-    // Check if half-expand rounding at `max_frac` is needed when truncating fractional digits.
-    let mut round_up = false
-    if amount.fraction_digits.len > max_frac {
-        let next_d = core::octet(amount.fraction_digits, max_frac) - 48
-        if next_d >= 5 {
-            round_up = true
+    if options.min_integer_digits > MAX_INTEGER_PADDING {
+        return Err(provider::InvalidInput)
+    }
+    Ok(true)
+}
+
+/// Virtual base-10 digit at `place` (where `place == 0` is the units digit 10^0,
+/// `place > 0` is integer place 10^place, and `place < 0` is fractional place 10^place),
+/// accounting for `amount.exponent` with zero heap allocation and zero binary floats.
+fn raw_digit_at(amount: provider::DecimalAmount, place: i64) -> i64 {
+    let il = amount.integer_digits.len
+    let fl = amount.fraction_digits.len
+    let exp = amount.exponent as i64
+    let k = il - 1 + exp - place
+    if k < 0 || k >= il + fl {
+        return 0
+    }
+    if k < il {
+        core::octet(amount.integer_digits, k) - 48
+    } else {
+        core::octet(amount.fraction_digits, k - il) - 48
+    }
+}
+
+fn raw_lo_place(amount: provider::DecimalAmount) -> i64 {
+    -(amount.fraction_digits.len) + (amount.exponent as i64)
+}
+
+fn raw_hi_place(amount: provider::DecimalAmount) -> i64 {
+    let il = amount.integer_digits.len
+    let exp = amount.exponent as i64
+    let top = il - 1 + exp
+    let bot = raw_lo_place(amount)
+    let mut p = top
+    while p >= bot {
+        if raw_digit_at(amount, p) != 0 {
+            return p
+        }
+        p -= 1
+    }
+    0
+}
+
+fn any_nonzero_at_or_below(amount: provider::DecimalAmount, start_place: i64) -> bool {
+    let bot = raw_lo_place(amount)
+    if start_place < bot {
+        return false
+    }
+    let mut p = start_place
+    while p >= bot {
+        if raw_digit_at(amount, p) != 0 {
+            return true
+        }
+        p -= 1
+    }
+    false
+}
+
+/// Precomputed exact decimal rounding and layout plan (zero heap allocation).
+struct DecimalPlan {
+    amount: provider::DecimalAmount,
+    round_up_mag: bool,
+    carry_stop_place: i64,
+    eff_int_digits: i64,
+    eff_frac_digits: i64,
+    rounded_is_zero: bool,
+    show_minus: bool,
+    show_plus: bool,
+}
+
+fn plan_digit_at(amount: provider::DecimalAmount, round_up_mag: bool, carry_stop_place: i64, place: i64) -> i64 {
+    if !round_up_mag {
+        return raw_digit_at(amount, place)
+    }
+    if place < carry_stop_place {
+        0
+    } else if place == carry_stop_place {
+        raw_digit_at(amount, place) + 1
+    } else {
+        raw_digit_at(amount, place)
+    }
+}
+
+fn build_decimal_plan(amount: provider::DecimalAmount, min_int: i64, min_frac: i64, max_frac: i64, rounding: provider::RoundingMode, sign_display: provider::SignDisplay, neg_zero: NegativeZeroPolicy) -> DecimalPlan {
+    let cut_place = -max_frac
+    let next_d = raw_digit_at(amount, cut_place - 1)
+    let has_tail = any_nonzero_at_or_below(amount, cut_place - 2)
+    let has_dropped = next_d > 0 || has_tail
+    let keep_last = raw_digit_at(amount, cut_place)
+    let round_up_mag = match rounding {
+        provider::RoundTrunc => false,
+        provider::RoundFloor => amount.negative && has_dropped,
+        provider::RoundCeil => !amount.negative && has_dropped,
+        provider::RoundHalfExpand => next_d >= 5,
+        provider::RoundHalfEven => next_d > 5 || (next_d == 5 && (has_tail || (keep_last % 2) == 1)),
+    }
+    let mut carry_stop = cut_place
+    if round_up_mag {
+        let top_raw = amount.integer_digits.len + (amount.exponent as i64) + 2
+        let scan_top = if top_raw > 1 {
+            top_raw
+        } else {
+            1
+        }
+        while carry_stop <= scan_top && raw_digit_at(amount, carry_stop) == 9 {
+            carry_stop += 1
         }
     }
-    // Write sign according to SignDisplay.
+    // Highest non-zero integer place >= 0 after rounding.
+    let mut hi_bound = raw_hi_place(amount)
+    if hi_bound < 0 {
+        hi_bound = 0
+    }
+    if round_up_mag && carry_stop > hi_bound {
+        hi_bound = carry_stop
+    }
+    let mut eff_hi = 0
+    let mut p = hi_bound
+    while p >= 0 {
+        if plan_digit_at(amount, round_up_mag, carry_stop, p) != 0 {
+            eff_hi = p
+            break
+        }
+        p -= 1
+    }
+    let mut eff_int = eff_hi + 1
+    let min_int_eff = if min_int < 1 {
+        1
+    } else {
+        min_int
+    }
+    if eff_int < min_int_eff {
+        eff_int = min_int_eff
+    }
+    // Effective fractional digits: start from declared visible fraction digits (clamped to max_frac),
+    // strip trailing zeros down to min_frac.
+    let lo_raw = raw_lo_place(amount)
+    let mut decl_frac = if lo_raw < 0 {
+        -lo_raw
+    } else {
+        0
+    }
+    if decl_frac > max_frac {
+        decl_frac = max_frac
+    }
+    if decl_frac < min_frac {
+        decl_frac = min_frac
+    }
+    let mut eff_frac = decl_frac
+    while eff_frac > min_frac && plan_digit_at(amount, round_up_mag, carry_stop, -eff_frac) == 0 {
+        eff_frac -= 1
+    }
+    // Determine if rounded value is numerically zero.
+    let mut is_zero = eff_hi == 0 && plan_digit_at(amount, round_up_mag, carry_stop, 0) == 0
+    if is_zero {
+        for j in 1..(eff_frac + 1) {
+            if plan_digit_at(amount, round_up_mag, carry_stop, -j) != 0 {
+                is_zero = false
+                break
+            }
+        }
+    }
+    let allow_neg_zero = match neg_zero {
+        NegZeroPreserveSign => true,
+        NegZeroNormalizeToZero => false,
+    }
     let show_minus = match sign_display {
         provider::SignNever => false,
-        provider::SignAuto => amount.negative && !is_zero,
+        provider::SignAuto => amount.negative && (!is_zero || allow_neg_zero),
         provider::SignAlways => amount.negative,
         provider::SignExceptZero => amount.negative && !is_zero,
     }
@@ -678,89 +903,299 @@ fn write_formatted_number_core(mut w: fmt::Writer, rec: NativeLocaleRecord, amou
         provider::SignExceptZero => !amount.negative && !is_zero,
         _ => false,
     }
-    if show_minus {
-        if !write_hex_bytes(mut w, rec.minus_hex) {
-            return false
-        }
-    } else if show_plus {
-        if !w.write_byte(43 as u8) {
-            return false
+    DecimalPlan { amount: amount, round_up_mag: round_up_mag, carry_stop_place: carry_stop, eff_int_digits: eff_int, eff_frac_digits: eff_frac, rounded_is_zero: is_zero, show_minus: show_minus, show_plus: show_plus }
+}
+
+fn measure_plan_bytes(rec: NativeLocaleRecord, plan: DecimalPlan, grouping: provider::GroupingStrategy) -> i64 {
+    let mut total = 0
+    if plan.show_minus {
+        total += hex_byte_len(rec.minus_hex)
+    } else if plan.show_plus {
+        total += 1
+    }
+    let d_len = localized_digit_byte_len(rec.digits_hex)
+    let g_len = hex_byte_len(rec.group_sep_hex)
+    for i in 0..plan.eff_int_digits {
+        total += d_len
+        let rem = plan.eff_int_digits - 1 - i
+        if should_group_at(rec, plan.eff_int_digits, rem, grouping) {
+            total += g_len
         }
     }
-    // Handle exact carry when rounding up fractional digits (e.g. JPY 1234.50 -> 1,235).
-    let mut carry_into_int = false
-    if round_up && max_frac == 0 {
-        carry_into_int = true
+    if plan.eff_frac_digits > 0 {
+        total += hex_byte_len(rec.decimal_sep_hex)
+        total += plan.eff_frac_digits * d_len
     }
-    let int_len = amount.integer_digits.len
-    // Find rightmost digit < '9' if carry_into_int.
-    let mut carry_pos = -1
-    if carry_into_int {
-        let mut idx = int_len - 1
-        while idx >= 0 {
-            if core::octet(amount.integer_digits, idx) < 57 {
-                carry_pos = idx
-                break
-            }
-            idx -= 1
-        }
-        if carry_pos < 0 {
-            // All 9s -> emit leading localized '1'.
-            if !write_localized_digit(mut w, rec.digits_hex, 1) {
-                return false
-            }
-            if should_group_at(rec, int_len + 1, int_len, grouping) {
-                if !write_hex_bytes(mut w, rec.group_sep_hex) {
-                    return false
-                }
-            }
+    total
+}
+
+fn write_plan_into_buf(mut dst: Bytes, start: i64, rec: NativeLocaleRecord, plan: DecimalPlan, grouping: provider::GroupingStrategy) -> i64 {
+    let mut pos = start
+    if plan.show_minus {
+        pos = write_hex_into_buf(mut dst, pos, rec.minus_hex)
+    } else if plan.show_plus {
+        put_byte(mut dst, pos, 43 as u8)
+        pos += 1
+    }
+    for i in 0..plan.eff_int_digits {
+        let place = plan.eff_int_digits - 1 - i
+        let d = plan_digit_at(plan.amount, plan.round_up_mag, plan.carry_stop_place, place)
+        pos = write_localized_digit_into_buf(mut dst, pos, rec.digits_hex, d)
+        if should_group_at(rec, plan.eff_int_digits, place, grouping) {
+            pos = write_hex_into_buf(mut dst, pos, rec.group_sep_hex)
         }
     }
-    for i in 0..int_len {
-        let mut d = core::octet(amount.integer_digits, i) - 48
-        if carry_into_int {
-            if carry_pos < 0 || i > carry_pos {
-                d = 0
-            } else if i == carry_pos {
-                d += 1
-            }
-        }
-        if !write_localized_digit(mut w, rec.digits_hex, d) {
-            return false
-        }
-        let eff_len = if carry_into_int && carry_pos < 0 {
-            int_len + 1
-        } else {
-            int_len
-        }
-        let rem = int_len - 1 - i
-        if should_group_at(rec, eff_len, rem, grouping) {
-            if !write_hex_bytes(mut w, rec.group_sep_hex) {
-                return false
-            }
+    if plan.eff_frac_digits > 0 {
+        pos = write_hex_into_buf(mut dst, pos, rec.decimal_sep_hex)
+        for j in 1..(plan.eff_frac_digits + 1) {
+            let d = plan_digit_at(plan.amount, plan.round_up_mag, plan.carry_stop_place, -j)
+            pos = write_localized_digit_into_buf(mut dst, pos, rec.digits_hex, d)
         }
     }
-    let out_frac = if frac_len < min_frac {
-        min_frac
+    pos
+}
+
+/// Rounds an exact `DecimalAmount` to its displayed digit representation under
+/// `min_fraction_digits`, `max_fraction_digits`, and `rounding` (zero binary floats).
+///
+/// The returned `DecimalAmount` preserves visible trailing zeros up to `eff_frac_digits`
+/// and has `exponent == 0`, making the relationship between display rounding and CLDR
+/// plural operand derivation explicit.
+pub fn round_decimal_for_display(mut p: @stack, amount: provider::DecimalAmount, options: provider::DecimalFormatOptions) -> Result[provider::DecimalAmount, provider::I18nError] @p ! Alloc(p) {
+    validate_decimal_amount(amount)?
+    validate_decimal_options(options)?
+    let plan = build_decimal_plan(amount, options.min_integer_digits as i64, options.min_fraction_digits as i64, options.max_fraction_digits as i64, options.rounding, options.sign_display, NegZeroPreserveSign)
+    let mut int_buf = match Bytes::try_alloc(mut p, plan.eff_int_digits, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(provider::PoolExhausted),
+    }
+    for i in 0..plan.eff_int_digits {
+        let place = plan.eff_int_digits - 1 - i
+        let d = plan_digit_at(plan.amount, plan.round_up_mag, plan.carry_stop_place, place)
+        put_byte(mut int_buf, i, (48 + d) as u8)
+    }
+    let int_str = match Bytes::into_str_prefix(move int_buf, plan.eff_int_digits) {
+        Ok(s) => s,
+        Err(_) => return Err(provider::PoolExhausted),
+    }
+    let frac_str = if plan.eff_frac_digits == 0 {
+        ""
     } else {
-        frac_len
-    }
-    if out_frac > 0 {
-        if !write_hex_bytes(mut w, rec.decimal_sep_hex) {
-            return false
+        let mut frac_buf = match Bytes::try_alloc(mut p, plan.eff_frac_digits, 0) {
+            Ok(b) => b,
+            Err(_) => return Err(provider::PoolExhausted),
         }
-        for j in 0..out_frac {
-            let d = if j < amount.fraction_digits.len {
-                core::octet(amount.fraction_digits, j) - 48
-            } else {
-                0
-            }
-            if !write_localized_digit(mut w, rec.digits_hex, d) {
-                return false
-            }
+        for j in 0..plan.eff_frac_digits {
+            let d = plan_digit_at(plan.amount, plan.round_up_mag, plan.carry_stop_place, -(j + 1))
+            put_byte(mut frac_buf, j, (48 + d) as u8)
+        }
+        match Bytes::into_str_prefix(move frac_buf, plan.eff_frac_digits) {
+            Ok(s) => s,
+            Err(_) => return Err(provider::PoolExhausted),
         }
     }
-    true
+    Ok(provider::DecimalAmount { negative: amount.negative && !plan.rounded_is_zero, integer_digits: int_str, fraction_digits: frac_str, exponent: 0 })
+}
+
+/// Derives CLDR `PluralOperands` from the displayed (rounded and fraction-normalized)
+/// representation of `amount` under `options` (UTS #35 Part 3 §5.1.1).
+pub fn plural_operands_for_display(mut p: @stack, amount: provider::DecimalAmount, options: provider::DecimalFormatOptions) -> Result[provider::PluralOperands, provider::I18nError] @p ! Alloc(p) {
+    let displayed = round_decimal_for_display(mut p, amount, options)?
+    Ok(provider::plural_operands_from_decimal(displayed))
+}
+
+/// Selects the CLDR plural category for the displayed (rounded) representation of `amount`.
+pub fn select_plural_for_display[P: provider::LocaleProvider](prov: P, mut p: @stack, locale: Str, rule: provider::PluralRuleType, amount: provider::DecimalAmount, options: provider::DecimalFormatOptions) -> Result[provider::PluralCategory, provider::I18nError] ! Alloc(p) {
+    let ops = plural_operands_for_display(mut p, amount, options)?
+    prov.select_plural(locale, rule, ops)
+}
+
+fn prepare_decimal_plan(prov: NativeProvider, locale: Str, amount: provider::DecimalAmount, options: provider::DecimalFormatOptions, neg_zero: NegativeZeroPolicy) -> Result[(NativeLocaleRecord, DecimalPlan), provider::I18nError] {
+    if prov.disabled || (prov.enabled_flags & provider::CAP_DECIMALS) == 0 {
+        return Err(provider::UnsupportedFeature)
+    }
+    if !provider::is_contract_compatible(options.contract, prov.contract) {
+        return Err(provider::IncompatibleContractVersion)
+    }
+    validate_decimal_amount(amount)?
+    validate_decimal_options(options)?
+    let rec = match find_locale_record(prov.bundle, locale) {
+        Some(r) => r,
+        None => return Err(provider::UnsupportedLocale),
+    }
+    if options.numbering_system.len > 0 && !tag::eq_ignore_ascii_case(options.numbering_system, rec.numbering_system) {
+        return Err(provider::UnsupportedFeature)
+    }
+    let plan = build_decimal_plan(amount, options.min_integer_digits as i64, options.min_fraction_digits as i64, options.max_fraction_digits as i64, options.rounding, options.sign_display, neg_zero)
+    Ok((rec, plan))
+}
+
+/// Measures the exact UTF-8 byte length of formatting `amount` with `prov` and `options`
+/// without allocating.
+pub fn measure_decimal(prov: NativeProvider, locale: Str, amount: provider::DecimalAmount, options: provider::DecimalFormatOptions) -> Result[i64, provider::I18nError] {
+    let (rec, plan) = prepare_decimal_plan(prov, locale, amount, options, NegZeroPreserveSign)?
+    Ok(measure_plan_bytes(rec, plan, options.grouping))
+}
+
+/// Measures the exact UTF-8 byte length of formatting `amount` with an explicit `NegativeZeroPolicy`.
+pub fn measure_decimal_with_policy(prov: NativeProvider, locale: Str, amount: provider::DecimalAmount, options: provider::DecimalFormatOptions, neg_zero: NegativeZeroPolicy) -> Result[i64, provider::I18nError] {
+    let (rec, plan) = prepare_decimal_plan(prov, locale, amount, options, neg_zero)?
+    Ok(measure_plan_bytes(rec, plan, options.grouping))
+}
+
+/// Formats `amount` directly into a fixed-capacity caller `Bytes` buffer `dst`.
+///
+/// Succeeds for exact-fit (`needed == dst.len`) or larger buffers and returns
+/// `Ok(bytes_written)`. Fails closed with `Err(provider::BufferTooSmall)` without
+/// modifying `dst` when `needed > dst.len`.
+pub fn format_decimal_into(prov: NativeProvider, locale: Str, amount: provider::DecimalAmount, options: provider::DecimalFormatOptions, mut dst: Bytes) -> Result[i64, provider::I18nError] {
+    format_decimal_into_with_policy(prov, locale, amount, options, NegZeroPreserveSign, mut dst)
+}
+
+/// Formats `amount` directly into `dst` with an explicit `NegativeZeroPolicy`.
+pub fn format_decimal_into_with_policy(prov: NativeProvider, locale: Str, amount: provider::DecimalAmount, options: provider::DecimalFormatOptions, neg_zero: NegativeZeroPolicy, mut dst: Bytes) -> Result[i64, provider::I18nError] {
+    let (rec, plan) = prepare_decimal_plan(prov, locale, amount, options, neg_zero)?
+    let needed = measure_plan_bytes(rec, plan, options.grouping)
+    if needed > dst.len {
+        return Err(provider::BufferTooSmall)
+    }
+    let written = write_plan_into_buf(mut dst, 0, rec, plan, options.grouping)
+    Ok(written)
+}
+
+struct CurrencyPlan {
+    rec: NativeLocaleRecord,
+    num_plan: DecimalPlan,
+    sym_hex: Str,
+    currency_code: Str,
+    show_minus: bool,
+    show_plus: bool,
+}
+
+fn prepare_currency_plan(prov: NativeProvider, locale: Str, amount: provider::CurrencyAmount, options: provider::CurrencyFormatOptions, neg_zero: NegativeZeroPolicy) -> Result[CurrencyPlan, provider::I18nError] {
+    if prov.disabled || (prov.enabled_flags & provider::CAP_CURRENCY) == 0 {
+        return Err(provider::UnsupportedFeature)
+    }
+    if !provider::is_contract_compatible(options.decimal.contract, prov.contract) {
+        return Err(provider::IncompatibleContractVersion)
+    }
+    if !provider::is_valid_currency_code(amount.currency_code) {
+        return Err(provider::InvalidCurrencyCode)
+    }
+    validate_decimal_amount(amount.amount)?
+    match options.display {
+        provider::CurrencyName => return Err(provider::UnsupportedFeature),
+        _ => {
+        },
+    }
+    let rec = match find_locale_record(prov.bundle, locale) {
+        Some(r) => r,
+        None => return Err(provider::UnsupportedLocale),
+    }
+    if options.decimal.numbering_system.len > 0 && !tag::eq_ignore_ascii_case(options.decimal.numbering_system, rec.numbering_system) {
+        return Err(provider::UnsupportedFeature)
+    }
+    let frac_digits = match find_currency_fraction_digits(prov.bundle, amount.currency_code) {
+        Some(f) => f,
+        None => return Err(provider::MissingData),
+    }
+    let sym_hex = match options.display {
+        provider::CurrencyCode => "",
+        _ => match find_currency_symbol_hex(prov.bundle, locale, amount.currency_code) {
+            Some(h) => h,
+            None => "",
+        },
+    }
+    let sign_plan = build_decimal_plan(amount.amount, options.decimal.min_integer_digits as i64, frac_digits, frac_digits, options.decimal.rounding, options.decimal.sign_display, neg_zero)
+    let num_plan = build_decimal_plan(amount.amount, options.decimal.min_integer_digits as i64, frac_digits, frac_digits, options.decimal.rounding, provider::SignNever, neg_zero)
+    Ok(CurrencyPlan { rec: rec, num_plan: num_plan, sym_hex: sym_hex, currency_code: amount.currency_code, show_minus: sign_plan.show_minus, show_plus: sign_plan.show_plus })
+}
+
+fn effective_currency_sep_hex(cp: CurrencyPlan) -> Str {
+    if cp.rec.currency_sep_hex.len > 0 {
+        cp.rec.currency_sep_hex
+    } else if cp.sym_hex.len == 0 {
+        // CLDR currencySpacing: insert NBSP (U+00A0) between an alphabetic ISO code and digits.
+        "c2a0"
+    } else {
+        ""
+    }
+}
+
+fn measure_currency_plan_bytes(cp: CurrencyPlan, grouping: provider::GroupingStrategy) -> i64 {
+    let mut total = 0
+    if cp.show_minus {
+        total += hex_byte_len(cp.rec.minus_hex)
+    } else if cp.show_plus {
+        total += 1
+    }
+    total += hex_byte_len(cp.rec.bidi_prefix_hex)
+    let sym_len = if cp.sym_hex.len > 0 {
+        hex_byte_len(cp.sym_hex)
+    } else {
+        cp.currency_code.len
+    }
+    total += sym_len + hex_byte_len(effective_currency_sep_hex(cp))
+    total += measure_plan_bytes(cp.rec, cp.num_plan, grouping)
+    total += hex_byte_len(cp.rec.bidi_suffix_hex)
+    total
+}
+
+fn write_currency_plan_into_buf(mut dst: Bytes, cp: CurrencyPlan, grouping: provider::GroupingStrategy) -> i64 {
+    let mut pos = 0
+    if cp.show_minus {
+        pos = write_hex_into_buf(mut dst, pos, cp.rec.minus_hex)
+    } else if cp.show_plus {
+        put_byte(mut dst, pos, 43 as u8)
+        pos += 1
+    }
+    pos = write_hex_into_buf(mut dst, pos, cp.rec.bidi_prefix_hex)
+    let sep_hex = effective_currency_sep_hex(cp)
+    let is_prefix = cp.rec.currency_position == "prefix"
+    if is_prefix {
+        if cp.sym_hex.len > 0 {
+            pos = write_hex_into_buf(mut dst, pos, cp.sym_hex)
+        } else {
+            pos = write_str_into_buf(mut dst, pos, cp.currency_code)
+        }
+        pos = write_hex_into_buf(mut dst, pos, sep_hex)
+    }
+    pos = write_plan_into_buf(mut dst, pos, cp.rec, cp.num_plan, grouping)
+    if !is_prefix {
+        pos = write_hex_into_buf(mut dst, pos, sep_hex)
+        if cp.sym_hex.len > 0 {
+            pos = write_hex_into_buf(mut dst, pos, cp.sym_hex)
+        } else {
+            pos = write_str_into_buf(mut dst, pos, cp.currency_code)
+        }
+    }
+    pos = write_hex_into_buf(mut dst, pos, cp.rec.bidi_suffix_hex)
+    pos
+}
+
+/// Measures the exact UTF-8 byte length of formatting a `CurrencyAmount` without allocating.
+pub fn measure_currency(prov: NativeProvider, locale: Str, amount: provider::CurrencyAmount, options: provider::CurrencyFormatOptions) -> Result[i64, provider::I18nError] {
+    let cp = prepare_currency_plan(prov, locale, amount, options, NegZeroPreserveSign)?
+    Ok(measure_currency_plan_bytes(cp, options.decimal.grouping))
+}
+
+/// Formats `amount` directly into a fixed-capacity caller `Bytes` buffer `dst`.
+///
+/// Succeeds on exact-fit (`needed == dst.len`) or larger buffers; fails closed with
+/// `Err(provider::BufferTooSmall)` leaving `dst` untouched when `needed > dst.len`.
+pub fn format_currency_into(prov: NativeProvider, locale: Str, amount: provider::CurrencyAmount, options: provider::CurrencyFormatOptions, mut dst: Bytes) -> Result[i64, provider::I18nError] {
+    format_currency_into_with_policy(prov, locale, amount, options, NegZeroPreserveSign, mut dst)
+}
+
+/// Formats a currency amount into `dst` with an explicit `NegativeZeroPolicy`.
+pub fn format_currency_into_with_policy(prov: NativeProvider, locale: Str, amount: provider::CurrencyAmount, options: provider::CurrencyFormatOptions, neg_zero: NegativeZeroPolicy, mut dst: Bytes) -> Result[i64, provider::I18nError] {
+    let cp = prepare_currency_plan(prov, locale, amount, options, neg_zero)?
+    let needed = measure_currency_plan_bytes(cp, options.decimal.grouping)
+    if needed > dst.len {
+        return Err(provider::BufferTooSmall)
+    }
+    let written = write_currency_plan_into_buf(mut dst, cp, options.decimal.grouping)
+    Ok(written)
 }
 
 impl provider::LocaleProvider for NativeProvider {
@@ -792,109 +1227,28 @@ impl provider::LocaleProvider for NativeProvider {
     }
 
     pub fn format_decimal(self, mut p: @stack, locale: Str, amount: provider::DecimalAmount, options: provider::DecimalFormatOptions) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
-        if self.disabled || (self.enabled_flags & provider::CAP_DECIMALS) == 0 {
-            return Err(provider::UnsupportedFeature)
-        }
-        if !provider::is_contract_compatible(options.contract, self.contract) {
-            return Err(provider::IncompatibleContractVersion)
-        }
-        let rec = match find_locale_record(self.bundle, locale) {
-            Some(r) => r,
-            None => return Err(provider::UnsupportedLocale),
-        }
-        if options.numbering_system.len > 0 && !tag::eq_ignore_ascii_case(options.numbering_system, rec.numbering_system) {
-            return Err(provider::UnsupportedFeature)
-        }
-        let cap = 64 + amount.integer_digits.len * 4 + amount.fraction_digits.len * 4 + (options.min_fraction_digits as i64) * 4
-        let mut w = match fmt::writer(mut p, cap) {
-            Ok(wr) => wr,
+        let (rec, plan) = prepare_decimal_plan(self, locale, amount, options, NegZeroPreserveSign)?
+        let needed = measure_plan_bytes(rec, plan, options.grouping)
+        let mut out = match Bytes::try_alloc(mut p, needed, 0) {
+            Ok(b) => b,
             Err(_) => return Err(provider::PoolExhausted),
         }
-        if !write_formatted_number_core(mut w, rec, amount, options.min_fraction_digits as i64, options.max_fraction_digits as i64, options.grouping, options.sign_display) {
-            return Err(provider::PoolExhausted)
-        }
-        match w.into_str() {
+        let written = write_plan_into_buf(mut out, 0, rec, plan, options.grouping)
+        match Bytes::into_str_prefix(move out, written) {
             Ok(s) => Ok(s),
             Err(_) => Err(provider::PoolExhausted),
         }
     }
 
     pub fn format_currency(self, mut p: @stack, locale: Str, amount: provider::CurrencyAmount, options: provider::CurrencyFormatOptions) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
-        if self.disabled || (self.enabled_flags & provider::CAP_CURRENCY) == 0 {
-            return Err(provider::UnsupportedFeature)
-        }
-        if !provider::is_contract_compatible(options.decimal.contract, self.contract) {
-            return Err(provider::IncompatibleContractVersion)
-        }
-        if !provider::is_valid_currency_code(amount.currency_code) {
-            return Err(provider::InvalidCurrencyCode)
-        }
-        let rec = match find_locale_record(self.bundle, locale) {
-            Some(r) => r,
-            None => return Err(provider::UnsupportedLocale),
-        }
-        let frac_digits = match find_currency_fraction_digits(self.bundle, amount.currency_code) {
-            Some(f) => f,
-            None => return Err(provider::MissingData),
-        }
-        let sym_hex = match options.display {
-            provider::CurrencyCode => "",
-            _ => match find_currency_symbol_hex(self.bundle, locale, amount.currency_code) {
-                Some(h) => h,
-                None => "",
-            },
-        }
-        let is_zero = is_all_zero_digits(amount.amount.integer_digits) && is_all_zero_digits(amount.amount.fraction_digits)
-        let show_minus = amount.amount.negative && !is_zero
-        let cap = 96 + amount.amount.integer_digits.len * 4 + amount.amount.fraction_digits.len * 4 + frac_digits * 4 + sym_hex.len
-        let mut w = match fmt::writer(mut p, cap) {
-            Ok(wr) => wr,
+        let cp = prepare_currency_plan(self, locale, amount, options, NegZeroPreserveSign)?
+        let needed = measure_currency_plan_bytes(cp, options.decimal.grouping)
+        let mut out = match Bytes::try_alloc(mut p, needed, 0) {
+            Ok(b) => b,
             Err(_) => return Err(provider::PoolExhausted),
         }
-        if show_minus {
-            if !write_hex_bytes(mut w, rec.minus_hex) {
-                return Err(provider::PoolExhausted)
-            }
-        }
-        if !write_hex_bytes(mut w, rec.bidi_prefix_hex) {
-            return Err(provider::PoolExhausted)
-        }
-        let is_prefix = rec.currency_position == "prefix"
-        if is_prefix {
-            if sym_hex.len > 0 {
-                if !write_hex_bytes(mut w, sym_hex) {
-                    return Err(provider::PoolExhausted)
-                }
-            } else {
-                if !w.write_str(amount.currency_code) {
-                    return Err(provider::PoolExhausted)
-                }
-            }
-            if !write_hex_bytes(mut w, rec.currency_sep_hex) {
-                return Err(provider::PoolExhausted)
-            }
-        }
-        if !write_formatted_number_core(mut w, rec, amount.amount, frac_digits, frac_digits, options.decimal.grouping, provider::SignNever) {
-            return Err(provider::PoolExhausted)
-        }
-        if !is_prefix {
-            if !write_hex_bytes(mut w, rec.currency_sep_hex) {
-                return Err(provider::PoolExhausted)
-            }
-            if sym_hex.len > 0 {
-                if !write_hex_bytes(mut w, sym_hex) {
-                    return Err(provider::PoolExhausted)
-                }
-            } else {
-                if !w.write_str(amount.currency_code) {
-                    return Err(provider::PoolExhausted)
-                }
-            }
-        }
-        if !write_hex_bytes(mut w, rec.bidi_suffix_hex) {
-            return Err(provider::PoolExhausted)
-        }
-        match w.into_str() {
+        let written = write_currency_plan_into_buf(mut out, cp, options.decimal.grouping)
+        match Bytes::into_str_prefix(move out, written) {
             Ok(s) => Ok(s),
             Err(_) => Err(provider::PoolExhausted),
         }

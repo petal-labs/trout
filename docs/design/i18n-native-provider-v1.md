@@ -39,7 +39,7 @@ This document records the pre-series baseline, backend comparison (generated CLD
 ### Operation Rollout Across `#294`
 
 - **N01 (`#301`, shipped here):** `TRLD1` v1.0 immutable bundle format, checksum/version/truncation validation, locale + parent-closure & feature subsetting, `NativeProvider` implementing `#295` `spec LocaleProvider`, disabled path, and core CLDR 48.0 decimal, currency, and cardinal plural execution.
-- **N02 (`#302`):** Full rounding modes, negative zero / sign display / explicit scale & measure/write bounded buffers, and catalog integration across stub and native providers.
+- **N02 (`#302`, shipped here):** Zero-float exact decimal & currency formatter (`DecimalAmount` with explicit sign and bounded scale `[-32, 32]`, preserving large integers `> 2⁵³` and `i64::MIN..=i64::MAX`), all 5 `RoundingMode`s (`RoundHalfEven`, `RoundHalfExpand`, `RoundFloor`, `RoundCeil`, `RoundTrunc`), explicit `NegativeZeroPolicy`, CLDR `currencySpacing` NBSP, non-finite float rejection (`validate_finite_f64`), full CLDR 48.0 cardinal plural rules across all 6 locales, explicit display-rounding-to-plural APIs (`round_decimal_for_display`, `plural_operands_for_display`, `select_plural_for_display`), zero-allocation measure/write bounded buffer APIs (`measure_decimal`, `format_decimal_into`, `measure_currency`, `format_currency_into`), unchanged `#298` catalog interoperability across `StubProvider` and `NativeProvider`, and independent pinned fixtures (`crates/trout-cli/tests/fixtures/i18n/native-numbers-v1-vectors.json`).
 - **N03 (`#303`):** Independently pinned IANA tzdb (`2026e`) transition index, gap/overlap disambiguation, and alias resolution.
 - **N04 (`#304`):** Localized Gregorian date/time formatting (`CAP_DATES` / `CAP_TIME_ZONES`).
 - **N05 (`#305`):** Locale-aware casing (Turkish dotted/dotless I) and Unicode/CLDR collation (`CAP_CASE_MAPPING` / `CAP_COLLATION`).
@@ -78,3 +78,27 @@ python3 ci/generate-cldr-data.py --locales en-US --features decimals --emit-bund
 ## 5. Stub-to-Native Swap & Verification
 
 See [`examples/runnable/i18n_native_swap.tr`](../../examples/runnable/i18n_native_swap.tr) for an unchanged generic consumer (`fn format_price_summary[P: i18n::LocaleProvider]`) running across `StubProvider`, `DisabledProvider`, and `NativeProvider`, verified by [`crates/trout-cli/tests/std_i18n_native.rs`](../../crates/trout-cli/tests/std_i18n_native.rs).
+
+## 6. Native Decimal, Currency, and Cardinal Plural Engine (`#302`)
+
+### Exact Decimal & Currency Policy
+
+- **Zero binary float conversion:** `DecimalAmount` digits, explicit sign, and bounded base-10 scale (`exponent` in `[-32, 32]`) are indexed virtually in base 10 with zero `f64` conversion and zero intermediate heap allocation, preserving integers above `2⁵³` (`9007199254740993`, `i64::MIN`, `i64::MAX`) and full carry propagation (`999.995 -> 1,000.00`).
+- **Bounds & option errors:** `min_fraction_digits <= max_fraction_digits <= 18` (`MAX_FRACTION_DIGITS = 18`) and `min_integer_digits <= 64` (`MAX_INTEGER_PADDING = 64`), returning `Err(provider::InvalidInput)` on violations; out-of-range scales or non-digit decimals return `Err(provider::InvalidDecimal)`; non-finite floats (`NaN`, `±Infinity`) are rejected deterministically by `validate_finite_f64` with `Err(provider::InvalidDecimal)`.
+- **Rounding & negative zero:** Implements all 5 `RoundingMode`s (`RoundHalfEven`, `RoundHalfExpand`, `RoundFloor`, `RoundCeil`, `RoundTrunc`). Default `NegativeZeroPolicy::NegZeroPreserveSign` matches CLDR/ICU (`-0.001` rounded to 2 dp -> `"-0.00"`); `NegativeZeroPolicy::NegZeroNormalizeToZero` or `SignDisplay::SignExceptZero` normalizes signed zero to `"0.00"`.
+- **Currency formatting & precision:** Currency fraction digits come strictly from the bundle (`JPY` -> `0`, `USD`/`EUR`/`TRY`/`EGP`/`PLN` -> `2`, `BHD` -> `3`). Unknown currency codes return `Err(provider::MissingData)`, invalid ISO 4217 codes return `Err(provider::InvalidCurrencyCode)`, and unsupported `CurrencyDisplay::CurrencyName` returns `Err(provider::UnsupportedFeature)`. Prefix alphabetic ISO codes (`CurrencyCode` or code fallback such as `BHD`) insert CLDR `currencySpacing` NBSP (`U+00A0`).
+- **`std::fmt` preservation:** `std::fmt` remains strictly locale-independent ASCII for machine/wire serialization.
+
+### Display Rounding & CLDR Cardinal Plurals
+
+- Direct `select_plural` evaluates CLDR 48.0 cardinal rules on exact caller `PluralOperands` (`en`: `i=1 && v=0`; `fr`: `i=0 || i=1`; `tr`: `i=1 && w=0`; `pl`: `v=0` with `one`/`few`/`many`; `ar`: `w=0` across all 6 categories `zero`/`one`/`two`/`few`/`many`/`other`; `ja`: `other`), distinguishing `1` vs `1.0` per locale.
+- When plural selection must track a rounded display string (UTS #35 Part 3 §5.1.1, e.g., `0.996` formatted at 0 dp -> `"1"` (`one`) vs 2 dp -> `"1.00"` (`other`)), call `round_decimal_for_display`, `plural_operands_for_display`, or `select_plural_for_display`.
+
+### Bounded Measure / Write Buffer Contract
+
+- `measure_decimal` / `measure_decimal_with_policy` and `measure_currency` compute exact UTF-8 byte lengths with zero allocation.
+- `format_decimal_into` / `format_decimal_into_with_policy` and `format_currency_into` / `format_currency_into_with_policy` write directly into caller-owned `Bytes`:
+  - `needed <= dst.len` (including exact-fit `needed == dst.len`) writes `needed` bytes and returns `Ok(needed)` without touching trailing bytes.
+  - `needed > dst.len` fails closed with `Err(provider::BufferTooSmall)` leaving `dst` 100% unmodified.
+- Verified against independent pinned fixtures in [`crates/trout-cli/tests/fixtures/i18n/native-numbers-v1-vectors.json`](../../crates/trout-cli/tests/fixtures/i18n/native-numbers-v1-vectors.json) and [`crates/trout-cli/tests/std_i18n_native_numbers.rs`](../../crates/trout-cli/tests/std_i18n_native_numbers.rs) (including unchanged `#298` catalog execution across `StubProvider` and `NativeProvider`, Cranelift, LLVM release, host `LC_ALL`/`TZ` overrides, and Node ICU 78.3 cross-checks).
+
