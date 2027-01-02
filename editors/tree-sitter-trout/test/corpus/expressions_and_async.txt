@@ -370,3 +370,58 @@ fn bracket_vs_array(xs: Slice[i64]) -> Slice[i64] {
               right: (integer_literal)))))
       (expression_statement
         (array_literal)))))
+
+==================
+Callbacks with mut parameters
+==================
+
+fn twice(mut n: i64, f: fn(mut i64, i64)) {
+    f(mut n, 2)
+}
+
+fn main() {
+    let add = |mut x, by| x
+}
+
+---
+
+(source_file
+  (function_declaration
+    (function_signature
+      (identifier)
+      (parameter_list
+        (parameter
+          (named_parameter
+            (param_mode)
+            (identifier)
+            (named_type
+              (type_identifier))))
+        (parameter
+          (named_parameter
+            (identifier)
+            (function_type
+              (named_type
+                (type_identifier))
+              (named_type
+                (type_identifier)))))))
+    (block
+      (expression_statement
+        (call_expression
+          (identifier)
+          (call_argument
+            (param_mode)
+            (identifier))
+          (call_argument
+            (integer_literal))))))
+  (function_declaration
+    (function_signature
+      (identifier)
+      (parameter_list))
+    (block
+      (let_statement
+        (identifier_pattern
+          (identifier))
+        (closure_expression
+          (identifier)
+          (identifier)
+          (identifier))))))
