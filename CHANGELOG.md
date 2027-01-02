@@ -2,6 +2,11 @@
 
 ## Unreleased (v0.3.0-dev)
 
+### FFI qualification (F04)
+
+- Fixed LLVM `-O3`: narrow C returns (`u8`, `i16`, `bool`, ...) are now extended by the caller instead of trusting a return-side `zeroext`/`signext` the C callee need not honor.
+- New real-C qualification suite and Windows x64 host cases for narrow scalars, traps 101/102, floats, 64-bit extremes, stack arguments, and early rejection of invalid externs (no object emitted).
+
 ### FFI trust boundary (F03)
 
 - `req`/`ens` on `@unverified` functions are now enforced at run time (traps 101/102); `old(..)` and quantifiers in runtime-checked contracts are rejected with `V0302`.

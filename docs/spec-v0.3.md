@@ -401,3 +401,10 @@ Interface enumeration returns typed addresses grouped by interface index. IPv6 m
 - `req` and `ens` on an `@unverified` function are enforced at run time like extern guards: a failing `req` traps 101 on entry, a failing `ens` traps 102 at every return (`ret` names the result). `ens` needs a scalar or unit return.
 - This narrows the v0.1 executable subset: `old(..)` and **all** quantifiers (bounded or not) are `V0302` in runtime-checked contracts, since neither can be evaluated at run time. Ghost calls and `int`/`real` casts remain `V0302`.
 - Call-site `req` obligations of a `trusted extern` are not discharged by `trout verify`; the guard is checked at run time only, and the caller is already `@unverified`.
+
+### 8.4 Qualification
+
+- A C callee is never trusted to extend a narrow return: the caller zero- or sign-extends `i8/i16/i32/u8/u16/u32/bool` from the declared width, so dirty upper register bits are harmless. Both native backends omit return-side `signext`/`zeroext` for this reason; argument extension is still applied by the caller.
+- `req` traps 101 before the C function runs; `ens` traps 102 after it returns.
+- Invalid externs (unknown ABI, non-C types, arity/type mismatches) and WebAssembly targets are rejected before any object is emitted, on both backends and every native target.
+- `crates/trout-cli/tests/ffi_scalar_qualification.rs` runs real C on the host for Cranelift and LLVM `-O3` (dirty bits, void, `-0.0`/NaN/subnormals, `i64`/`u64` extremes, 12-argument int/float stack calls) and emits objects for Linux x86-64/ARM64, macOS ARM64 and Windows x64. `ci/win64/host.c` adds the narrow-scalar cases for Windows x64 CI.

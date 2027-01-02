@@ -107,6 +107,7 @@ def native(mode, reports):
     traps = {}
     for name, code, reason in [("assert", 100, "assertion failed"),
                                ("req", 101, "FFI precondition (req) violated"),
+                               ("nreq", 101, "FFI precondition (req) violated"),
                                ("ens", 102, "FFI postcondition (ens) violated")]:
         traps[name] = f"trout trap ({code}): {reason}\n"
         assert run(exe, name, status=code, stderr=traps[name]) == ""

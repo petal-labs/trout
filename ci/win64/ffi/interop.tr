@@ -6,6 +6,14 @@ trusted extern "C" {
     fn check_guard(x: i64) -> i64 ! FFI
       req x >= 0
       ens ret >= 0
+
+    fn w_args(a: i8, b: u8, c: i16, d: u16, e: i32, f: u32, g: bool, h: i8, i: u8) -> i32 ! FFI
+    fn w_dirty_u8() -> u8 ! FFI
+    fn w_dirty_i16() -> i16 ! FFI
+    fn w_dirty_true() -> bool ! FFI
+    fn w_dirty_false() -> bool ! FFI
+    fn w_req(x: i32) -> i32 ! FFI
+      req x >= 0
 }
 
 pub struct Pair { a: i64, b: f64 }
@@ -35,3 +43,19 @@ pub fn guarded(x: i64) -> i64 ! FFI {
 pub fn unused() -> i64 {
     425
 }
+
+pub fn narrow_args() -> i64 ! FFI {
+    w_args(-1, 255, -300, 65535, -70000, 4000000000, true, -2, 250) as i64
+}
+
+pub fn dirty_u8() -> i64 ! FFI { w_dirty_u8() as i64 }
+
+pub fn dirty_i16() -> i64 ! FFI { w_dirty_i16() as i64 }
+
+pub fn dirty_bools() -> i64 ! FFI {
+    let t = if w_dirty_true() { 1 } else { 0 }
+    let f = if w_dirty_false() { 1 } else { 0 }
+    t * 10 + f
+}
+
+pub fn narrow_req(x: i32) -> i64 ! FFI { w_req(x) as i64 }

@@ -148,8 +148,7 @@ pub fn emit_llvm_ir_for_target(mir: &MirModule, target: TargetProfile) -> String
                 .collect();
             let _ = writeln!(
                 out,
-                "declare{} {} @{}({})",
-                c_llvm_ext(abi.ret),
+                "declare {} @{}({})",
                 c_llvm_ty(abi.ret),
                 ext.name,
                 ps.join(", ")
@@ -1345,12 +1344,10 @@ fn emit_c_call(
         let _ = writeln!(out, "  call void @{callee}({args})");
         return;
     }
+    // No return-side signext/zeroext: a C callee does not have to extend narrow returns, so the
+    // extension below is the only normalization and must not be optimized away.
     let raw = next_tmp();
-    let _ = writeln!(
-        out,
-        "  {raw} = call{} {rty} @{callee}({args})",
-        c_llvm_ext(ret)
-    );
+    let _ = writeln!(out, "  {raw} = call {rty} @{callee}({args})");
     let Some(dst) = dst else { return };
     let (val, slot_ty) = match ret {
         CAbiTy::F32 | CAbiTy::F64 => (raw, rty),
