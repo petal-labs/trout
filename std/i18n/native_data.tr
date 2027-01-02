@@ -1,0 +1,34 @@
+// Generated offline from data/i18n/cldr-48-subset.json by ci/generate-cldr-data.py.
+// CLDR data © Unicode, Inc. (Unicode-3.0); see data/i18n/LICENSE.txt.
+// Do not edit by hand; regenerate with `python3 ci/generate-cldr-data.py`.
+// Locales: ar-EG, en-US, fr-FR, ja-JP, pl-PL, tr-TR
+// Features: currency, decimals, plurals
+/// Pinned CLDR release embedded in this immutable `.rodata` bundle.
+pub fn cldr_version() -> Str {
+    "48.0"
+}
+
+/// Pinned Unicode version aligned with `std::unicode::version()`.
+pub fn unicode_version() -> Str {
+    "17.0.0"
+}
+
+/// SHA-256 digest of the pinned source file `data/i18n/cldr-48-subset.json`.
+pub fn source_sha256() -> Str {
+    "768c00586e44e50f04b3e76dda6995c0dd1918b91430141c3a3d254aaaa19202"
+}
+
+/// SHA-256 digest of the generated immutable `TRLD1` bundle payload.
+pub fn bundle_sha256() -> Str {
+    "63776170f23166c20843a83825bb4d29030accdadaf10dea55e30a585846ffcb"
+}
+
+/// Feature bitmask compiled into this immutable locale bundle.
+pub fn feature_flags() -> u32 {
+    14
+}
+
+/// Immutable `TRLD1` locale data bundle stored purely in read-only `.rodata`.
+pub fn default_bundle_raw() -> Str {
+    "TRLD1|1|0|14|48.0|17.0.0|6|9|1518|b600148f9f4d00d3\nC|BHD|3\nC|CAD|2\nC|EGP|2\nC|EUR|2\nC|GBP|2\nC|JPY|0\nC|PLN|2\nC|TRY|2\nC|USD|2\nL|ar-EG||rtl|gregory|arab|ar|1|3|3|suffix|h12|default|ar|EGP|d9a0d9a1d9a2d9a3d9a4d9a5d9a6d9a7d9a8d9a9|d9ab|d9ac|d89c2d|c2a0|e2808f|e2808f\nL|en-US||ltr|gregory|latn|en|1|3|3|prefix|h12|default|root|USD|30313233343536373839|2e|2c|2d|||\nL|fr-FR||ltr|gregory|latn|fr|1|3|3|suffix|h23|default|fr|EUR|30313233343536373839|2c|e280af|2d|c2a0||\nL|ja-JP||ltr|gregory|latn|ja|1|3|3|prefix|h23|default|ja|JPY|30313233343536373839|2e|2c|2d|||\nL|pl-PL||ltr|gregory|latn|pl|2|3|3|suffix|h23|default|pl|PLN|30313233343536373839|2c|c2a0|2d|c2a0||\nL|tr-TR||ltr|gregory|latn|tr|1|3|3|prefix|h23|turkish|tr|TRY|30313233343536373839|2c|2e|2d|||\nS|ar-EG|EGP|d8ac2ed9852e\nS|ar-EG|EUR|e282ac\nS|ar-EG|GBP|c2a3\nS|ar-EG|JPY|4a50c2a5\nS|ar-EG|PLN|504c4e\nS|ar-EG|TRY|545259\nS|ar-EG|USD|555324\nS|en-US|CAD|434124\nS|en-US|EGP|454750\nS|en-US|EUR|e282ac\nS|en-US|GBP|c2a3\nS|en-US|JPY|c2a5\nS|en-US|PLN|504c4e\nS|en-US|TRY|545259\nS|en-US|USD|24\nS|fr-FR|CAD|244341\nS|fr-FR|EGP|454750\nS|fr-FR|EUR|e282ac\nS|fr-FR|GBP|c2a34742\nS|fr-FR|JPY|4a5059\nS|fr-FR|PLN|504c4e\nS|fr-FR|TRY|545259\nS|fr-FR|USD|245553\nS|ja-JP|EGP|454750\nS|ja-JP|EUR|e282ac\nS|ja-JP|GBP|c2a3\nS|ja-JP|JPY|efbfa5\nS|ja-JP|PLN|504c4e\nS|ja-JP|TRY|545259\nS|ja-JP|USD|24\nS|pl-PL|EGP|454750\nS|pl-PL|EUR|e282ac\nS|pl-PL|GBP|474250\nS|pl-PL|JPY|4a5059\nS|pl-PL|PLN|7ac582\nS|pl-PL|TRY|545259\nS|pl-PL|USD|555344\nS|tr-TR|EGP|454750\nS|tr-TR|EUR|e282ac\nS|tr-TR|GBP|c2a3\nS|tr-TR|JPY|c2a5\nS|tr-TR|PLN|504c4e\nS|tr-TR|TRY|e282ba\nS|tr-TR|USD|24\n"
+}

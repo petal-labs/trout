@@ -1,0 +1,32 @@
+{
+  "schema": "trout.i18n.cldr.manifest.v1",
+  "cldr_version": "48.0",
+  "unicode_version": "17.0.0",
+  "iana_tzdb_pin": "2026e",
+  "license": "Unicode-3.0",
+  "license_file": "data/i18n/LICENSE.txt",
+  "source_file": "data/i18n/cldr-48-subset.json",
+  "source_sha256": "768c00586e44e50f04b3e76dda6995c0dd1918b91430141c3a3d254aaaa19202",
+  "regeneration_command": "python3 ci/generate-cldr-data.py",
+  "check_command": "python3 ci/generate-cldr-data.py --check",
+  "default_profile": {
+    "locales": [
+      "ar-EG",
+      "en-US",
+      "fr-FR",
+      "ja-JP",
+      "pl-PL",
+      "tr-TR"
+    ],
+    "features": [
+      "currency",
+      "decimals",
+      "plurals"
+    ],
+    "feature_flags": 14,
+    "bundle_bytes": 1569,
+    "bundle_sha256": "63776170f23166c20843a83825bb4d29030accdadaf10dea55e30a585846ffcb",
+    "body_fnv1a64": "b600148f9f4d00d3",
+    "generated_module": "std/i18n/native_data.tr"
+  }
+}
