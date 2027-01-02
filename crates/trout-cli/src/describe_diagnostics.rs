@@ -1375,6 +1375,18 @@ pub fn good_group() -> i64 ! Async {\n\
                 summary: "Predicate falls outside the Tier 0 built-in prover fragment.",
             },
             DiagnosticVariant {
+                kind: "missing_measure",
+                severity: "error",
+                status: Some("unknown"),
+                summary: "A recursive function with a contract has no `dec` clause.",
+            },
+            DiagnosticVariant {
+                kind: "recursion_decrease",
+                severity: "error",
+                status: Some("unknown"),
+                summary: "A recursive call is not shown to make `dec` smaller and keep it at least 0.",
+            },
+            DiagnosticVariant {
                 kind: "unsupported_binary64_contract",
                 severity: "error",
                 status: Some("unknown"),
