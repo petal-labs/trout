@@ -377,6 +377,17 @@ pub enum ParamMode {
     Move,
 }
 
+impl ParamMode {
+    /// The keyword in front of a parameter or argument, with a space after it.
+    pub fn prefix(self) -> &'static str {
+        match self {
+            ParamMode::In => "",
+            ParamMode::Mut => "mut ",
+            ParamMode::Move => "move ",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParamType {
     Type(TypeExpr),
@@ -524,6 +535,8 @@ pub enum TypeKind {
     Dyn(Path),
     Fn {
         params: Vec<TypeExpr>,
+        /// How each parameter is passed.
+        modes: Vec<ParamMode>,
         ret: Option<Box<TypeExpr>>,
         effects: Vec<EffectSpec>,
     },
@@ -716,6 +729,8 @@ pub enum ExprKind {
     },
     Closure {
         params: Vec<String>,
+        /// How each parameter is passed.
+        modes: Vec<ParamMode>,
         body: Box<Expr>,
     },
     Return(Option<Box<Expr>>),

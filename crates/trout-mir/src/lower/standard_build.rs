@@ -10,7 +10,7 @@ impl FnLowerer<'_> {
     ) -> Result<LoweredVal, LowerError> {
         let pool = self.extract_pool_arg(p, "core::build_text")?;
         let len = self.int_expr(&n.expr)?;
-        let ExprKind::Closure { params, body } = &f.expr.kind else {
+        let ExprKind::Closure { params, body, .. } = &f.expr.kind else {
             return Err(err("text initializer must be a byte expression"));
         };
         let [param] = params.as_slice() else {

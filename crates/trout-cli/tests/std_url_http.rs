@@ -250,12 +250,10 @@ use std::http
 use std::net
 
 struct SimApp {
-    count: i64,
 }
 
 impl http::Handler for SimApp {
-    pub fn handle(mut self, mut p: @stack, r: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
-        self.count += 1
+    pub fn handle(self, mut p: @stack, r: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
         if r.target.eq("/redir-loop") {
             let mut resp = http::response_new(mut p, http::status_found())?
             let _ = resp.headers.set("Location", "/redir-loop")?
@@ -301,7 +299,7 @@ fn srv_task(move listener: net::TcpListener, stop: channel::Channel[bool]) -> Re
         max_body_bytes: 64,
     }
     let srv = http::server(cfg)
-    srv.serve_tcp[SimApp](move listener, stop, SimApp { count: 0 }).await
+    srv.serve_tcp[SimApp](move listener, stop, SimApp {  }).await
 }
 
 fn send_raw_and_check_status(addr: Str, raw: Str, expected: u16, pause_ms: i64) -> Result[bool, http::HttpError] ! Async, Net, Clock {
@@ -555,7 +553,7 @@ struct NativeApp {
 }
 
 impl http::Handler for NativeApp {
-    pub fn handle(mut self, mut p: @stack, r: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
+    pub fn handle(self, mut p: @stack, r: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
         if r.target.eq("/echo") {
             let mut resp = http::response_bytes(mut p, http::status_ok(), "text/plain", r.body)?
             let _ = resp.headers.set("X-Mode", "native-tcp")?
@@ -657,7 +655,7 @@ struct HttpsApp {
 }
 
 impl http::Handler for HttpsApp {
-    pub fn handle(mut self, mut p: @stack, r: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
+    pub fn handle(self, mut p: @stack, r: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
         if r.target.eq("/echo") {
             let mut resp = http::response_bytes(mut p, http::status_ok(), "text/plain", r.body)?
             let _ = resp.headers.set("X-Proto", "https-tls13")?

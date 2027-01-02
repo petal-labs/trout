@@ -33,9 +33,10 @@ Stop the server with Ctrl-C. The links are gone when it stops.
 
 ## What to look at
 
-- The server copies its handler for each connection, so a plain field would start fresh every time. `links::Table` keeps everything behind slices, which all copies share.
-- The server handles one connection at a time with `serve_tcp`. `serve_tcp_concurrent` doesn't accept a handler that holds slices ([#367](https://github.com/petal-labs/trout/issues/367)).
+- The server copies its handler for each connection. All copies share one table, because `App` holds it in a `std::state::State`.
+- `State::with` lends the table to one request at a time. The function it calls can't wait, so no other request sees a half-finished change.
+- `serve_tcp_concurrent` handles up to 64 connections at the same time.
 - All memory is reserved at the start: 1,024 links of at most 512 bytes each.
 - `is_web_url` accepts only `http` and `https` addresses in printable ASCII, so a body can't add headers to the redirect.
 
-This is an example, not a public service: anyone who can reach it can add links, and one slow client holds up the others.
+This is an example, not a public service: anyone who can reach it can add links.

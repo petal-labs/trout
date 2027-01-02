@@ -408,7 +408,7 @@ module.exports = grammar({
     function_type: $ => prec.right(seq(
       'fn',
       '(',
-      commaSep($._type),
+      commaSep(seq(optional(field('mode', 'mut')), $._type)),
       ')',
       optional(seq('->', field('return_type', $._type))),
       optional(field('effects', $.effect_clause)),
@@ -658,7 +658,7 @@ module.exports = grammar({
 
     closure_expression: $ => prec.right(PREC.CLOSURE, seq(
       '|',
-      commaSep($.identifier),
+      commaSep(seq(optional(field('mode', 'mut')), $.identifier)),
       '|',
       field('body', $._expression),
     )),

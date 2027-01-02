@@ -119,7 +119,7 @@ Type           := Path [ "[" TypeArgList "]" ] [ "." TypeIdent ] [ "@" Ident ]
                 | "[" Type ";" Expr "]"
                 | "(" [ TypeList ] ")"
                 | "dyn" Path
-                | "fn" "(" [ TypeList ] ")" [ "->" Type ] [ EffectClause ] ;
+                | "fn" "(" [ [ "mut" ] Type { "," [ "mut" ] Type } ] ")" [ "->" Type ] [ EffectClause ] ;
 
 CallArg        := [ "mut" | "move" ] Expr ;
 
@@ -141,7 +141,7 @@ Expr           := Literal | Ident | "self" | Block | IfExpr | MatchExpr
 ForExpr        := "for" Ident "in" Expr { "inv" Expr | "dec" Expr } Block ;
 WhileExpr      := "while" Expr { "inv" Expr | "dec" Expr } Block ;
 AsyncScopeExpr := "async" "scope" "(" Expr ")" "|" Ident "|" Block ;
-ClosureExpr    := "|" [ ClosureParams ] "|" ( Expr | Block ) ;
+ClosureExpr    := "|" [ [ "mut" ] Ident { "," [ "mut" ] Ident } ] "|" ( Expr | Block ) ;
 QuantExpr      := ( "forall" | "exists" ) Ident "in" Expr "=>" Expr ;
 ```
 

@@ -211,7 +211,7 @@ pub(super) fn scan_scope_uses(body: &Block, scope_var: &str) -> (usize, usize) {
                     }
                 }
             }
-            ExprKind::Closure { params, body } if !params.iter().any(|p| p == scope_var) => {
+            ExprKind::Closure { params, body, .. } if !params.iter().any(|p| p == scope_var) => {
                 walk_expr(body, scope_var, group, stat);
             }
             _ => {}
@@ -223,7 +223,14 @@ pub(super) fn scan_scope_uses(body: &Block, scope_var: &str) -> (usize, usize) {
 }
 
 impl WorkspaceIndex {
-    fn check_group_by_value(&self, ty: &ResolvedTy, depth: usize) -> Result<(), LowerError> {
+    /// Whether `ty` can go into a task's frame. `shared` allows a `std::state::State`, whose
+    /// pool the caller has checked.
+    fn check_group_by_value(
+        &self,
+        ty: &ResolvedTy,
+        shared: bool,
+        depth: usize,
+    ) -> Result<(), LowerError> {
         if depth > 64 {
             return Err(err("task group type nesting limit exceeded"));
         }
@@ -236,8 +243,9 @@ impl WorkspaceIndex {
             | ResolvedTy::Unit => Ok(()),
             ResolvedTy::Tuple(ts) => ts
                 .iter()
-                .try_for_each(|t| self.check_group_by_value(t, depth + 1)),
+                .try_for_each(|t| self.check_group_by_value(t, shared, depth + 1)),
             ResolvedTy::Struct { name, .. } if trout_check::thread_handle(name) => Ok(()),
+            ResolvedTy::Struct { name, .. } if shared && trout_check::state_handle(name) => Ok(()),
             ResolvedTy::Struct { name, type_args } if !trout_check::linear_handle(name) => {
                 if matches!(
                     name.as_str(),
@@ -247,7 +255,9 @@ impl WorkspaceIndex {
                         "channels cannot be transferred into a dynamic task group",
                     ));
                 }
-                if self.structs.get(name).is_some_and(|s| s.region.is_some()) {
+                if name.starts_with("std__")
+                    && self.structs.get(name).is_some_and(|s| s.region.is_some())
+                {
                     return Err(err(format!(
                         "pool-backed struct `{name}` cannot cross a dynamic task group boundary"
                     )));
@@ -255,13 +265,13 @@ impl WorkspaceIndex {
                 let fields = self.struct_fields(name, type_args)?;
                 fields
                     .iter()
-                    .try_for_each(|(_, fty, _)| self.check_group_by_value(fty, depth + 1))
+                    .try_for_each(|(_, fty, _)| self.check_group_by_value(fty, shared, depth + 1))
             }
             ResolvedTy::Enum { name, type_args } => {
                 let variants = self.enum_variants(name, type_args)?;
                 for (_, _, fields) in variants {
                     for fty in fields {
-                        self.check_group_by_value(&fty, depth + 1)?;
+                        self.check_group_by_value(&fty, shared, depth + 1)?;
                     }
                 }
                 Ok(())
@@ -278,7 +288,7 @@ impl WorkspaceIndex {
         {
             return Ok(true);
         }
-        self.check_group_by_value(ty, 0)?;
+        self.check_group_by_value(ty, false, 0)?;
         Ok(false)
     }
 }
@@ -697,7 +707,14 @@ impl FnLowerer<'_> {
         let (ctx_val, ctx_ty) = if with_ctx {
             let v = self.lower_expr(&args[next_idx].expr, None)?;
             let ty = v.ty();
-            self.index.check_group_by_value(&ty, 0)?;
+            self.index.check_group_by_value(&ty, !on_executor, 0)?;
+            let scope = self.group_scope.as_ref().map_or(0, |g| g.scope_depth + 1);
+            let src = self.value_region(&v);
+            self.regions.check_depth(
+                src,
+                scope,
+                "the tasks of the group can use it until the scope ends",
+            );
             next_idx += 1;
             (Some(v), Some(ty))
         } else {
@@ -715,8 +732,8 @@ impl FnLowerer<'_> {
                 "persistent executor worker input must be a copied value, not a scheduler-pinned connection handle",
             ));
         }
-        self.index.check_group_by_value(&out_ty, 0)?;
-        self.index.check_group_by_value(&err_ty, 0)?;
+        self.index.check_group_by_value(&out_ty, false, 0)?;
+        self.index.check_group_by_value(&err_ty, false, 0)?;
 
         // Generate ONE reusable poll function + two tiny drive/cancel helpers for this specialization.
         let spec_id = self.index.helper_fns.len();
@@ -1002,7 +1019,7 @@ impl FnLowerer<'_> {
                 let explicit_tys = resolve_items(worker_explicit)?;
                 self.resolve_named_worker_types(tmpl, with_ctx, ctx_ty, &explicit_tys)
             }
-            ExprKind::Closure { params, body } => {
+            ExprKind::Closure { params, body, .. } => {
                 let expected = if with_ctx { 2 } else { 1 };
                 if params.len() != expected {
                     return Err(err(format!(
