@@ -1,0 +1,173 @@
+// Runnable native locale showcase (#306 / #294):
+// Switches locales (en-US, fr-FR, tr-TR, ar-EG, pl-PL, ja-JP) and IANA time zones
+// for the exact same UTC timestamp, count, price, and text without mutating any
+// process state (zero LC_ALL / TZ reads, zero global state).
+use std::i18n
+
+use std::i18n::collation
+
+use std::i18n::native
+
+use std::i18n::native_data
+
+use std::i18n::provider
+
+use std::i18n::tz
+
+use std::i18n::tz_data
+
+use std::slice
+
+use std::time
+
+fn load_full_provider() -> Result[native::NativeProvider, provider::I18nError] {
+    let cldr = native::load_bundle(native_data::default_bundle_raw(), i18n::current_contract_version())?
+    let tzb = match tz::load_bundle(tz_data::default_tz_bundle_raw()) {
+        Ok(b) => b,
+        Err(_) => return Err(provider::MissingData),
+    }
+    native::native_provider_with_tz(cldr, tz::tz_provider(tzb))
+}
+
+fn append_str(mut buf: Bytes, pos: i64, s: Str) -> i64 {
+    let mut cur = pos
+    for i in 0..s.len {
+        let _ = core::set(mut buf, cur, core::octet(s, i) as u8)
+        cur += 1
+    }
+    cur
+}
+
+fn format_summary_for(prov: native::NativeProvider, mut p: @stack, locale: Str, zone: Str, currency: Str, instant: time::SystemTime, count_text: Str, price_text: Str) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
+    let mut dopts = provider::default_date_options()
+    dopts.date_style = provider::DateStyleMedium
+    dopts.time_style = provider::TimeStyleLong
+    dopts.time_zone_name = provider::TzNameNone
+    let date_res = native::format_instant(prov, mut p, locale, instant, zone, dopts)?
+    let ops = i18n::parse_plural_operands(count_text)?
+    let pcat = prov.select_plural(locale, provider::Cardinal, ops)?
+    let pl = i18n::plural_category_name(pcat)
+    let amt = i18n::parse_decimal(price_text)?
+    let money = i18n::currency_amount(amt, currency)?
+    let price_str = prov.format_currency(mut p, locale, money, i18n::default_currency_options())?
+    let upper_city = native::to_uppercase_locale(prov, mut p, locale, "istanbul")?
+    let total = locale.len + zone.len + date_res.text.len + pl.len + price_str.len + upper_city.len + 5
+    let mut buf = match Bytes::try_alloc(mut p, total, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(provider::PoolExhausted),
+    }
+    let mut pos: i64 = 0
+    pos = append_str(mut buf, pos, locale)
+    let _ = core::set(mut buf, pos, 124 as u8)
+    pos += 1
+    pos = append_str(mut buf, pos, zone)
+    let _ = core::set(mut buf, pos, 124 as u8)
+    pos += 1
+    pos = append_str(mut buf, pos, date_res.text)
+    let _ = core::set(mut buf, pos, 124 as u8)
+    pos += 1
+    pos = append_str(mut buf, pos, pl)
+    let _ = core::set(mut buf, pos, 124 as u8)
+    pos += 1
+    pos = append_str(mut buf, pos, price_str)
+    let _ = core::set(mut buf, pos, 124 as u8)
+    pos += 1
+    pos = append_str(mut buf, pos, upper_city)
+    match Bytes::into_str_prefix(move buf, pos) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(provider::PoolExhausted),
+    }
+}
+
+@test
+fn same_instant_count_and_price_across_all_six_locales_and_zones() {
+    let prov = match load_full_provider() {
+        Ok(p) => p,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    // 2026-03-08T07:30:05Z (just after US spring-forward to EDT!)
+    let instant = time::SystemTime { secs: 1772955005, nanos: 0 }
+    pool p = StackPool::fixed(16384)
+    let en = match format_summary_for(prov, mut p, "en-US", "America/New_York", "USD", instant, "2", "1234.50") {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+    assert_eq(en, "en-US|America/New_York|Mar 8, 2026, 3:30:05 AM EDT|other|$1,234.50|ISTANBUL")
+    let fr = match format_summary_for(prov, mut p, "fr-FR", "Europe/Paris", "EUR", instant, "2", "1234.50") {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+    assert_eq(fr, "fr-FR|Europe/Paris|8 mars 2026, 08:30:05 UTC+1|other|1\u{202f}234,50\u{00a0}€|ISTANBUL")
+    let tr = match format_summary_for(prov, mut p, "tr-TR", "Europe/Istanbul", "TRY", instant, "2", "1234.50") {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+    assert_eq(tr, "tr-TR|Europe/Istanbul|8 Mar 2026 10:30:05 GMT+3|other|₺1.234,50|İSTANBUL")
+    let ar = match format_summary_for(prov, mut p, "ar-EG", "Africa/Cairo", "EGP", instant, "2", "1234.50") {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+    assert_eq(ar, "ar-EG|Africa/Cairo|٠٨\u{200f}/٠٣\u{200f}/٢٠٢٦، ٩:٣٠:٠٥ ص غرينتش+٢|two|\u{200f}١٬٢٣٤٫٥٠\u{00a0}ج.م.\u{200f}|ISTANBUL")
+    let pl = match format_summary_for(prov, mut p, "pl-PL", "Europe/Warsaw", "PLN", instant, "2", "1234.50") {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+    assert_eq(pl, "pl-PL|Europe/Warsaw|8 mar 2026, 08:30:05 CET|few|1234,50\u{00a0}zł|ISTANBUL")
+    let ja = match format_summary_for(prov, mut p, "ja-JP", "Asia/Tokyo", "JPY", instant, "2", "1235") {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+    assert_eq(ja, "ja-JP|Asia/Tokyo|2026/03/08 16:30:05 JST|other|￥1,235|ISTANBUL")
+    // Collation switches cleanly between en-US and tr-TR without global state.
+    let opts = provider::default_collation_options()
+    assert(match prov.compare_strings("tr-TR", "ı", "i", opts) {
+        Ok(slice::Less) => true,
+        _ => false,
+    })
+    let kl = match native::build_sort_key(prov, mut p, "tr-TR", "ı", opts) {
+        Ok(k) => k,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let kr = match native::build_sort_key(prov, mut p, "tr-TR", "i", opts) {
+        Ok(k) => k,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match collation::compare_sort_keys(kl, kr) {
+        Ok(slice::Less) => true,
+        _ => false,
+    })
+}
+
+fn main() -> i64 ! IO {
+    let prov = match load_full_provider() {
+        Ok(p) => p,
+        Err(_) => return 1,
+    }
+    let instant = time::SystemTime { secs: 1772955005, nanos: 0 }
+    pool p = StackPool::fixed(16384)
+    let en = match format_summary_for(prov, mut p, "en-US", "America/New_York", "USD", instant, "2", "1234.50") {
+        Ok(s) => s,
+        Err(_) => return 2,
+    }
+    let tr = match format_summary_for(prov, mut p, "tr-TR", "Europe/Istanbul", "TRY", instant, "2", "1234.50") {
+        Ok(s) => s,
+        Err(_) => return 3,
+    }
+    let ja = match format_summary_for(prov, mut p, "ja-JP", "Asia/Tokyo", "JPY", instant, "2", "1235") {
+        Ok(s) => s,
+        Err(_) => return 4,
+    }
+    println(en)
+    println(tr)
+    println(ja)
+    0
+}
