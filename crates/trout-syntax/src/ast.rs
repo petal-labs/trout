@@ -358,6 +358,22 @@ pub struct ExternBlock {
     pub link_names: std::collections::BTreeMap<String, String>,
     pub abi: String,
     pub fns: Vec<FnSig>,
+    /// `@link_name("c_symbol")` of each function in `fns`, by position.
+    pub link_attrs: Vec<Option<String>>,
+}
+
+impl ExternBlock {
+    /// Each function with the C symbol it binds: its `@link_name`, else its own name.
+    pub fn bindings(&self) -> impl Iterator<Item = (&FnSig, &str)> {
+        self.fns.iter().enumerate().map(|(i, sig)| {
+            let symbol = self
+                .link_names
+                .get(&sig.name)
+                .map(String::as_str)
+                .or_else(|| self.link_attrs.get(i).and_then(Option::as_deref));
+            (sig, symbol.unwrap_or(&sig.name))
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

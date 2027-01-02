@@ -862,71 +862,9 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
         }
     }
     map.exports = symbols.exports;
-    check_external_symbols(units)?;
     Ok(map)
 }
 
-/// C imports and their contract wrappers use fixed spellings in the object file.
-fn check_external_symbols(units: &[BoundUnit]) -> Result<(), ManifestError> {
-    let mut fixed = BTreeMap::new();
-    let conflict =
-        |symbol: &str, (first, a): (&Path, Span), (second, b): (&Path, Span)| ManifestError {
-            code: "E0319",
-            message: format!(
-                "duplicate external symbol `{symbol}` at {}:{}..{} and {}:{}..{}",
-                first.display(),
-                a.start,
-                a.end,
-                second.display(),
-                b.start,
-                b.end
-            ),
-        };
-    for unit in units {
-        for item in &unit.ast.items {
-            if let TopItemKind::ExternBlock(block) = &item.kind {
-                for sig in &block.fns {
-                    let c = block.link_names.get(&sig.name).unwrap_or(&sig.name);
-                    let loc = (unit.path.as_path(), sig.span);
-                    for symbol in [c.clone(), format!("trout_ffi_{c}")] {
-                        if let Some(first) = fixed.insert(symbol.clone(), loc) {
-                            return Err(conflict(&symbol, first, loc));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if fixed.is_empty() {
-        return Ok(());
-    }
-    let names = crate::callable_keys::CallableNames::index(units.iter().map(|u| &u.ast));
-    for unit in units {
-        let check = |linkage: &str, span| {
-            let symbol = format!("trout_{linkage}");
-            match fixed.get(&symbol) {
-                Some(&first) => Err(conflict(&symbol, first, (unit.path.as_path(), span))),
-                None => Ok(()),
-            }
-        };
-        for item in &unit.ast.items {
-            match &item.kind {
-                TopItemKind::Fn(f) => check(&f.sig.name, f.sig.span)?,
-                TopItemKind::Impl(imp) => {
-                    for m in &imp.members {
-                        if let ImplMemberKind::Fn(f) = &m.kind
-                            && !crate::callable_keys::has_receiver(&f.sig)
-                        {
-                            check(&names.static_member_linkage(imp, &f.sig.name), f.sig.span)?;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(())
-}
 // Resolve transparent aliases to concrete standard structs in their defining
 // module. All later phases then see the original type, including its inherent
 // methods, spec implementations, region, and linear-handle restrictions.

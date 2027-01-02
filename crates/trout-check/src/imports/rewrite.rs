@@ -342,11 +342,13 @@ impl Bind<'_> {
                 self.spec_scope.clear();
             }
             TopItemKind::ExternBlock(d) => {
-                for s in &mut d.fns {
+                for (i, s) in d.fns.iter_mut().enumerate() {
                     let linkage = self.symbols.linked(self.module, &s.name, Space::Value);
-                    if linkage != s.name {
-                        d.link_names
-                            .insert(linkage.clone(), std::mem::replace(&mut s.name, linkage));
+                    let attr = d.link_attrs.get(i).cloned().flatten();
+                    if linkage != s.name || attr.is_some() {
+                        let c_symbol = attr.unwrap_or_else(|| s.name.clone());
+                        d.link_names.insert(linkage.clone(), c_symbol);
+                        s.name = linkage;
                     }
                     self.scoped_sig(s, None)?;
                 }

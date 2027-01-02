@@ -76,7 +76,7 @@ def build(mode, cache):
         if name == "interop":
             assert "trout_roundtrip" in info and "trout_unused" in info
             assert re.search(r"IMAGE_REL_AMD64_REL32\s+mix\b", info)
-            assert not re.search(r"Name: trout_ffi_\w+[^}]*StorageClass: External", info)
+            assert not re.search(r"Name: trout\.ffi\.\S+[^}]*StorageClass: External", info)
         if name == "frames":
             report["frame_bytes"] = frames(asm, mode)
     return reports

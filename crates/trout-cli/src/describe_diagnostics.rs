@@ -775,6 +775,30 @@ pub fn good_split(mut p: @stack) -> Result[(i64, i64), PoolFull] ! Async, Alloc(
         &["E0106", "E0317", "L0102"],
     ),
     simple_diag(
+        "E0327",
+        "checker",
+        "check",
+        "Invalid `trusted extern` declaration or target.",
+        "A `trusted extern` block must use the `\"C\"` ABI and declare only non-generic, receiverless functions whose parameters (passed by value) and return type are C scalars (`bool`, `i8`-`i64`, `u8`-`u64`, `usize`, `f32`, `f64`). Symbols may not use the reserved `trout_` prefix, two packages binding one C symbol must agree on its signature, and WebAssembly targets have no C ABI to import from. Wrong call arity or argument types are reported as `E0216`.",
+        "Fix the declaration, or wrap richer values in a narrow Trout function that passes scalars to C.",
+        &[
+            single_error_variant("unsupported_abi", "ABI string other than \"C\"."),
+            single_error_variant(
+                "unsupported_signature",
+                "Parameter or return type, mode, generic or receiver has no C ABI meaning.",
+            ),
+            single_error_variant(
+                "reserved_or_conflicting_symbol",
+                "Reserved `trout_` prefix, or one C symbol declared with conflicting signatures.",
+            ),
+            single_error_variant(
+                "unsupported_target",
+                "`trusted extern` on a WebAssembly target.",
+            ),
+        ],
+        &["E0314", "E0216", "E0319"],
+    ),
+    simple_diag(
         "E0315",
         "checker",
         "check",
@@ -1740,7 +1764,7 @@ mod tests {
     #[test]
     fn all_active_diagnostics_are_unique_cross_linked_and_exclude_retired_codes() {
         let all = all_diagnostics();
-        assert_eq!(all.len(), 96);
+        assert_eq!(all.len(), 97);
 
         let codes: BTreeSet<&str> = all.iter().map(|d| d.code).collect();
         assert_eq!(codes.len(), all.len(), "duplicate diagnostic code");

@@ -341,10 +341,25 @@ fn win64_interpreter_reference_and_unsupported_imports() {
     assert_eq!(output.ret_i64, 37);
     let trap = trout_mir::interp::run_mir_fn(&mir, "trout_assertion", &[0], 500_000).unwrap_err();
     assert_eq!(trap.message, "trout_rt_trap(100)");
-    for sig in ["bad(p: Pair) -> i64", "bad(x: i64) -> Pair"] {
-        let src =
-            format!("struct Pair {{ a: i64, b: f64 }}\ntrusted extern \"C\" {{ fn {sig} ! FFI }}");
+    for (sig, call) in [
+        ("bad(p: Pair) -> i64", "bad(Pair { a: 1, b: 2.0 })"),
+        ("bad(x: i64) -> Pair", "bad(1).a"),
+    ] {
+        let src = format!(
+            "struct Pair {{ a: i64, b: f64 }}\ntrusted extern \"C\" {{ fn {sig} ! FFI }}\n\
+             pub fn go() -> i64 ! FFI {{ {call} }}\n"
+        );
         let ast = parse_source(&src).unwrap();
+        let checked = trout_check::check_workspace(
+            std::slice::from_ref(&ast),
+            &[],
+            trout_check::CheckOptions::default(),
+        );
+        assert!(
+            checked.diagnostics.iter().any(|d| d.code == "E0327"),
+            "{:?}",
+            checked.diagnostics
+        );
         let error = lower_to_mir("bad", &[ast], &BTreeMap::new()).unwrap_err();
         assert!(error.message.contains("scalar C ABI"), "{error}");
     }

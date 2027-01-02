@@ -461,17 +461,26 @@ impl TroutDb {
 
     pub fn check(&self, opts: CheckOptions) -> CheckOutput {
         let files = self.files();
-        let mut checked =
-            check_workspace_with_policy(&files, &self.trust_modules, &self.package_policy, opts);
-        self.resolutions.extend_public_surface(&mut checked.surface);
-        checked
+        self.checked(&files, opts)
     }
 
     /// Check a one-shot database, moving its files into checker order.
-    pub fn into_check(self, opts: CheckOptions) -> CheckOutput {
-        let files: Vec<_> = self.parsed.into_values().map(|file| file.ast).collect();
+    pub fn into_check(mut self, opts: CheckOptions) -> CheckOutput {
+        let files: Vec<_> = std::mem::take(&mut self.parsed)
+            .into_values()
+            .map(|file| file.ast)
+            .collect();
+        self.checked(&files, opts)
+    }
+
+    fn checked(&self, files: &[SourceFile], opts: CheckOptions) -> CheckOutput {
         let mut checked =
-            check_workspace_with_policy(&files, &self.trust_modules, &self.package_policy, opts);
+            check_workspace_with_policy(files, &self.trust_modules, &self.package_policy, opts);
+        if let Some(target) = self.selected_target {
+            checked
+                .diagnostics
+                .extend(trout_check::check_extern_target(files, target));
+        }
         self.resolutions.extend_public_surface(&mut checked.surface);
         checked
     }

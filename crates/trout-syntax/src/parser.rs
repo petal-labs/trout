@@ -604,7 +604,9 @@ impl<I: Iterator<Item = Token>> Parser<I> {
         self.expect(&TokenKind::LBrace, "`{`")?;
         let mut fns = Vec::new();
         let mut visibility = std::collections::BTreeMap::new();
+        let mut link_attrs = Vec::new();
         while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
+            link_attrs.push(self.parse_link_name()?);
             let vis = self.parse_visibility()?;
             let sig = self.parse_fn_sig()?;
             if vis != Visibility::Module {
@@ -618,7 +620,58 @@ impl<I: Iterator<Item = Token>> Parser<I> {
             abi,
             fns,
             link_names: Default::default(),
+            link_attrs,
         })
+    }
+
+    /// The optional `@link_name("c_symbol")` attribute, the only one an extern function takes.
+    fn parse_link_name(&mut self) -> Result<Option<String>, ParseError> {
+        let mut link = None;
+        for attr in self.parse_attrs()? {
+            let symbol = match (attr.name.as_str(), attr.args.as_slice()) {
+                (
+                    "link_name",
+                    [
+                        Expr {
+                            kind: ExprKind::StringLit(s),
+                            ..
+                        },
+                    ],
+                ) => s.clone(),
+                ("link_name", _) => {
+                    return Err(ParseError {
+                        code: "E0106",
+                        message:
+                            "`@link_name` takes one string literal: `@link_name(\"c_symbol\")`"
+                                .into(),
+                        span: attr.span,
+                    });
+                }
+                _ => {
+                    return Err(ParseError {
+                        code: "E0106",
+                        message: format!(
+                            "`@{}` is not allowed on a `trusted extern` function",
+                            attr.name
+                        ),
+                        span: attr.span,
+                    });
+                }
+            };
+            let mut chars = symbol.chars();
+            let valid = chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !valid || link.replace(symbol).is_some() {
+                return Err(ParseError {
+                    code: "E0106",
+                    message: "`@link_name` must be given once and name a C identifier".into(),
+                    span: attr.span,
+                });
+            }
+        }
+        Ok(link)
     }
 
     fn parse_generic_params(&mut self) -> Result<Vec<GenericParam>, ParseError> {
