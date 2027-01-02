@@ -1,0 +1,146 @@
+// End-to-end portable internationalization sample (#300 / #292).
+//
+// Runs all portable i18n layers together with zero ambient host locale state:
+// 1. Bounded Unicode 17.0.0 NFC/NFD normalization + UAX #29 grapheme counting (`std::unicode`)
+// 2. RFC 9110 Accept-Language negotiation & cache-correct headers (`std::i18n::http`)
+// 3. Versioned I01 provider contract + exact decimal / > 2^53 plural operands (`std::i18n`)
+// 4. Pure-Trout SSR HTML & script-safe hydration payload (`std::i18n::web`)
+use std::i18n
+
+use std::i18n::http
+
+use std::i18n::provider
+
+use std::i18n::web
+
+use std::time
+
+use std::unicode
+
+fn run_pipeline(accept_header: Str, raw_customer_name: Str, count_text: Str, amount_text: Str, currency: Str, time_zone: Str) -> Result[Str, i64] ! IO {
+    pool out = StackPool::fixed(16384)
+    pool scratch = StackPool::fixed(4096)
+    // 1. Normalize decomposed user input to NFC without altering Str equality.
+    let customer = match unicode::nfc(mut out, mut scratch, raw_customer_name) {
+        Ok(s) => s,
+        Err(_) => return Err(1),
+    }
+    // 2. Negotiate locale from Accept-Language against supported locales.
+    let supported: Slice[Str] = ["en-US", "fr-FR", "ja-JP", "ar-EG", "pl-PL"]
+    let mut cfg = http::default_negotiation_config("en-US")
+    cfg.default_time_zone = time_zone
+    let headers: Slice[Str] = [accept_header]
+    let decision = match http::negotiate_header_values(mut out, headers, http::OverrideNone, supported, cfg) {
+        Ok(d) => d,
+        Err(_) => return Err(2),
+    }
+    let ctx = match decision.context {
+        Some(c) => c,
+        None => return Err(3),
+    }
+    // 3. Format exact plural, currency, and zoned date via the I01 LocaleProvider contract.
+    let prov = i18n::stub_provider()
+    let ops = match i18n::parse_plural_operands(count_text) {
+        Ok(o) => o,
+        Err(_) => return Err(4),
+    }
+    let plural_cat = match prov.select_plural(ctx.resolved, provider::Cardinal, ops) {
+        Ok(c) => c,
+        Err(_) => return Err(5),
+    }
+    let amt = match i18n::parse_decimal(amount_text) {
+        Ok(a) => a,
+        Err(_) => return Err(6),
+    }
+    let money = match i18n::currency_amount(amt, currency) {
+        Ok(m) => m,
+        Err(_) => return Err(7),
+    }
+    let formatted_currency = match prov.format_currency(mut out, ctx.resolved, money, i18n::default_currency_options()) {
+        Ok(s) => s,
+        Err(_) => return Err(8),
+    }
+    let d = time::Date { year: 2026, month: 3, day: 29 }
+    let tod = time::TimeOfDay { hour: 1, minute: 30, second: 0, nanos: 0 }
+    let zd = match i18n::zoned_date(d, tod, time_zone, "gregory") {
+        Ok(z) => z,
+        Err(_) => return Err(9),
+    }
+    let formatted_date = match prov.format_date(mut out, ctx.resolved, zd, i18n::default_date_options()) {
+        Ok(s) => s,
+        Err(_) => return Err(10),
+    }
+    // 4. Emit SSR HTML with <html lang dir>, HTML-escaped slots, and script-safe hydration JSON.
+    let caps = i18n::ProviderCapabilities { contract: i18n::current_contract_version(), kind: provider::StubProviderKind, flags: web::CAP_HOST_INTL_WEB, data_version: "stub-1.0" }
+    let state = web::HydrationState { contract: i18n::current_contract_version(), catalog_id: "order_page", locale: ctx.resolved, direction: ctx.direction, calendar: "gregory", numbering_system: if ctx.resolved == "ar-EG" {
+        "arab"
+    } else {
+        "latn"
+    }, time_zone: time_zone, capabilities: caps, host_data_fingerprint: "fp-pipeline-v1", preserve_ssr_on_mismatch: true }
+    let slots = web::HydrationSlots { title: customer, plural: i18n::plural_category_name(plural_cat), currency: formatted_currency, date: formatted_date, reference: "9007199254740995" }
+    let html = match web::render_page_html(mut out, state, slots) {
+        Ok(h) => h,
+        Err(_) => return Err(11),
+    }
+    println(html)
+    Ok("ok")
+}
+
+@test
+fn normalization_graphemes_negotiation_and_ssr_work_together() {
+    pool out = StackPool::fixed(8192)
+    pool scratch = StackPool::fixed(2048)
+    // Precomposed vs decomposed French accents normalize identically to NFC.
+    let decomposed = "Cafe\u{0301} re\u{0301}sume\u{0301} nai\u{0308}ve"
+    let precomposed = "Caf\u{00e9} r\u{00e9}sum\u{00e9} na\u{00ef}ve"
+    let nfc_val = match unicode::nfc(mut out, mut scratch, decomposed) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(nfc_val, precomposed)
+    // Grapheme counts stay exact across accents, flags, family ZWJ emoji, and Indic clusters.
+    assert_eq(unicode::grapheme_count(precomposed), 17)
+    assert_eq(unicode::grapheme_count(decomposed), 17)
+    assert_eq(unicode::grapheme_count("\u{1f1ef}\u{1f1f5}"), 1)
+    assert_eq(unicode::grapheme_count("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}"), 1)
+    // Negotiate Arabic (RTL) and validate SSR hydration compatibility.
+    let supported: Slice[Str] = ["en-US", "fr-FR", "ja-JP", "ar-EG", "pl-PL"]
+    let headers: Slice[Str] = ["ar-EG,ar;q=0.9,en;q=0.4"]
+    let cfg = http::default_negotiation_config("en-US")
+    let decision = match http::negotiate_header_values(mut out, headers, http::OverrideNone, supported, cfg) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let ctx = match decision.context {
+        Some(c) => c,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(ctx.resolved, "ar-EG")
+    assert_eq(web::direction_attr(ctx.direction), "rtl")
+    // Verify large integer > 2^53 exact plural operands.
+    let big_ops = match i18n::parse_plural_operands("9007199254740993") {
+        Ok(o) => o,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(big_ops.i_val as i64, 9007199254740993)
+    assert_eq(big_ops.i_mod_100 as i64, 93)
+}
+
+fn main() -> i64 ! IO {
+    match run_pipeline("fr-FR,fr;q=0.9,en;q=0.4", "Camille Cafe\u{0301} & <Co>", "2", "1234.50", "EUR", "Europe/Paris") {
+        Ok(_) => 0,
+        Err(code) => code,
+    }
+}

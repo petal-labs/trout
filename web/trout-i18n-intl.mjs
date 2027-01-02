@@ -1423,3 +1423,149 @@ export function hydratePageIfPresent({ document, html, getAdapter, getCatalog, g
   const wasmBridge = typeof getWasmBridge === "function" ? getWasmBridge() : null;
   return hydratePage({ document: doc, adapter, catalog, wasmBridge });
 }
+
+/**
+ * Splits `text` into extended grapheme clusters using ECMA-402 `Intl.Segmenter`
+ * (lazy: constructs no segmenter until invoked).
+ */
+export function segmentGraphemes(locale, text, intl = globalThis.Intl) {
+  const s = String(text);
+  if (intl && typeof intl.Segmenter === "function") {
+    const seg = new intl.Segmenter(locale, { granularity: "grapheme" });
+    return [...seg.segment(s)].map((item) => ({
+      segment: item.segment,
+      start: item.index,
+      end: item.index + item.segment.length,
+    }));
+  }
+  // Fallback when Intl.Segmenter is absent: code-point boundaries (never splits surrogate pairs).
+  const out = [];
+  let idx = 0;
+  for (const ch of s) {
+    out.push({ segment: ch, start: idx, end: idx + ch.length });
+    idx += ch.length;
+  }
+  return out;
+}
+
+/**
+ * Returns sorted valid UTF-16 grapheme cluster boundary offsets `[0, ..., text.length]`.
+ */
+export function graphemeBoundaries(locale, text, intl = globalThis.Intl) {
+  const s = String(text);
+  const clusters = segmentGraphemes(locale, s, intl);
+  const bounds = [0];
+  for (const c of clusters) {
+    bounds.push(c.end);
+  }
+  return bounds;
+}
+
+/**
+ * Snaps an arbitrary UTF-16 offset to a valid grapheme boundary so caret, selection,
+ * and IME composition spans never bisect surrogate pairs, combining marks, ZWJ emoji,
+ * regional-indicator flags, or Indic clusters.
+ */
+export function snapOffsetToGrapheme(locale, text, utf16Offset, bias = "floor", intl = globalThis.Intl) {
+  const s = String(text);
+  const clamped = Math.max(0, Math.min(s.length, Math.trunc(Number(utf16Offset) || 0)));
+  const bounds = graphemeBoundaries(locale, s, intl);
+  let lo = 0;
+  let hi = s.length;
+  for (const b of bounds) {
+    if (b === clamped) return b;
+    if (b < clamped) lo = b;
+    if (b > clamped) {
+      hi = b;
+      break;
+    }
+  }
+  return bias === "ceil" ? hi : lo;
+}
+
+/**
+ * Moves a text caret by `delta` extended grapheme clusters (negative = backward,
+ * positive = forward) starting from `utf16Offset`.
+ */
+export function moveCaretByGrapheme(locale, text, utf16Offset, delta, intl = globalThis.Intl) {
+  const s = String(text);
+  const bounds = graphemeBoundaries(locale, s, intl);
+  const snapped = snapOffsetToGrapheme(locale, s, utf16Offset, delta > 0 ? "ceil" : "floor", intl);
+  const idx = bounds.indexOf(snapped);
+  const nextIdx = Math.max(0, Math.min(bounds.length - 1, idx + Math.trunc(delta)));
+  return bounds[nextIdx];
+}
+
+/**
+ * Clamps a selection or IME composition `[anchor, focus]` pair to valid extended
+ * grapheme cluster boundaries.
+ */
+export function clampSelectionToGraphemes(locale, text, anchor, focus, intl = globalThis.Intl) {
+  const a = snapOffsetToGrapheme(locale, text, anchor, "floor", intl);
+  const f = snapOffsetToGrapheme(locale, text, focus, focus >= anchor ? "ceil" : "floor", intl);
+  return Object.freeze({
+    anchor: a,
+    focus: f,
+    start: Math.min(a, f),
+    end: Math.max(a, f),
+    selectedText: String(text).slice(Math.min(a, f), Math.max(a, f)),
+  });
+}
+
+/**
+ * Locale-aware line wrapper supporting both space-delimited scripts and unspaced
+ * CJK / Japanese text via `Intl.Segmenter` word + grapheme fallback.
+ *
+ * Fixes the space-only `text.split(" ")` overflow defect on unspaced Japanese text
+ * without splitting surrogate pairs or extended grapheme clusters.
+ */
+export function wrapTextLocaleAware(locale, text, widthOf, maxW, intl = globalThis.Intl) {
+  const s = String(text);
+  if (!(maxW > 0) || widthOf(s) <= maxW + 0.01) {
+    return [s];
+  }
+  let tokens;
+  if (intl && typeof intl.Segmenter === "function") {
+    const wordSeg = new intl.Segmenter(locale, { granularity: "word" });
+    tokens = [...wordSeg.segment(s)].map((seg) => seg.segment);
+  } else {
+    tokens = segmentGraphemes(locale, s, intl).map((g) => g.segment);
+  }
+
+  const lines = [];
+  let cur = "";
+  for (const rawTok of tokens) {
+    // Skip leading ASCII spaces when starting a fresh wrapped line.
+    const tok = cur.length === 0 ? rawTok.replace(/^ +/, "") : rawTok;
+    if (tok.length === 0) continue;
+    const candidate = cur + tok;
+    if (widthOf(candidate) <= maxW + 0.01) {
+      cur = candidate;
+      continue;
+    }
+    if (cur.length > 0) {
+      lines.push(cur.replace(/ +$/, ""));
+      cur = tok.replace(/^ +/, "");
+      if (widthOf(cur) <= maxW + 0.01) {
+        continue;
+      }
+    }
+    // Single token wider than maxW (e.g. long unspaced word or narrow container):
+    // break cleanly on extended grapheme cluster boundaries.
+    const clusters = segmentGraphemes(locale, cur || tok, intl).map((g) => g.segment);
+    cur = "";
+    for (const g of clusters) {
+      if (cur.length > 0 && widthOf(cur + g) > maxW + 0.01) {
+        lines.push(cur);
+        cur = g;
+      } else {
+        cur += g;
+      }
+    }
+  }
+  if (cur.length > 0 || lines.length === 0) {
+    lines.push(cur.replace(/ +$/, ""));
+  }
+  return lines;
+}
+
