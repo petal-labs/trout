@@ -84,7 +84,7 @@ If a function does keep the value, the error names the value, its pool, the func
 main.tr:14:22: main: pool-backed value `s` escapes its owner's lexical scope: it belongs to pool `inner`, and `put` keeps it in `k`, which lives longer
 ```
 
-To fix it, copy the value into the longer-lived pool first, for example with `Str::from_lit(mut p, s)`. `HashMap::insert` keeps the key you pass, also when it replaces a value.
+To fix it, copy the value into the longer-lived pool first, for example with `Str::from_lit(mut p, s)`. `HashMap::insert` keeps the key you pass, also when it replaces a value. `HashMap::update` doesn't.
 
 `trout check` and your editor report this as `E0323`, and `trout build`, `run` and `test` stop on it.
 

@@ -1,6 +1,6 @@
 //! A linear handle has one owner. Passing it by value transfers ownership, while a
 //! borrowed function parameter can only be reborrowed.
-use crate::checker::{CallableSigs, CheckDiagnostic};
+use crate::checker::{CallableSigs, CheckDiagnostic, named};
 use std::collections::BTreeMap;
 use trout_syntax::{ast::*, span::Span};
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,6 +30,20 @@ impl Lin {
     }
 }
 type Locals = BTreeMap<String, State>;
+
+/// The names whose state differs, as the end of a message.
+fn changed(after: &Locals, before: &Locals) -> String {
+    let names: Vec<_> = after
+        .iter()
+        .filter(|(name, state)| before.get(*name).is_some_and(|old| old != *state))
+        .map(|(name, _)| format!("`{name}`"))
+        .collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(": {}", names.join(", "))
+}
+
 pub fn linear_handle(name: &str) -> bool {
     matches!(
         name,
@@ -291,9 +305,15 @@ impl Check<'_> {
                         State::Owned | State::Borrowed | State::Moved => Lin::Handle,
                     };
                     if *s == State::Moved {
-                        self.fail(e.span, "use after move of a linear handle");
+                        self.fail(
+                            e.span,
+                            &format!("use after move of a linear handle{}", named(e)),
+                        );
                     } else if take && matches!(*s, State::Borrowed | State::BorrowedGroup) {
-                        self.fail(e.span, "cannot move a borrowed handle");
+                        self.fail(
+                            e.span,
+                            &format!("cannot move a borrowed handle{}", named(e)),
+                        );
                     } else if take {
                         *s = State::Moved;
                     }
@@ -513,7 +533,10 @@ impl Check<'_> {
                         if !allowed_param {
                             self.fail(
                                 a.span,
-                                "linear handle requires a declared resource parameter",
+                                &format!(
+                                    "linear handle requires a declared resource parameter{}",
+                                    named(&a.expr)
+                                ),
                             );
                         }
                         if r == Lin::Handle
@@ -552,7 +575,10 @@ impl Check<'_> {
                 {
                     self.fail(
                         e.span,
-                        "resource representation is private to its standard module",
+                        &format!(
+                            "resource representation is private to its standard module{}",
+                            named(e)
+                        ),
                     );
                 }
             }
@@ -659,20 +685,30 @@ impl Check<'_> {
                 let before = env.clone();
                 self.block(body, env, false);
                 if *env != before {
-                    self.fail(e.span, "a loop may move a handle more than once");
+                    let moved = changed(env, &before);
+                    self.fail(
+                        e.span,
+                        &format!("a loop may move a handle more than once{moved}"),
+                    );
                 }
             }
             ExprKind::Tuple(es) | ExprKind::ArrayLit(es) => {
                 for x in es {
                     if self.expr(x, env, true).is_linear() {
-                        self.fail(x.span, "handle ownership must remain explicit");
+                        self.fail(
+                            x.span,
+                            &format!("handle ownership must remain explicit{}", named(x)),
+                        );
                     }
                 }
             }
             ExprKind::Await(x) => return self.expr(x, env, take),
             ExprKind::Unary { expr: x, .. } | ExprKind::Cast { expr: x, .. } | ExprKind::Old(x) => {
                 if self.expr(x, env, false).is_linear() {
-                    self.fail(e.span, "linear handle used as a scalar");
+                    self.fail(
+                        e.span,
+                        &format!("linear handle used as a scalar{}", named(x)),
+                    );
                 }
             }
             ExprKind::Binary { lhs, rhs, .. } => {
@@ -683,7 +719,11 @@ impl Check<'_> {
                 let mut closed = env.clone();
                 self.expr(body, &mut closed, false);
                 if closed != *env {
-                    self.fail(e.span, "callback cannot move a captured handle");
+                    let moved = changed(&closed, env);
+                    self.fail(
+                        e.span,
+                        &format!("callback cannot move a captured handle{moved}"),
+                    );
                 }
             }
             ExprKind::Bracket { target, items } => {

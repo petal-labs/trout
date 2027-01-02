@@ -22,8 +22,8 @@ pub struct Stats @p {
     pub too_long: i64,
     pub other_paths: i64,
     classes: Slice[i64],
+    /// How often each path was requested.
     paths: collections::HashMap[Str, i64],
-    counts: Slice[i64],
 }
 
 /// The position of a status code's class: 0 for 1xx up to 4 for 5xx. Any number has one.
@@ -94,8 +94,7 @@ pub fn parse_line(line: Str) -> Option[Entry] {
 pub fn empty(mut p: @stack) -> Result[Stats, PoolFull] @p ! Alloc(p) {
     let classes = p.try_alloc_slice[i64](CLASSES, 0)?
     let paths = collections::hash_map[Str, i64](mut p, MAX_PATHS)?
-    let counts = p.try_alloc_slice[i64](MAX_PATHS, 0)?
-    Ok(Stats { requests: 0, bytes: 0, malformed: 0, not_text: 0, too_long: 0, other_paths: 0, classes: classes, paths: paths, counts: counts })
+    Ok(Stats { requests: 0, bytes: 0, malformed: 0, not_text: 0, too_long: 0, other_paths: 0, classes: classes, paths: paths })
 }
 
 impl Stats {
@@ -106,36 +105,25 @@ impl Stats {
         let class = class_of(entry.status)
         let mut classes = self.classes
         let _ = core::set(mut classes, class, self.class_count(class) + 1)
-        let index = match self.paths.get(entry.path) {
-            Some(i) => i,
+        match self.paths.get(entry.path) {
+            Some(n) => {
+                let _ = self.paths.update(entry.path, n + 1)
+            },
             None => match Str::from_lit(mut keys, entry.path) {
                 Ok(key) => {
-                    let next = self.paths.len()
-                    if !self.paths.insert(key, next) {
+                    if !self.paths.insert(key, 1) {
                         self.other_paths += 1
-                        return
                     }
-                    next
                 },
                 Err(_) => {
                     self.other_paths += 1
-                    return
                 },
             },
         }
-        let mut counts = self.counts
-        let _ = core::set(mut counts, index, self.path_requests(index) + 1)
     }
 
     pub fn class_count(self, index: i64) -> i64 {
         match core::get(self.classes, index) {
-            Some(n) => n,
-            None => 0,
-        }
-    }
-
-    fn path_requests(self, index: i64) -> i64 {
-        match core::get(self.counts, index) {
             Some(n) => n,
             None => 0,
         }
@@ -150,7 +138,7 @@ impl Stats {
         let mut best = p.try_alloc_slice[(Str, i64)](limit, ("", 0))?
         for slot in 0..self.paths.capacity() {
             let mut item = match self.paths.entry(slot) {
-                Some((path, index)) => (path, self.path_requests(index)),
+                Some(pair) => pair,
                 None => continue,
             }
             for i in 0..best.len {

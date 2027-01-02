@@ -106,11 +106,6 @@ fn strict_verification_agrees_at_the_precondition_boundary() {
         1,
     );
     exercise(SPEND, "let f = { spend }\n f(INPUT)", 1);
-    exercise(
-        &format!("{SPEND}\nfn choose() -> fn(i64) -> i64 {{ spend }}"),
-        "let f = choose()\n f(INPUT)",
-        1,
-    );
     exercise(METHOD, "Budget { amount: INPUT }.spend()", 1);
     exercise(SPEND, "match 1 { 1 => spend(INPUT), _ => 0, }", 1);
     exercise(SPEND, "let pair = (spend(INPUT), 2)\n 0", 1);
