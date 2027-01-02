@@ -702,19 +702,19 @@ impl provider::LocaleProvider for StubProvider {
                     return Ok(provider::PluralOther)
                 }
                 if tag::eq_ignore_ascii_case(lang, "ar") {
-                    if !operands.i_overflows_u64 && operands.i_val == 0 && operands.t == 0 {
+                    if !operands.i_overflows_u64 && operands.i_val == 0 && operands.w == 0 {
                         return Ok(provider::PluralZero)
                     }
-                    if !operands.i_overflows_u64 && operands.i_val == 1 && operands.t == 0 {
+                    if !operands.i_overflows_u64 && operands.i_val == 1 && operands.w == 0 {
                         return Ok(provider::PluralOne)
                     }
-                    if !operands.i_overflows_u64 && operands.i_val == 2 && operands.t == 0 {
+                    if !operands.i_overflows_u64 && operands.i_val == 2 && operands.w == 0 {
                         return Ok(provider::PluralTwo)
                     }
-                    if operands.t == 0 && m100 >= 3 && m100 <= 10 {
+                    if operands.w == 0 && m100 >= 3 && m100 <= 10 {
                         return Ok(provider::PluralFew)
                     }
-                    if operands.t == 0 && m100 >= 11 && m100 <= 99 {
+                    if operands.w == 0 && m100 >= 11 && m100 <= 99 {
                         return Ok(provider::PluralMany)
                     }
                     return Ok(provider::PluralOther)

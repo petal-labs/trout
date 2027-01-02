@@ -1,0 +1,22 @@
+{
+  "locale": "pl-PL",
+  "messages": {
+    "greeting.simple": {
+      "text": "Czesc {{literal}}"
+    },
+    "welcome.title": {
+      "text": "Witaj, {name}!"
+    },
+    "cart.items": {
+      "plural": {
+        "selector": "count",
+        "cases": {
+          "one": "pl:one({count}, {total})",
+          "few": "pl:few({count}, {total})",
+          "many": "pl:many({count}, {total})",
+          "other": "pl:other({count}, {total})"
+        }
+      }
+    }
+  }
+}
