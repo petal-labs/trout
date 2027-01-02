@@ -446,6 +446,7 @@ fn canonical_top_item(item: &TopItem) -> String {
     let sf = SourceFile {
         origin: None,
         unbound_values: None,
+        local_values: Default::default(),
         lock_reads: Default::default(),
         std_module: None,
         bundled_std: false,

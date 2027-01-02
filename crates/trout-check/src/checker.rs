@@ -30,7 +30,32 @@ pub struct CheckDiagnostic {
     pub span: Span,
 }
 
-fn set_file(diagnostics: &mut [CheckDiagnostic], file: usize) {
+/// `: `name`` for a value that has a short source name, as the end of a message.
+pub(crate) fn named(e: &Expr) -> String {
+    fn name(e: &Expr) -> Option<String> {
+        match &e.kind {
+            ExprKind::Ident(n) => Some(n.clone()),
+            ExprKind::SelfRef => Some("self".into()),
+            ExprKind::Grouped(x) | ExprKind::Try(x) | ExprKind::Await(x) => name(x),
+            ExprKind::Field { target, name: f } => Some(format!("{}.{f}", name(target)?)),
+            ExprKind::Path(p) => Some(p.display_str()),
+            ExprKind::Call { callee, .. } => Some(format!("{}(...)", name(callee)?)),
+            _ => None,
+        }
+    }
+    name(e).map_or_else(String::new, |n| format!(": `{}`", source_name(&n)))
+}
+
+/// A linked name such as `std__fs__open` as the path `fs::open`.
+pub fn source_name(name: &str) -> String {
+    match name.split_once("__") {
+        Some(("std" | "pkg", path)) => path.replace("__", "::"),
+        _ => name.to_string(),
+    }
+}
+
+/// Records which file the diagnostics are in, unless they already say.
+pub(crate) fn set_file(diagnostics: &mut [CheckDiagnostic], file: usize) {
     for d in diagnostics {
         d.file.get_or_insert(file);
     }
@@ -111,7 +136,7 @@ pub fn check_workspace_with_policy(
     // 0. Report unauthorized transitive capability widening and declarative [ffi] descriptors
     for w in &pkg_policy.widening_violations {
         diagnostics.push(CheckDiagnostic {
-file: None,
+            file: None,
             code: "E0317",
             severity: "error",
             symbol: format!("{}->{}", w.requester, w.target),
@@ -136,7 +161,7 @@ file: None,
             });
             if !dp.trusted_ffi {
                 diagnostics.push(CheckDiagnostic {
-file: None,
+                    file: None,
                     code: "L0102",
                     severity: "error",
                     symbol: sym,
@@ -363,7 +388,7 @@ file: None,
                         if is_dep && let Some(dp) = dep_pol {
                             if !dp.trusted_ffi {
                                 diagnostics.push(CheckDiagnostic {
-file: None,
+                                    file: None,
                                     code: "L0102",
                                     severity: "error",
                                     symbol: audit_sym.clone(),
@@ -376,7 +401,7 @@ file: None,
                             }
                             if !dp.allow_effects.contains("FFI") {
                                 diagnostics.push(CheckDiagnostic {
-file: None,
+                                    file: None,
                                     code: "E0317",
                                     severity: "error",
                                     symbol: audit_sym.clone(),
@@ -397,7 +422,7 @@ file: None,
                             && !dep_pol.is_some_and(|d| d.trusted_ffi)
                         {
                             diagnostics.push(CheckDiagnostic {
-file: None,
+                                file: None,
                                 code: "L0102",
                                 severity: "error",
                                 symbol: sig.name.clone(),
@@ -434,6 +459,7 @@ file: None,
     );
     crate::test_refs::check(files, &mut diagnostics);
     crate::duplicates::check(files, &mut diagnostics);
+    crate::stored_functions::check(files, &mut diagnostics);
     for s in &struct_decls {
         let info = compute_struct_layout(s, &struct_layouts);
         struct_layouts.insert(s.name.clone(), info);
@@ -476,7 +502,7 @@ file: None,
                             && !dp.trusted_unverified
                         {
                             diagnostics.push(CheckDiagnostic {
-file: None,
+                                file: None,
                                 code: "L0102",
                                 severity: "error",
                                 symbol: pretty.clone(),
@@ -544,7 +570,7 @@ file: None,
                                     && !dp.trusted_unverified
                                 {
                                     diagnostics.push(CheckDiagnostic {
-file: None,
+                                        file: None,
                                         code: "L0102",
                                         severity: "error",
                                         symbol: pretty.clone(),
@@ -584,6 +610,7 @@ file: None,
             .filter(|p| pkg_policy.packages.get(*p).is_some_and(|d| d.is_dependency))
             .map(str::to_string);
         let audit_start = trust_audit.len();
+        let found = diagnostics.len();
 
         check_fn_decl(
             qname,
@@ -599,6 +626,7 @@ file: None,
             &mut diagnostics,
             &mut trust_audit,
         );
+        set_file(&mut diagnostics[found..], file_idx);
         for entry in &mut trust_audit[audit_start..] {
             entry.package = owner.clone();
         }
@@ -665,6 +693,14 @@ file: None,
         surface.clear();
     }
 
+    // Only manifest problems have no place in a source file.
+    debug_assert!(
+        diagnostics.iter().all(|d| {
+            let manifest = d.span == Span::default() && matches!(d.code, "E0317" | "L0102");
+            manifest || d.file.is_some() && d.span != Span::default()
+        }),
+        "a diagnostic has no position: {diagnostics:?}"
+    );
     CheckOutput {
         diagnostics,
         surface,
@@ -684,7 +720,7 @@ fn check_dep_declared_effects(
     for eff in effects {
         if TroutManifest::is_ambient_effect(&eff.name) && !dp.allow_effects.contains(&eff.name) {
             diagnostics.push(CheckDiagnostic {
-file: None,
+                file: None,
                 code: "E0317",
                 severity: "error",
                 symbol: symbol.to_string(),
@@ -714,7 +750,7 @@ fn check_dep_fn_capabilities(
             && reported.insert(eff.name.clone())
         {
             diagnostics.push(CheckDiagnostic {
-file: None,
+                file: None,
                 code: "E0317",
                 severity: "error",
                 symbol: symbol.to_string(),
@@ -786,7 +822,7 @@ file: None,
         for (eff, sp) in needed {
             if !dp.allow_effects.contains(eff) && reported.insert(eff.to_string()) {
                 diagnostics.push(CheckDiagnostic {
-file: None,
+                    file: None,
                     code: "E0317",
                     severity: "error",
                     symbol: symbol.to_string(),
@@ -973,14 +1009,18 @@ impl CallableSigs {
     /// Refuses (E0216) a rewritten method call whose key names no method on that type,
     /// so no later check can pass by finding no signature for it.
     fn check_rewritten_calls(&self, files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>) {
-        for f in files.iter().flat_map(visit::functions) {
+        let functions = files
+            .iter()
+            .enumerate()
+            .flat_map(|(i, file)| visit::functions(file).into_iter().map(move |f| (i, f)));
+        for (file_idx, f) in functions {
             let mut scan = |e: &Expr| {
                 if let Some(key) = generic_method_key(e)
                     && !self.generic_methods.contains_key(key)
                     && !self.bracketed_methods.contains_key(key)
                 {
                     diagnostics.push(CheckDiagnostic {
-                        file: None,
+                        file: Some(file_idx),
                         code: "E0216",
                         severity: "error",
                         symbol: f.sig.name.clone(),
@@ -1163,7 +1203,7 @@ fn check_fn_decl(
             let has_async = g.bounds.iter().any(|b| b.last_ident() == "Async");
             if has_sync && has_async {
                 diagnostics.push(CheckDiagnostic {
-file: None,
+                    file: None,
                     code: "E0313",
                     severity: "error",
                     symbol: qname.to_string(),
@@ -1672,7 +1712,7 @@ struct PendingVariant {
     candidates: Vec<String>,
 }
 
-impl CallChecker<'_> {
+impl<'a> CallChecker<'a> {
     /// Holds a bare variant use that several enums declare until an expected type settles it.
     fn note_bare_variant(&mut self, span: Span, name: &str) {
         let candidates = self.index.variant_candidates(name, self.std_code);
@@ -1908,7 +1948,7 @@ impl CallChecker<'_> {
                 .collect::<Vec<_>>()
                 .join(" or ");
             self.diagnostics.push(CheckDiagnostic {
-file: None,
+                file: None,
                 code: "E0180",
                 severity: "error",
                 symbol: self.symbol.into(),
@@ -2147,6 +2187,90 @@ file: None,
         }
     }
 
+    /// The functions called `name` in the bounds of a type parameter, each with its spec.
+    fn bound_functions(
+        &self,
+        parameter: &str,
+        name: &str,
+        receiver: bool,
+    ) -> Option<Vec<(&'a SpecDecl, &'a FnSig)>> {
+        let param = self
+            .generics
+            .iter()
+            .find(|g| !g.is_effect && g.name == parameter)?;
+        let specs = param
+            .bounds
+            .iter()
+            .filter_map(|p| self.index.specs.get(&p.owner_key()).copied());
+        let functions = specs.flat_map(|spec| {
+            spec.members.iter().filter_map(move |m| match &m.kind {
+                SpecMemberKind::FnSig(sig)
+                    if sig.name == name && crate::callable_keys::has_receiver(sig) == receiver =>
+                {
+                    Some((spec, sig))
+                }
+                _ => None,
+            })
+        });
+        Some(functions.collect())
+    }
+
+    /// `A::name(...)`, where `A` is a type parameter: the one function its bounds declare.
+    fn bounded_static(
+        &mut self,
+        call_span: Span,
+        path: &Path,
+        args: &[CallArg],
+    ) -> Result<Option<Option<ValueType>>, String> {
+        let [parameter, name] = path.segments.as_slice() else {
+            return Ok(None);
+        };
+        let (parameter, name) = (&parameter.name, &name.name);
+        let Some(found) = self.bound_functions(parameter, name, false) else {
+            return Ok(None);
+        };
+        let sig = match found.as_slice() {
+            [(_, sig)] => *sig,
+            [] => {
+                return Err(format!(
+                    "no bound of `{parameter}` declares a function `{name}` without `self`"
+                ));
+            }
+            [(a, _), (b, _), ..] => {
+                return Err(format!(
+                    "`{parameter}::{name}` is ambiguous: both `{}` and `{}` declare it",
+                    source_name(&a.path.display_str()),
+                    source_name(&b.path.display_str())
+                ));
+            }
+        };
+        let modes = sig.params.iter().map(|p| match p {
+            Param::Named { mode, .. } | Param::Receiver { mode, .. } => mode,
+        });
+        if sig.params.len() != args.len() {
+            return Err(format!(
+                "`{parameter}::{name}` expects {} arguments, got {}",
+                sig.params.len(),
+                args.len()
+            ));
+        }
+        if !modes.copied().eq(args.iter().map(|a| a.mode)) {
+            return Err(format!(
+                "`{parameter}::{name}` requires its declared argument passing modes"
+            ));
+        }
+        let own = ValueType::named(parameter);
+        let (resolved, result) = self.bounded_call(&own, sig, std::iter::empty());
+        let bindings = BTreeMap::from([("Self".into(), own)]);
+        self.expect_args(&sig.params, args, &bindings);
+        if sig.ret_type.is_none() {
+            self.unit_calls.insert(call_span);
+        }
+        self.resolved_calls
+            .insert((self.file_idx, call_span), resolved);
+        Ok(Some(result))
+    }
+
     /// Calls through a type parameter resolve against its declared spec. A concrete
     /// instantiation imports its implementation's effects at that call site.
     fn bounded_method(
@@ -2154,24 +2278,18 @@ file: None,
         receiver: &ValueType,
         name: &str,
     ) -> Option<(ResolvedCall, Option<ValueType>)> {
-        let param = self
-            .generics
-            .iter()
-            .find(|g| !g.is_effect && g.name == receiver.name)?;
-        let mut methods = param
-            .bounds
-            .iter()
-            .filter_map(|p| self.index.specs.get(&p.owner_key()))
-            .flat_map(|spec| &spec.members)
-            .filter_map(|m| match &m.kind {
-                SpecMemberKind::FnSig(sig)
-                    if sig.name == name && crate::callable_keys::has_receiver(sig) =>
-                {
-                    Some(sig)
-                }
-                _ => None,
-            });
+        let found = self.bound_functions(&receiver.name, name, true)?;
+        let mut methods = found.into_iter().map(|(_, sig)| sig);
         let sig = methods.next()?;
+        Some(self.bounded_call(receiver, sig, methods))
+    }
+
+    fn bounded_call<'m>(
+        &self,
+        receiver: &ValueType,
+        sig: &'m FnSig,
+        methods: impl Iterator<Item = &'m FnSig>,
+    ) -> (ResolvedCall, Option<ValueType>) {
         let bindings = BTreeMap::from([("Self".into(), receiver.clone())]);
         let result = sig
             .ret_type
@@ -2199,7 +2317,7 @@ file: None,
                 .ret_type
                 .as_ref()
                 .is_some_and(crate::bytes_freeze::is_bytes_or_writer_type);
-        Some((
+        (
             ResolvedCall {
                 method: Some(ResolvedMethod {
                     signature: sig.clone(),
@@ -2209,7 +2327,7 @@ file: None,
                 effects: effects.into_iter().collect(),
             },
             result,
-        ))
+        )
     }
     fn call(
         &mut self,
@@ -2245,6 +2363,9 @@ file: None,
         let name = match &target.kind {
             ExprKind::Ident(n) if !self.locals.contains_key(n) => n.clone(),
             ExprKind::Path(p) => {
+                if let Some(result) = self.bounded_static(call_span, p, args)? {
+                    return Ok(result);
+                }
                 // The shared resolver says which static or top-level function a path
                 // names. A path that names no static but spells a method is a malformed
                 // call, whatever else has the method's name.
@@ -2530,11 +2651,12 @@ file: None,
                 };
                 for m in &spec.members {
                     if let SpecMemberKind::FnSig(msig) = &m.kind
-                        && crate::callable_keys::has_receiver(msig)
-                        && let Some(impl_decl) = self
-                            .index
-                            .functions
-                            .get(&format!("{}::{}", t.name, msig.name))
+                        && let key = format!("{}::{}", t.name, msig.name)
+                        && let Some(impl_decl) = if crate::callable_keys::has_receiver(msig) {
+                            self.index.functions.get(&key)
+                        } else {
+                            self.index.statics.get(&key)
+                        }
                     {
                         push_sig_effects(impl_decl.sig, &mut resolved.effects);
                     }
@@ -2752,7 +2874,7 @@ impl visit::VisitMut for CallChecker<'_> {
                     if lhs_unit || self.is_unit_expr(rhs) {
                         let side = if lhs_unit { "left" } else { "right" };
                         self.diagnostics.push(CheckDiagnostic {
-file: None,
+                            file: None,
                             code: "E0181",
                             severity: "error",
                             symbol: self.symbol.into(),
@@ -2923,7 +3045,7 @@ file: None,
                             "the value of this negation is discarded"
                         };
                         self.diagnostics.push(CheckDiagnostic {
-file: None,
+                            file: None,
                             code: "E0182",
                             severity: "error",
                             symbol: self.symbol.into(),
@@ -2950,7 +3072,7 @@ file: None,
                 && is_pure_value(prev)
             {
                 self.diagnostics.push(CheckDiagnostic {
-file: None,
+                    file: None,
                     code: "E0182",
                     severity: "error",
                     symbol: self.symbol.into(),
@@ -3332,7 +3454,7 @@ fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
                 for (r2, m2, sp2) in all_roots.iter().skip(i + 1) {
                     if (*m1 == ParamMode::Mut || *m2 == ParamMode::Mut) && paths_overlap(r1, r2) {
                         ctx.diagnostics.push(CheckDiagnostic {
-file: None,
+                            file: None,
                             code: "E0304",
                             severity: "error",
                             symbol: ctx.qname.to_string(),
@@ -3398,7 +3520,7 @@ file: None,
                     && origin_path != &recv_path
                 {
                     ctx.diagnostics.push(CheckDiagnostic {
-file: None,
+                        file: None,
                         code: "E0215",
                         severity: "error",
                         symbol: ctx.qname.to_string(),
@@ -3445,7 +3567,7 @@ file: None,
                             });
                         } else if !ctx.has_async_effect {
                             ctx.diagnostics.push(CheckDiagnostic {
-file: None,
+                                file: None,
                                 code: "E0315",
                                 severity: "error",
                                 symbol: ctx.qname.to_string(),
@@ -3494,7 +3616,7 @@ file: None,
                 });
                 if ctx.opts.strict_verify && !approved {
                     ctx.diagnostics.push(CheckDiagnostic {
-file: None,
+                        file: None,
                         code: "V0301",
                         severity: "error",
                         symbol: display_pkg_symbol(ctx.qname, None),
@@ -3609,7 +3731,7 @@ fn verify_pool_alloc_access(pool_name: &str, span: Span, ctx: &mut FnCheckCtx<'_
     if let Some(&mode) = ctx.stack_pools.get(root_pool) {
         if mode != ParamMode::Mut {
             ctx.diagnostics.push(CheckDiagnostic {
-file: None,
+                file: None,
                 code: "E0310",
                 severity: "error",
                 symbol: ctx.qname.to_string(),
@@ -3621,7 +3743,7 @@ file: None,
         }
         if !ctx.declared_allocs.contains(root_pool) {
             ctx.diagnostics.push(CheckDiagnostic {
-file: None,
+                file: None,
                 code: "E0311",
                 severity: "error",
                 symbol: ctx.qname.to_string(),
@@ -3769,7 +3891,7 @@ fn collect_mut_pool_args(
             paths_overlap(root, path) && (*m != ParamMode::In || *mode != ParamMode::In)
         }) {
             ctx.diagnostics.push(CheckDiagnostic {
-file: None,
+                file: None,
                 code: "E0305", severity: "error", symbol: ctx.qname.to_string(),
                 message: format!("concurrent sibling tasks require disjoint mutable arguments: `{prior}` overlaps `{root}`"),
                 span: previous.merge(*span),
@@ -3946,7 +4068,7 @@ fn scan_non_executable_expr(
                 && ghost_names.contains(name)
             {
                 diagnostics.push(CheckDiagnostic {
-file: None,
+                    file: None,
                     code: "V0302",
                     severity: "error",
                     symbol: symbol.to_string(),
@@ -3987,7 +4109,7 @@ file: None,
                 }
             ) {
                 diagnostics.push(CheckDiagnostic {
-file: None,
+                    file: None,
                     code: "V0302",
                     severity: "error",
                     symbol: symbol.to_string(),
@@ -4157,6 +4279,7 @@ fn build_surface_fn(prefix: &str, sig: &FnSig, is_verified: bool, is_ghost: bool
     let mut dummy_file = SourceFile {
         origin: None,
         unbound_values: None,
+        local_values: Default::default(),
         lock_reads: Default::default(),
         std_module: None,
         bundled_std: false,

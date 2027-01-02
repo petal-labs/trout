@@ -24,6 +24,7 @@
   "check": [
     {
       "code": "string",
+      "location": "string",
       "message": "string",
       "severity": "string",
       "symbol": "string"

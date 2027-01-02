@@ -224,6 +224,14 @@ An async method called through `dyn` inside a spawned task suspends that task, a
 
 The arms of a `match` must cover every value of the matched type, at any nesting depth (`E0326`). Number patterns never cover every number, so such a match needs `_` or a name.
 
+### 1.12 Function values and functions of a type parameter
+
+A value of type `fn(T) -> U` can be a parameter, and a caller can pass a named function, a closure or another function parameter. A `let` can name a closure. A function can't be stored: not in a field, an enum payload, a collection, a constant or a type alias, and not as a return value (`E0327`). Store a `Box[dyn Spec]` instead.
+
+A spec can declare functions without `self`. In a function with the type parameter `A: Spec`, `A::f(x)` calls the `f` of the type that `A` stands for. If two bounds of `A` declare `f`, the call is ambiguous and rejected (`E0216`). Outside generic code, `Type::f(x)` names one implementation. `Spec::f(x)` also works as long as only one type implements it. Inside an `impl`, `Self` is the implementing type.
+
+A call to a method proves the method's `req` and can then use its `ens`, including for the fields of a `mut self` receiver. When the method that runs isn't known, in a call through a type parameter or `dyn`, the contract is the one that the spec declares. It counts only if every implementation is verified.
+
 ---
 
 ## 2. Cross-OS Standalone Binary Linking (`trout build --bin --target`)

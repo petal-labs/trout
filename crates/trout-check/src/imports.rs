@@ -825,7 +825,9 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
             spec_scope: String::new(),
             local_member_reads: Default::default(),
             scoped_imports: None,
+            self_type: None,
             unbound_values: Default::default(),
+            local_values: Default::default(),
             lock_reads: Default::default(),
             references: Default::default(),
         };
@@ -853,6 +855,7 @@ pub(crate) fn workspace(units: &mut [BoundUnit]) -> Result<ResolutionMap, Manife
             }
         }
         u.ast.unbound_values = Some(binder.unbound_values);
+        u.ast.local_values = binder.local_values;
         let references = binder.references.into_inner();
         if !references.is_empty() {
             map.references.insert(u.path.clone(), references);
@@ -952,7 +955,9 @@ fn struct_aliases(
             spec_scope: String::new(),
             local_member_reads: Default::default(),
             scoped_imports: None,
+            self_type: None,
             unbound_values: Default::default(),
+            local_values: Default::default(),
             lock_reads: Default::default(),
             references: Default::default(),
             locals: BTreeSet::new(),
@@ -1014,7 +1019,10 @@ struct Bind<'a> {
     type_params: BTreeSet<String>,
     imports: &'a FileImports,
     scoped_imports: Option<&'a FileImports>,
+    /// What `Self` means in the current impl.
+    self_type: Option<TypeExpr>,
     unbound_values: BTreeSet<usize>,
+    local_values: BTreeSet<usize>,
     lock_reads: RefCell<Option<BTreeSet<LockRead>>>,
     dependencies: &'a BTreeMap<String, String>,
     references: RefCell<BTreeMap<(usize, usize), Reference>>,

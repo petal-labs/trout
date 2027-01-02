@@ -111,6 +111,13 @@ pub fn format_type(ty: &TypeExpr) -> String {
     formatter.out
 }
 
+/// Canonical expression spelling without source spans or trivia.
+pub fn format_expr(e: &Expr) -> String {
+    let mut formatter = Formatter::new();
+    formatter.fmt_expr(e);
+    formatter.out
+}
+
 /// From `start` to before the closing delimiter of `e`.
 fn inside(start: usize, e: &Expr) -> Span {
     Span::new(start, e.span.end.saturating_sub(1))

@@ -3,6 +3,14 @@ use super::*;
 
 impl Bind<'_> {
     fn ty(&mut self, t: &mut TypeExpr) -> Result<(), ManifestError> {
+        if let TypeKind::Named { path, args, .. } = &t.kind
+            && args.is_empty()
+            && matches!(path.segments.as_slice(), [s] if s.name == "Self")
+            && let Some(this) = &self.self_type
+        {
+            t.kind = this.kind.clone();
+            return Ok(());
+        }
         match &mut t.kind {
             TypeKind::Named { path, args, .. } => {
                 self.path(path, Space::Type)?;
@@ -32,6 +40,19 @@ impl Bind<'_> {
             }
         }
         Ok(())
+    }
+    /// Replaces a leading `Self` with the type that the current impl is for.
+    fn own_path(&self, p: &mut trout_syntax::ast::Path) -> bool {
+        if p.segments.first().is_some_and(|s| s.name == "Self")
+            && let Some(TypeExpr {
+                kind: TypeKind::Named { path, .. },
+                ..
+            }) = &self.self_type
+        {
+            p.segments.splice(..1, path.segments.iter().cloned());
+            return true;
+        }
+        false
     }
     fn clauses(&mut self, cs: &mut [ContractClause]) -> Result<(), ManifestError> {
         for c in cs {
@@ -212,8 +233,20 @@ impl Bind<'_> {
                         _ => continue,
                     };
                     self.check_import_collision("impl", name, Space::Value, member.span)?;
-                    self.member_scope.insert(name.clone(), d.path.clone());
+                    // Several types can implement the same spec function.
+                    let owner = match (&member.kind, &d.for_type) {
+                        (
+                            ImplMemberKind::Fn(_),
+                            Some(TypeExpr {
+                                kind: TypeKind::Named { path, .. },
+                                ..
+                            }),
+                        ) => path,
+                        _ => &d.path,
+                    };
+                    self.member_scope.insert(name.clone(), owner.clone());
                 }
+                self.self_type = Some(d.receiver_type());
                 for m in &mut d.members {
                     match &mut m.kind {
                         ImplMemberKind::Fn(f) | ImplMemberKind::GhostFn(f) => {
@@ -234,6 +267,7 @@ impl Bind<'_> {
                         }
                     }
                 }
+                self.self_type = None;
                 self.member_scope.clear();
                 self.spec_scope.clear();
             }
@@ -388,7 +422,9 @@ impl Bind<'_> {
     fn expr(&mut self, e: &mut Expr) -> Result<(), ManifestError> {
         match &mut e.kind {
             ExprKind::Path(p) => {
-                self.path(p, Space::Value)?;
+                if !self.own_path(p) {
+                    self.path(p, Space::Value)?;
+                }
                 if p.segments.len() == 1 {
                     e.kind = ExprKind::Ident(p.last_ident().into());
                 }
@@ -402,7 +438,9 @@ impl Bind<'_> {
                 {
                     return Err(error("standard symbols must be accessed through an import"));
                 }
-                if !self.locals.contains(n) {
+                if self.locals.contains(n) {
+                    self.local_values.insert(e.span.start);
+                } else {
                     let spec_member = self.local_spec_member(n, Space::Value, e.span);
                     if let Some(owner) = self.member_scope.get(n) {
                         let mut path = owner.clone();
@@ -551,7 +589,9 @@ impl Bind<'_> {
                 self.ty(ty)?;
             }
             ExprKind::StructLit { path, fields } => {
-                self.path(path, Space::Type)?;
+                if !self.own_path(path) {
+                    self.path(path, Space::Type)?;
+                }
                 // A v0.3 whole-millisecond literal predates the fractional field.
                 // Expand it before passing the same initializer to all consumers.
                 if self

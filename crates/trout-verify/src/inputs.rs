@@ -9,6 +9,11 @@ pub(super) struct Callees<'a> {
     files: &'a [SourceFile],
     direct: BTreeMap<String, Callee<'a>>,
     methods: BTreeMap<String, Callee<'a>>,
+    /// Functions as their spec declares them, as `Spec::name`. A call through a type
+    /// parameter or `dyn` can rely only on these contracts.
+    spec_members: BTreeMap<String, Callee<'a>>,
+    /// `Spec::name` of every implementation that no proof covers.
+    unproven: BTreeSet<String>,
     records: BTreeMap<String, &'a StructDecl>,
     projections: BTreeMap<&'a str, &'a str>,
     unit_variants: BTreeSet<String>,
@@ -43,17 +48,31 @@ impl<'a> Callees<'a> {
             }
         }
         for (name, &sig) in specs {
+            let declared = Callee {
+                owner: None,
+                spec_closure: None,
+                sig,
+                body: None,
+                inline: &[],
+            };
+            callees.spec_members.insert(name.clone(), declared);
             if !matches!(sig.params.first(), Some(Param::Receiver { .. })) {
-                callees.direct.insert(
-                    name.clone(),
-                    Callee {
-                        owner: None,
-                        spec_closure: None,
-                        sig,
-                        body: None,
-                        inline: &[],
-                    },
-                );
+                callees.direct.insert(name.clone(), declared);
+            }
+        }
+        for item in files.iter().flat_map(|f| &f.items) {
+            if let TopItemKind::Impl(imp) = &item.kind {
+                for m in &imp.members {
+                    if let ImplMemberKind::Fn(f) = &m.kind
+                        && item
+                            .attrs
+                            .iter()
+                            .chain(&m.attrs)
+                            .any(|a| a.name == "unverified")
+                    {
+                        callees.unproven.insert(member_key(&imp.path, &f.sig.name));
+                    }
+                }
             }
         }
         // As in MIR, a free function takes priority over a bare member alias.
@@ -121,7 +140,15 @@ impl<'a> Callees<'a> {
                                     .methods
                                     .insert(format!("{ty}::{}", sig.name), callee);
                             } else {
-                                callees.direct.insert(qname, callee);
+                                let path = callees.names.static_path(imp, &f.sig.name);
+                                let own = path
+                                    != trout_check::callable_keys::static_call_path(
+                                        imp,
+                                        &f.sig.name,
+                                    );
+                                callees
+                                    .direct
+                                    .insert(if own { path } else { qname }, callee);
                             }
                         }
                     }
@@ -207,7 +234,95 @@ impl<'a> Callees<'a> {
         name: &'b str,
     ) -> impl Iterator<Item = &'b Callee<'a>> {
         self.read("methods", name);
-        self.methods.values().filter(move |f| f.sig.name == name)
+        self.named(name)
+    }
+
+    fn named<'b>(&'b self, name: &'b str) -> impl Iterator<Item = &'b Callee<'a>> {
+        self.methods
+            .values()
+            .chain(self.spec_members.values())
+            .filter(move |f| f.sig.name == name)
+    }
+
+    /// The contract that `spec` declares for `name`, when every implementation is proven to
+    /// keep it.
+    pub(super) fn spec_member(&self, spec: &str, name: &str) -> Option<&Callee<'a>> {
+        let key = format!("{}::{name}", spec.replace('.', "::"));
+        self.read("spec", &key);
+        self.declared(&key)
+    }
+
+    fn declared(&self, key: &str) -> Option<&Callee<'a>> {
+        self.spec_members
+            .get(key)
+            .filter(|_| !self.unproven.contains(key))
+    }
+
+    /// The type whose method has this body.
+    pub(super) fn receiver_type(&self, body: &Block) -> Option<&str> {
+        let (key, _) = self
+            .methods
+            .iter()
+            .find(|(_, f)| f.body.is_some_and(|b| std::ptr::eq(b, body)))?;
+        self.read("method", key);
+        Some(key.rsplit_once("::")?.0)
+    }
+
+    /// Whether running `f` can lead back to `entry`. A contract is no evidence for a call
+    /// that is part of its own proof.
+    pub(super) fn reaches(&self, f: &Callee<'a>, entry: &Block) -> bool {
+        let mut seen: Vec<&Block> = Vec::new();
+        let mut pending: Vec<&Block> = f.body.into_iter().collect();
+        if f.body.is_none() {
+            pending.extend(self.methods_named(&f.sig.name).filter_map(|m| m.body));
+        }
+        while let Some(body) = pending.pop() {
+            if std::ptr::eq(body, entry) {
+                return true;
+            }
+            if seen.iter().any(|b| std::ptr::eq(*b, body)) {
+                continue;
+            }
+            seen.push(body);
+            trout_syntax::visit::block(body, &mut |e| {
+                let ExprKind::Call { callee, .. } = &e.kind else {
+                    return;
+                };
+                let (target, _) = vc_gen::structured::call_target(callee);
+                if let ExprKind::Field { name, .. } = &target.kind {
+                    pending.extend(self.methods_named(name).filter_map(|m| m.body));
+                } else if let Some(name) = vc_gen::direct_call_name(target) {
+                    match self.get(&name) {
+                        Some(f) => pending.extend(f.body),
+                        // `A::make`, where `A` is a type parameter.
+                        None => {
+                            let last = name.rsplit("::").next().unwrap_or(&name);
+                            pending.extend(self.implementations(last).filter_map(|m| m.body));
+                        }
+                    }
+                }
+            });
+        }
+        false
+    }
+
+    /// Receiverless functions that specs declare.
+    pub(super) fn spec_statics<'b>(
+        &'b self,
+        name: &'b str,
+    ) -> impl Iterator<Item = &'b Callee<'a>> {
+        self.read("methods", name);
+        self.spec_members.values().filter(move |f| {
+            f.sig.name == name && !matches!(f.sig.params.first(), Some(Param::Receiver { .. }))
+        })
+    }
+
+    /// Receiverless functions that types provide for a spec.
+    fn implementations<'b>(&'b self, name: &'b str) -> impl Iterator<Item = &'b Callee<'a>> {
+        self.read("statics", name);
+        self.direct
+            .values()
+            .filter(move |f| f.body.is_some() && f.sig.name == name)
     }
 
     pub(super) fn projected_field(&self, name: &str) -> Option<&'a str> {
@@ -248,18 +363,26 @@ impl<'a> Callees<'a> {
                 h.update(value.as_bytes());
             };
             match kind {
-                "call" | "direct" | "method" => {
+                "call" | "direct" | "method" | "spec" => {
                     let selected = match kind {
+                        "spec" => self.declared(name),
                         "call" => self.resolve(name),
                         "direct" => self.direct.get(name),
                         _ => self.methods.get(name),
                     };
                     if let Some(f) = selected {
                         callee(f);
+                    } else if kind == "spec" {
+                        h.update(workspace.as_bytes());
                     }
                 }
                 "methods" => {
-                    for f in self.methods.values().filter(|f| f.sig.name == name) {
+                    for f in self.named(name) {
+                        callee(f);
+                    }
+                }
+                "statics" => {
+                    for f in self.direct.values().filter(|f| f.sig.name == name) {
                         callee(f);
                     }
                 }
