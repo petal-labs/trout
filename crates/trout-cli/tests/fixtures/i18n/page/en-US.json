@@ -1,0 +1,50 @@
+{
+  "locale": "en-US",
+  "messages": {
+    "label.region": {
+      "required": true,
+      "text": "United States"
+    },
+    "label.zone_dst": {
+      "required": true,
+      "text": "Eastern Time"
+    },
+    "page.title": {
+      "required": true,
+      "placeholders": {
+        "customer": "text",
+        "region_label": "text"
+      },
+      "text": "Order for {customer} ({region_label})"
+    },
+    "order.summary": {
+      "required": true,
+      "placeholders": {
+        "count": "plural",
+        "total": "currency"
+      },
+      "plural": {
+        "selector": "count",
+        "cases": {
+          "one": "{count} item — Total: {total}",
+          "other": "{count} items — Total: {total}"
+        }
+      }
+    },
+    "order.delivery": {
+      "required": true,
+      "placeholders": {
+        "ship_at": "date",
+        "zone_label": "text"
+      },
+      "text": "Scheduled delivery ({zone_label}): {ship_at}"
+    },
+    "order.reference": {
+      "required": true,
+      "placeholders": {
+        "order_id": "int"
+      },
+      "text": "Order ID #{order_id}"
+    }
+  }
+}

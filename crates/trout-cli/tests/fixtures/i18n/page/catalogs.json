@@ -1,0 +1,14 @@
+{
+  "schema": "trout.i18n.catalog.v1",
+  "catalog_id": "order_page",
+  "source_locale": "en-US",
+  "locales": ["en-US", "fr-FR", "ja-JP", "ar-EG", "pl-PL"],
+  "fallbacks": {},
+  "files": {
+    "en-US": "en-US.json",
+    "fr-FR": "fr-FR.json",
+    "ja-JP": "ja-JP.json",
+    "ar-EG": "ar-EG.json",
+    "pl-PL": "pl-PL.json"
+  }
+}

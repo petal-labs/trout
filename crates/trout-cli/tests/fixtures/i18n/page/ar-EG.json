@@ -1,0 +1,33 @@
+{
+  "locale": "ar-EG",
+  "messages": {
+    "label.region": {
+      "text": "مصر"
+    },
+    "label.zone_dst": {
+      "text": "توقيت القاهرة"
+    },
+    "page.title": {
+      "text": "طلب {customer} ({region_label})"
+    },
+    "order.summary": {
+      "plural": {
+        "selector": "count",
+        "cases": {
+          "zero": "لا توجد عناصر ({count}) — الإجمالي: {total}",
+          "one": "عنصر واحد ({count}) — الإجمالي: {total}",
+          "two": "عنصران ({count}) — الإجمالي: {total}",
+          "few": "{count} عناصر — الإجمالي: {total}",
+          "many": "{count} عنصرًا — الإجمالي: {total}",
+          "other": "{count} عنصر — الإجمالي: {total}"
+        }
+      }
+    },
+    "order.delivery": {
+      "text": "موعد التسليم ({zone_label}): {ship_at}"
+    },
+    "order.reference": {
+      "text": "رقم الطلب #{order_id}"
+    }
+  }
+}

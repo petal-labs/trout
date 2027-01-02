@@ -1,0 +1,451 @@
+// Opt-in pure-Trout SSR & browser hydration contract helpers (`std::i18n::web`).
+//
+// Design invariants:
+// - Strictly opt-in and 100% pure Trout: zero JavaScript imports, zero ambient
+//   OS/host locale or time zone lookups, never imported by `std::i18n` or `std::http`.
+// - Passes resolved locale, writing direction (`lang`/`dir`), explicit calendar,
+//   explicit numbering system, explicit IANA time zone, contract version, resolved
+//   host capabilities, and server host-data fingerprint across SSR -> hydration.
+// - Enforces explicit HTML-boundary escaping (`std::i18n::catalog::escape_html_boundary`)
+//   and script-safe JSON escaping (`\u003c`, `\u003e`, `\u0026`) so translated
+//   placeholder data can never break out of HTML attributes, elements, or script tags.
+// - Pure zero-allocation helpers compile cleanly to freestanding `wasm32-unknown-unknown`
+//   with zero `trout_rt_*` runtime dependencies.
+use std::fmt
+
+use std::i18n::catalog
+
+use std::i18n::lookup
+
+use std::i18n::provider
+
+use std::i18n::tag
+
+/// Stable schema identifier for serialized SSR -> browser hydration payloads.
+pub const WEB_HYDRATION_SCHEMA_ID: Str = "trout.i18n.hydration.v1"
+
+/// Default DOM element ID for the embedded JSON hydration script tag.
+pub const HYDRATION_SCRIPT_ID: Str = "trout-i18n-hydration"
+
+/// Capability bitmask expected for full web SSR + Intl host adapters
+/// (messages + plurals + decimals + currency + dates + time zones + collation).
+pub const CAP_HOST_INTL_WEB: u32 = 127
+
+/// Maximum byte length for explicit calendar or numbering-system identifiers.
+pub const MAX_OPTION_IDENT_BYTES: i64 = 16
+
+/// Resolved request-scoped hydration metadata serialized by SSR and verified by
+/// browser hydration before mutating DOM text.
+pub struct HydrationState {
+    pub contract: provider::ContractVersion,
+    pub catalog_id: Str,
+    pub locale: Str,
+    pub direction: lookup::TextDirection,
+    pub calendar: Str,
+    pub numbering_system: Str,
+    pub time_zone: Str,
+    pub capabilities: provider::ProviderCapabilities,
+    pub host_data_fingerprint: Str,
+    pub preserve_ssr_on_mismatch: bool,
+}
+
+/// Plain-text rendered slots for the minimal internationalized page fixture:
+/// a translated title, one plural + currency summary, one zoned date, and one
+/// exact large-integer reference.
+///
+/// All fields are plain UTF-8 text (never pre-escaped for HTML).
+pub struct HydrationSlots {
+    pub title: Str,
+    pub plural: Str,
+    pub currency: Str,
+    pub date: Str,
+    pub reference: Str,
+}
+
+/// Outcome of comparing server SSR hydration state against client host capabilities
+/// and data fingerprint.
+pub enum HydrationCompatibility {
+    /// Contract, capabilities, resolved options, and host data fingerprint match.
+    HydrationMatch,
+    /// Server and client contract major/minor versions are incompatible.
+    HydrationContractMismatch,
+    /// Client host lacks one or more capabilities required by the server render.
+    HydrationCapabilityMismatch,
+    /// Client host resolved a different locale, calendar, numbering system, or time zone.
+    HydrationOptionMismatch,
+    /// Client host Intl data fingerprint differs from the server render; preserve SSR text.
+    HydrationDataMismatch,
+}
+
+/// Returns `"ltr"` or `"rtl"` for HTML `dir` attributes and hydration JSON.
+pub fn direction_attr(dir: lookup::TextDirection) -> Str {
+    match dir {
+        lookup::DirLtr => "ltr",
+        lookup::DirRtl => "rtl",
+    }
+}
+
+/// Returns the stable wire name of a `ProviderKind`.
+pub fn provider_kind_name(kind: provider::ProviderKind) -> Str {
+    match kind {
+        provider::NoProvider => "none",
+        provider::StubProviderKind => "stub",
+        provider::HostIntlProvider => "host_intl",
+        provider::NativeProvider => "native",
+    }
+}
+
+/// Returns a numeric compatibility code for freestanding Wasm bridges:
+/// `0` = match, `1` = contract mismatch, `2` = capability mismatch,
+/// `3` = option mismatch, `4` = host data mismatch.
+pub fn compatibility_code(compat: HydrationCompatibility) -> i64 {
+    match compat {
+        HydrationMatch => 0,
+        HydrationContractMismatch => 1,
+        HydrationCapabilityMismatch => 2,
+        HydrationOptionMismatch => 3,
+        HydrationDataMismatch => 4,
+    }
+}
+
+fn is_ascii_option_byte(b: i64) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45
+}
+
+/// Returns true when `ident` is a non-empty bounded ASCII BCP 47 / Unicode option
+/// identifier (such as `"gregory"`, `"islamic-civil"`, `"latn"`, `"arab"`).
+pub fn is_valid_option_ident(ident: Str) -> bool {
+    if ident.len == 0 || ident.len > MAX_OPTION_IDENT_BYTES {
+        return false
+    }
+    let first = core::octet(ident, 0)
+    let last = core::octet(ident, ident.len - 1)
+    if first == 45 || last == 45 {
+        return false
+    }
+    let mut prev_dash = false
+    for i in 0..ident.len {
+        let b = core::octet(ident, i)
+        if !is_ascii_option_byte(b) {
+            return false
+        }
+        if b == 45 {
+            if prev_dash {
+                return false
+            }
+            prev_dash = true
+        } else {
+            prev_dash = false
+        }
+    }
+    true
+}
+
+/// Pure zero-allocation validator for explicit calendar identifiers.
+pub fn is_valid_calendar_pure(cal: Str) -> bool {
+    is_valid_option_ident(cal)
+}
+
+/// Pure zero-allocation validator for explicit numbering-system identifiers.
+pub fn is_valid_numbering_system_pure(nu: Str) -> bool {
+    is_valid_option_ident(nu)
+}
+
+/// Pure zero-allocation validator for explicit IANA time zone identifiers.
+pub fn is_valid_time_zone_pure(tz: Str) -> bool {
+    match provider::validate_time_zone(tz) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+/// Pure zero-allocation validator for exact decimal strings (including integers > 2^53).
+pub fn is_valid_decimal_pure(s: Str) -> bool {
+    match provider::parse_decimal(s) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+/// Pure zero-allocation direction helper for freestanding Wasm bridges:
+/// returns `0` for LTR, `1` for RTL, or `-1` if `locale` is malformed.
+pub fn direction_code_for_locale(locale: Str) -> i64 {
+    match tag::parse(locale) {
+        Ok(parsed) => match lookup::infer_direction(parsed) {
+            lookup::DirLtr => 0,
+            lookup::DirRtl => 1,
+        },
+        Err(_) => -1,
+    }
+}
+
+/// Validates that a `HydrationState` has an explicit, well-formed locale, explicit
+/// IANA time zone, explicit calendar and numbering system, non-empty catalog ID and
+/// host-data fingerprint, and a compatible contract version.
+///
+/// Rejecting empty/invalid options prevents silent host-default fallbacks.
+pub fn validate_hydration_state(state: HydrationState) -> Result[bool, provider::I18nError] {
+    if !provider::is_contract_compatible(provider::current_contract_version(), state.contract) {
+        return Err(provider::IncompatibleContractVersion)
+    }
+    if !provider::is_contract_compatible(state.contract, state.capabilities.contract) {
+        return Err(provider::IncompatibleContractVersion)
+    }
+    match tag::parse(state.locale) {
+        Ok(_) => {
+        },
+        Err(e) => return Err(provider::MalformedTag(e)),
+    }
+    provider::validate_time_zone(state.time_zone)?
+    if !is_valid_calendar_pure(state.calendar) {
+        return Err(provider::UnsupportedFeature)
+    }
+    if !is_valid_numbering_system_pure(state.numbering_system) {
+        return Err(provider::UnsupportedFeature)
+    }
+    if state.catalog_id.len == 0 || state.host_data_fingerprint.len == 0 {
+        return Err(provider::InvalidInput)
+    }
+    Ok(true)
+}
+
+/// Pure deterministic compatibility check between server-rendered `HydrationState`
+/// and browser host capabilities, resolved options, and host data fingerprint.
+///
+/// When this returns anything other than `HydrationMatch`, browser hydration must
+/// preserve the server-rendered DOM text when `server.preserve_ssr_on_mismatch` is true
+/// and surface the mismatch reason explicitly.
+pub fn check_hydration_compatibility(server: HydrationState, client_caps: provider::ProviderCapabilities, client_locale: Str, client_calendar: Str, client_numbering_system: Str, client_time_zone: Str, client_fingerprint: Str) -> HydrationCompatibility {
+    if !provider::is_contract_compatible(server.contract, client_caps.contract) {
+        return HydrationContractMismatch
+    }
+    if (client_caps.flags & server.capabilities.flags) != server.capabilities.flags {
+        return HydrationCapabilityMismatch
+    }
+    if !tag::eq_ignore_ascii_case(server.locale, client_locale) {
+        return HydrationOptionMismatch
+    }
+    if !tag::eq_ignore_ascii_case(server.calendar, client_calendar) {
+        return HydrationOptionMismatch
+    }
+    if !tag::eq_ignore_ascii_case(server.numbering_system, client_numbering_system) {
+        return HydrationOptionMismatch
+    }
+    if server.time_zone != client_time_zone {
+        return HydrationOptionMismatch
+    }
+    if server.host_data_fingerprint != client_fingerprint {
+        return HydrationDataMismatch
+    }
+    HydrationMatch
+}
+
+/// Writes a JSON-escaped string body (without surrounding quotes) into `w`,
+/// additionally escaping `<`, `>`, and `&` as `\u003c`, `\u003e`, and `\u0026`
+/// so the JSON is safe inside an HTML `<script type="application/json">` element.
+fn write_script_safe_json_str(mut w: fmt::Writer, s: Str) -> bool {
+    if !w.write_byte(34 as u8) {
+        return false
+    }
+    for i in 0..s.len {
+        let b = core::octet(s, i)
+        if b == 34 {
+            if !w.write_str("\\\"") {
+                return false
+            }
+        } else if b == 92 {
+            if !w.write_str("\\\\") {
+                return false
+            }
+        } else if b == 10 {
+            if !w.write_str("\\n") {
+                return false
+            }
+        } else if b == 13 {
+            if !w.write_str("\\r") {
+                return false
+            }
+        } else if b == 9 {
+            if !w.write_str("\\t") {
+                return false
+            }
+        } else if b == 60 {
+            if !w.write_str("\\u003c") {
+                return false
+            }
+        } else if b == 62 {
+            if !w.write_str("\\u003e") {
+                return false
+            }
+        } else if b == 38 {
+            if !w.write_str("\\u0026") {
+                return false
+            }
+        } else if b < 32 {
+            if !w.write_str("\\u00") {
+                return false
+            }
+            if !w.write_hex_padded(b as u64, 2) {
+                return false
+            }
+        } else {
+            if !w.write_byte(b as u8) {
+                return false
+            }
+        }
+    }
+    w.write_byte(34 as u8)
+}
+
+fn measure_script_safe_json_str(s: Str) -> i64 {
+    let mut n = 2
+    for i in 0..s.len {
+        let b = core::octet(s, i)
+        if b == 34 || b == 92 || b == 10 || b == 13 || b == 9 {
+            n += 2
+        } else if b == 60 || b == 62 || b == 38 || b < 32 {
+            n += 6
+        } else {
+            n += 1
+        }
+    }
+    n
+}
+
+fn write_json_kv_str(mut w: fmt::Writer, key: Str, val: Str, comma: bool) -> bool {
+    if comma && !w.write_byte(44 as u8) {
+        return false
+    }
+    if !w.write_byte(34 as u8) || !w.write_str(key) || !w.write_str("\":") {
+        return false
+    }
+    write_script_safe_json_str(mut w, val)
+}
+
+/// Serializes `state` and `slots` into a script-safe `trout.i18n.hydration.v1` JSON
+/// payload allocated in caller-owned pool `p`.
+pub fn serialize_hydration_json(mut p: @stack, state: HydrationState, slots: HydrationSlots) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
+    validate_hydration_state(state)?
+    let cap = 512 + measure_script_safe_json_str(state.catalog_id) + measure_script_safe_json_str(state.locale) + measure_script_safe_json_str(state.calendar) + measure_script_safe_json_str(state.numbering_system) + measure_script_safe_json_str(state.time_zone) + measure_script_safe_json_str(state.capabilities.data_version) + measure_script_safe_json_str(state.host_data_fingerprint) + measure_script_safe_json_str(slots.title) + measure_script_safe_json_str(slots.plural) + measure_script_safe_json_str(slots.currency) + measure_script_safe_json_str(slots.date) + measure_script_safe_json_str(slots.reference)
+    let mut w = match fmt::writer(mut p, cap) {
+        Ok(wr) => wr,
+        Err(_) => return Err(provider::PoolExhausted),
+    }
+    let ok = w.write_str("{") && write_json_kv_str(mut w, "schema", WEB_HYDRATION_SCHEMA_ID, false) && w.write_str(",\"contract\":{\"major\":") && w.write_u64(state.contract.major as u64) && w.write_str(",\"minor\":") && w.write_u64(state.contract.minor as u64) && w.write_str("}") && write_json_kv_str(mut w, "catalog_id", state.catalog_id, true) && write_json_kv_str(mut w, "locale", state.locale, true) && write_json_kv_str(mut w, "dir", direction_attr(state.direction), true) && write_json_kv_str(mut w, "calendar", state.calendar, true) && write_json_kv_str(mut w, "numbering_system", state.numbering_system, true) && write_json_kv_str(mut w, "time_zone", state.time_zone, true) && w.write_str(",\"capabilities\":{\"kind\":") && write_script_safe_json_str(mut w, provider_kind_name(state.capabilities.kind)) && w.write_str(",\"flags\":") && w.write_u64(state.capabilities.flags as u64) && write_json_kv_str(mut w, "data_version", state.capabilities.data_version, true) && w.write_str("}") && write_json_kv_str(mut w, "host_data_fingerprint", state.host_data_fingerprint, true) && w.write_str(",\"preserve_ssr_on_mismatch\":") && w.write_str(if state.preserve_ssr_on_mismatch {
+        "true"
+    } else {
+        "false"
+    }) && w.write_str(",\"ssr_slots\":{") && write_json_kv_str(mut w, "title", slots.title, false) && write_json_kv_str(mut w, "plural", slots.plural, true) && write_json_kv_str(mut w, "currency", slots.currency, true) && write_json_kv_str(mut w, "date", slots.date, true) && write_json_kv_str(mut w, "reference", slots.reference, true) && w.write_str("}}")
+    if !ok {
+        return Err(provider::PoolExhausted)
+    }
+    match w.into_str() {
+        Ok(s) => Ok(s),
+        Err(_) => Err(provider::PoolExhausted),
+    }
+}
+
+/// Renders a minimal server-rendered HTML document carrying `<html lang="..." dir="...">`,
+/// HTML-boundary-escaped `data-i18n-slot` elements (title, plural, currency, zoned date,
+/// large-integer reference), and the embedded `#trout-i18n-hydration` JSON script.
+pub fn render_page_html(mut p: @stack, state: HydrationState, slots: HydrationSlots) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
+    validate_hydration_state(state)?
+    let esc_title = catalog::escape_html_boundary(mut p, slots.title)?
+    let esc_plural = catalog::escape_html_boundary(mut p, slots.plural)?
+    let esc_currency = catalog::escape_html_boundary(mut p, slots.currency)?
+    let esc_date = catalog::escape_html_boundary(mut p, slots.date)?
+    let esc_ref = catalog::escape_html_boundary(mut p, slots.reference)?
+    let payload_json = serialize_hydration_json(mut p, state, slots)?
+    let dir_str = direction_attr(state.direction)
+    let cap = 640 + state.locale.len + dir_str.len + esc_title.len * 2 + esc_plural.len + esc_currency.len + esc_date.len + esc_ref.len + payload_json.len
+    let mut w = match fmt::writer(mut p, cap) {
+        Ok(wr) => wr,
+        Err(_) => return Err(provider::PoolExhausted),
+    }
+    let ok = w.write_str("<!doctype html>\n<html lang=\"") && w.write_str(state.locale) && w.write_str("\" dir=\"") && w.write_str(dir_str) && w.write_str("\">\n<head>\n<meta charset=\"utf-8\">\n<title>") && w.write_str(esc_title) && w.write_str("</title>\n</head>\n<body>\n<main data-i18n-root=\"true\">\n<h1 data-i18n-slot=\"title\">") && w.write_str(esc_title) && w.write_str("</h1>\n<p data-i18n-slot=\"plural\">") && w.write_str(esc_plural) && w.write_str("</p>\n<p data-i18n-slot=\"currency\">") && w.write_str(esc_currency) && w.write_str("</p>\n<time data-i18n-slot=\"date\">") && w.write_str(esc_date) && w.write_str("</time>\n<p data-i18n-slot=\"reference\">") && w.write_str(esc_ref) && w.write_str("</p>\n</main>\n<script id=\"") && w.write_str(HYDRATION_SCRIPT_ID) && w.write_str("\" type=\"application/json\">") && w.write_str(payload_json) && w.write_str("</script>\n</body>\n</html>\n")
+    if !ok {
+        return Err(provider::PoolExhausted)
+    }
+    match w.into_str() {
+        Ok(s) => Ok(s),
+        Err(_) => Err(provider::PoolExhausted),
+    }
+}
+
+fn contains_str(haystack: Str, needle: Str) -> bool {
+    if needle.len == 0 {
+        return true
+    }
+    if needle.len > haystack.len {
+        return false
+    }
+    let limit = haystack.len - needle.len + 1
+    for i in 0..limit {
+        let mut matched = true
+        for j in 0..needle.len {
+            if core::octet(haystack, i + j) != core::octet(needle, j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+@test
+fn hydration_state_validation_and_compatibility() {
+    let caps = provider::ProviderCapabilities { contract: provider::current_contract_version(), kind: provider::HostIntlProvider, flags: CAP_HOST_INTL_WEB, data_version: "icu-78.3" }
+    let valid_state = HydrationState { contract: provider::current_contract_version(), catalog_id: "page_fixture", locale: "ar-EG", direction: lookup::DirRtl, calendar: "gregory", numbering_system: "arab", time_zone: "Africa/Cairo", capabilities: caps, host_data_fingerprint: "fp-ar-eg-v1", preserve_ssr_on_mismatch: true }
+    assert(match validate_hydration_state(valid_state) {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+    assert_eq(compatibility_code(check_hydration_compatibility(valid_state, caps, "ar-EG", "gregory", "arab", "Africa/Cairo", "fp-ar-eg-v1")), 0)
+    // Contract mismatch.
+    let future_caps = provider::ProviderCapabilities { contract: provider::ContractVersion { major: 2, minor: 0 }, kind: provider::HostIntlProvider, flags: CAP_HOST_INTL_WEB, data_version: "icu-78.3" }
+    assert_eq(compatibility_code(check_hydration_compatibility(valid_state, future_caps, "ar-EG", "gregory", "arab", "Africa/Cairo", "fp-ar-eg-v1")), 1)
+    // Missing capability.
+    let partial_caps = provider::ProviderCapabilities { contract: provider::current_contract_version(), kind: provider::HostIntlProvider, flags: provider::CAP_MESSAGES, data_version: "icu-78.3" }
+    assert_eq(compatibility_code(check_hydration_compatibility(valid_state, partial_caps, "ar-EG", "gregory", "arab", "Africa/Cairo", "fp-ar-eg-v1")), 2)
+    // Resolved option mismatch (e.g. host fell back from arab -> latn or wrong tz).
+    assert_eq(compatibility_code(check_hydration_compatibility(valid_state, caps, "ar-EG", "gregory", "latn", "Africa/Cairo", "fp-ar-eg-v1")), 3)
+    assert_eq(compatibility_code(check_hydration_compatibility(valid_state, caps, "ar-EG", "gregory", "arab", "UTC", "fp-ar-eg-v1")), 3)
+    // Intentional host data fingerprint mismatch -> preserve SSR.
+    assert_eq(compatibility_code(check_hydration_compatibility(valid_state, caps, "ar-EG", "gregory", "arab", "Africa/Cairo", "fp-ar-eg-drifted")), 4)
+    // Reject empty/invalid time zones and unsupported identifiers.
+    let bad_tz = HydrationState { contract: provider::current_contract_version(), catalog_id: "page_fixture", locale: "en-US", direction: lookup::DirLtr, calendar: "gregory", numbering_system: "latn", time_zone: "", capabilities: caps, host_data_fingerprint: "fp-en", preserve_ssr_on_mismatch: true }
+    assert(match validate_hydration_state(bad_tz) {
+        Err(provider::InvalidTimeZone) => true,
+        _ => false,
+    })
+    assert_eq(direction_code_for_locale("ar-EG"), 1)
+    assert_eq(direction_code_for_locale("fr-FR"), 0)
+    assert_eq(direction_code_for_locale("not_valid!"), -1)
+    assert(is_valid_decimal_pure("9007199254740993"))
+    assert(is_valid_time_zone_pure("America/New_York"))
+    assert(!is_valid_time_zone_pure("../etc/passwd"))
+}
+
+@test
+fn ssr_html_escapes_boundary_and_script_tags() {
+    pool p = StackPool::fixed(8192)
+    let caps = provider::ProviderCapabilities { contract: provider::current_contract_version(), kind: provider::HostIntlProvider, flags: CAP_HOST_INTL_WEB, data_version: "icu-78.3" }
+    let state = HydrationState { contract: provider::current_contract_version(), catalog_id: "page_fixture", locale: "fr-FR", direction: lookup::DirLtr, calendar: "gregory", numbering_system: "latn", time_zone: "Europe/Paris", capabilities: caps, host_data_fingerprint: "fp-fr-v1", preserve_ssr_on_mismatch: true }
+    let slots = HydrationSlots { title: "Bienvenue, </script><b>Alex</b> & Co!", plural: "2 articles (1 234,50 €)", currency: "1 234,50 €", date: "29 mars 2026 03:30 UTC+2", reference: "9007199254740993" }
+    let html = match render_page_html(mut p, state, slots) {
+        Ok(h) => h,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(contains_str(html, "<html lang=\"fr-FR\" dir=\"ltr\">"))
+    assert(contains_str(html, "&lt;/script&gt;&lt;b&gt;Alex&lt;/b&gt; &amp; Co!"))
+    assert(contains_str(html, "\\u003c/script\\u003e"))
+    assert(contains_str(html, "\"host_data_fingerprint\":\"fp-fr-v1\""))
+    assert(contains_str(html, "\"time_zone\":\"Europe/Paris\""))
+    assert(contains_str(html, "9007199254740993"))
+}

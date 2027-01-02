@@ -1,0 +1,28 @@
+{
+  "locale": "ja-JP",
+  "messages": {
+    "label.region": {
+      "text": "日本"
+    },
+    "label.zone_dst": {
+      "text": "日本標準時"
+    },
+    "page.title": {
+      "text": "{customer} 様のご注文（{region_label}）"
+    },
+    "order.summary": {
+      "plural": {
+        "selector": "count",
+        "cases": {
+          "other": "{count} 点 — 合計: {total}"
+        }
+      }
+    },
+    "order.delivery": {
+      "text": "配送予定（{zone_label}）: {ship_at}"
+    },
+    "order.reference": {
+      "text": "注文番号 #{order_id}"
+    }
+  }
+}

@@ -1,0 +1,122 @@
+// Pure Trout freestanding WebAssembly module for the #299 SSR + browser
+// hydration example.
+//
+// Invariants:
+// - Strictly pure Trout: zero JavaScript imports, zero `trout_rt_*` runtime
+//   dependencies (compiles directly to freestanding `wasm32-unknown-unknown`).
+// - Preserves exact signed 64-bit integers (`i64`, including values above 2^53)
+//   across the WebAssembly <-> JavaScript BigInt boundary.
+// - Shares BCP 47 parsing, direction inference, RFC 9110 Accept-Language
+//   selection, and hydration compatibility checks between native and Wasm.
+use std::i18n::http
+
+use std::i18n::lookup
+
+use std::i18n::provider
+
+use std::i18n::web
+
+/// Preserves an exact signed 64-bit integer across the Wasm boundary (`BigInt` in JS).
+pub fn exact_i64_roundtrip(value: i64) -> i64 {
+    value
+}
+
+/// Exact wrapping 64-bit addition across the Wasm boundary (tests values > 2^53).
+pub fn exact_i64_add(a: i64, b: i64) -> i64 {
+    a +% b
+}
+
+/// Maps a locale index (`0=en-US`, `1=fr-FR`, `2=ja-JP`, `3=ar-EG`, `4=pl-PL`)
+/// through Trout's BCP 47 parser and writing direction classifier (`0=ltr`, `1=rtl`, `-1=invalid`).
+pub fn direction_code_by_index(index: i64) -> i64 {
+    let locale = if index == 0 {
+        "en-US"
+    } else if index == 1 {
+        "fr-FR"
+    } else if index == 2 {
+        "ja-JP"
+    } else if index == 3 {
+        "ar-EG"
+    } else if index == 4 {
+        "pl-PL"
+    } else {
+        "invalid_locale!"
+    }
+    web::direction_code_for_locale(locale)
+}
+
+/// Runs `std::i18n::web::check_hydration_compatibility` inside freestanding Wasm
+/// and returns its stable compatibility code (`0=match`, `1=contract`,
+/// `2=capability`, `3=option`, `4=data`).
+pub fn check_compat_flags(contract_ok: i64, caps_ok: i64, options_ok: i64, data_ok: i64) -> i64 {
+    let server_caps = provider::ProviderCapabilities { contract: provider::current_contract_version(), kind: provider::HostIntlProvider, flags: web::CAP_HOST_INTL_WEB, data_version: "server-v1" }
+    let server = web::HydrationState { contract: provider::current_contract_version(), catalog_id: "order_page", locale: "fr-FR", direction: lookup::DirLtr, calendar: "gregory", numbering_system: "latn", time_zone: "Europe/Paris", capabilities: server_caps, host_data_fingerprint: "fp-match", preserve_ssr_on_mismatch: true }
+    let client_contract = if contract_ok != 0 {
+        provider::current_contract_version()
+    } else {
+        provider::ContractVersion { major: 2, minor: 0 }
+    }
+    let client_flags = if caps_ok != 0 {
+        web::CAP_HOST_INTL_WEB
+    } else {
+        provider::CAP_MESSAGES
+    }
+    let client_caps = provider::ProviderCapabilities { contract: client_contract, kind: provider::HostIntlProvider, flags: client_flags, data_version: "client-v1" }
+    let client_tz = if options_ok != 0 {
+        "Europe/Paris"
+    } else {
+        "UTC"
+    }
+    let client_fp = if data_ok != 0 {
+        "fp-match"
+    } else {
+        "fp-drifted"
+    }
+    web::compatibility_code(web::check_hydration_compatibility(server, client_caps, "fr-FR", "gregory", "latn", client_tz, client_fp))
+}
+
+/// Exercises zero-allocation `std::i18n::http::select_language_pure` inside Wasm
+/// for a preset `Accept-Language` header case.
+pub fn negotiate_preset_locale(case_id: i64) -> i64 {
+    let supported: Slice[Str] = ["en-US", "fr-FR", "ja-JP", "ar-EG", "pl-PL"]
+    let header = if case_id == 0 {
+        "en-US,en;q=0.9"
+    } else if case_id == 1 {
+        "fr-FR,fr;q=0.8,en;q=0.5"
+    } else if case_id == 2 {
+        "ja-JP,ja;q=0.9"
+    } else if case_id == 3 {
+        "ar-EG,ar;q=0.9,en;q=0.4"
+    } else {
+        "pl-PL,pl;q=0.9,en;q=0.3"
+    }
+    let headers: Slice[Str] = [header]
+    let cfg = http::default_negotiation_config("en-US")
+    match http::select_language_pure(headers, http::OverrideNone, supported, cfg) {
+        Ok(sel) => sel.supported_index,
+        Err(_) => -1,
+    }
+}
+
+@test
+fn wasm_i18n_bridge_preserves_i64_and_contract_checks() {
+    assert_eq(exact_i64_roundtrip(9007199254740993), 9007199254740993)
+    assert_eq(exact_i64_add(9007199254740992, 1), 9007199254740993)
+    assert_eq(exact_i64_add(9007199254740992, 3), 9007199254740995)
+    assert_eq(direction_code_by_index(0), 0)
+    assert_eq(direction_code_by_index(1), 0)
+    assert_eq(direction_code_by_index(2), 0)
+    assert_eq(direction_code_by_index(3), 1)
+    assert_eq(direction_code_by_index(4), 0)
+    assert_eq(direction_code_by_index(99), -1)
+    assert_eq(check_compat_flags(1, 1, 1, 1), 0)
+    assert_eq(check_compat_flags(0, 1, 1, 1), 1)
+    assert_eq(check_compat_flags(1, 0, 1, 1), 2)
+    assert_eq(check_compat_flags(1, 1, 0, 1), 3)
+    assert_eq(check_compat_flags(1, 1, 1, 0), 4)
+    assert_eq(negotiate_preset_locale(0), 0)
+    assert_eq(negotiate_preset_locale(1), 1)
+    assert_eq(negotiate_preset_locale(2), 2)
+    assert_eq(negotiate_preset_locale(3), 3)
+    assert_eq(negotiate_preset_locale(4), 4)
+}
