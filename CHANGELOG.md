@@ -12,6 +12,7 @@
 
 ### Changes
 
+- **Proofs about recursion.** A recursive function can use its own contract if a `dec` clause shows that the recursion ends. Without `dec`, a recursive function with an `ens` is `unknown`. [How to write one](docs/book/src/formal-verification.md#recursion). (#377)
 - **Proofs build on methods.** A caller can now use the contract of a method it calls with a dot, for `self` and `mut self`, and the contract of a spec for calls through a type parameter or `dyn`. The result used to be `unknown`. (#387)
 - A function without a contract builds even if the verifier has no model for part of it. Its indexes are checked at run time. When the verifier gives up on a function with a contract, it names the expression. `verify`, `build`, `run` and `test` print the file, line and column of each claim without a proof. (#415)
 - `A::make(x)` calls the function of the type that the type parameter `A` stands for, and several types can implement the same spec function without `self`. Specs and impls can use `Self`. (#384)

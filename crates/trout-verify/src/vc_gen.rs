@@ -1087,6 +1087,7 @@ fn lower_bool_form(
                 || !f.sig.effects.is_empty()
                 || !f.sig.ret_type.as_ref().is_some_and(is_bool_type)
                 || f.requirements().next().is_some()
+                || callees.reaches(&f)
             {
                 return None;
             }
@@ -1702,6 +1703,11 @@ fn sym_exec_call(
         || !f.sig.effects.is_empty()
         || f.sig.ret_type.as_ref().is_some_and(is_float_type)
         || f.sig.params.len() != args.len()
+        // The structured engine checks that recursion ends.
+        || ctx.callees.reaches(&f)
+        || args
+            .iter()
+            .any(|a| ctx.callees.expr_leads_back(&ctx.impl_decl.body, &a.expr))
     {
         return None;
     }

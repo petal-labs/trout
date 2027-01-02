@@ -232,6 +232,21 @@ A spec can declare functions without `self`. In a function with the type paramet
 
 A call to a method proves the method's `req` and can then use its `ens`, including for the fields of a `mut self` receiver. When the method that runs isn't known, in a call through a type parameter or `dyn`, the contract is the one that the spec declares. It counts only if every implementation is verified.
 
+### 1.13 Recursion in verified functions
+
+A call is recursive if it can lead back to the function that makes it: directly, through other functions, through a method or `dyn` call, or through a function passed as an argument. A function with an `ens` clause needs a `dec` clause to make such a call:
+
+```
+fn steps(n: i64) -> i64
+  req n >= 0
+  ens ret == 0
+  dec n
+```
+
+`dec` is an integer expression over the parameters. At every recursive call, the callee's `dec` must be at least 0 and smaller than the caller's own `dec` on entry. Every function in the cycle with a contract needs one, and their values are compared with each other. The proof can then use the callee's `ens`. Without `dec` the result is `unknown`.
+
+A `dec` in a `spec` applies to every implementation, and takes the place of one on the implementation. A function with `dec` but no `ens` must still show that its recursion ends. A recursive function with neither promises nothing, and needs no `dec`.
+
 ---
 
 ## 2. Cross-OS Standalone Binary Linking (`trout build --bin --target`)

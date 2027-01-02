@@ -248,7 +248,7 @@ fn keyword_metadata(kw: Keyword) -> (&'static str, &'static str, &'static str) {
         ),
         Keyword::Dec => (
             "contracts",
-            "Loop termination measure clause (`dec expr`).",
+            "Measure that shows a loop or recursion ends (`dec expr`).",
             "contracts",
         ),
         Keyword::Old => (
@@ -932,7 +932,7 @@ pub(crate) const CONSTRUCTS: &[ConstructEntry] = &[
         aliases: &["spec", "req", "ens", "inv", "dec", "old", "ghost"],
         title: "Contracts, Specs, and Verification Clauses",
         summary: "Separate `spec`/`impl` declarations or inline `req`, `ens` (with `ret` and `old(...)`), `inv`, `dec`, and `ghost fn` helpers.",
-        grammar: "spec Name { pub fn f(...) -> T req <bool> ens <bool> }\nwhile <cond> inv <bool> dec <int> { ... }",
+        grammar: "spec Name { pub fn f(...) -> T req <bool> ens <bool> dec <int> }\nwhile <cond> inv <bool> dec <int> { ... }",
         related_ids: &["functions", "attributes"],
         examples: &[
             SyntaxExample {
@@ -940,6 +940,14 @@ pub(crate) const CONSTRUCTS: &[ConstructEntry] = &[
                 kind: "standalone",
                 expected: "verify_ok",
                 code: "pub fn dec_positive(x: i64) -> i64\n  req x >= 1\n  ens ret >= 0\n{\n    x - 1\n}\n",
+                wrapper: None,
+                expected_code: None,
+            },
+            SyntaxExample {
+                title: "Verified recursion with dec",
+                kind: "standalone",
+                expected: "verify_ok",
+                code: "pub fn steps(n: i64) -> i64\n  req n >= 0 && n <= 1_000\n  ens ret == n\n  dec n\n{\n    if n == 0 {\n        0\n    } else {\n        steps(n - 1) + 1\n    }\n}\n",
                 wrapper: None,
                 expected_code: None,
             },
