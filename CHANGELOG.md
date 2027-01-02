@@ -2,6 +2,11 @@
 
 ## Unreleased (v0.3.0-dev)
 
+### FFI headers and opaque handles (F06)
+
+- `trout build --emit-header PATH` writes a deterministic C header with the exact prototypes of `trusted extern` imports and scalar `trout_*` exports.
+- `@linear struct` declares a one-owner foreign handle: double release, use after release and leaks of `let`-bound handles are `E0320` at check time.
+
 ### FFI qualification (F04)
 
 - Fixed LLVM `-O3`: narrow C returns (`u8`, `i16`, `bool`, ...) are now extended by the caller instead of trusting a return-side `zeroext`/`signext` the C callee need not honor.

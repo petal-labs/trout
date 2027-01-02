@@ -1,5 +1,6 @@
 //! Trout CLI (`trout`): formatter, static checker, formal verifier, spec lock, and semantic introspection.
 
+mod c_header;
 mod describe_builtins;
 mod describe_cmd;
 mod describe_diagnostics;
@@ -1404,6 +1405,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut keep_symbols = false;
     let mut requested_target = None;
     let mut emit_ir = false;
+    let mut emit_header: Option<PathBuf> = None;
     let mut allow_unverified = false;
     let mut json = false;
     let mut cache_dir: Option<PathBuf> = None;
@@ -1508,6 +1510,14 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 }
             }
             "--emit-ir" => emit_ir = true,
+            "--emit-header" => {
+                i += 1;
+                let Some(p) = args.get(i) else {
+                    eprintln!("error: `--emit-header` requires an output path");
+                    return ExitCode::FAILURE;
+                };
+                emit_header = Some(PathBuf::from(p));
+            }
             "--allow-unverified" => allow_unverified = true,
             "--json" => json = true,
             "--manifest" => {
@@ -1612,6 +1622,13 @@ fn cmd_build(args: &[String]) -> ExitCode {
     };
 
     let lowering = lower_start.elapsed();
+    if let Some(path) = &emit_header {
+        let text = c_header::generate(&mir, &c_header::guard_for(path));
+        if let Err(e) = fs::write(path, text) {
+            eprintln!("error: cannot write header `{}`: {e}", path.display());
+            return ExitCode::FAILURE;
+        }
+    }
     let mut main_ret = MirType::Unit;
     if build_bin && !target.is_freestanding_wasm() {
         let Some(main) = mir.functions.iter().find(|f| f.export_name == "trout_main") else {

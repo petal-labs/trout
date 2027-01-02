@@ -44,6 +44,30 @@ fn changed(after: &Locals, before: &Locals) -> String {
     format!(": {}", names.join(", "))
 }
 
+thread_local! {
+    /// `@linear` structs declared by the file being checked: user-defined foreign handles.
+    static USER_LINEAR: std::cell::RefCell<std::collections::BTreeSet<String>> = const {
+        std::cell::RefCell::new(std::collections::BTreeSet::new())
+    };
+}
+
+fn user_linear(name: &str) -> bool {
+    USER_LINEAR.with(|s| s.borrow().contains(name))
+}
+
+fn load_user_linear(file: &SourceFile) {
+    let names = file
+        .items
+        .iter()
+        .filter(|i| i.attrs.iter().any(|a| a.name == "linear"))
+        .filter_map(|i| match &i.kind {
+            TopItemKind::Struct(s) => Some(s.name.clone()),
+            _ => None,
+        })
+        .collect();
+    USER_LINEAR.with(|s| *s.borrow_mut() = names);
+}
+
 pub fn linear_handle(name: &str) -> bool {
     matches!(
         name,
@@ -84,7 +108,7 @@ fn resource_kind(t: &TypeExpr) -> Lin {
         TypeKind::Named { path, args, .. } => {
             if path.last_ident() == "std__task__TaskGroup" {
                 Lin::Group
-            } else if linear_handle(path.last_ident()) {
+            } else if linear_handle(path.last_ident()) || user_linear(path.last_ident()) {
                 Lin::Handle
             } else {
                 args.iter().fold(Lin::None, |acc, a| match a {
@@ -128,6 +152,10 @@ struct Check<'a> {
     thread_library: bool,
     task_library: bool,
     scope: Option<String>,
+    /// The last evaluated call or literal produced a user `@linear` handle.
+    last_user: bool,
+    /// Locals that own a user `@linear` handle and must be released before they go out of scope.
+    user_owned: std::collections::BTreeSet<String>,
     out: &'a mut Vec<CheckDiagnostic>,
 }
 pub(super) fn check(
@@ -137,7 +165,9 @@ pub(super) fn check(
     out: &mut Vec<CheckDiagnostic>,
 ) {
     let module = file.std_module.as_deref();
+    load_user_linear(file);
     let mut locals = Locals::new();
+    let user_owned = std::collections::BTreeSet::new();
     for p in &d.sig.params {
         if let Param::Named {
             name,
@@ -164,6 +194,8 @@ pub(super) fn check(
         sigs,
         symbol: &d.sig.name,
         scope: None,
+        last_user: false,
+        user_owned,
         io_library: matches!(module, Some("std::fs" | "std::net" | "std::tls")),
         mapping_library: file.bundled_std && module == Some("std::fs"),
         compression_library: file.bundled_std && module == Some("std::compress"),
@@ -175,6 +207,10 @@ pub(super) fn check(
         out,
     }
     .block(&d.body, &mut locals, true);
+}
+
+fn type_is_user_linear(t: &TypeExpr) -> bool {
+    matches!(&t.kind, TypeKind::Named { path, .. } if user_linear(path.last_ident()))
 }
 fn bind(p: &Pattern, kind: Lin, locals: &mut Locals) {
     match p {
@@ -274,8 +310,18 @@ impl Check<'_> {
                 StmtKind::Let {
                     pattern, ty, value, ..
                 } => {
+                    self.last_user = false;
                     let r = self.expr(value, &mut env, true);
                     let ty_kind = ty.as_ref().map(resource_kind).unwrap_or(Lin::None);
+                    if let Pattern::Ident(n, _) | Pattern::MutIdent(n, _) = pattern {
+                        if r == Lin::Handle
+                            && (self.last_user || ty.as_ref().is_some_and(type_is_user_linear))
+                        {
+                            self.user_owned.insert(n.clone());
+                        } else {
+                            self.user_owned.remove(n);
+                        }
+                    }
                     bind(pattern, r.merge(ty_kind), &mut env);
                 }
                 StmtKind::Assign { target, value, .. } => {
@@ -292,6 +338,16 @@ impl Check<'_> {
             .as_ref()
             .map(|e| self.expr(e, &mut env, take))
             .unwrap_or(Lin::None);
+        let leaked: Vec<String> = self
+            .user_owned
+            .iter()
+            .filter(|n| !locals.contains_key(*n) && env.get(*n) == Some(&State::Owned))
+            .cloned()
+            .collect();
+        for name in leaked {
+            self.user_owned.remove(&name);
+            self.fail(b.span, &format!("linear handle `{name}` is never released"));
+        }
         join(locals, &env);
         r
     }
@@ -563,6 +619,9 @@ impl Check<'_> {
                 } else {
                     Lin::None
                 };
+                self.last_user = sig
+                    .and_then(|s| s.ret_type.as_ref())
+                    .is_some_and(type_is_user_linear);
                 return payload.merge(gen_kind).merge(ret_kind);
             }
             ExprKind::Field { target, .. } => {
@@ -572,6 +631,7 @@ impl Check<'_> {
                     && !self.crypto_library
                     && !self.process_library
                     && !self.task_library
+                    && !USER_LINEAR.with(|s| !s.borrow().is_empty())
                 {
                     self.fail(
                         e.span,
@@ -586,6 +646,10 @@ impl Check<'_> {
                 let mut r = Lin::None;
                 for f in fields {
                     r = r.merge(self.expr(&f.value, env, true));
+                }
+                if user_linear(path.last_ident()) {
+                    self.last_user = true;
+                    return Lin::Handle;
                 }
                 if linear_handle(path.last_ident()) {
                     let authorized = if path.last_ident() == "std__fs__Mmap" {

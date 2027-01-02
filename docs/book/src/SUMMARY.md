@@ -13,6 +13,7 @@
 
 - [Standard Library by Example](./standard-library.md)
 - [Structured Async & Deterministic Simulation](./async-and-dst.md)
+- [Calling C and Being Called from C](./ffi.md)
 
 # Tooling & Ecosystem
 

@@ -408,3 +408,8 @@ Interface enumeration returns typed addresses grouped by interface index. IPv6 m
 - `req` traps 101 before the C function runs; `ens` traps 102 after it returns.
 - Invalid externs (unknown ABI, non-C types, arity/type mismatches) and WebAssembly targets are rejected before any object is emitted, on both backends and every native target.
 - `crates/trout-cli/tests/ffi_scalar_qualification.rs` runs real C on the host for Cranelift and LLVM `-O3` (dirty bits, void, `-0.0`/NaN/subnormals, `i64`/`u64` extremes, 12-argument int/float stack calls) and emits objects for Linux x86-64/ARM64, macOS ARM64 and Windows x64. `ci/win64/host.c` adds the narrow-scalar cases for Windows x64 CI.
+
+### 8.5 Headers and opaque handles
+
+- `trout build --emit-header PATH` writes a C header derived from the lowered module: exact prototypes for every `trusted extern` import, and prototypes for exported `trout_*` functions whose parameters and result are scalars (integers as `int64_t`). Other exports are listed as omitted. The output is independent of the backend and deterministic.
+- `@linear` on a struct declares a user-defined foreign handle with the same ownership rules as standard linear handles: one owner, `move` to transfer, no use after move, and a `let`-bound handle must be moved before its block ends (`E0320`). The struct must be declared in the same file as the code that builds or unwraps it.
