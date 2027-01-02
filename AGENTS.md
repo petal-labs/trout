@@ -86,6 +86,7 @@ target/debug/trout test --release std/*.tr
 
 ## Pull Request Hygiene
 
+- For observable language changes, use the [language design checklist](docs/design/language-design.md#review-checklist) and include the relevant evidence in the PR.
 - Update [CHANGELOG.md](CHANGELOG.md) under `## Unreleased` for user-visible changes.
 - Keep code listings in `docs/book/src/` standalone and valid Trout (mark intentionally failing listings with `trout,compile-fail`).
 - Keep commits focused and avoid committing temporary scratchpads, local agent plans, or build artifacts.
