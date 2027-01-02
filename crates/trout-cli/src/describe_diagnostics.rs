@@ -779,7 +779,7 @@ pub fn good_split(mut p: @stack) -> Result[(i64, i64), PoolFull] ! Async, Alloc(
         "checker",
         "check",
         "Invalid `trusted extern` declaration or target.",
-        "A `trusted extern` block must use the `\"C\"` ABI and declare only non-generic, receiverless functions whose parameters (passed by value) and return type are C scalars (`bool`, `i8`-`i64`, `u8`-`u64`, `usize`, `f32`, `f64`). Symbols may not use the reserved `trout_` prefix, two packages binding one C symbol must agree on its signature, and WebAssembly targets have no C ABI to import from. Wrong call arity or argument types are reported as `E0216`.",
+        "A `trusted extern` block must use the `\"C\"` ABI and declare only non-generic, receiverless functions whose parameters (passed by value) and return type are C scalars (`bool`, `i8`-`i64`, `u8`-`u64`, `isize`, `usize`, `f32`, `f64`). Its `req`/`ens` guards may only name parameters, `ret` (in `ens`), consts and ghost names. Symbols may not use the reserved `trout_` prefix, two packages binding one C symbol must agree on its signature, and WebAssembly targets have no C ABI to import from. Wrong call arity or argument types are reported as `E0216`.",
         "Fix the declaration, or wrap richer values in a narrow Trout function that passes scalars to C.",
         &[
             single_error_variant("unsupported_abi", "ABI string other than \"C\"."),
@@ -1298,7 +1298,7 @@ pub fn good_group() -> i64 ! Async {\n\
         "checker",
         "check_and_verify",
         "Verified function calls an `@unverified` or FFI-tainted symbol.",
-        "Calling an `@unverified` or `trusted extern \"C\"` function from a verified function taints the trust boundary.",
+        "Calling an `@unverified` function or a `trusted extern \"C\"` binding from a verified function taints the trust boundary; callers of externs must therefore be `@unverified`, and `query trust-audit` lists the whole reverse-call chain.",
         "Remove `@unverified` from the callee and prove its contract, or explicitly quarantine the caller with `@unverified` and root `[trust]` if FFI is unavoidable.",
         &[single_error_variant(
             "unverified_call_from_verified",
@@ -1311,7 +1311,7 @@ pub fn good_group() -> i64 ! Async {\n\
         "checker",
         "check_and_verify",
         "Non-executable contract construct on an `@unverified` function.",
-        "Contracts on `@unverified` functions are checked at runtime, so they cannot reference erased `ghost fn` helpers, mathematical `int`/`real` casts, or unbounded quantifiers.",
+        "Contracts on `@unverified` functions and `trusted extern` guards are checked at runtime, so they cannot reference erased `ghost fn` helpers, mathematical `int`/`real` casts, or unbounded quantifiers. Extern guards additionally reject `old(..)` and all quantifiers.",
         "Prove the function without `@unverified`, or restrict its runtime-checked contract to executable finite expressions.",
         &[
             single_error_variant(
