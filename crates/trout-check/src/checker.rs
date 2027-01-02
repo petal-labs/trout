@@ -695,6 +695,17 @@ pub fn check_workspace_with_policy(
         surface.clear();
     }
 
+    for d in &mut diagnostics {
+        d.message = crate::without_shadow_marks(&d.message);
+        d.symbol = crate::without_shadow_marks(&d.symbol);
+    }
+    for f in &mut surface {
+        f.signature_summary = crate::without_shadow_marks(&f.signature_summary);
+        for text in f.contracts.iter_mut().chain(&mut f.effects) {
+            *text = crate::without_shadow_marks(text);
+        }
+    }
+
     // Only manifest problems have no place in a source file.
     debug_assert!(
         diagnostics.iter().all(|d| {

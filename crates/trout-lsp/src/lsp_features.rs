@@ -568,7 +568,10 @@ fn make_inlay_hint(
 
     let mut hint = BTreeMap::new();
     hint.insert("position".into(), JsonVal::Object(pos));
-    hint.insert("label".into(), JsonVal::Str(label));
+    hint.insert(
+        "label".into(),
+        JsonVal::Str(trout_check::without_shadow_marks(&label)),
+    );
     if let Some(k) = kind {
         hint.insert("kind".into(), JsonVal::Int(k));
     }

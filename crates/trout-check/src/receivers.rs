@@ -88,7 +88,7 @@ fn changes(
     calls: &ResolvedCalls,
     report: &mut impl FnMut(Span, String),
 ) {
-    let mut assignments = |b: &Block| {
+    visit::blocks(body, &mut |b| {
         for st in &b.stmts {
             if let StmtKind::Assign { target, .. } = &st.kind
                 && let Some(place) = own_field(target)
@@ -101,15 +101,6 @@ fn changes(
                 );
             }
         }
-    };
-    assignments(body);
-    visit::block(body, &mut |e| match &e.kind {
-        ExprKind::Block(b)
-        | ExprKind::If { then_branch: b, .. }
-        | ExprKind::For { body: b, .. }
-        | ExprKind::While { body: b, .. }
-        | ExprKind::AsyncScope { body: b, .. } => assignments(b),
-        _ => {}
     });
     visit::block(body, &mut |e| {
         if let ExprKind::Call { callee, .. } = &e.kind
