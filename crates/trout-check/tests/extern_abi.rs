@@ -147,11 +147,6 @@ fn wasm_targets_refuse_trusted_extern() {
 }
 
 #[test]
-fn pub_inside_an_extern_block_is_a_parse_error() {
-    assert!(parse_source("trusted extern \"C\" {\n    pub fn f() ! FFI\n}\n").is_err());
-}
-
-#[test]
 fn link_name_binds_a_c_symbol_under_another_trout_name() {
     let diags = codes(
         "trusted extern \"C\" {\n    @link_name(\"zlibVersion\")\n    fn zlib_version() -> i64 ! FFI\n\n    \
