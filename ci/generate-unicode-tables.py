@@ -158,6 +158,120 @@ def build(ucd):
     return header + "\n\n".join(sections) + "\n"
 
 
+def build_normalization(ucd):
+    ccc = array("I", [0]) * SCALARS
+    canon = {}
+    compat = {}
+    for row in records(ucd, "UnicodeData.txt"):
+        cp = int(row[0], 16)
+        if row[1].endswith(", First>") or row[1].endswith(", Last>"):
+            continue
+        ccc[cp] = int(row[3])
+        decomp = row[5].strip()
+        if decomp:
+            if decomp.startswith("<"):
+                _, _, rest = decomp.partition(">")
+                compat[cp] = sequence(rest)
+            else:
+                canon[cp] = sequence(decomp)
+
+    full_excl = set()
+    qc_map = {"Y": 0, "N": 1, "M": 2}
+    qc_shifts = {"NFC_QC": 8, "NFD_QC": 10, "NFKC_QC": 12, "NFKD_QC": 14}
+    qc_bits = array("I", [0]) * SCALARS
+    for row in records(ucd, "DerivedNormalizationProps.txt"):
+        lo, hi = interval(row[0])
+        prop = row[1]
+        if prop == "Full_Composition_Exclusion":
+            full_excl.update(range(lo, hi))
+        elif prop in qc_shifts:
+            bits = qc_map[row[2]] << qc_shifts[prop]
+            if bits:
+                for cp in range(lo, hi):
+                    qc_bits[cp] |= bits
+
+    # Algorithmic Hangul V and T jamo plus every second scalar of an active
+    # canonical composition pair can combine with a preceding starter.
+    compose_seconds = set(range(0x1161, 0x1176)) | set(range(0x11A8, 0x11C3))
+    comp_entries = []
+    for cp in sorted(canon):
+        if cp not in full_excl:
+            seq = canon[cp]
+            assert len(seq) == 2
+            assert ccc[cp] == 0 and ccc[seq[0]] == 0
+            comp_entries.append((seq[0], seq[1], cp))
+            compose_seconds.add(seq[1])
+    comp_entries.sort()
+
+    has_canon_bit = 1 << 16
+    has_compat_bit = 1 << 17
+    full_excl_bit = 1 << 18
+    may_compose_second_bit = 1 << 19
+
+    meta = array("I", [0]) * SCALARS
+    for cp in range(SCALARS):
+        m = ccc[cp] | qc_bits[cp]
+        if cp in canon:
+            m |= has_canon_bit
+        if cp in compat:
+            m |= has_compat_bit
+        if cp in full_excl:
+            m |= full_excl_bit
+        if cp in compose_seconds:
+            m |= may_compose_second_bit
+        meta[cp] = m
+
+    def encode_decomps(mapping):
+        index_parts = []
+        data_parts = []
+        offset = 0
+        for cp in sorted(mapping):
+            seq = mapping[cp]
+            assert 1 <= len(seq) < 32
+            assert offset * 32 + len(seq) < (1 << 24)
+            index_parts.append(word(cp))
+            index_parts.append(word(offset * 32 + len(seq)))
+            for target in seq:
+                data_parts.append(word(target))
+            offset += len(seq)
+        return "".join(index_parts), "".join(data_parts)
+
+    canon_idx, canon_dat = encode_decomps(canon)
+    compat_idx, compat_dat = encode_decomps(compat)
+    comp_dat = "".join(word(a) + word(b) + word(c) for a, b, c in comp_entries)
+
+    constants = {
+        "QC_YES": 0,
+        "QC_NO": 1,
+        "QC_MAYBE": 2,
+        "NFC_QC_SHIFT": 8,
+        "NFD_QC_SHIFT": 10,
+        "NFKC_QC_SHIFT": 12,
+        "NFKD_QC_SHIFT": 14,
+        "HAS_CANON": has_canon_bit,
+        "HAS_COMPAT": has_compat_bit,
+        "FULL_COMP_EXCLUSION": full_excl_bit,
+        "MAY_COMPOSE_SECOND": may_compose_second_bit,
+    }
+    tables = {
+        "meta": packed_ranges(meta),
+        "canon_index": canon_idx,
+        "canon_data": canon_dat,
+        "compat_index": compat_idx,
+        "compat_data": compat_dat,
+        "comp_pairs": comp_dat,
+    }
+    header = f"// Generated from Unicode {VERSION} by ci/generate-unicode-tables.py.\n"
+    header += "// Unicode data © Unicode, Inc.; see std/unicode/LICENSE.txt.\n"
+    sections = [
+        f'pub fn version() -> Str {{\n    "{VERSION}"\n}}',
+        f'pub fn source_sha256() -> Str {{\n    "{UCD_SHA256}"\n}}',
+    ]
+    sections.extend(f"pub const {name}: i64 = {value}" for name, value in constants.items())
+    sections.extend(f"pub fn {name}() -> Str {{\n    {literal(data)}\n}}" for name, data in tables.items())
+    return header + "\n\n".join(sections) + "\n"
+
+
 def break_test_data(ucd):
     # A scalar's bit 21 is set if a boundary precedes it. A reserved value
     # separates rows, allowing control characters including NUL to be tested.
@@ -171,6 +285,24 @@ def break_test_data(ucd):
     return "".join(out)
 
 
+def normalization_test_data(ucd):
+    # All five columns of every row from NormalizationTest.txt. Equal columns
+    # within a row are stored as `=<col_index>` to keep the offline fixture small.
+    rows = []
+    for raw in ucd.read("NormalizationTest.txt").decode().splitlines():
+        line = raw.partition("#")[0].strip()
+        if not line or line.startswith("@"):
+            continue
+        cols = [col.strip() for col in line.split(";")[:5]]
+        assert len(cols) == 5
+        encoded = []
+        for idx, col in enumerate(cols):
+            ref = next((k for k in range(idx) if cols[k] == col), -1)
+            encoded.append(f"={ref}" if ref >= 0 else col)
+        rows.append(";".join(encoded))
+    return "\n".join(rows) + "\n"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
@@ -181,11 +313,13 @@ def main():
     with ZipFile(args.archive) as ucd:
         outputs = {
             ROOT / "std/unicode/tables.tr": build(ucd),
+            ROOT / "std/unicode/norm_tables.tr": build_normalization(ucd),
             ROOT / "crates/trout-cli/tests/fixtures/unicode-graphemes.txt": break_test_data(ucd) + "\n",
+            ROOT / "crates/trout-cli/tests/fixtures/unicode-normalization.txt": normalization_test_data(ucd),
         }
     for path, data in outputs.items():
         if args.check:
-            if path.read_text() != data:
+            if not path.is_file() or path.read_text() != data:
                 parser.error(f"outdated generated file {path}")
         else:
             path.write_text(data)
