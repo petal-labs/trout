@@ -6,6 +6,7 @@
 //! `trout_*` entry points. Exports with pointer or aggregate conventions are listed as omitted.
 
 use std::fmt::Write;
+use trout_mir::lower::BLOCKING_ADAPTER_PREFIX;
 use trout_mir::{CAbiTy, MirFn, MirModule, MirType};
 
 fn c_ty(ty: CAbiTy) -> &'static str {
@@ -113,6 +114,25 @@ pub fn generate(mir: &MirModule, guard: &str) -> String {
     }
     for name in &omitted {
         let _ = writeln!(out, "/* omitted (internal calling convention): {name} */");
+    }
+    let mut workers: Vec<&str> = mir
+        .functions
+        .iter()
+        .filter_map(|f| f.export_name.strip_prefix(BLOCKING_ADAPTER_PREFIX))
+        .collect();
+    workers.sort_unstable();
+    if !workers.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n/* `@blocking` worker ids: register `{BLOCKING_ADAPTER_PREFIX}<name>` with\n   trout_rt_blocking_register_ffi(id, fn) before the program runs. */"
+        );
+        for (id, name) in workers.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "#define TROUT_BLOCKING_{} {id}",
+                name.to_ascii_uppercase()
+            );
+        }
     }
     let _ = writeln!(
         out,

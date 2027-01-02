@@ -569,3 +569,93 @@ ens|c_calls=1
     assert_eq!(cl_out, ll_out);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+const BLOCKING_ASYNC_SRC: &str = r#"
+trusted extern "C" {
+    fn log_it(x: i64) ! FFI
+    @blocking
+    fn slow_sq(x: i32) -> i32 ! FFI
+      req x >= 0
+      ens ret >= 0
+}
+
+@unverified
+pub fn job(x: i64) -> i64 ! Async, FFI {
+    log_it(x)
+    let r = slow_sq(x)
+    r + 1
+}
+"#;
+
+const BLOCKING_ASYNC_DRIVER_C: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <setjmp.h>
+
+static jmp_buf trap_env;
+static int c_calls, logged;
+void trout_rt_trap(int64_t code) { printf("trap|%lld\n", (long long)code); longjmp(trap_env, 1); }
+
+void log_it(int64_t x) { logged += (int)x; }
+int32_t slow_sq(int32_t x) { c_calls++; return x == 99 ? -1 : x * x; }
+
+extern void trout_job_init(int64_t *frame, int64_t x);
+extern void trout_job_poll(int64_t *frame, int64_t resume_val, int64_t *out_poll);
+extern int64_t trout_ffi_blocking_slow_sq(int64_t x);
+
+int main(void) {
+    int64_t frame[8] = {0};
+    int64_t poll[3] = {0};
+    trout_job_init(frame, 7);
+    trout_job_poll(frame, 0, poll);
+    printf("p0|tag=%lld|op=%lld|arg=%lld|logged=%d|c_calls=%d\n", (long long)poll[0], (long long)poll[1], (long long)poll[2], logged, c_calls);
+    int64_t r = trout_ffi_blocking_slow_sq(poll[2]);
+    trout_job_poll(frame, r, poll);
+    printf("p1|tag=%lld|val=%lld|state=%lld|c_calls=%d\n", (long long)poll[0], (long long)poll[2], (long long)frame[0], c_calls);
+
+    int before = c_calls;
+    if (!setjmp(trap_env)) { trout_ffi_blocking_slow_sq(-1); }
+    printf("req|c_calls=%d\n", c_calls - before);
+    if (!setjmp(trap_env)) { trout_ffi_blocking_slow_sq(99); }
+    printf("ens|c_calls=%d\n", c_calls - before);
+    return 0;
+}
+"#;
+
+#[test]
+fn async_frames_suspend_on_blocking_c_and_guard_the_worker_entry_on_both_backends() {
+    let file = parse_source(BLOCKING_ASYNC_SRC).expect("parse");
+    let lowered = lower_async_to_mir("blocking_async", &[file]).expect("lowering");
+    assert!(
+        lowered
+            .mir
+            .functions
+            .iter()
+            .any(|f| f.export_name == "trout_ffi_blocking_slow_sq" && f.exported)
+    );
+
+    let tmp =
+        std::env::temp_dir().join(format!("trout_diff_blocking_async_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cl = compile_mir_to_object(&lowered.mir).expect("Cranelift");
+    let ll = compile_mir_to_o3_object(&lowered.mir, &tmp).expect("LLVM O3");
+    let (cl_out, ll_out) = driver::run_pair(
+        &tmp,
+        BLOCKING_ASYNC_DRIVER_C,
+        &cl.object_bytes,
+        &ll.object_bytes,
+        LtoMode::None,
+    );
+    let expected = "\
+p0|tag=0|op=1024|arg=7|logged=7|c_calls=0
+p1|tag=1|val=50|state=-1|c_calls=1
+trap|101
+req|c_calls=0
+trap|102
+ens|c_calls=1
+";
+    assert_eq!(cl_out, expected);
+    assert_eq!(cl_out, ll_out);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

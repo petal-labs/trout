@@ -70,7 +70,10 @@ fn diag_in(file: usize, sig: &FnSig, span: Span, message: String) -> CheckDiagno
 
 /// Reports every way a `trusted extern` block is not a valid C ABI binding.
 pub(crate) fn check_block(ex: &ExternBlock, out: &mut Vec<CheckDiagnostic>) {
-    for (sig, symbol) in ex.bindings() {
+    for (index, (sig, symbol)) in ex.bindings().enumerate() {
+        if ex.is_blocking(index) {
+            check_blocking(sig, out);
+        }
         if ex.abi != SUPPORTED_ABI {
             out.push(diag(
                 sig,
@@ -155,6 +158,29 @@ pub(crate) fn check_block(ex: &ExternBlock, out: &mut Vec<CheckDiagnostic>) {
                 unsupported_type(sig, "return type", ret),
             ));
         }
+    }
+}
+
+/// A `@blocking` function runs on a pool worker through the registered
+/// `int64_t (*)(int64_t)` entry point, so it takes one integer and returns one integer.
+fn check_blocking(sig: &FnSig, out: &mut Vec<CheckDiagnostic>) {
+    fn integer(t: &TypeExpr) -> bool {
+        c_scalar_name(t).is_some_and(|n| !matches!(n, "f32" | "f64"))
+    }
+    let param_ok = matches!(
+        sig.params.as_slice(),
+        [Param::Named { ty: ParamType::Type(t), .. }] if integer(t)
+    );
+    let ret_ok = sig.ret_type.as_ref().is_some_and(integer);
+    if !param_ok || !ret_ok {
+        out.push(diag(
+            sig,
+            sig.span,
+            format!(
+                "`@blocking` function `{}` must take exactly one integer or `bool` parameter and return an integer or `bool`: it is offloaded through an `int64_t (*)(int64_t)` worker entry",
+                sig.name
+            ),
+        ));
     }
 }
 

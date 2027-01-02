@@ -70,13 +70,15 @@ pub fn lower_async_to_mir(
     ASYNC_EXTERNS.with(|c| {
         *c.borrow_mut() = AsyncExterns {
             sigs: collect_scalar_externs(files),
+            blocking: collect_blocking_externs(files),
+            units: collect_unit_externs(files),
             used: BTreeSet::new(),
         };
     });
     let lowered = lower_async_files(module_name.into(), files);
     let used = ASYNC_EXTERNS.with(|c| std::mem::take(&mut c.borrow_mut().used));
     let mut lowered = lowered?;
-    if !used.is_empty() {
+    {
         // Calls into C reuse the synchronous guard wrappers: `req` traps 101 before the
         // foreign call and `ens` traps 102 after it, inside `poll`.
         let (externs, wrappers) = crate::lower::lower_ffi_wrappers(files, &used)?;
@@ -94,6 +96,10 @@ pub fn lower_async_to_mir(
 struct AsyncExterns {
     /// `trusted extern` functions callable from a frame: name -> arity.
     sigs: BTreeMap<String, usize>,
+    /// `@blocking` externs and their worker ids (their rank by name, as in the C header).
+    blocking: BTreeMap<String, usize>,
+    /// Callable externs that return `()`.
+    units: BTreeSet<String>,
     used: BTreeSet<String>,
 }
 
@@ -120,13 +126,51 @@ fn collect_scalar_externs(files: &[SourceFile]) -> BTreeMap<String, usize> {
                     .params
                     .iter()
                     .all(|p| matches!(p, Param::Named { ty: ParamType::Type(t), .. } if is_int(t)));
-                if params_ok && sig.ret_type.as_ref().is_some_and(is_int) {
+                if params_ok && sig.ret_type.as_ref().is_none_or(is_int) {
                     out.insert(sig.name.clone(), sig.params.len());
                 }
             }
         }
     }
     out
+}
+
+fn collect_unit_externs(files: &[SourceFile]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for f in files {
+        for item in &f.items {
+            if let TopItemKind::ExternBlock(b) = &item.kind {
+                out.extend(
+                    b.fns
+                        .iter()
+                        .filter(|s| s.ret_type.is_none())
+                        .map(|s| s.name.clone()),
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Worker ids of the `@blocking` externs: the same name-sorted ranks the C header publishes.
+fn collect_blocking_externs(files: &[SourceFile]) -> BTreeMap<String, usize> {
+    let mut names = BTreeSet::new();
+    for f in files {
+        for item in &f.items {
+            if let TopItemKind::ExternBlock(b) = &item.kind {
+                for (i, sig) in b.fns.iter().enumerate() {
+                    if b.is_blocking(i) {
+                        names.insert(sig.name.clone());
+                    }
+                }
+            }
+        }
+    }
+    names
+        .into_iter()
+        .enumerate()
+        .map(|(id, n)| (n, id))
+        .collect()
 }
 
 fn lower_async_files(
@@ -542,12 +586,41 @@ enum AsyncStep<'a> {
     AwaitLet {
         bind_name: String,
         arg_expr: Option<&'a Expr>,
+        /// The suspension's op code when it is not the next await ordinal: a `@blocking`
+        /// call yields `BLOCKING_OP_BASE + worker id` so the host offloads it.
+        op_override: Option<usize>,
     },
     SyncAssign {
         name: String,
         op: AssignOp,
         expr: &'a Expr,
     },
+    /// An expression statement, run for its effect (a guarded C call returning unit).
+    SyncCall {
+        expr: &'a Expr,
+    },
+}
+
+/// First op code of a `@blocking` suspension; it equals the runtime's FFI blocking mode base.
+const BLOCKING_OP_BASE: usize = 1024;
+
+/// `(worker id, argument)` when `expr` is a call to a `@blocking` extern.
+fn blocking_call(expr: &Expr) -> Result<Option<(usize, &Expr)>, LowerError> {
+    let ExprKind::Call { callee, args } = &expr.kind else {
+        return Ok(None);
+    };
+    let ExprKind::Ident(name) = &callee.kind else {
+        return Ok(None);
+    };
+    let Some(id) = ASYNC_EXTERNS.with(|c| c.borrow().blocking.get(name).copied()) else {
+        return Ok(None);
+    };
+    match args.as_slice() {
+        [arg] => Ok(Some((id, &arg.expr))),
+        _ => Err(LowerError::new(format!(
+            "`@blocking` call to `{name}` takes exactly one argument"
+        ))),
+    }
 }
 
 fn lower_single_async_fn(decl: &FnDecl) -> Result<(AsyncFrameSpec, MirFn, MirFn), LowerError> {
@@ -1602,6 +1675,21 @@ fn lower_sequential_async_fn(decl: &FnDecl) -> Result<(AsyncFrameSpec, MirFn, Mi
                     steps.push(AsyncStep::AwaitLet {
                         bind_name: name,
                         arg_expr,
+                        op_override: None,
+                    });
+                    await_count += 1;
+                } else if let Some((id, arg)) = blocking_call(value)? {
+                    ASYNC_EXTERNS.with(|c| {
+                        if let ExprKind::Call { callee, .. } = &value.kind
+                            && let ExprKind::Ident(n) = &callee.kind
+                        {
+                            c.borrow_mut().used.insert(n.clone());
+                        }
+                    });
+                    steps.push(AsyncStep::AwaitLet {
+                        bind_name: name,
+                        arg_expr: Some(arg),
+                        op_override: Some(BLOCKING_OP_BASE + id),
                     });
                     await_count += 1;
                 } else {
@@ -1617,6 +1705,7 @@ fn lower_sequential_async_fn(decl: &FnDecl) -> Result<(AsyncFrameSpec, MirFn, Mi
                     });
                 }
             }
+            StmtKind::Expr(e) => steps.push(AsyncStep::SyncCall { expr: e }),
             _ => {}
         }
     }
@@ -1714,15 +1803,23 @@ fn lower_sequential_async_fn(decl: &FnDecl) -> Result<(AsyncFrameSpec, MirFn, Mi
             AsyncStep::AwaitLet {
                 bind_name,
                 arg_expr,
+                op_override,
             } => {
+                if op_override.is_none() && await_idx >= BLOCKING_OP_BASE {
+                    return Err(LowerError::new(
+                        "too many awaits: op codes from 1024 are reserved for `@blocking` calls",
+                    ));
+                }
                 segments.push(AsyncSegment {
                     resume_var: cur_resume_var.take(),
                     sync_steps: cur_sync,
-                    yield_info: Some((await_idx, *arg_expr)),
+                    yield_info: Some((op_override.unwrap_or(await_idx), *arg_expr)),
                 });
                 cur_sync = Vec::new();
                 cur_resume_var = Some(bind_name.clone());
-                await_idx += 1;
+                if op_override.is_none() {
+                    await_idx += 1;
+                }
             }
             _ => cur_sync.push(st),
         }
@@ -1844,6 +1941,9 @@ fn lower_sequential_async_fn(decl: &FnDecl) -> Result<(AsyncFrameSpec, MirFn, Mi
                         val: final_v,
                         bounds_proven: true,
                     });
+                }
+                AsyncStep::SyncCall { expr } => {
+                    eval_frame_expr(expr, &slot_map, &mut poll_locals, &mut stmts, &mut tmp_id)?;
                 }
                 AsyncStep::AwaitLet { .. } => {}
             }
@@ -2018,6 +2118,13 @@ fn eval_frame_expr(
                 return eval_frame_expr(target, slot_map, locals, stmts, tmp_id);
             }
             if let ExprKind::Ident(name) = &callee.kind
+                && ASYNC_EXTERNS.with(|c| c.borrow().blocking.contains_key(name))
+            {
+                return Err(LowerError::new(format!(
+                    "`@blocking` extern `{name}` must be the whole initializer of a `let` in an async function so it suspends instead of blocking the executor"
+                )));
+            }
+            if let ExprKind::Ident(name) = &callee.kind
                 && let Some(arity) = ASYNC_EXTERNS.with(|c| c.borrow().sigs.get(name).copied())
             {
                 if arity != args.len() {
@@ -2032,6 +2139,14 @@ fn eval_frame_expr(
                     mir_args.push((v, MirType::I64));
                 }
                 ASYNC_EXTERNS.with(|c| c.borrow_mut().used.insert(name.clone()));
+                if ASYNC_EXTERNS.with(|c| c.borrow().units.contains(name)) {
+                    stmts.push(MirStmt::Call {
+                        dst: None,
+                        callee: crate::lower::ffi_wrapper_name(name).into(),
+                        args: mir_args,
+                    });
+                    return Ok(MirOperand::ConstI64(0));
+                }
                 let dst = fresh_i64("ffi", locals, tmp_id);
                 stmts.push(MirStmt::Call {
                     dst: Some(dst.clone()),

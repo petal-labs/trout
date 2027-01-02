@@ -12,6 +12,9 @@ trusted extern "C" {
       req a >= 0
     fn shim_scale(x: f64, k: f32) -> f64 ! FFI
     fn shim_log(code: u16) ! FFI
+    @blocking
+    fn shim_slow(n: i32) -> i32 ! FFI
+      req n >= 0
 }
 
 @unverified pub fn call_add(a: i64, b: i64) -> i64 ! FFI {
@@ -41,11 +44,13 @@ const SHIM: &str = r#"
 
 int32_t shim_add(int32_t a, uint8_t b) { return a + (int32_t)b; }
 double shim_scale(double x, float k) { return x * (double)k; }
+int32_t shim_slow(int32_t n) { return n * 2; }
 void shim_log(uint16_t code) { printf("log=%u\n", (unsigned)code); }
 void trout_rt_trap(int64_t code) { printf("trap=%lld\n", (long long)code); }
 
 int main(void) {
     trout_call_log(513);
+    printf("worker %d=%lld\n", TROUT_BLOCKING_SHIM_SLOW, (long long)trout_ffi_blocking_shim_slow(21));
     printf("%lld %.1f %lld %lld\n", (long long)trout_call_add(40, 255),
            trout_call_scale(1.5), (long long)trout_pure_neg(7, 1),
            (long long)trout_pure_neg(7, 0));
@@ -132,7 +137,7 @@ fn generated_header_builds_and_runs_on_both_backends() {
         let run = Command::new(&bin).output().unwrap();
         assert_eq!(
             String::from_utf8_lossy(&run.stdout),
-            "log=513\n295 3.0 -7 7\n",
+            "log=513\nworker 0=42\n295 3.0 -7 7\n",
             "{label}"
         );
     }

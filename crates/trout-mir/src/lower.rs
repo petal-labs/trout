@@ -394,6 +394,8 @@ struct WorkspaceIndex {
     extern_fns: BTreeMap<String, FnSig>,
     /// Externs a lowered call references; only these get a C import and wrapper.
     used_externs: BTreeSet<String>,
+    /// `@blocking` externs, each of which also gets an exported worker adapter.
+    blocking_externs: BTreeSet<String>,
     /// C symbol (`@link_name`, else the Trout name) of each extern, by Trout name.
     extern_symbols: BTreeMap<String, String>,
     fns: BTreeMap<String, FnTemplate>,
@@ -491,6 +493,7 @@ impl WorkspaceIndex {
             spec_impls: BTreeMap::new(),
             extern_fns: BTreeMap::new(),
             used_externs: BTreeSet::new(),
+            blocking_externs: BTreeSet::new(),
             extern_symbols: BTreeMap::new(),
             fns: BTreeMap::new(),
             qualified_fns: BTreeMap::new(),
@@ -529,7 +532,10 @@ impl WorkspaceIndex {
                             .insert(c.name.clone(), (c.ty.clone(), c.value.clone()));
                     }
                     TopItemKind::ExternBlock(ex) => {
-                        for (sig, symbol) in ex.bindings() {
+                        for (i, (sig, symbol)) in ex.bindings().enumerate() {
+                            if ex.is_blocking(i) {
+                                idx.blocking_externs.insert(sig.name.clone());
+                            }
                             idx.extern_symbols
                                 .insert(sig.name.clone(), symbol.to_owned());
                             idx.extern_fns.insert(sig.name.clone(), sig.clone());
@@ -1294,6 +1300,13 @@ fn emit_ffi_wrappers(
 ) -> Result<(Vec<MirExternFn>, Vec<MirFn>), LowerError> {
     let mut extern_fns = Vec::new();
     let mut wrappers = Vec::new();
+    let blocking: Vec<String> = index.blocking_externs.iter().cloned().collect();
+    if blocking.len() > BLOCKING_FFI_MAX_ADAPTERS {
+        return Err(err(
+            "too many `@blocking` extern functions: the worker registry holds 256",
+        ));
+    }
+    index.used_externs.extend(blocking.iter().cloned());
     let extern_sigs: Vec<FnSig> = index
         .used_externs
         .iter()
@@ -1313,7 +1326,48 @@ fn emit_ffi_wrappers(
         }
         wrappers.push(wrapper_fn);
     }
+    for name in &blocking {
+        wrappers.push(blocking_adapter(name));
+    }
     Ok((extern_fns, wrappers))
+}
+
+/// Worker ids a host can register for `@blocking` externs.
+const BLOCKING_FFI_MAX_ADAPTERS: usize = 256;
+
+/// Prefix of the exported C entry point that runs a `@blocking` extern, guards included, on a
+/// blocking-pool worker.
+pub const BLOCKING_ADAPTER_PREFIX: &str = "trout_ffi_blocking_";
+
+/// `int64_t trout_ffi_blocking_<name>(int64_t)`: the guarded wrapper behind a C-callable name,
+/// so a host registers it with `trout_rt_blocking_register_ffi` and the `req`/`ens` guards
+/// still run on the worker.
+fn blocking_adapter(name: &str) -> MirFn {
+    let mut locals = BTreeMap::new();
+    locals.insert("r".to_string(), MirType::I64);
+    MirFn {
+        name: format!("ffi::blocking::{name}"),
+        export_name: format!("{BLOCKING_ADAPTER_PREFIX}{name}"),
+        params: vec![MirParam {
+            name: "arg.v".into(),
+            ty: MirType::I64,
+            readonly: true,
+            noalias: NoAliasJustification::None,
+        }],
+        ret_ty: MirType::I64,
+        locals,
+        blocks: vec![MirBlock {
+            label: "entry".into(),
+            stmts: vec![MirStmt::Call {
+                dst: Some("r".into()),
+                callee: ffi_wrapper_symbol(name).into(),
+                args: vec![(MirOperand::Local("arg.v".into()), MirType::I64)],
+            }],
+            term: MirTerminator::ReturnVal(MirOperand::Local("r".into())),
+        }],
+        proven_verified: false,
+        exported: true,
+    }
 }
 
 /// The C imports and guarded wrappers for the named `trusted extern` functions, for lowerings

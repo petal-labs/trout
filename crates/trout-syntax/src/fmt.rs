@@ -525,6 +525,10 @@ impl Formatter<'_> {
                 self.write_indent();
                 self.out.push_str(&format!("@link_name(\"{symbol}\")\n"));
             }
+            if ex.is_blocking(i) {
+                self.write_indent();
+                self.out.push_str("@blocking\n");
+            }
             self.fmt_line(sig.span, "", |f| {
                 if let Some(vis) = ex.visibility.get(&sig.span.start) {
                     f.out.push_str(vis.prefix());

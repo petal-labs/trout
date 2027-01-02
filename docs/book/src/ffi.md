@@ -35,6 +35,20 @@ Compile the shim with `-Wall -Wextra -Werror` and link it with the object and th
 - Aggregate results use an internal out-pointer convention. Do not call those symbols from C.
 - The host supplies `trout_rt_trap(int64_t code)` semantics through the runtime: `101` is a failed `req`, `102` a failed `ens`.
 
+## Blocking calls
+
+Mark a C function that may block with `@blocking`. The compiler exports `trout_ffi_blocking_<name>`, which keeps the `req`/`ens` guards, and the header gives it an id:
+
+```text
+trusted extern "C" {
+    @blocking
+    fn slow_query(id: i32) -> i32 ! FFI
+      req id >= 0
+}
+```
+
+Register the export with `trout_rt_blocking_register_ffi(TROUT_BLOCKING_SLOW_QUERY, trout_ffi_blocking_slow_query)`. In an async function, `let r = slow_query(id)` then suspends instead of blocking the executor. Limits: one integer argument and an integer result; a guard trap on a worker must abort in your `trout_rt_trap`; `@sim_test` cannot run it. Floats and aggregates cannot be used in async frames: pass scalars or pointers instead.
+
 ## Opaque handles
 
 Mark a struct `@linear` to make it a one-owner foreign handle. The checker enforces the release discipline:

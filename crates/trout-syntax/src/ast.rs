@@ -362,9 +362,16 @@ pub struct ExternBlock {
     pub fns: Vec<FnSig>,
     /// `@link_name("c_symbol")` of each function in `fns`, by position.
     pub link_attrs: Vec<Option<String>>,
+    /// Whether each function in `fns` carries `@blocking` (offloaded to the blocking pool from
+    /// async frames), by position.
+    pub blocking_attrs: Vec<bool>,
 }
 
 impl ExternBlock {
+    /// Whether the function at `index` is declared `@blocking`.
+    pub fn is_blocking(&self, index: usize) -> bool {
+        self.blocking_attrs.get(index).copied().unwrap_or(false)
+    }
     /// Each function with the C symbol it binds: its `@link_name`, else its own name.
     pub fn bindings(&self) -> impl Iterator<Item = (&FnSig, &str)> {
         self.fns.iter().enumerate().map(|(i, sig)| {

@@ -253,3 +253,21 @@ fn reverse_call_chain_is_audited() {
         );
     }
 }
+
+#[test]
+fn blocking_needs_one_integer_parameter_and_an_integer_result() {
+    let ok = codes("trusted extern \"C\" {\n    @blocking\n    fn work(a: i32) -> i32 ! FFI\n}\n");
+    assert!(ok.is_empty(), "{ok:?}");
+    for decl in [
+        "fn work(a: i32, b: i32) -> i32 ! FFI",
+        "fn work(a: f64) -> i32 ! FFI",
+        "fn work(a: i32) ! FFI",
+        "fn work() -> i32 ! FFI",
+    ] {
+        assert_refused(
+            &format!("trusted extern \"C\" {{\n    @blocking\n    {decl}\n}}\n"),
+            "E0328",
+            "`@blocking`",
+        );
+    }
+}

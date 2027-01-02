@@ -606,8 +606,11 @@ impl<I: Iterator<Item = Token>> Parser<I> {
         let mut fns = Vec::new();
         let mut visibility = std::collections::BTreeMap::new();
         let mut link_attrs = Vec::new();
+        let mut blocking_attrs = Vec::new();
         while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
-            link_attrs.push(self.parse_link_name()?);
+            let (link, blocking) = self.parse_link_name()?;
+            link_attrs.push(link);
+            blocking_attrs.push(blocking);
             let vis = self.parse_visibility()?;
             let sig = self.parse_fn_sig()?;
             if vis != Visibility::Module {
@@ -622,13 +625,26 @@ impl<I: Iterator<Item = Token>> Parser<I> {
             fns,
             link_names: Default::default(),
             link_attrs,
+            blocking_attrs,
         })
     }
 
-    /// The optional `@link_name("c_symbol")` attribute, the only one an extern function takes.
-    fn parse_link_name(&mut self) -> Result<Option<String>, ParseError> {
+    /// The optional `@link_name("c_symbol")` and `@blocking` attributes, the only ones an
+    /// extern function takes.
+    fn parse_link_name(&mut self) -> Result<(Option<String>, bool), ParseError> {
         let mut link = None;
+        let mut blocking = false;
         for attr in self.parse_attrs()? {
+            if attr.name == "blocking" {
+                if !attr.args.is_empty() || std::mem::replace(&mut blocking, true) {
+                    return Err(ParseError {
+                        code: "E0106",
+                        message: "`@blocking` takes no arguments and may be given once".into(),
+                        span: attr.span,
+                    });
+                }
+                continue;
+            }
             let symbol = match (attr.name.as_str(), attr.args.as_slice()) {
                 (
                     "link_name",
@@ -672,7 +688,7 @@ impl<I: Iterator<Item = Token>> Parser<I> {
                 });
             }
         }
-        Ok(link)
+        Ok((link, blocking))
     }
 
     fn parse_generic_params(&mut self) -> Result<Vec<GenericParam>, ParseError> {

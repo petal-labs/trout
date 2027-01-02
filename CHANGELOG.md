@@ -6,6 +6,7 @@
 
 - `! Async, FFI` frames can call integer-scalar `trusted extern` functions through the guarded wrappers (exact C widths, `req` trap 101, `ens` trap 102), identically on Cranelift and LLVM `-O3`.
 - `trout_rt_blocking_register_ffi(id, f)` plus `core::blocking_run(1024 + id, arg, timeout_ms)` offloads a blocking C call to the bounded worker pool; cancellation detaches the worker without losing accounting.
+- `@blocking` on a `trusted extern` function exports a guarded worker entry `trout_ffi_blocking_<name>` (so `req`/`ens` run on the pool worker), publishes `TROUT_BLOCKING_<NAME>` ids in `--emit-header`, and turns `let x = f(arg)` in an async frame into a `Pending(op = 1024 + id)` suspension. Unit-returning externs may now be called as statements in async frames; floats and aggregates stay rejected there.
 
 ### FFI headers and opaque handles (F06)
 
