@@ -335,7 +335,7 @@ fn run_saturation_sweep(w: i64, q: i64, rounds: i64) -> Result[i64, i64] ! Async
         let sat_ok = async scope(mut gtasks) |s| {
             let mut g = match s.group_with(mut frames, total, gate_id, gate_worker) {
                 Ok(gr) => gr,
-                Err(_) => return false,
+                Err(_) => return Err(-62),
             }
             let mut ok_s = true
             for i in 0..total {
@@ -438,7 +438,7 @@ fn run_fs_async(w: i64, reads: i64) -> Result[i64, i64] ! Async, FS {
         }
         let mut g = match s.group(mut frames, cap, fs_read_worker) {
             Ok(gr) => gr,
-            Err(_) => return false,
+            Err(_) => return Err(-62),
         }
         let mut issued: i64 = 0
         let mut done: i64 = 0

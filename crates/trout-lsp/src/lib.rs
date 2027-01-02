@@ -7,8 +7,29 @@ pub mod mcp;
 mod positions;
 mod session;
 
+use trout_check::{CheckDiagnostic, CheckOptions};
+use trout_db::TroutDb;
+use trout_syntax::Span;
+
 pub use lsp::run_lsp;
 pub use mcp::run_mcp;
+
+/// Everything `trout check` reports: the checker's diagnostics or, when it finds none, the errors
+/// that a build would hit.
+pub fn check_program(db: &TroutDb, options: CheckOptions) -> Vec<CheckDiagnostic> {
+    let found = db.check(options).diagnostics;
+    if found.is_empty() {
+        return trout_mir::check_lowering(&db.files());
+    }
+    found
+}
+
+/// Where a diagnostic is, as `path:line:col`.
+pub fn diagnostic_location(db: &TroutDb, d: &CheckDiagnostic) -> Option<String> {
+    (d.span != Span::default())
+        .then(|| db.location(d.file?, d.span))
+        .flatten()
+}
 
 /// Shared by LSP initializationOptions and MCP workspace arguments.
 fn requested_target(
@@ -28,6 +49,42 @@ mod tests {
 
     fn frame(json: &str) -> String {
         format!("Content-Length: {}\r\n\r\n{}", json.len(), json)
+    }
+
+    /// #368: the editor and agents see what only a build used to report.
+    #[test]
+    fn build_errors_reach_the_editor_and_agents() {
+        let source = "fn f() -> Str {\n    pool p = StackPool::fixed(64)\n    match Str::from_lit(mut p, \"x\") {\n        Ok(s) => s,\n        Err(_) => \"\",\n    }\n}\n";
+        let text = trout_core::JsonVal::Str(source.into()).to_pretty_string();
+        let open = frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///escape.tr","languageId":"trout","version":1,"text":{text}}}}}}}"#
+        ));
+        let start = frame(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#);
+        let mut out = Vec::new();
+        run_lsp(&mut Cursor::new(start + &open), &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains("E0323") && out.contains("belongs to pool `p`"),
+            "{out}"
+        );
+        // The `match` is on the third line.
+        let published = out.split("publishDiagnostics").last().unwrap();
+        let compact: String = published.split_whitespace().collect();
+        assert!(
+            compact.contains(r#""start":{"character":4,"line":2}"#),
+            "{out}"
+        );
+
+        let path = std::env::temp_dir().join(format!("trout_escape_{}.tr", std::process::id()));
+        std::fs::write(&path, source).unwrap();
+        let file = trout_core::JsonVal::Str(path.display().to_string()).to_pretty_string();
+        let call = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"trout_check","arguments":{{"files":[{file}]}}}}}}"#
+        );
+        let mut out = Vec::new();
+        run_mcp(&mut Cursor::new(format!("{call}\n")), &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("E0323") && out.contains(".tr:3:5"), "{out}");
     }
 
     #[test]

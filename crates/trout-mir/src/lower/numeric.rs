@@ -785,7 +785,7 @@ impl FnLowerer<'_> {
             });
         }
         Err(err(format!(
-            "unsupported cast from {src_ty:?} to {dst_ty:?}"
+            "unsupported cast from `{src_ty}` to `{dst_ty}`"
         )))
     }
 

@@ -642,10 +642,8 @@ fn lower_scoped_async_fn(decl: &FnDecl) -> Result<(AsyncFrameSpec, MirFn, MirFn)
         scope_block = Some(body);
     }
 
-    let scope_body = scope_block.ok_or_else(|| LowerError {
-        message: "expected `async scope` block in scoped async function".into(),
-        at: None,
-    })?;
+    let scope_body = scope_block
+        .ok_or_else(|| LowerError::new("expected `async scope` block in scoped async function"))?;
 
     // Extract the 2 sibling `s.spawn(...)` expressions (plus any pre-spawn lets inside the scope).
     let mut spawn_args: Vec<Option<&Expr>> = Vec::new();
@@ -663,13 +661,10 @@ fn lower_scoped_async_fn(decl: &FnDecl) -> Result<(AsyncFrameSpec, MirFn, MirFn)
         }
     }
     if spawn_args.len() != 2 {
-        return Err(LowerError {
-            message: format!(
-                "`async scope` lowering requires 2 `s.spawn(...)` siblings, found {}",
-                spawn_args.len()
-            ),
-            at: None,
-        });
+        return Err(LowerError::new(format!(
+            "`async scope` lowering requires 2 `s.spawn(...)` siblings, found {}",
+            spawn_args.len()
+        )));
     }
 
     let slot_a = *slot_map.entry(scope_bind_a.clone()).or_insert_with(|| {
@@ -1523,10 +1518,9 @@ fn lower_sequential_async_fn(decl: &FnDecl) -> Result<(AsyncFrameSpec, MirFn, Mi
                     Pattern::Ident(n, _) | Pattern::MutIdent(n, _) => n.clone(),
                     Pattern::Wildcard(_) => format!("_w{next_word}"),
                     _ => {
-                        return Err(LowerError {
-                            message: "async state machine requires identifier let-binding".into(),
-                            at: None,
-                        });
+                        return Err(LowerError::new(
+                            "async state machine requires identifier let-binding",
+                        ));
                     }
                 };
                 if !slot_map.contains_key(&name) {
@@ -1740,10 +1734,9 @@ fn lower_sequential_async_fn(decl: &FnDecl) -> Result<(AsyncFrameSpec, MirFn, Mi
                     });
                 }
                 AsyncStep::SyncAssign { name, op, expr } => {
-                    let slot = *slot_map.get(name).ok_or_else(|| LowerError {
-                        message: format!("unknown async local `{name}`"),
-                        at: None,
-                    })?;
+                    let slot = *slot_map
+                        .get(name)
+                        .ok_or_else(|| LowerError::new(format!("unknown async local `{name}`")))?;
                     let rhs = eval_frame_expr(
                         expr,
                         &slot_map,
@@ -1929,17 +1922,16 @@ fn eval_frame_expr(
 ) -> Result<MirOperand, LowerError> {
     match &expr.kind {
         ExprKind::IntLit(s) => {
-            let n = s.replace('_', "").parse::<i64>().map_err(|_| LowerError {
-                message: format!("invalid int literal `{s}` in async expr"),
-                at: None,
-            })?;
+            let n = s
+                .replace('_', "")
+                .parse::<i64>()
+                .map_err(|_| LowerError::new(format!("invalid int literal `{s}` in async expr")))?;
             Ok(MirOperand::ConstI64(n))
         }
         ExprKind::Grouped(inner) => eval_frame_expr(inner, slot_map, locals, stmts, tmp_id),
         ExprKind::Ident(name) => {
-            let slot = *slot_map.get(name).ok_or_else(|| LowerError {
-                message: format!("unknown variable `{name}` in async state machine"),
-                at: None,
+            let slot = *slot_map.get(name).ok_or_else(|| {
+                LowerError::new(format!("unknown variable `{name}` in async state machine"))
             })?;
             let dst = fresh_i64("fr", locals, tmp_id);
             stmts.push(MirStmt::LoadI64 {
@@ -1958,10 +1950,10 @@ fn eval_frame_expr(
             {
                 return eval_frame_expr(target, slot_map, locals, stmts, tmp_id);
             }
-            Err(LowerError {
-                message: format!("unsupported call in async state machine: {:?}", expr.kind),
-                at: None,
-            })
+            Err(LowerError::new(format!(
+                "unsupported call in async state machine: {:?}",
+                expr.kind
+            )))
         }
         ExprKind::Unary {
             op: UnaryOp::Neg,
@@ -2008,10 +2000,9 @@ fn eval_frame_expr(
                 BinOp::Shl => MirBinOp::Shl,
                 BinOp::Shr => MirBinOp::Shr,
                 _ => {
-                    return Err(LowerError {
-                        message: format!("unsupported binary op `{op:?}` in async state machine"),
-                        at: None,
-                    });
+                    return Err(LowerError::new(format!(
+                        "unsupported binary op `{op:?}` in async state machine"
+                    )));
                 }
             };
             let dst = fresh_i64("ab", locals, tmp_id);
@@ -2024,9 +2015,9 @@ fn eval_frame_expr(
             });
             Ok(MirOperand::Local(dst))
         }
-        _ => Err(LowerError {
-            message: format!("unsupported expr in async state machine: {:?}", expr.kind),
-            at: None,
-        }),
+        _ => Err(LowerError::new(format!(
+            "unsupported expr in async state machine: {:?}",
+            expr.kind
+        ))),
     }
 }

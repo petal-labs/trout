@@ -121,6 +121,7 @@ fn test_specs(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>) {
         {
             let name = sp.path.display_str();
             diagnostics.push(CheckDiagnostic {
+file: None,
                 code: "E0318",
                 severity: "error",
                 symbol: name.clone(),
@@ -185,6 +186,7 @@ fn scan_expr(
     };
     if let Some(target) = target {
         diagnostics.push(CheckDiagnostic {
+file: None,
             code: "E0318",
             severity: "error",
             symbol: owner.to_string(),

@@ -13,6 +13,7 @@
 mod bytes;
 mod channels;
 mod closures;
+mod exhaustive;
 mod memory;
 mod numeric;
 mod pools;
@@ -152,6 +153,48 @@ pub enum ResolvedTy {
         type_args: Vec<ResolvedTy>,
     },
     Tuple(Vec<ResolvedTy>),
+}
+
+/// A linked name such as `std__fmt__Writer` as the path `fmt::Writer`.
+fn source_name(name: &str) -> String {
+    match name.split_once("__") {
+        Some(("std" | "pkg", path)) => path.replace("__", "::"),
+        _ => name.to_string(),
+    }
+}
+
+/// The type as source spells it.
+impl std::fmt::Display for ResolvedTy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let list = |items: &[Self]| {
+            let items: Vec<_> = items.iter().map(Self::to_string).collect();
+            items.join(", ")
+        };
+        let named = |name: &str, args: &[Self]| {
+            let name = source_name(name);
+            match args {
+                [] => name,
+                _ => format!("{name}[{}]", list(args)),
+            }
+        };
+        f.write_str(&match self {
+            Self::Unit => "()".into(),
+            Self::StackPool => "@stack".into(),
+            Self::TaskPool => "TaskPool".into(),
+            Self::Pool { kind, elem, .. } => format!("{kind:?}Pool[{elem}]"),
+            Self::PoolKey(kind, elem) => format!("{kind:?}Id[{elem}]"),
+            Self::Span(elem) => format!("Span[{elem}]"),
+            Self::Chunk => "Chunk".into(),
+            Self::DynSpec(spec) => format!("dyn {}", named(spec, &[])),
+            Self::FnClosure => "fn".into(),
+            Self::Slice(elem) => format!("Slice[{elem}]"),
+            Self::Struct { name, type_args } | Self::Enum { name, type_args } => {
+                named(name, type_args)
+            }
+            Self::Tuple(items) => format!("({})", list(items)),
+            _ => self.type_name().unwrap_or_default().into(),
+        })
+    }
 }
 
 impl ResolvedTy {
@@ -344,6 +387,9 @@ struct ClosureInstances {
 
 struct WorkspaceIndex {
     structs: BTreeMap<String, StructDecl>,
+    aliases: BTreeMap<String, TypeAliasDecl>,
+    /// How many aliases `resolve_type` is inside, to stop at one that names itself.
+    alias_depth: std::cell::Cell<usize>,
     enums: BTreeMap<String, EnumDecl>,
     consts: BTreeMap<String, (TypeExpr, Expr)>,
     specs: BTreeMap<String, Vec<FnSig>>,
@@ -436,6 +482,8 @@ impl WorkspaceIndex {
     ) -> Self {
         let mut idx = Self {
             structs: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+            alias_depth: Default::default(),
             enums: BTreeMap::new(),
             consts: BTreeMap::new(),
             specs: BTreeMap::new(),
@@ -463,6 +511,9 @@ impl WorkspaceIndex {
                 match &item.kind {
                     TopItemKind::Struct(s) => {
                         idx.structs.insert(s.name.clone(), s.clone());
+                    }
+                    TopItemKind::TypeAlias(a) => {
+                        idx.aliases.insert(a.name.clone(), a.clone());
                     }
                     TopItemKind::Enum(e) => {
                         for v in e.variants.iter().filter(|v| !v.shadows_builtin) {
@@ -715,6 +766,58 @@ impl WorkspaceIndex {
         idx
     }
 
+    /// Whether a call lowered for `a` passes and returns what `b` expects.
+    fn same_shape(&self, a: &FnSig, b: &FnSig) -> Result<bool, LowerError> {
+        let none = BTreeMap::new();
+        let ret = |sig: &FnSig| {
+            sig.ret_type
+                .as_ref()
+                .map_or(Ok(ResolvedTy::Unit), |t| self.resolve_type(t, &none))
+        };
+        if a.params.len() != b.params.len() || ret(a)? != ret(b)? {
+            return Ok(false);
+        }
+        for pair in a.params.iter().zip(&b.params) {
+            let same = match pair {
+                (Param::Receiver { mode: x, .. }, Param::Receiver { mode: y, .. }) => x == y,
+                (Param::Named { mode: x, ty: t, .. }, Param::Named { mode: y, ty: u, .. }) => {
+                    x == y
+                        && match (t, u) {
+                            (ParamType::StackPool, ParamType::StackPool) => true,
+                            (ParamType::Type(t), ParamType::Type(u)) => {
+                                self.resolve_type(t, &none)? == self.resolve_type(u, &none)?
+                            }
+                            _ => false,
+                        }
+                }
+                _ => false,
+            };
+            if !same {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Queues every user method that needs no type arguments, which a build lowers only if called.
+    fn enqueue_methods(&mut self) {
+        let methods: Vec<_> = self
+            .fns
+            .iter()
+            .filter(|(name, t)| {
+                t.receiver_type.is_some()
+                    && !name.starts_with("std__")
+                    && !t.std_code
+                    && t.decl.sig.generics.iter().all(|g| g.is_effect)
+                    && !fn_takes_closure_param(&t.decl)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in methods {
+            self.enqueue_mono(name, Vec::new(), BTreeMap::new(), None);
+        }
+    }
+
     fn function_key(&self, path: &Path) -> Result<String, LowerError> {
         self.callable_key(&path.owner_key())
     }
@@ -943,7 +1046,29 @@ impl WorkspaceIndex {
                             type_args: rargs,
                         })
                     }
-                    other => Err(err(format!("unsupported type `{other}` in general MIR"))),
+                    other => {
+                        let Some((alias, target)) = self
+                            .aliases
+                            .get(other)
+                            .and_then(|a| Some((a, a.target.as_ref()?)))
+                        else {
+                            return Err(err(format!("unsupported type `{other}` in general MIR")));
+                        };
+                        let depth = self.alias_depth.get();
+                        if depth == 64 {
+                            return Err(err(format!("type alias `{other}` names itself")));
+                        }
+                        let mut inner = BTreeMap::new();
+                        for (g, a) in alias.generics.iter().zip(args) {
+                            if let TypeArg::Type(t) = a {
+                                inner.insert(g.name.clone(), self.resolve_type(t, subst)?);
+                            }
+                        }
+                        self.alias_depth.set(depth + 1);
+                        let resolved = self.resolve_type(target, &inner);
+                        self.alias_depth.set(depth);
+                        resolved
+                    }
                 }
             }
             TypeKind::Dyn(path) => Ok(ResolvedTy::DynSpec(path.owner_key().into_owned())),
@@ -1164,8 +1289,13 @@ pub(crate) fn lower_general_functions(
     proven_symbols: &BTreeMap<String, bool>,
     specialized_exports: &BTreeSet<String>,
     tests: Tests<'_>,
+    // Collects an error per function when present. Otherwise the first one ends the build.
+    mut errors: Option<&mut Vec<LowerError>>,
 ) -> Result<(Vec<MirFn>, Vec<MirExternFn>), LowerError> {
     let mut index = WorkspaceIndex::new(files, proven_symbols, specialized_exports, tests);
+    if errors.is_some() {
+        index.enqueue_methods();
+    }
     let mut out = Vec::new();
     let mut ambient = BTreeSet::new();
 
@@ -1201,11 +1331,15 @@ pub(crate) fn lower_general_functions(
             &key.closure_bindings,
             &mut index,
         )
-        .map_err(|e| LowerError {
-            message: format!("{}: {}", tmpl.qname, e.message),
-            at: e.at,
-        })?;
-        let mut mfn = mfn;
+        .map_err(|e| e.or_at(tmpl.file, tmpl.decl.sig.span).within(&tmpl.qname));
+        let mut mfn = match (mfn, &mut errors) {
+            (Ok(mfn), _) => mfn,
+            (Err(e), Some(errors)) => {
+                errors.push(e);
+                continue;
+            }
+            (Err(e), None) => return Err(e),
+        };
         // Monomorphized instances are never exported: C callers cannot name them.
         mfn.exported = mfn.export_name == "trout_main"
             || (tmpl.exported && key.type_args.is_empty() && key.closure_bindings.is_empty());
@@ -1218,7 +1352,19 @@ pub(crate) fn lower_general_functions(
         out.push(mfn);
     }
 
-    regions::solve(&index.tapes)?;
+    match errors {
+        Some(errors) => {
+            // A function that failed to lower has no tape.
+            if errors.is_empty() {
+                errors.extend(regions::solve(&index.tapes));
+            }
+        }
+        None => {
+            if let Some(e) = regions::solve(&index.tapes).next() {
+                return Err(e);
+            }
+        }
+    }
 
     // Emit C ABI imports and compiler-synthesized executable `req`/`ens` FFI wrappers.
     let mut extern_fns = Vec::new();
@@ -1674,6 +1820,7 @@ impl<'a> FnLowerer<'a> {
             self.terminate(MirTerminator::Return);
             return Ok(());
         }
+        Self::validate_type(&self.ret_ty, &val.ty())?;
         if let Some(out_ptr) = self.ret_out_ptr.clone() {
             self.store_val_into_words(&val, &out_ptr, 0)?;
             self.terminate(MirTerminator::Return);
@@ -2194,7 +2341,8 @@ impl<'a> FnLowerer<'a> {
                         return Ok((off, fty));
                     }
                 }
-                Err(err(format!("struct `{name}` has no field `{field_name}`")))
+                Err(err(format!("struct `{name}` has no field `{field_name}`"))
+                    .code(LowerError::FIELD))
             }
             ResolvedTy::Tuple(elems) => {
                 let idx: usize = field_name
@@ -2209,7 +2357,7 @@ impl<'a> FnLowerer<'a> {
                 }
                 Err(err(format!("tuple field `.{idx}` out of bounds")))
             }
-            _ => Err(err(format!("type has no field `{field_name}`"))),
+            _ => Err(err(format!("type has no field `{field_name}`")).code(LowerError::FIELD)),
         }
     }
 
@@ -2328,7 +2476,10 @@ impl<'a> FnLowerer<'a> {
         expected: Option<&ResolvedTy>,
     ) -> Result<LoweredVal, LowerError> {
         let at = std::mem::replace(&mut self.regions.at, expr.span);
-        let mut value = self.lower_expr_inner(expr, expected)?;
+        let mut value = match self.lower_expr_inner(expr, expected) {
+            Ok(value) => value,
+            Err(e) => return Err(e.or_at(self.regions.file, expr.span)),
+        };
         self.record_region(expr, &value)?;
         // Wherever a `dyn` is expected, a struct must become a fat pointer before it is stored.
         if let Some(ResolvedTy::DynSpec(spec)) = expected
@@ -2346,40 +2497,34 @@ impl<'a> FnLowerer<'a> {
         if !self.terminated
             && let Some(ty) = expected
         {
-            Self::validate_type(ty, &value.ty())?;
+            Self::check_type(ty, &value, self.regions.file, expr.span)?;
         }
         Ok(value)
     }
 
+    fn check_type(
+        ty: &ResolvedTy,
+        value: &LoweredVal,
+        file: usize,
+        span: Span,
+    ) -> Result<(), LowerError> {
+        Self::validate_type(ty, &value.ty()).map_err(|e| e.or_at(file, span))
+    }
+
+    /// Whether a value of type `actual` can be stored where `ty` is expected. Reinterpreting any
+    /// other value would read memory of the wrong shape.
     fn validate_type(ty: &ResolvedTy, actual: &ResolvedTy) -> Result<(), LowerError> {
-        fn constrained(t: &ResolvedTy) -> bool {
-            match t {
-                ResolvedTy::Struct { name, .. } if trout_check::linear_handle(name) => true,
-                ResolvedTy::TaskPool
-                | ResolvedTy::F32
-                | ResolvedTy::F64
-                | ResolvedTy::I128
-                | ResolvedTy::U128
-                | ResolvedTy::Str
-                | ResolvedTy::Bytes
-                | ResolvedTy::Pool { .. }
-                | ResolvedTy::PoolKey(..)
-                | ResolvedTy::Span(_)
-                | ResolvedTy::Chunk
-                | ResolvedTy::Slice(_) => true,
-                ResolvedTy::Enum { type_args: v, .. }
-                | ResolvedTy::Struct { type_args: v, .. }
-                | ResolvedTy::Tuple(v) => v.iter().any(constrained),
-                _ => false,
-            }
+        use ResolvedTy::{Int, Str, StrLit, Unit};
+        let int = |k: &IntKind| *k != IntKind::Bool;
+        let ok = match (ty, actual) {
+            (Unit, _) | (Str, StrLit) => true,
+            (Int(a), Int(b)) => a == b || int(a) && int(b),
+            _ => ty == actual,
+        };
+        if ok {
+            return Ok(());
         }
-        if (constrained(ty) || constrained(actual))
-            && actual != ty
-            && !(actual == &ResolvedTy::StrLit && ty == &ResolvedTy::Str)
-        {
-            return Err(err(format!("expected {ty:?}, found {actual:?}")));
-        }
-        Ok(())
+        Err(err(format!("expected `{ty}`, found `{actual}`")).code(LowerError::TYPE))
     }
 
     fn lower_expr_inner(
@@ -2708,9 +2853,14 @@ impl<'a> FnLowerer<'a> {
                     .cloned()
                     .unwrap_or(ResolvedTy::Int(IntKind::I64));
                 for (i, e) in elems.iter().enumerate() {
-                    let ev = self.lower_expr(e, expected_elem)?;
-                    if i == 0 && expected_elem.is_none() {
-                        elem_ty = ev.ty();
+                    // The first element fixes the type of the others.
+                    let first = i == 0 && expected_elem.is_none();
+                    let ev = self.lower_expr(e, (!first).then_some(&elem_ty))?;
+                    if first {
+                        elem_ty = match ev.ty() {
+                            ResolvedTy::StrLit => ResolvedTy::Str,
+                            ty => ty,
+                        };
                     }
                     lowered.push(ev);
                 }
@@ -2872,7 +3022,10 @@ impl<'a> FnLowerer<'a> {
                         .fields
                         .iter()
                         .find(|f| f.name == field.name)
-                        .ok_or_else(|| err(format!("unknown field `{}` in `{sname}`", field.name)))?
+                        .ok_or_else(|| {
+                            err(format!("unknown field `{}` in `{sname}`", field.name))
+                                .code(LowerError::FIELD)
+                        })?
                         .ty;
                     let expected = self.index.resolve_type(formal, &bindings).ok();
                     let mut value =
@@ -2909,9 +3062,9 @@ impl<'a> FnLowerer<'a> {
                 };
                 let ptr = self.alloc_aggregate(&format!("st_{sname}"), &sty)?;
                 for (fname, fty, off) in layout {
-                    let value = values
-                        .get(&fname)
-                        .ok_or_else(|| err(format!("missing field `{fname}` in `{sname}`")))?;
+                    let value = values.get(&fname).ok_or_else(|| {
+                        err(format!("missing field `{fname}` in `{sname}`")).code(LowerError::FIELD)
+                    })?;
                     Self::validate_type(&fty, &value.ty())?;
                     self.store_val_into_words(value, &ptr, off)?;
                 }
@@ -3932,6 +4085,7 @@ impl<'a> FnLowerer<'a> {
                 e_val
             };
             if !self.terminated {
+                Self::validate_type(&res_ty, &e_val.ty())?;
                 // If `then` diverged (e.g. `return`), upgrade result type from `else`!
                 let eff_ty = if res_ty == ResolvedTy::Unit && e_val.ty() != ResolvedTy::Unit {
                     e_val.ty()
@@ -4132,6 +4286,10 @@ impl<'a> FnLowerer<'a> {
         expected: Option<&ResolvedTy>,
     ) -> Result<LoweredVal, LowerError> {
         let sval = self.lower_expr(scrutinee, None)?;
+        if let Some(missing) = self.index.uncovered(arms, &sval.ty())? {
+            let message = format!("`match` doesn't cover `{missing}`");
+            return Err(err(message).code(LowerError::MATCH));
+        }
         let join_bb = self.fresh_bb("match_join");
         let mut res_ty: Option<ResolvedTy> = expected.cloned();
         let mut agg_res_ptr: Option<String> = None;
@@ -4293,17 +4451,28 @@ impl<'a> FnLowerer<'a> {
 
         // No arm matched. There is no result to read, so this must not reach the join block.
         self.start_block(next_test_bb);
-        if !matches!(
-            arms.last().map(|arm| &arm.pattern),
-            Some(Pattern::Wildcard(_) | Pattern::Ident(..) | Pattern::MutIdent(..))
-        ) {
+        if !any_reaches_join
+            || !matches!(
+                arms.last().map(|arm| &arm.pattern),
+                Some(Pattern::Wildcard(_) | Pattern::Ident(..) | Pattern::MutIdent(..))
+            )
+        {
             self.emit(MirStmt::Trap { code: 108 });
         }
         if any_reaches_join {
             self.terminate(MirTerminator::Jump(join_bb.clone()));
             self.start_block(join_bb);
-        } else {
-            return Ok(LoweredVal::Unit);
+        } else if let (Some(dst), Some(ty)) = (&scalar_res_loc, &res_ty) {
+            // Every arm leaves, so this value is never read.
+            let val = match ty.scalar_mir_type() {
+                MirType::F32 => MirOperand::ConstF32(0),
+                MirType::F64 => MirOperand::ConstF64(0),
+                _ => MirOperand::ConstI64(0),
+            };
+            self.emit(MirStmt::Assign {
+                dst: dst.clone(),
+                val,
+            });
         }
 
         if let Some(ptr) = agg_res_ptr {
@@ -5514,49 +5683,27 @@ impl<'a> FnLowerer<'a> {
                     }
                     if *mode == ParamMode::Mut {
                         let pty = self.index.resolve_type(te, &call_subst)?;
-                        if let ExprKind::Ident(vname) = &a.expr.kind {
-                            let b = self
-                                .vars
-                                .get(vname)
-                                .cloned()
-                                .ok_or_else(|| err(format!("unknown mut arg `{vname}`")))?;
-                            Self::validate_type(&pty, &b.ty)?;
-                            flow.push(self.flow_arg(&b.mir_name, &pty, true, Some(vname.clone())));
-                            if let ResolvedTy::DynSpec(ref spec_name) = pty
-                                && !matches!(b.ty, ResolvedTy::DynSpec(_))
-                            {
-                                let fat = self.coerce_to_dyn(
-                                    LoweredVal::AggregatePtr {
-                                        ptr_local: b.mir_name,
-                                        ty: b.ty,
-                                    },
-                                    spec_name,
-                                    true,
-                                )?;
-                                let LoweredVal::AggregatePtr { ptr_local, .. } = fat else {
-                                    unreachable!()
-                                };
-                                mir_args.push((MirOperand::Local(ptr_local), MirType::PtrI64));
-                            } else if pty.is_aggregate() || b.is_ptr_to_scalar {
-                                mir_args.push((MirOperand::Local(b.mir_name), MirType::PtrI64));
-                            } else {
-                                let slot = self.fresh_local("mut_s", MirType::PtrI64);
-                                self.emit(MirStmt::StackAllocWords {
-                                    dst: slot.clone(),
-                                    words: 1,
-                                });
-                                let cur = self.read_var(&b);
-                                self.store_val_into_words(&cur, &slot, 0)?;
-                                mir_args.push((MirOperand::Local(slot.clone()), MirType::PtrI64));
-                                mut_scalar_writebacks.push((b, slot));
-                            }
-                        } else {
-                            return Err(err("`mut` argument must be a variable identifier"));
-                        }
+                        flow.push(self.pass_mut(
+                            a,
+                            &pty,
+                            &mut mir_args,
+                            &mut mut_scalar_writebacks,
+                        )?);
                     } else {
                         let expected = self.index.resolve_type(te, &call_subst).ok();
-                        let mut av =
-                            self.lower_with_variant_head(&a.expr, expected.as_ref(), te)?;
+                        let mut av = self
+                            .lower_with_variant_head(&a.expr, expected.as_ref(), te)
+                            .map_err(|mut e| {
+                                // `expected` can come from the other arguments.
+                                let generic = self.index.resolve_type(te, &self.subst).is_err();
+                                if generic && e.code == LowerError::TYPE {
+                                    e.message = format!(
+                                        "conflicting types for a type parameter of `{fn_name}`: {}",
+                                        e.message
+                                    );
+                                }
+                                e
+                            })?;
                         if let LoweredVal::StrConst(s) = &av {
                             av = self.materialize_str_const(s)?;
                         }
@@ -5630,33 +5777,16 @@ impl<'a> FnLowerer<'a> {
             None => ResolvedTy::Unit,
         };
 
-        if (self.task.is_some()
-            || self
-                .group_scope
-                .as_ref()
-                .is_some_and(|g| g.active.is_some()))
-            && self.call_may_suspend(&tmpl.decl, explicit_effects, &closure_bindings)
+        if self.in_task() && self.call_may_suspend(&tmpl.decl, explicit_effects, &closure_bindings)
         {
-            let mut decl = tmpl.decl;
-            if let Some(receiver) = tmpl.receiver_type
-                && let Some(p @ Param::Receiver { .. }) = decl.sig.params.first_mut()
-                && let Param::Receiver { mode, span } = *p
-            {
-                *p = Param::Named {
-                    mode,
-                    name: "self".into(),
-                    ty: ParamType::Type(receiver),
-                    span,
-                };
-            }
-            let file = std::mem::replace(&mut self.regions.file, tmpl.file);
-            let library = std::mem::replace(&mut self.channel_library, tmpl.channel_library);
-            let std_code = std::mem::replace(&mut self.std_code, tmpl.std_code);
-            let result =
-                self.inline_async(&decl, call_subst, mir_args, closure_bindings, callee_ret_ty);
-            self.std_code = std_code;
-            self.channel_library = library;
-            self.regions.file = file;
+            let result = self.inline_template(
+                fn_name,
+                tmpl,
+                call_subst,
+                mir_args,
+                closure_bindings,
+                callee_ret_ty,
+            );
             self.regions.resolved.insert(call_site);
             let result = result?;
             self.write_back(mut_scalar_writebacks)?;
@@ -5733,6 +5863,101 @@ impl<'a> FnLowerer<'a> {
             .call(&callee_name, &tmpl.decl.sig.name, flow, result);
         self.regions.resolved.insert(call_site);
         Ok(result_val)
+    }
+
+    /// Whether this code runs inside a spawned task, which can only wait by returning to its
+    /// scheduler.
+    fn in_task(&self) -> bool {
+        self.task.is_some()
+            || self
+                .group_scope
+                .as_ref()
+                .is_some_and(|g| g.active.is_some())
+    }
+
+    /// Lowers a call that may suspend into the current task, whose frame then holds the callee's
+    /// state.
+    fn inline_template(
+        &mut self,
+        key: &str,
+        tmpl: FnTemplate,
+        subst: BTreeMap<String, ResolvedTy>,
+        args: Vec<(MirOperand, MirType)>,
+        closures: BTreeMap<String, Closure>,
+        ret: ResolvedTy,
+    ) -> Result<LoweredVal, LowerError> {
+        let mut decl = tmpl.decl;
+        if let Some(receiver) = tmpl.receiver_type
+            && let Some(p @ Param::Receiver { .. }) = decl.sig.params.first_mut()
+            && let Param::Receiver { mode, span } = *p
+        {
+            *p = Param::Named {
+                mode,
+                name: "self".into(),
+                ty: ParamType::Type(receiver),
+                span,
+            };
+        }
+        let file = std::mem::replace(&mut self.regions.file, tmpl.file);
+        let library = std::mem::replace(&mut self.channel_library, tmpl.channel_library);
+        let std_code = std::mem::replace(&mut self.std_code, tmpl.std_code);
+        let result = self.inline_async(key, &decl, subst, args, closures, ret);
+        self.std_code = std_code;
+        self.channel_library = library;
+        self.regions.file = file;
+        result
+    }
+
+    /// Passes a variable by reference. A scalar goes through a slot that `write_back` reads.
+    fn pass_mut(
+        &mut self,
+        arg: &CallArg,
+        ty: &ResolvedTy,
+        args: &mut Vec<(MirOperand, MirType)>,
+        writebacks: &mut Vec<(VarBinding, String)>,
+    ) -> Result<regions::Arg, LowerError> {
+        let ExprKind::Ident(vname) = &arg.expr.kind else {
+            return Err(err("`mut` argument must be a variable identifier"));
+        };
+        let b = self
+            .vars
+            .get(vname)
+            .cloned()
+            .ok_or_else(|| err(format!("unknown mut arg `{vname}`")))?;
+        let as_dyn =
+            matches!(ty, ResolvedTy::DynSpec(_)) && !matches!(b.ty, ResolvedTy::DynSpec(_));
+        if !as_dyn {
+            Self::validate_type(ty, &b.ty)?;
+        }
+        let flow = self.flow_arg(&b.mir_name, ty, true, Some(vname.clone()));
+        let pointer = if let ResolvedTy::DynSpec(spec_name) = ty
+            && as_dyn
+        {
+            let value = LoweredVal::AggregatePtr {
+                ptr_local: b.mir_name,
+                ty: b.ty,
+            };
+            let LoweredVal::AggregatePtr { ptr_local, .. } =
+                self.coerce_to_dyn(value, spec_name, true)?
+            else {
+                unreachable!()
+            };
+            ptr_local
+        } else if ty.is_aggregate() || b.is_ptr_to_scalar {
+            b.mir_name
+        } else {
+            let slot = self.fresh_local("mut_s", MirType::PtrI64);
+            self.emit(MirStmt::StackAllocWords {
+                dst: slot.clone(),
+                words: 1,
+            });
+            let cur = self.read_var(&b);
+            self.store_val_into_words(&cur, &slot, 0)?;
+            writebacks.push((b, slot.clone()));
+            slot
+        };
+        args.push((MirOperand::Local(pointer), MirType::PtrI64));
+        Ok(flow)
     }
 
     fn write_back(
@@ -6331,6 +6556,7 @@ impl<'a> FnLowerer<'a> {
 
         let empty_subst = BTreeMap::new();
         let mut extra_args: Vec<(MirOperand, MirType)> = Vec::new();
+        let mut writebacks = Vec::new();
         for (p, a) in spec_sig.params.iter().skip(1).zip(args.iter()) {
             let Param::Named { mode, ty, .. } = p else {
                 continue;
@@ -6344,15 +6570,7 @@ impl<'a> FnLowerer<'a> {
                 ParamType::Type(te) => {
                     let pty = self.index.resolve_type(te, &empty_subst)?;
                     if *mode == ParamMode::Mut {
-                        if let ExprKind::Ident(vname) = &a.expr.kind
-                            && let Some(b) = self.vars.get(vname).cloned()
-                        {
-                            Self::validate_type(&pty, &b.ty)?;
-                            flow.push(self.flow_arg(&b.mir_name, &pty, true, Some(vname.clone())));
-                            extra_args.push((MirOperand::Local(b.mir_name), MirType::PtrI64));
-                        } else {
-                            return Err(err("`mut` argument in dyn call must be a variable"));
-                        }
+                        flow.push(self.pass_mut(a, &pty, &mut extra_args, &mut writebacks)?);
                     } else {
                         let av = self.lower_expr(&a.expr, Some(&pty))?;
                         if pty.is_aggregate() {
@@ -6361,9 +6579,11 @@ impl<'a> FnLowerer<'a> {
                             let name = regions::value_name(&a.expr);
                             flow.push(self.flow_arg(&cp, &pty, false, name));
                             extra_args.push((MirOperand::Local(cp), MirType::PtrI64));
-                        } else if let LoweredVal::Scalar { op, .. } = av {
+                        } else if let LoweredVal::Scalar { op, .. } = self.snapshot(av)? {
                             flow.push(regions::Arg::scalar());
                             extra_args.push((op, pty.scalar_mir_type()));
+                        } else {
+                            return Err(err("expected scalar argument"));
                         }
                     }
                 }
@@ -6400,14 +6620,15 @@ impl<'a> FnLowerer<'a> {
                         "struct `{sname}` missing method `{method_name}` for `dyn {spec_name}`"
                     ))
                 })?;
-            let callee_export = self
-                .index
-                .enqueue_mono(fn_key, Vec::new(), BTreeMap::new(), None);
-            let result = agg_ret_ptr
-                .as_deref()
-                .filter(|_| self.index.contains_view(&ret_ty));
-            self.regions
-                .call(&callee_export, method_name, flow.clone(), result);
+            let tmpl = self.index.fns.get(&fn_key).cloned();
+            if let Some(tmpl) = &tmpl
+                && !self.index.same_shape(&spec_sig, &tmpl.decl.sig)?
+            {
+                return Err(err(format!(
+                    "`{method_name}` of `{sname}` has other parameter or return types than `{spec_name}` declares"
+                ))
+                .code(LowerError::TYPE));
+            }
             let call_bb = self.fresh_bb(&format!("dyn_call_{sname}"));
             let fail_bb = self.fresh_bb(&format!("dyn_chk_{}", i + 1));
 
@@ -6424,6 +6645,44 @@ impl<'a> FnLowerer<'a> {
             let mut call_args = Vec::with_capacity(1 + extra_args.len() + 1);
             call_args.push((MirOperand::Local(data_ptr.clone()), MirType::PtrI64));
             call_args.extend(extra_args.clone());
+            if let Some(tmpl) = tmpl
+                && self.in_task()
+                && closures::decl_has_direct_async(&tmpl.decl)
+            {
+                if self.inlining(&fn_key) {
+                    return Err(err(format!(
+                        "`{method_name}` of `{sname}` waits on another `dyn {spec_name}`, which could be `{sname}` again, so its task has no largest size; call the inner value through a type parameter instead of `dyn`"
+                    )));
+                }
+                let value = self.inline_template(
+                    &fn_key,
+                    tmpl,
+                    BTreeMap::new(),
+                    call_args,
+                    BTreeMap::new(),
+                    ret_ty.clone(),
+                )?;
+                if let Some(out) = &agg_ret_ptr {
+                    self.store_val_into_words(&value, out, 0)?;
+                } else if let (Some(dst), LoweredVal::Scalar { op, .. }) = (&scalar_ret_loc, value)
+                {
+                    self.emit(MirStmt::Assign {
+                        dst: dst.clone(),
+                        val: op,
+                    });
+                }
+                self.terminate(MirTerminator::Jump(join_bb.clone()));
+                next_chk = fail_bb;
+                continue;
+            }
+            let callee_export = self
+                .index
+                .enqueue_mono(fn_key, Vec::new(), BTreeMap::new(), None);
+            let result = agg_ret_ptr
+                .as_deref()
+                .filter(|_| self.index.contains_view(&ret_ty));
+            self.regions
+                .call(&callee_export, method_name, flow.clone(), result);
             if let Some(ref out_p) = agg_ret_ptr {
                 call_args.push((MirOperand::Local(out_p.clone()), MirType::PtrI64));
                 self.emit(MirStmt::Call {
@@ -6455,6 +6714,7 @@ impl<'a> FnLowerer<'a> {
 
         self.start_block(join_bb);
         self.regions.resolved.insert(call_site);
+        self.write_back(writebacks)?;
         if let Some(ptr) = agg_ret_ptr {
             Ok(LoweredVal::AggregatePtr {
                 ptr_local: ptr,
@@ -6949,10 +7209,7 @@ fn assign_to_binop(op: AssignOp) -> BinOp {
 }
 
 fn err(msg: impl Into<String>) -> LowerError {
-    LowerError {
-        message: msg.into(),
-        at: None,
-    }
+    LowerError::new(msg)
 }
 
 /// Spans of the expressions whose value `expr` evaluates to: itself, and through groups,

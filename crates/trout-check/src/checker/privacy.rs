@@ -149,6 +149,7 @@ impl CallChecker<'_> {
                 || access.visibility < self.contract_visibility
             {
                 self.diagnostics.push(CheckDiagnostic {
+                    file: None,
                     code: "E0150",
                     severity: "error",
                     symbol: self.symbol.into(),

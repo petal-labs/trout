@@ -183,6 +183,7 @@ impl<'a> Placement<'a> {
             _ => return,
         };
         self.diagnostics.push(CheckDiagnostic {
+            file: None,
             code: "E0320",
             severity: "error",
             symbol: self.symbol.into(),

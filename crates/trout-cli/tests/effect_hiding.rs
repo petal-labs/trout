@@ -392,7 +392,7 @@ fn typed_self_call_to_an_unverified_method_is_refused_under_strict() {
 #[test]
 fn typed_call_on_a_generic_struct_to_an_unverified_method_is_refused_under_strict() {
     let src = "struct B[T] {\n    v: T,\n}\n\n\
-         impl B[T] {\n    @unverified\n    pub fn w(self) -> i64 {\n        2\n    }\n}\n\n\
+         impl[T] B[T] {\n    @unverified\n    pub fn w(self) -> i64 {\n        2\n    }\n}\n\n\
          pub fn caller() -> i64 {\n    let b = B { v: 1 }\n    b.w()\n}\n\n\
          fn main() -> i64 ! IO {\n    println(caller())\n    0\n}\n";
     assert_strict_taint("typed_generic_struct", src);

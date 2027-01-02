@@ -25,7 +25,15 @@ pub struct CheckDiagnostic {
     pub severity: &'static str,
     pub symbol: String,
     pub message: String,
+    /// Position of `span`'s file in the checked workspace, when known.
+    pub file: Option<usize>,
     pub span: Span,
+}
+
+fn set_file(diagnostics: &mut [CheckDiagnostic], file: usize) {
+    for d in diagnostics {
+        d.file.get_or_insert(file);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +111,7 @@ pub fn check_workspace_with_policy(
     // 0. Report unauthorized transitive capability widening and declarative [ffi] descriptors
     for w in &pkg_policy.widening_violations {
         diagnostics.push(CheckDiagnostic {
+file: None,
             code: "E0317",
             severity: "error",
             symbol: format!("{}->{}", w.requester, w.target),
@@ -127,6 +136,7 @@ pub fn check_workspace_with_policy(
             });
             if !dp.trusted_ffi {
                 diagnostics.push(CheckDiagnostic {
+file: None,
                     code: "L0102",
                     severity: "error",
                     symbol: sym,
@@ -147,7 +157,8 @@ pub fn check_workspace_with_policy(
     let mut fn_sigs = CallableSigs::default();
     let mut struct_decls: Vec<StructDecl> = Vec::new();
 
-    for file in files {
+    for (file_idx, file) in files.iter().enumerate() {
+        let found = diagnostics.len();
         crate::mapped_views::check(file, &mut diagnostics);
         let pkg_name = file.package_id.as_deref();
         let dep_pol = pkg_name.and_then(|p| pkg_policy.packages.get(p));
@@ -338,6 +349,7 @@ pub fn check_workspace_with_policy(
                         });
                         if !sig.effects.iter().any(|e| e.name == "FFI") {
                             diagnostics.push(CheckDiagnostic {
+                                file: None,
                                 code: "E0314",
                                 severity: "error",
                                 symbol: audit_sym.clone(),
@@ -351,6 +363,7 @@ pub fn check_workspace_with_policy(
                         if is_dep && let Some(dp) = dep_pol {
                             if !dp.trusted_ffi {
                                 diagnostics.push(CheckDiagnostic {
+file: None,
                                     code: "L0102",
                                     severity: "error",
                                     symbol: audit_sym.clone(),
@@ -363,6 +376,7 @@ pub fn check_workspace_with_policy(
                             }
                             if !dp.allow_effects.contains("FFI") {
                                 diagnostics.push(CheckDiagnostic {
+file: None,
                                     code: "E0317",
                                     severity: "error",
                                     symbol: audit_sym.clone(),
@@ -383,6 +397,7 @@ pub fn check_workspace_with_policy(
                             && !dep_pol.is_some_and(|d| d.trusted_ffi)
                         {
                             diagnostics.push(CheckDiagnostic {
+file: None,
                                 code: "L0102",
                                 severity: "error",
                                 symbol: sig.name.clone(),
@@ -404,6 +419,7 @@ pub fn check_workspace_with_policy(
                 _ => {}
             }
         }
+        set_file(&mut diagnostics[found..], file_idx);
     }
 
     fn_sigs.names = crate::callable_keys::CallableNames::index(files);
@@ -427,6 +443,7 @@ pub fn check_workspace_with_policy(
     // (qualified name, verified, package, declaration, file index)
     let mut all_impl_fns: Vec<ImplFn<'_>> = Vec::new();
     for (file_idx, file) in files.iter().enumerate() {
+        let found = diagnostics.len();
         let pkg_name = file.package_id.as_deref();
         let dep_pol = pkg_name.and_then(|p| pkg_policy.packages.get(p));
         let is_dep = file.std_module.is_none() && dep_pol.is_some_and(|d| d.is_dependency);
@@ -459,6 +476,7 @@ pub fn check_workspace_with_policy(
                             && !dp.trusted_unverified
                         {
                             diagnostics.push(CheckDiagnostic {
+file: None,
                                 code: "L0102",
                                 severity: "error",
                                 symbol: pretty.clone(),
@@ -526,6 +544,7 @@ pub fn check_workspace_with_policy(
                                     && !dp.trusted_unverified
                                 {
                                     diagnostics.push(CheckDiagnostic {
+file: None,
                                         code: "L0102",
                                         severity: "error",
                                         symbol: pretty.clone(),
@@ -555,6 +574,7 @@ pub fn check_workspace_with_policy(
                 _ => {}
             }
         }
+        set_file(&mut diagnostics[found..], file_idx);
     }
 
     for &(ref qname, is_verified, pkg_name, f, file_idx) in &all_impl_fns {
@@ -664,6 +684,7 @@ fn check_dep_declared_effects(
     for eff in effects {
         if TroutManifest::is_ambient_effect(&eff.name) && !dp.allow_effects.contains(&eff.name) {
             diagnostics.push(CheckDiagnostic {
+file: None,
                 code: "E0317",
                 severity: "error",
                 symbol: symbol.to_string(),
@@ -693,6 +714,7 @@ fn check_dep_fn_capabilities(
             && reported.insert(eff.name.clone())
         {
             diagnostics.push(CheckDiagnostic {
+file: None,
                 code: "E0317",
                 severity: "error",
                 symbol: symbol.to_string(),
@@ -764,6 +786,7 @@ fn check_dep_fn_capabilities(
         for (eff, sp) in needed {
             if !dp.allow_effects.contains(eff) && reported.insert(eff.to_string()) {
                 diagnostics.push(CheckDiagnostic {
+file: None,
                     code: "E0317",
                     severity: "error",
                     symbol: symbol.to_string(),
@@ -957,6 +980,7 @@ impl CallableSigs {
                     && !self.bracketed_methods.contains_key(key)
                 {
                     diagnostics.push(CheckDiagnostic {
+                        file: None,
                         code: "E0216",
                         severity: "error",
                         symbol: f.sig.name.clone(),
@@ -1139,6 +1163,7 @@ fn check_fn_decl(
             let has_async = g.bounds.iter().any(|b| b.last_ident() == "Async");
             if has_sync && has_async {
                 diagnostics.push(CheckDiagnostic {
+file: None,
                     code: "E0313",
                     severity: "error",
                     symbol: qname.to_string(),
@@ -1786,6 +1811,46 @@ impl CallChecker<'_> {
         }
     }
 
+    fn field_error(&mut self, message: String, span: Span) {
+        self.diagnostics.push(CheckDiagnostic {
+            file: None,
+            code: "E0322",
+            severity: "error",
+            symbol: self.symbol.into(),
+            message,
+            span,
+        });
+    }
+
+    fn check_literal_fields(&mut self, path: &Path, fields: &[StructLitField], span: Span) {
+        let Some(decl) = self.index.structs.get(path.owner_key().as_ref()) else {
+            return;
+        };
+        let name = &decl.name;
+        let mut errors = Vec::new();
+        for (i, field) in fields.iter().enumerate() {
+            if !decl.fields.iter().any(|f| f.name == field.name) {
+                errors.push((
+                    format!("unknown field `{}` in `{name}`", field.name),
+                    field.span,
+                ));
+            } else if fields[..i].iter().any(|f| f.name == field.name) {
+                errors.push((
+                    format!("field `{}` is set twice in `{name}`", field.name),
+                    field.span,
+                ));
+            }
+        }
+        for f in &decl.fields {
+            if !fields.iter().any(|given| given.name == f.name) {
+                errors.push((format!("missing field `{}` in `{name}`", f.name), span));
+            }
+        }
+        for (message, span) in errors {
+            self.field_error(message, span);
+        }
+    }
+
     fn expect_tail(&mut self, b: &Block, ty: &ValueType) {
         if let Some(tail) = &b.tail {
             self.expect(tail, ty);
@@ -1843,6 +1908,7 @@ impl CallChecker<'_> {
                 .collect::<Vec<_>>()
                 .join(" or ");
             self.diagnostics.push(CheckDiagnostic {
+file: None,
                 code: "E0180",
                 severity: "error",
                 symbol: self.symbol.into(),
@@ -2642,9 +2708,18 @@ impl visit::VisitMut for CallChecker<'_> {
                 let is_field = !self.member_callees.remove(&e.span);
                 if let Some(owner) = self.types.get(&target.span).map(|t| t.name.clone()) {
                     self.check_member_access(&owner, name, is_field, e.span);
+                    if is_field
+                        && let Some(decl) =
+                            (self.index.structs).get(self.index.privacy.concrete(&owner))
+                        && !decl.fields.iter().any(|f| &f.name == name)
+                    {
+                        let message = format!("struct `{}` has no field `{name}`", decl.name);
+                        self.field_error(message, e.span);
+                    }
                 }
             }
             ExprKind::StructLit { path, fields } => {
+                self.check_literal_fields(path, fields, e.span);
                 for field in fields {
                     self.check_member_access(path.last_ident(), &field.name, true, field.span);
                 }
@@ -2663,6 +2738,7 @@ impl visit::VisitMut for CallChecker<'_> {
             } if self.is_unit_expr(inner) => {
                 let sym = if matches!(op, UnaryOp::Neg) { "-" } else { "~" };
                 self.diagnostics.push(CheckDiagnostic {
+                    file: None,
                     code: "E0181",
                     severity: "error",
                     symbol: self.symbol.into(),
@@ -2676,6 +2752,7 @@ impl visit::VisitMut for CallChecker<'_> {
                     if lhs_unit || self.is_unit_expr(rhs) {
                         let side = if lhs_unit { "left" } else { "right" };
                         self.diagnostics.push(CheckDiagnostic {
+file: None,
                             code: "E0181",
                             severity: "error",
                             symbol: self.symbol.into(),
@@ -2698,6 +2775,7 @@ impl visit::VisitMut for CallChecker<'_> {
                     && is_known_non_integer_type(&ty.name, &self.index.structs)
                 {
                     self.diagnostics.push(CheckDiagnostic {
+                        file: None,
                         code: "E0216",
                         severity: "error",
                         symbol: self.symbol.into(),
@@ -2725,6 +2803,7 @@ impl visit::VisitMut for CallChecker<'_> {
                         && is_known_non_integer_type(&ty.name, &self.index.structs)
                     {
                         self.diagnostics.push(CheckDiagnostic {
+                            file: None,
                             code: "E0216",
                             severity: "error",
                             symbol: self.symbol.into(),
@@ -2745,6 +2824,7 @@ impl visit::VisitMut for CallChecker<'_> {
                 Ok(ty) => ty,
                 Err(message) => {
                     self.diagnostics.push(CheckDiagnostic {
+                        file: None,
                         code: "E0216",
                         severity: "error",
                         symbol: self.symbol.into(),
@@ -2762,6 +2842,7 @@ impl visit::VisitMut for CallChecker<'_> {
                 || matches!(&e.kind,ExprKind::Field{target,name} if matches!(name.as_str(),"handle"|"initial") && self.types.get(&target.span).is_some_and(|t|crate::thread_handle(&t.name))))
         {
             self.diagnostics.push(CheckDiagnostic {
+                file: None,
                 code: "E0320",
                 severity: "error",
                 symbol: self.symbol.into(),
@@ -2842,6 +2923,7 @@ impl visit::VisitMut for CallChecker<'_> {
                             "the value of this negation is discarded"
                         };
                         self.diagnostics.push(CheckDiagnostic {
+file: None,
                             code: "E0182",
                             severity: "error",
                             symbol: self.symbol.into(),
@@ -2868,6 +2950,7 @@ impl visit::VisitMut for CallChecker<'_> {
                 && is_pure_value(prev)
             {
                 self.diagnostics.push(CheckDiagnostic {
+file: None,
                     code: "E0182",
                     severity: "error",
                     symbol: self.symbol.into(),
@@ -3030,6 +3113,7 @@ fn resolve_calls<'a>(
             }
         }
         checker.report_ambiguous_variants();
+        set_file(&mut diagnostics[previous_diagnostics..], file_idx);
         if proof_only {
             // Ghost expressions have their own type and effect rules.
             let extra = diagnostics.split_off(previous_diagnostics);
@@ -3190,6 +3274,7 @@ fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
         ExprKind::Await(inner) => {
             if !ctx.has_async_effect {
                 ctx.diagnostics.push(CheckDiagnostic {
+                    file: None,
                     code: "E0315",
                     severity: "error",
                     symbol: ctx.qname.to_string(),
@@ -3206,6 +3291,7 @@ fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
         } => {
             if !ctx.has_async_effect {
                 ctx.diagnostics.push(CheckDiagnostic {
+                    file: None,
                     code: "E0315",
                     severity: "error",
                     symbol: ctx.qname.to_string(),
@@ -3246,6 +3332,7 @@ fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
                 for (r2, m2, sp2) in all_roots.iter().skip(i + 1) {
                     if (*m1 == ParamMode::Mut || *m2 == ParamMode::Mut) && paths_overlap(r1, r2) {
                         ctx.diagnostics.push(CheckDiagnostic {
+file: None,
                             code: "E0304",
                             severity: "error",
                             symbol: ctx.qname.to_string(),
@@ -3277,6 +3364,7 @@ fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
                 ) && !ctx.has_mem_effect
                 {
                     ctx.diagnostics.push(CheckDiagnostic {
+                        file: None,
                         code: "E0312",
                         severity: "error",
                         symbol: ctx.qname.to_string(),
@@ -3310,6 +3398,7 @@ fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
                     && origin_path != &recv_path
                 {
                     ctx.diagnostics.push(CheckDiagnostic {
+file: None,
                         code: "E0215",
                         severity: "error",
                         symbol: ctx.qname.to_string(),
@@ -3345,6 +3434,7 @@ fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
                     {
                         if callee_sync_bounded {
                             ctx.diagnostics.push(CheckDiagnostic {
+                                file: None,
                                 code: "E0313",
                                 severity: "error",
                                 symbol: ctx.qname.to_string(),
@@ -3355,6 +3445,7 @@ fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
                             });
                         } else if !ctx.has_async_effect {
                             ctx.diagnostics.push(CheckDiagnostic {
+file: None,
                                 code: "E0315",
                                 severity: "error",
                                 symbol: ctx.qname.to_string(),
@@ -3403,6 +3494,7 @@ fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
                 });
                 if ctx.opts.strict_verify && !approved {
                     ctx.diagnostics.push(CheckDiagnostic {
+file: None,
                         code: "V0301",
                         severity: "error",
                         symbol: display_pkg_symbol(ctx.qname, None),
@@ -3430,6 +3522,7 @@ fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
                 .any(|i| matches!(i, BracketItem::Expr(e) if !looks_like_type_ident(e)));
             if has_type_or_eff && has_value_expr {
                 ctx.diagnostics.push(CheckDiagnostic {
+                    file: None,
                     code: "E0118",
                     severity: "error",
                     symbol: ctx.qname.to_string(),
@@ -3516,6 +3609,7 @@ fn verify_pool_alloc_access(pool_name: &str, span: Span, ctx: &mut FnCheckCtx<'_
     if let Some(&mode) = ctx.stack_pools.get(root_pool) {
         if mode != ParamMode::Mut {
             ctx.diagnostics.push(CheckDiagnostic {
+file: None,
                 code: "E0310",
                 severity: "error",
                 symbol: ctx.qname.to_string(),
@@ -3527,6 +3621,7 @@ fn verify_pool_alloc_access(pool_name: &str, span: Span, ctx: &mut FnCheckCtx<'_
         }
         if !ctx.declared_allocs.contains(root_pool) {
             ctx.diagnostics.push(CheckDiagnostic {
+file: None,
                 code: "E0311",
                 severity: "error",
                 symbol: ctx.qname.to_string(),
@@ -3674,6 +3769,7 @@ fn collect_mut_pool_args(
             paths_overlap(root, path) && (*m != ParamMode::In || *mode != ParamMode::In)
         }) {
             ctx.diagnostics.push(CheckDiagnostic {
+file: None,
                 code: "E0305", severity: "error", symbol: ctx.qname.to_string(),
                 message: format!("concurrent sibling tasks require disjoint mutable arguments: `{prior}` overlaps `{root}`"),
                 span: previous.merge(*span),
@@ -3850,6 +3946,7 @@ fn scan_non_executable_expr(
                 && ghost_names.contains(name)
             {
                 diagnostics.push(CheckDiagnostic {
+file: None,
                     code: "V0302",
                     severity: "error",
                     symbol: symbol.to_string(),
@@ -3868,6 +3965,7 @@ fn scan_non_executable_expr(
                 && matches!(path.last_ident(), "real" | "int")
             {
                 diagnostics.push(CheckDiagnostic {
+                    file: None,
                     code: "V0302",
                     severity: "error",
                     symbol: symbol.to_string(),
@@ -3889,6 +3987,7 @@ fn scan_non_executable_expr(
                 }
             ) {
                 diagnostics.push(CheckDiagnostic {
+file: None,
                     code: "V0302",
                     severity: "error",
                     symbol: symbol.to_string(),

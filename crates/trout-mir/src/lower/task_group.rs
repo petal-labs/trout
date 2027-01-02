@@ -267,7 +267,7 @@ impl WorkspaceIndex {
                 Ok(())
             }
             _ => Err(err(format!(
-                "type `{ty:?}` is not pure by-value data allowed across a dynamic task group boundary"
+                "type `{ty}` is not pure by-value data allowed across a dynamic task group boundary"
             ))),
         }
     }
@@ -1340,6 +1340,7 @@ impl FnLowerer<'_> {
                 }
                 arg_ops.push(child_lowerer.lowered_to_param_operand(in_val)?);
                 child_lowerer.inline_async(
+                    &tmpl.decl.sig.name,
                     &tmpl.decl,
                     subst,
                     arg_ops,

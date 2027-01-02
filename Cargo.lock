@@ -1567,6 +1567,7 @@ dependencies = [
  "trout-core",
  "trout-db",
  "trout-kernel",
+ "trout-mir",
  "trout-runtime",
  "trout-syntax",
  "trout-verify",

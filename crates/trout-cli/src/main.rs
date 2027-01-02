@@ -455,13 +455,15 @@ fn cmd_check(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let out = db.into_check(CheckOptions {
-        strict_verify: strict,
-    });
+    let diagnostics = trout_lsp::check_program(
+        &db,
+        CheckOptions {
+            strict_verify: strict,
+        },
+    );
 
     if json {
-        let arr: Vec<JsonVal> = out
-            .diagnostics
+        let arr: Vec<JsonVal> = diagnostics
             .iter()
             .map(|d| {
                 let mut obj = BTreeMap::new();
@@ -469,19 +471,25 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 obj.insert("severity".into(), JsonVal::Str(d.severity.into()));
                 obj.insert("symbol".into(), JsonVal::Str(d.symbol.clone()));
                 obj.insert("message".into(), JsonVal::Str(d.message.clone()));
+                if let Some(location) = trout_lsp::diagnostic_location(&db, d) {
+                    obj.insert("location".into(), JsonVal::Str(location));
+                }
                 JsonVal::Object(obj)
             })
             .collect();
         println!("{}", JsonVal::Array(arr).to_pretty_string());
-    } else if out.diagnostics.is_empty() {
+    } else if diagnostics.is_empty() {
         println!("check passed: 0 diagnostics");
     } else {
-        for d in &out.diagnostics {
+        for d in &diagnostics {
             eprintln!("{} [{}] {}: {}", d.severity, d.code, d.symbol, d.message);
+            if let Some(location) = trout_lsp::diagnostic_location(&db, d) {
+                eprintln!("  --> {location}");
+            }
         }
     }
 
-    if out.diagnostics.is_empty() {
+    if diagnostics.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -3069,10 +3077,7 @@ fn lower_project(
         }
         e
     })?;
-    mir.bind_origins(
-        db.codegen_bindings()
-            .map_err(|message| trout_mir::LowerError { message, at: None })?,
-    );
+    mir.bind_origins(db.codegen_bindings().map_err(trout_mir::LowerError::new)?);
     Ok(mir)
 }
 

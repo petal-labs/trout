@@ -886,11 +886,10 @@ fn dispatch_tool(name: &str, args: Option<&JsonVal>) -> Result<JsonVal, String> 
                 .and_then(|a| json_obj_get(a, "strict"))
                 .and_then(json_bool)
                 .unwrap_or(true);
-            let checked = db.check(CheckOptions {
+            let options = CheckOptions {
                 strict_verify: strict,
-            });
-            let diag_arr: Vec<JsonVal> = checked
-                .diagnostics
+            };
+            let diag_arr: Vec<JsonVal> = crate::check_program(&db, options)
                 .iter()
                 .map(|d| {
                     let mut o = BTreeMap::new();
@@ -898,6 +897,9 @@ fn dispatch_tool(name: &str, args: Option<&JsonVal>) -> Result<JsonVal, String> 
                     o.insert("severity".into(), JsonVal::Str(d.severity.into()));
                     o.insert("symbol".into(), JsonVal::Str(d.symbol.clone()));
                     o.insert("message".into(), JsonVal::Str(d.message.clone()));
+                    if let Some(location) = crate::diagnostic_location(&db, d) {
+                        o.insert("location".into(), JsonVal::Str(location));
+                    }
                     JsonVal::Object(o)
                 })
                 .collect();

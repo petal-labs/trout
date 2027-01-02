@@ -631,13 +631,14 @@ impl<'a> Run<'a> {
             Some(owner) if !owner.is_empty() => format!("it belongs to {owner}, and "),
             _ => String::new(),
         };
-        self.error = Some(LowerError {
-            message: format!(
-                "{}: pool-backed value{value} escapes its owner's lexical scope: {owner}{why}",
-                self.tape.name
-            ),
-            at: Some((site.file, site.span)),
-        });
+        let message =
+            format!("pool-backed value{value} escapes its owner's lexical scope: {owner}{why}");
+        self.error = Some(
+            LowerError::new(message)
+                .code(LowerError::LIFETIME)
+                .or_at(site.file, site.span)
+                .within(&self.tape.name),
+        );
     }
 
     fn call(
@@ -831,8 +832,8 @@ impl<'a> Run<'a> {
     }
 }
 
-/// Computes every instance's summary to a fixed point, then reports the first escaping view.
-pub(super) fn solve(tapes: &[Tape]) -> Result<(), LowerError> {
+/// Computes every instance's summary to a fixed point, then reports the first escaping view in each.
+pub(super) fn solve(tapes: &[Tape]) -> impl Iterator<Item = LowerError> + '_ {
     let index: BTreeMap<&str, usize> = tapes
         .iter()
         .enumerate()
@@ -860,14 +861,11 @@ pub(super) fn solve(tapes: &[Tape]) -> Result<(), LowerError> {
             pending.extend(&callers[i]);
         }
     }
-    for tape in tapes {
+    tapes.iter().filter_map(move |tape| {
         let mut run = Run::new(tape);
         run.run(&summaries, &index);
-        if let Some(e) = run.error {
-            return Err(e);
-        }
-    }
-    Ok(())
+        run.error
+    })
 }
 
 /// A short source name for an argument, for diagnostics.

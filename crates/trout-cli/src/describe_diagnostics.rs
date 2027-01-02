@@ -118,7 +118,7 @@ const fn simple_diag(
 }
 
 /// Non-registry active diagnostics (67 entries); combined with the 22 `ErrorKind::ALL`
-/// registry diagnostics (`E0500`–`E0521`) to form all 91 audited active codes.
+/// registry diagnostics (`E0500`–`E0521`) to form all 96 audited active codes.
 const CORE_DIAGNOSTICS: &[DiagnosticEntry] = &[
     // --- Lexer (E0001-E0003) ---
     simple_diag(
@@ -692,7 +692,8 @@ pub fn bad_shared(mut tasks: TaskPool, mut p: @stack) -> Result[(i64, i64), Pool
     }\n\
 }\n",
             corrected: "fn work(mut p: @stack) -> Result[i64, PoolFull] ! Async, Alloc(p) { Ok(1) }\n\
-pub fn good_split(mut tasks: TaskPool, mut p: @stack) -> Result[(i64, i64), PoolFull] ! Async, Alloc(p) {\n\
+pub fn good_split(mut p: @stack) -> Result[(i64, i64), PoolFull] ! Async, Alloc(p) {\n\
+    let mut tasks = TaskPool::fixed(2)\n\
     let (mut left, mut right) = p.try_split(128, 128)?\n\
     async scope(mut tasks) |s| {\n\
         let a = s.spawn(work(mut left))\n\
@@ -937,6 +938,72 @@ pub fn good_group() -> i64 ! Async {\n\
 }\n",
         }),
     },
+    simple_diag(
+        "E0322",
+        "checker",
+        "check",
+        "A struct literal or field access doesn't match the struct's fields.",
+        "A struct literal names a field that the struct doesn't have, leaves one out or sets one twice, or an expression reads a field that doesn't exist.",
+        "Compare the field names with the struct's declaration. A struct literal sets every field exactly once.",
+        &[
+            single_error_variant("unknown_field", "The struct has no field with this name."),
+            single_error_variant("missing_field", "The struct literal leaves out a field."),
+            single_error_variant("repeated_field", "The struct literal sets a field twice."),
+        ],
+        &["E0324"],
+    ),
+    simple_diag(
+        "E0323",
+        "lowering",
+        "check",
+        "A pool-backed value outlives its pool.",
+        "A `Str`, `Bytes`, slice or other view is returned, stored or kept by a call in a place that lives longer than the `StackPool` that holds its memory. The message names the value, its pool and what keeps it.",
+        "Copy the value into the longer-lived pool first, for example with `Str::from_lit(mut p, s)`, or declare the pool in the scope that needs the value.",
+        &[single_error_variant(
+            "escaping_view",
+            "A view is used after the scope of the pool it belongs to.",
+        )],
+        &["E0304", "E0310", "E0324"],
+    ),
+    simple_diag(
+        "E0324",
+        "lowering",
+        "check",
+        "A value has a different type than its context expects.",
+        "An argument, return value, field, element, assignment, condition or branch has another type than the place it goes to, or a method called through `dyn` has other types than its `spec` declares.",
+        "Change the value or the declared type. Use `as` between number types, and `Bytes::from_str` or `Str::from_bytes` between text and bytes.",
+        &[single_error_variant(
+            "type_mismatch",
+            "The expected and found types differ.",
+        )],
+        &["E0216", "E0322"],
+    ),
+    simple_diag(
+        "E0325",
+        "lowering",
+        "check",
+        "The function can't be compiled.",
+        "The checker's other rules accept the function, but the compiler can't generate code for it. Examples are a call to an unknown function, `?` on a value that isn't a `Result` or `Option`, and a feature that isn't supported yet.",
+        "Follow the message, which describes the expression at the reported location.",
+        &[single_error_variant(
+            "not_compilable",
+            "Code generation rejected an expression.",
+        )],
+        &["E0322", "E0323", "E0324", "E0326"],
+    ),
+    simple_diag(
+        "E0326",
+        "lowering",
+        "check",
+        "A `match` doesn't cover every value.",
+        "Some value of the matched type reaches no arm. The message shows a pattern for it. Number patterns never cover every number.",
+        "Add an arm for the missing pattern, or end with `_ =>`.",
+        &[single_error_variant(
+            "uncovered_pattern",
+            "No arm matches the pattern in the message.",
+        )],
+        &["E0324"],
+    ),
     // --- Runtime inline code (E0412) ---
     simple_diag(
         "E0412",
@@ -1673,7 +1740,7 @@ mod tests {
     #[test]
     fn all_active_diagnostics_are_unique_cross_linked_and_exclude_retired_codes() {
         let all = all_diagnostics();
-        assert_eq!(all.len(), 91);
+        assert_eq!(all.len(), 96);
 
         let codes: BTreeSet<&str> = all.iter().map(|d| d.code).collect();
         assert_eq!(codes.len(), all.len(), "duplicate diagnostic code");

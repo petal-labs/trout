@@ -86,7 +86,7 @@ main.tr:14:22: main: pool-backed value `s` escapes its owner's lexical scope: it
 
 To fix it, copy the value into the longer-lived pool first, for example with `Str::from_lit(mut p, s)`. `HashMap::insert` keeps the key you pass, also when it replaces a value.
 
-`trout build`, `run` and `test` report these errors. `trout check` doesn't yet ([#368](https://github.com/petal-labs/trout/issues/368)).
+`trout check` and your editor report this as `E0323`, and `trout build`, `run` and `test` stop on it.
 
 ## Typed Pools (`ArenaPool`, `SlicePool`, `SlotPool`) & Scoped `dyn Spec`
 

@@ -631,11 +631,21 @@ impl LspState {
             // Avoid building signatures and line maps on clean edits.
             let symbols = std::cell::LazyCell::new(|| self.index_symbols());
             let mut maps = BTreeMap::new();
-            let mut add = |name: &str, code: &str, message: &str, span| {
-                let owner = symbols
-                    .iter()
-                    .find(|s| s.qualified_name == name)
-                    .map_or(primary, |s| s.uri.as_str());
+            let mut add = |name: &str, file: Option<&str>, code: &str, message: &str, span| {
+                let by_path = file.and_then(|path| {
+                    self.open.keys().find(|uri| {
+                        *uri == path || self.binding_path(uri) == std::path::Path::new(path)
+                    })
+                });
+                let owner = match (by_path, file) {
+                    (Some(uri), _) => uri,
+                    // The error is in a file that isn't open.
+                    (None, Some(_)) => return,
+                    (None, None) => symbols
+                        .iter()
+                        .find(|s| s.qualified_name == name)
+                        .map_or(primary, |s| s.uri.as_str()),
+                };
                 // A source span is local to its defining file.
                 if let Some((uri, _)) = self.open.get_key_value(owner) {
                     let map = maps
@@ -647,14 +657,15 @@ impl LspState {
                         .push(lsp_diag(code, 1, message, span, map));
                 }
             };
-            let checked = self.db.check(CheckOptions::default());
-            for d in &checked.diagnostics {
-                add(&d.symbol, d.code, &d.message, d.span);
+            let paths = self.db.parsed_entries();
+            for d in crate::check_program(&self.db, CheckOptions::default()) {
+                let file = d.file.map(|i| paths[i].0);
+                add(&d.symbol, file, d.code, &d.message, d.span);
             }
             for r in verify_workspace(&self.db.files(), &self.db.trust_modules, &self.db.policy) {
                 for ob in r.obligations {
                     if !ob.status.is_proven() {
-                        add(&r.symbol, ob.code, &ob.message, ob.span);
+                        add(&r.symbol, None, ob.code, &ob.message, ob.span);
                     }
                 }
             }

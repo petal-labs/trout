@@ -144,7 +144,10 @@ impl FnLowerer<'_> {
                     ResolvedTy::I128 => false,
                     _ => return Err(err("expected integer")),
                 };
-                integer(C(unsigned.into()))
+                LoweredVal::Scalar {
+                    op: C(unsigned.into()),
+                    ty: ResolvedTy::Int(IntKind::Bool),
+                }
             }
             ("core::key_size", [k]) => self.key_bytes(k, None)?,
             ("core::key_octet", [k, i]) => self.key_bytes(k, Some(i))?,
@@ -373,7 +376,7 @@ impl FnLowerer<'_> {
             Ok(())
         } else {
             Err(err(format!(
-                "incompatible value for slice element {elem:?}"
+                "incompatible value for slice element `{elem}`"
             )))
         }
     }

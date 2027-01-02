@@ -3699,8 +3699,14 @@ impl Server {
         let scope_err: Option[HttpError] = async scope(mut tasks) |s| {
             let mut g = match s.group_with(mut frames, opts.max_connections, ctx, tcp_conn_worker[H]) {
                 Ok(gr) => gr,
-                Err(task::InvalidCapacity) => return Some(InvalidConfig),
-                Err(_) => return Some(HttpPoolFull),
+                Err(task::InvalidCapacity) => {
+                    let _ = l.close()
+                    return Err(InvalidConfig)
+                },
+                Err(_) => {
+                    let _ = l.close()
+                    return Err(HttpPoolFull)
+                },
             }
             let mut stopping = false
             while !stopping {
@@ -3895,8 +3901,14 @@ impl Server {
         let scope_err: Option[HttpError] = async scope(mut tasks) |s| {
             let mut g = match s.group_with(mut frames, opts.max_connections, ctx, tls_conn_worker[H]) {
                 Ok(gr) => gr,
-                Err(task::InvalidCapacity) => return Some(InvalidConfig),
-                Err(_) => return Some(HttpPoolFull),
+                Err(task::InvalidCapacity) => {
+                    let _ = tls::close_listener(move l)
+                    return Err(InvalidConfig)
+                },
+                Err(_) => {
+                    let _ = tls::close_listener(move l)
+                    return Err(HttpPoolFull)
+                },
             }
             let mut stopping = false
             while !stopping {
