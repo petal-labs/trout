@@ -1,0 +1,70 @@
+use std::clock
+
+spec Job {
+    fn run(self, mut p: @stack) -> bool ! Async, Clock, Alloc(p)
+}
+
+struct Wait {
+    ms: i64,
+}
+
+struct Twice {
+    inner: Box[dyn Job],
+}
+
+impl Job for Wait {
+    fn run(self, mut p: @stack) -> bool ! Async, Clock, Alloc(p) {
+        clock::sleep_ms(self.ms).await
+    }
+}
+
+impl Job for Twice {
+    fn run(self, mut p: @stack) -> bool ! Async, Clock, Alloc(p) {
+        self.inner.run(mut p).await && self.inner.run(mut p).await
+    }
+}
+
+fn task(ms: i64) -> Result[bool, i64] ! Async, Clock {
+    pool p = StackPool::fixed(4096)
+    let w: Box[dyn Job] = p.alloc_box(Wait { ms: ms })
+    let t: Box[dyn Job] = p.alloc_box(Twice { inner: w })
+    let u: Box[dyn Job] = p.alloc_box(Twice { inner: t })
+    let before = p.remaining()
+    let r = u.run(mut p).await
+    Ok(r && p.remaining() == before)
+}
+
+@sim_test(7)
+fn wrapped() ! Async, Clock {
+    match task(1).await {
+        Ok(b) => assert(b),
+        Err(_) => assert(false),
+    }
+    let mut tasks = TaskPool::fixed(2)
+    match async scope(mut tasks) |s| {
+        let a = s.spawn(task(1))
+        let b = s.spawn(task(1))
+        s.try_join(a, b).await
+    } {
+        Ok((a, b)) => assert(a && b),
+        Err(_) => assert(false),
+    }
+}
+
+fn main() -> i64 ! Async, Clock, IO {
+    println(match task(1).await {
+        Ok(b) => b,
+        Err(_) => false,
+    })
+    let mut tasks = TaskPool::fixed(2)
+    let r = async scope(mut tasks) |s| {
+        let a = s.spawn(task(1))
+        let b = s.spawn(task(1))
+        s.try_join(a, b).await
+    }
+    println(match r {
+        Ok((a, b)) => a && b,
+        Err(_) => false,
+    })
+    0
+}

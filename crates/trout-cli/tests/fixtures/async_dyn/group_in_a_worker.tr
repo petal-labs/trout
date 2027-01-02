@@ -1,0 +1,43 @@
+use std::clock
+
+use std::task
+
+fn inner(n: i64) -> Result[i64, i64] ! Async, Clock {
+    clock::sleep_ms(1).await
+    Ok(n + 1)
+}
+
+fn outer(n: i64) -> Result[i64, i64] ! Async, Clock {
+    let mut tasks = TaskPool::fixed(1)
+    pool frames = StackPool::fixed(2048)
+    async scope(mut tasks) |s| {
+        let mut g = match s.group(mut frames, 1, inner) {
+            Ok(g) => g,
+            Err(_) => return Err(-1),
+        }
+        let _ = g.try_spawn(n * 10)
+        match g.next().await {
+            Ok(Some(v)) => Ok(v),
+            Ok(None) => Err(-2),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn main() -> i64 ! Async, Clock, IO {
+    let mut tasks = TaskPool::fixed(1)
+    pool frames = StackPool::fixed(16384)
+    let r = async scope(mut tasks) |s| {
+        let mut g = match s.group(mut frames, 1, outer) {
+            Ok(g) => g,
+            Err(_) => return 9,
+        }
+        let _ = g.try_spawn(4)
+        g.next().await
+    }
+    println(match r {
+        Ok(Some(v)) => v,
+        _ => -9,
+    })
+    0
+}

@@ -1,0 +1,135 @@
+use std::clock
+
+use std::fmt
+
+fn join(mut p: @stack, a: Str, b: Str) -> Str @p ! Alloc(p) {
+    match fmt::concat(mut p, a, b) {
+        Ok(s) => s,
+        Err(_) => "full",
+    }
+}
+
+enum Oops {
+    Failed(i64),
+    Late,
+}
+
+struct Reply {
+    text: Str,
+    tries: i64,
+}
+
+spec Call {
+    fn go(mut self, mut p: @stack, n: i64, scale: f64, small: f32, name: Str, mut seen: i64) -> Result[Reply, Oops] @p ! Async, Clock, Alloc(p)
+}
+
+struct Leaf {
+    fail_until: i64,
+    calls: i64,
+}
+
+impl Call for Leaf {
+    fn go(mut self, mut p: @stack, n: i64, scale: f64, small: f32, name: Str, mut seen: i64) -> Result[Reply, Oops] @p ! Async, Clock, Alloc(p) {
+        self.calls = self.calls + 1
+        seen = seen + 1
+        clock::sleep_ms(1).await
+        if self.calls <= self.fail_until {
+            return Err(Oops::Failed(self.calls))
+        }
+        if scale != 2.5 || small != 1.5 {
+            return Err(Oops::Failed(-1))
+        }
+        Ok(Reply { text: join(mut p, name, "!"), tries: n })
+    }
+}
+
+struct Retry {
+    times: i64,
+    inner: Box[dyn Call],
+}
+
+impl Call for Retry {
+    fn go(mut self, mut p: @stack, n: i64, scale: f64, small: f32, name: Str, mut seen: i64) -> Result[Reply, Oops] @p ! Async, Clock, Alloc(p) {
+        let mut left = self.times
+        let mut inner = self.inner
+        while left > 0 {
+            match inner.go(mut p, n + 1, scale, small, name, mut seen).await {
+                Ok(r) => {
+                    return Ok(r)
+                },
+                Err(_) => {
+                },
+            }
+            left = left - 1
+        }
+        Err(Oops::Late)
+    }
+}
+
+struct Log {
+    inner: Box[dyn Call],
+}
+
+impl Call for Log {
+    fn go(mut self, mut p: @stack, n: i64, scale: f64, small: f32, name: Str, mut seen: i64) -> Result[Reply, Oops] @p ! Async, Clock, Alloc(p) {
+        let mut inner = self.inner
+        let r = inner.go(mut p, n + 10, scale, small, name, mut seen).await?
+        Ok(Reply { text: join(mut p, "log ", r.text), tries: r.tries })
+    }
+}
+
+fn one(fail: i64) -> Result[i64, i64] ! Async, Clock {
+    pool p = StackPool::fixed(16384)
+    let a: Box[dyn Call] = p.alloc_box(Leaf { fail_until: fail, calls: 0 })
+    let b: Box[dyn Call] = p.alloc_box(Retry { times: 3, inner: a })
+    let c: Box[dyn Call] = p.alloc_box(Log { inner: b })
+    let mut d: Box[dyn Call] = p.alloc_box(Retry { times: 2, inner: c })
+    let mut seen = 0
+    match d.go(mut p, 1, 2.5, 1.5, "hi", mut seen).await {
+        Ok(r) => Ok(r.tries * 1000 + seen * 10 + r.text.len),
+        Err(Oops::Late) => Err(0 - seen),
+        Err(Oops::Failed(n)) => Err(n),
+    }
+}
+
+fn show(r: Result[i64, i64]) -> i64 {
+    match r {
+        Ok(n) => n,
+        Err(n) => n,
+    }
+}
+
+fn sum(r: Result[(i64, i64), i64]) -> i64 {
+    match r {
+        Ok((a, b)) => a * 100000 + b,
+        Err(n) => n,
+    }
+}
+
+fn worker(n: i64) -> Result[i64, i64] ! Async, Clock {
+    one(n).await
+}
+
+fn main() -> i64 ! Async, Clock, IO {
+    println(show(one(0).await))
+    println(show(one(2).await))
+    println(show(one(4).await))
+    println(show(one(40).await))
+    let mut tasks = TaskPool::fixed(4)
+    println(sum(async scope(mut tasks) |s| {
+        let a = s.spawn(one(0))
+        let b = s.spawn(one(4))
+        s.try_join(a, b).await
+    }))
+    println(sum(async scope(mut tasks) |s| {
+        let a = s.spawn(one(4))
+        let b = s.spawn(one(40))
+        s.try_join(a, b).await
+    }))
+    println(show(async scope(mut tasks) |s| {
+        let a = s.spawn(one(5))
+        let b = s.spawn(one(0))
+        s.race(a, b).await
+    }))
+    0
+}

@@ -13,6 +13,7 @@
 mod bytes;
 mod channels;
 mod closures;
+mod dyn_async;
 mod exhaustive;
 mod memory;
 mod numeric;
@@ -411,6 +412,7 @@ struct WorkspaceIndex {
     next_closure_tag: usize,
     runtime_fns: BTreeMap<String, MirExternFn>,
     helper_fns: BTreeMap<String, MirFn>,
+    next_group: usize,
     /// View flow of every lowered function, checked once all of them are known.
     tapes: Vec<regions::Tape>,
 }
@@ -497,6 +499,7 @@ impl WorkspaceIndex {
             next_closure_tag: 0,
             runtime_fns: BTreeMap::new(),
             helper_fns: BTreeMap::new(),
+            next_group: 0,
             tapes: Vec::new(),
         };
 
@@ -6630,14 +6633,20 @@ impl<'a> FnLowerer<'a> {
         let empty_subst = BTreeMap::new();
         let mut extra_args: Vec<(MirOperand, MirType)> = Vec::new();
         let mut writebacks = Vec::new();
+        let mut frame_pool = None;
         for (p, a) in spec_sig.params.iter().skip(1).zip(args.iter()) {
-            let Param::Named { mode, ty, .. } = p else {
+            let Param::Named { name, mode, ty, .. } = p else {
                 continue;
             };
             match ty {
                 ParamType::StackPool => {
                     let pmir = self.extract_pool_arg(a, method_name)?;
                     flow.push(self.flow_arg(&pmir, &ResolvedTy::StackPool, true, None));
+                    let may_alloc = (spec_sig.effects.iter())
+                        .any(|e| e.name == "Alloc" && e.arg.as_ref() == Some(name));
+                    if frame_pool.is_none() && *mode == ParamMode::Mut && may_alloc {
+                        frame_pool = Some(pmir.clone());
+                    }
                     extra_args.push((MirOperand::Local(pmir), MirType::PoolPtr));
                 }
                 ParamType::Type(te) => {
@@ -6682,6 +6691,11 @@ impl<'a> FnLowerer<'a> {
         let mut next_chk = self.fresh_bb("dyn_chk_0");
         self.terminate(MirTerminator::Jump(next_chk.clone()));
 
+        // A task can't hold the state of a call that may be made again inside itself.
+        let nested = impls.iter().find(|sname| {
+            let key = ((*sname).clone(), method_name.to_string());
+            (self.index.methods.get(&key)).is_some_and(|key| self.inlining(key))
+        });
         for (i, sname) in impls.iter().enumerate() {
             let fn_key = self
                 .index
@@ -6722,19 +6736,35 @@ impl<'a> FnLowerer<'a> {
                 && self.in_task()
                 && closures::decl_has_direct_async(&tmpl.decl)
             {
-                if self.inlining(&fn_key) {
-                    return Err(err(format!(
-                        "`{method_name}` of `{sname}` waits on another `dyn {spec_name}`, which could be `{sname}` again, so its task has no largest size; call the inner value through a type parameter instead of `dyn`"
-                    )));
-                }
-                let value = self.inline_template(
-                    &fn_key,
-                    tmpl,
-                    BTreeMap::new(),
-                    call_args,
-                    BTreeMap::new(),
-                    ret_ty.clone(),
-                )?;
+                let mut pooled = None;
+                let value = if let Some(outer) = &nested {
+                    let Some(pool) = &frame_pool else {
+                        return Err(err(format!(
+                            "`{method_name}` of `{outer}` waits on another `dyn {spec_name}`, which could be `{outer}` again, so its task has no largest size; give `{method_name}` a `mut p: @stack` parameter and the effect `Alloc(p)` to keep the inner call's state in `p`, or call the inner value through a type parameter instead of `dyn`"
+                        )));
+                    };
+                    // The ordinary function has the same body, so its summary holds for this call.
+                    let export =
+                        self.index
+                            .enqueue_mono(fn_key.clone(), Vec::new(), BTreeMap::new(), None);
+                    let result = agg_ret_ptr
+                        .as_deref()
+                        .filter(|_| self.index.contains_view(&ret_ty));
+                    self.regions
+                        .call(&export, method_name, flow.clone(), result);
+                    let done =
+                        self.call_in_pool_frame(pool, &fn_key, &export, tmpl, call_args, &ret_ty)?;
+                    pooled.insert(done).value.clone()
+                } else {
+                    self.inline_template(
+                        &fn_key,
+                        tmpl,
+                        BTreeMap::new(),
+                        call_args,
+                        BTreeMap::new(),
+                        ret_ty.clone(),
+                    )?
+                };
                 if let Some(out) = &agg_ret_ptr {
                     self.store_val_into_words(&value, out, 0)?;
                 } else if let (Some(dst), LoweredVal::Scalar { op, .. }) = (&scalar_ret_loc, value)
@@ -6743,6 +6773,9 @@ impl<'a> FnLowerer<'a> {
                         dst: dst.clone(),
                         val: op,
                     });
+                }
+                if let Some(done) = &pooled {
+                    self.release_pool_frame(done);
                 }
                 self.terminate(MirTerminator::Jump(join_bb.clone()));
                 next_chk = fail_bb;

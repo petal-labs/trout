@@ -1,0 +1,50 @@
+use std::clock
+
+spec Job {
+    fn run(self, mut p: @stack) -> i64 ! Async, Clock, Alloc(p)
+}
+
+struct Wait {
+}
+
+struct Deep {
+    inner: Box[dyn Job],
+}
+
+impl Job for Wait {
+    fn run(self, mut p: @stack) -> i64 ! Async, Clock, Alloc(p) {
+        clock::sleep_ms(1).await
+        0
+    }
+}
+
+impl Job for Deep {
+    fn run(self, mut p: @stack) -> i64 ! Async, Clock, Alloc(p) {
+        self.inner.run(mut p).await + 1
+    }
+}
+
+fn task(depth: i64) -> Result[i64, i64] ! Async, Clock {
+    pool p = StackPool::fixed(65536)
+    let mut w: Box[dyn Job] = p.alloc_box(Wait {  })
+    let mut i = 0
+    while i < depth {
+        w = p.alloc_box(Deep { inner: w })
+        i += 1
+    }
+    Ok(w.run(mut p).await)
+}
+
+fn main() -> i64 ! Async, Clock, IO {
+    let mut tasks = TaskPool::fixed(2)
+    let r = async scope(mut tasks) |s| {
+        let a = s.spawn(task(100))
+        let b = s.spawn(task(1))
+        s.try_join(a, b).await
+    }
+    println(match r {
+        Ok((a, b)) => a + b,
+        Err(_) => 0,
+    })
+    0
+}

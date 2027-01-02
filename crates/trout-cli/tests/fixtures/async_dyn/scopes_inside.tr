@@ -1,0 +1,93 @@
+use std::clock
+
+use std::task
+
+spec Step {
+    fn run(self, mut p: @stack, n: i64) -> Result[i64, i64] ! Async, Clock, Alloc(p)
+}
+
+struct Leaf {
+}
+
+struct Fan {
+    next: Box[dyn Step],
+}
+
+fn echo(n: i64) -> Result[i64, i64] ! Async, Clock {
+    clock::sleep_ms(1).await
+    Ok(n)
+}
+
+impl Step for Leaf {
+    fn run(self, mut p: @stack, n: i64) -> Result[i64, i64] ! Async, Clock, Alloc(p) {
+        clock::sleep_ms(1).await
+        Ok(n)
+    }
+}
+
+impl Step for Fan {
+    fn run(self, mut p: @stack, n: i64) -> Result[i64, i64] ! Async, Clock, Alloc(p) {
+        let mut tasks = TaskPool::fixed(2)
+        pool frames = StackPool::fixed(1024)
+        async scope(mut tasks) |s| {
+            let mut g = match s.group(mut frames, 2, echo) {
+                Ok(g) => g,
+                Err(_) => return Err(-1),
+            }
+            let _ = g.try_spawn(n)
+            let more = self.next.run(mut p, n * 2).await?
+            match g.next().await {
+                Ok(Some(v)) => Ok(v + more),
+                Ok(None) => Err(-2),
+                Err(e) => Err(e),
+            }
+        }
+    }
+}
+
+fn job(n: i64) -> Result[i64, i64] ! Async, Clock {
+    pool p = StackPool::fixed(16384)
+    let a: Box[dyn Step] = p.alloc_box(Leaf {  })
+    let b: Box[dyn Step] = p.alloc_box(Fan { next: a })
+    let c: Box[dyn Step] = p.alloc_box(Fan { next: b })
+    let d: Box[dyn Step] = p.alloc_box(Fan { next: c })
+    d.run(mut p, n).await
+}
+
+fn late(ms: i64) -> Result[i64, i64] ! Async, Clock {
+    clock::sleep_ms(ms).await
+    Err(-77)
+}
+
+fn sum(r: Result[(i64, i64), i64]) -> i64 {
+    match r {
+        Ok((a, b)) => a * 1000 + b,
+        Err(n) => n,
+    }
+}
+
+fn main() -> i64 ! Async, Clock, IO {
+    println(match job(1).await {
+        Ok(n) => n,
+        Err(n) => n,
+    })
+    let mut tasks = TaskPool::fixed(2)
+    println(sum(async scope(mut tasks) |s| {
+        let a = s.spawn(job(1))
+        let b = s.spawn(job(2))
+        s.try_join(a, b).await
+    }))
+    let mut i = 0
+    while i < 50 {
+        let r = sum(async scope(mut tasks) |s| {
+            let a = s.spawn(job(1))
+            let b = s.spawn(late(i % 4))
+            s.try_join(a, b).await
+        })
+        if r != -77 {
+            println(r)
+        }
+        i += 1
+    }
+    0
+}
