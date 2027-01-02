@@ -1,4 +1,5 @@
 use super::*;
+use trout_check::checker::source_name;
 
 /// A call in the caller's state, ready for the callee's body or its contract.
 struct Contract<'c, 'a> {
@@ -28,7 +29,7 @@ pub(super) fn spelled(e: &Expr) -> String {
         .next()
         .unwrap_or_default()
         .split_inclusive(|c: char| !c.is_alphanumeric() && c != '_')
-        .map(trout_check::checker::source_name)
+        .map(source_name)
         .collect();
     match lines.next() {
         Some(_) => format!("{first} ..."),
@@ -762,6 +763,15 @@ impl Engine<'_> {
                         if let Some(t) = s.types.get(&real) {
                             inner.types.insert(name.clone(), t.clone());
                         }
+                        for (key, v) in &s.env {
+                            if let Some(rest) = key.strip_prefix(&format!("{real}.")) {
+                                let field = format!("{name}.{rest}");
+                                if let Some(ty) = s.types.get(key) {
+                                    inner.types.insert(field.clone(), ty.clone());
+                                }
+                                inner.env.insert(field, v.clone());
+                            }
+                        }
                     }
                     if let ParamType::Type(t) = ty
                         && !self
@@ -815,6 +825,50 @@ impl Engine<'_> {
             }
             self.premise(&mut inner, &c.expr)?;
         }
+        let recursive = self.callees.reaches(&f);
+        let mut ends = !recursive;
+        if recursive {
+            match (self.measure.clone(), f.measure()) {
+                (Some(before), Some(dec)) => {
+                    self.spec += 1;
+                    let after = self.linear(&mut inner, &dec.expr);
+                    self.spec -= 1;
+                    let after = after?;
+                    let smaller =
+                        dnf_and(&le(&LinExpr::from_const(0), &after)?, &lt(&after, &before)?)?;
+                    self.prove(&inner, &smaller, "recursion_decrease", span)?;
+                    self.model = None;
+                    let obligation = self.obligations.last_mut()?;
+                    obligation.contract_span = Some(dec.span);
+                    ends = obligation.status.is_proven();
+                    if !ends {
+                        obligation.message = format!(
+                            "`dec` is not shown to get smaller and stay at least 0 in the call to `{}`.",
+                            source_name(&name)
+                        );
+                        self.executable = outer_exec;
+                        return Some(self.fresh());
+                    }
+                }
+                (own, _) if self.has_ens || own.is_some() => {
+                    let needs = if own.is_none() { self.qname } else { &name };
+                    self.blocked = Some(Blocked {
+                        span: self.site.unwrap_or(span),
+                        kind: crate::MISSING_MEASURE,
+                        reason: format!(
+                            "the call to `{}` is recursive, so `{}` needs a `dec` clause that gets smaller with each call",
+                            source_name(&name),
+                            source_name(needs)
+                        ),
+                    });
+                    if f.body.is_some_and(|b| std::ptr::eq(b, &self.decl.body)) {
+                        self.executable = outer_exec;
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
         // In a calls-only pass a discarded result normally needs no body.
         // Propagate concrete receiver updates when a later call can use them.
         let concrete_update =
@@ -829,9 +883,12 @@ impl Engine<'_> {
             usable: proven
                 && inner.callbacks.is_empty()
                 && self.proven_for(f.sig, &concrete)
-                && !self.callees.reaches(&f, &self.decl.body),
+                && ends,
         };
-        let inline = f.body.filter(|_| self.depth < 8);
+        // The contract is all there is to a recursive call that is known to end.
+        let inline = f
+            .body
+            .filter(|_| self.depth < 8 && !(recursive && contract.usable));
         let Some(body) = inline.filter(|_| !opaque || !inner.callbacks.is_empty()) else {
             let result = self.assume_contract(s, &contract).or_else(|| {
                 // A callback's contract must be checked at each invocation in the body.
@@ -850,7 +907,11 @@ impl Engine<'_> {
             && self.obligations[before.1..]
                 .iter()
                 .all(|o| o.status.is_proven());
-        if complete || !contract.usable {
+        if complete {
+            self.blocked = before.2;
+            return result;
+        }
+        if !contract.usable {
             return result;
         }
         // The body was verified on its own, so its contract holds without this second look.

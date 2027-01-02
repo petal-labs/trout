@@ -1,7 +1,7 @@
 //! Inputs read while verifying one declaration. All workspace lookups used by
 //! the proof engine pass through this index, including unsuccessful lookups.
 use super::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 #[derive(Default)]
 pub(super) struct Callees<'a> {
@@ -19,8 +19,16 @@ pub(super) struct Callees<'a> {
     unit_variants: BTreeSet<String>,
     /// Verified top-level functions by name.
     free: BTreeMap<String, Callee<'a>>,
+    /// The body being verified, by address.
+    entry: Cell<usize>,
+    /// Identifiers that are local variables, for each function body.
+    locals: BTreeMap<usize, &'a BTreeSet<usize>>,
     /// The resolver lowering and the checker share, over every file (test code included).
     names: trout_check::callable_keys::CallableNames,
+}
+
+fn address(body: &Block) -> usize {
+    std::ptr::from_ref(body) as usize
 }
 
 impl<'a> Callees<'a> {
@@ -58,6 +66,11 @@ impl<'a> Callees<'a> {
             callees.spec_members.insert(name.clone(), declared);
             if !matches!(sig.params.first(), Some(Param::Receiver { .. })) {
                 callees.direct.insert(name.clone(), declared);
+            }
+        }
+        for file in files {
+            for f in trout_syntax::visit::functions(file) {
+                callees.locals.insert(address(&f.body), &file.local_values);
             }
         }
         for item in files.iter().flat_map(|f| &f.items) {
@@ -268,42 +281,83 @@ impl<'a> Callees<'a> {
         Some(key.rsplit_once("::")?.0)
     }
 
-    /// Whether running `f` can lead back to `entry`. A contract is no evidence for a call
-    /// that is part of its own proof.
-    pub(super) fn reaches(&self, f: &Callee<'a>, entry: &Block) -> bool {
-        let mut seen: Vec<&Block> = Vec::new();
-        let mut pending: Vec<&Block> = f.body.into_iter().collect();
-        if f.body.is_none() {
-            pending.extend(self.methods_named(&f.sig.name).filter_map(|m| m.body));
-        }
+    /// Starts the proof of the function with this body.
+    pub(super) fn enter(&self, body: &Block) {
+        self.entry.set(address(body));
+    }
+
+    /// Whether the function being verified can call itself, directly or through others.
+    pub(super) fn recursive(&self, body: &'a Block) -> bool {
+        let mut next = Vec::new();
+        self.successors(body, &mut next);
+        self.leads_back(next)
+    }
+
+    /// Whether running `f` can lead back to the function being verified. A contract is no
+    /// evidence for a call that is part of its own proof, unless that recursion ends.
+    pub(super) fn reaches(&self, f: &Callee<'a>) -> bool {
+        self.leads_back(match f.body {
+            Some(body) => vec![body],
+            None if matches!(f.sig.params.first(), Some(Param::Receiver { .. })) => self
+                .methods_named(&f.sig.name)
+                .filter_map(|m| m.body)
+                .collect(),
+            None => self
+                .implementations(&f.sig.name)
+                .filter_map(|m| m.body)
+                .collect(),
+        })
+    }
+
+    fn leads_back(&self, mut pending: Vec<&'a Block>) -> bool {
+        let mut seen = BTreeSet::new();
         while let Some(body) = pending.pop() {
-            if std::ptr::eq(body, entry) {
+            if address(body) == self.entry.get() {
                 return true;
             }
-            if seen.iter().any(|b| std::ptr::eq(*b, body)) {
-                continue;
+            if seen.insert(address(body)) {
+                self.successors(body, &mut pending);
             }
-            seen.push(body);
-            trout_syntax::visit::block(body, &mut |e| {
-                let ExprKind::Call { callee, .. } = &e.kind else {
-                    return;
-                };
-                let (target, _) = vc_gen::structured::call_target(callee);
-                if let ExprKind::Field { name, .. } = &target.kind {
-                    pending.extend(self.methods_named(name).filter_map(|m| m.body));
-                } else if let Some(name) = vc_gen::direct_call_name(target) {
-                    match self.get(&name) {
-                        Some(f) => pending.extend(f.body),
-                        // `A::make`, where `A` is a type parameter.
-                        None => {
-                            let last = name.rsplit("::").next().unwrap_or(&name);
-                            pending.extend(self.implementations(last).filter_map(|m| m.body));
-                        }
-                    }
-                }
-            });
         }
         false
+    }
+
+    /// Every function that `body` calls or passes on. A method counts for each type that has
+    /// one with this name, since the receiver's type isn't known here.
+    fn successors(&self, body: &'a Block, out: &mut Vec<&'a Block>) {
+        let locals = self.locals.get(&address(body)).copied();
+        trout_syntax::visit::block(body, &mut |e| self.targets(e, locals, out));
+    }
+
+    /// The same for an expression in the function being verified, such as a callback.
+    pub(super) fn expr_leads_back(&self, body: &Block, e: &Expr) -> bool {
+        let locals = self.locals.get(&address(body)).copied();
+        let mut next = Vec::new();
+        trout_syntax::visit::expr(e, &mut |e| self.targets(e, locals, &mut next));
+        self.leads_back(next)
+    }
+
+    fn targets(&self, e: &Expr, locals: Option<&BTreeSet<usize>>, out: &mut Vec<&'a Block>) {
+        match &e.kind {
+            ExprKind::Call { callee, .. } => {
+                let (target, _) = vc_gen::structured::call_target(callee);
+                if let ExprKind::Field { name, .. } = &target.kind {
+                    out.extend(self.methods_named(name).filter_map(|m| m.body));
+                }
+            }
+            ExprKind::Ident(name) if !locals.is_some_and(|l| l.contains(&e.span.start)) => {
+                out.extend(self.get(name).and_then(|f| f.body));
+            }
+            ExprKind::Path(path) => match self.get(&path.display_str()) {
+                Some(f) => out.extend(f.body),
+                // `A::make`, where `A` is a type parameter.
+                None => out.extend(
+                    self.implementations(path.last_ident())
+                        .filter_map(|m| m.body),
+                ),
+            },
+            _ => {}
+        }
     }
 
     /// Receiverless functions that specs declare.

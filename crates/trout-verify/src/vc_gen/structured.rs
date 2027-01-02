@@ -47,6 +47,13 @@ enum Control {
     Continue,
 }
 
+#[derive(Clone)]
+struct Blocked {
+    span: Span,
+    kind: &'static str,
+    reason: String,
+}
+
 struct Engine<'a> {
     entry: &'a FnSig,
     decl: &'a FnDecl,
@@ -76,8 +83,10 @@ struct Engine<'a> {
     abandoned: bool,
     // Spans of the indexes that some path reaches in range.
     in_range: BTreeSet<(usize, usize)>,
-    // The first expression that has no model.
-    blocked: Option<(Span, String)>,
+    // What `dec` is on entry. Every recursive call has to get below it.
+    measure: Option<LinExpr>,
+    // Why the proof stopped, from the first expression without a model.
+    blocked: Option<Blocked>,
     // Nesting of contract evaluation. An index inside a contract is never runtime-checked.
     spec: usize,
     // The call in the function being verified whose callee is being inlined.
@@ -418,12 +427,38 @@ impl Engine<'_> {
     /// Remembers the innermost expression without a model, which is the first one reported.
     fn note(&mut self, span: Span, text: impl FnOnce() -> String) {
         if self.blocked.is_none() {
-            self.blocked = Some((self.site.unwrap_or(span), text()));
+            self.blocked = Some(Blocked {
+                span: self.site.unwrap_or(span),
+                kind: "unsupported_obligation",
+                reason: format!("no model for `{}`", text()),
+            });
         }
     }
 
+    /// The clause that `self.measure` has the entry value of.
+    fn measure_clause(&self) -> Option<&ContractClause> {
+        crate::measure(self.entry, &self.decl.sig.contracts)
+    }
+
     fn start(&mut self, sig: &FnSig, stmts: &[Stmt], tail: Option<&Expr>) -> Option<()> {
-        let s = self.entry_state(sig)?;
+        let mut s = self.entry_state(sig)?;
+        for contracts in [&sig.contracts, &self.decl.sig.contracts] {
+            let mut dec = contracts.iter().filter(|c| c.kind == ContractKind::Dec);
+            if let (Some(_), Some(second)) = (dec.next(), dec.next()) {
+                self.blocked = Some(Blocked {
+                    span: second.span,
+                    kind: "unsupported_obligation",
+                    reason: "a function can have only one `dec` clause".into(),
+                });
+                return None;
+            }
+        }
+        if let Some(dec) = self.measure_clause().cloned() {
+            self.spec += 1;
+            let value = self.linear(&mut s, &dec.expr);
+            self.spec -= 1;
+            self.measure = Some(value?);
+        }
         let old = s.env.clone();
         let paths = self.execute(stmts, tail, vec![s], true)?;
         if self.calls_only {
@@ -470,6 +505,11 @@ pub(crate) fn verify<'a>(
     let only_calls = matches!(scope, Scope::Calls);
     let has_ens = !only_calls && sig.contracts.iter().any(|c| c.kind == ContractKind::Ens);
     let full = matches!(scope, Scope::Whole) || !only_calls && exec::applies(sig, decl, callees);
+    // Without an `ens`, a recursive function still promises to end if it has a `dec`.
+    let full = full
+        || !only_calls
+            && crate::measure(sig, &decl.sig.contracts).is_some()
+            && callees.recursive(&decl.body);
     let whole = (decl.body.stmts.as_slice(), decl.body.tail.as_deref());
     let calls = call_prefix(decl, callees);
     let (stmts, tail) = if full {
@@ -511,6 +551,7 @@ pub(crate) fn verify<'a>(
         lenient: runtime_bounds && calls.is_none(),
         abandoned: false,
         in_range: BTreeSet::new(),
+        measure: None,
         blocked: None,
         spec: 0,
         site: None,
@@ -519,14 +560,28 @@ pub(crate) fn verify<'a>(
         if engine.lenient {
             return Some(engine.without_model(sig));
         }
-        let (span, reason) = match engine.blocked.take() {
-            Some((span, text)) => (span, format!(": no model for `{text}`")),
-            None => (decl.sig.span, String::new()),
+        let (span, kind, message) = match engine.blocked.take() {
+            Some(b) if b.kind == crate::MISSING_MEASURE => {
+                (b.span, b.kind, format!("{qname}: {}", b.reason))
+            }
+            Some(b) => (
+                b.span,
+                b.kind,
+                format!(
+                    "Could not extract a bounded integer VC for {qname}: {}",
+                    b.reason
+                ),
+            ),
+            None => (
+                decl.sig.span,
+                "unsupported_obligation",
+                format!("Could not extract a bounded integer VC for {qname}"),
+            ),
         };
         engine.obligations.push(ObligationResult {
             code: "V0402",
-            kind: "unsupported_obligation",
-            message: format!("Could not extract a bounded integer VC for {qname}{reason}"),
+            kind,
+            message,
             span,
             contract_span: None,
             status: unknown("unsupported expression or symbolic path budget exhausted"),

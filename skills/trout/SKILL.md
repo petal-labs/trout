@@ -152,6 +152,7 @@ Use `trout verify --strict --json` and read `has_obligations`, `obligation_count
    - Always include loop bounds (`inv 0 <= i && i <= xs.len`).
    - State the exact relationship preserved on every iteration.
    - Add `dec expr` on `while` loops to prove termination.
+   - Add `dec expr` after `req`/`ens` on a recursive function with a contract. It must get smaller, and stay at least 0, in every recursive call (e.g., `dec n` or `dec xs.len - i`).
 4. **Use `old(...)` in `ens` for mutated state**: e.g. `ens self.balance == old(self.balance) + amt` or `ens p.remaining() == old(p.remaining())` on error paths.
 5. **Keep `ghost fn` and `int`/`real` inside verified specs only**: `@unverified` functions use runtime contract checks and reject ghost/unbounded quantifiers (`V0302`).
 6. **Never edit specs or weaken contracts during implementation**: CI checks `trout.lock.spec` (`L0101`–`L0103`) across transitive `spec` + `ghost fn` + `[trust]` closures.
