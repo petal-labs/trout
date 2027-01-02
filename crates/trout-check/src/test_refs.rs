@@ -16,7 +16,7 @@
 //! This check is the diagnostic; the guarantee is structural: non-test builds strip test
 //! code (`crate::test_items`), so a reference this check misses fails to compile.
 
-use crate::checker::CheckDiagnostic;
+use crate::checker::{CheckDiagnostic, set_file};
 use std::collections::BTreeSet;
 use trout_syntax::ast::*;
 
@@ -105,23 +105,33 @@ pub(crate) fn check(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>
     if tests.fns.is_empty() && tests.paths.is_empty() {
         return;
     }
-    for file in files {
+    for (file_idx, file) in files.iter().enumerate() {
+        let found = diagnostics.len();
         super::declaration_exprs::walk(file, is_test, true, &mut |owner, e| {
-            scan_expr(&tests, file.package_id.as_deref(), owner, e, diagnostics);
+            let local =
+                matches!(e.kind, ExprKind::Ident(_)) && file.local_values.contains(&e.span.start);
+            if !local {
+                scan_expr(&tests, file.package_id.as_deref(), owner, e, diagnostics);
+            }
         });
+        set_file(&mut diagnostics[found..], file_idx);
     }
 }
 
 /// A spec is a contract, never test code: it is never stripped and the spec lock covers
 /// it, so `@test` / `@sim_test` on one is refused rather than silently meaningless.
 fn test_specs(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>) {
-    for item in files.iter().flat_map(|f| &f.items) {
+    let items = files
+        .iter()
+        .enumerate()
+        .flat_map(|(i, f)| f.items.iter().map(move |item| (i, item)));
+    for (file_idx, item) in items {
         if let TopItemKind::Spec(sp) = &item.kind
             && is_test(&item.attrs)
         {
             let name = sp.path.display_str();
             diagnostics.push(CheckDiagnostic {
-file: None,
+                file: Some(file_idx),
                 code: "E0318",
                 severity: "error",
                 symbol: name.clone(),
@@ -186,7 +196,7 @@ fn scan_expr(
     };
     if let Some(target) = target {
         diagnostics.push(CheckDiagnostic {
-file: None,
+            file: None,
             code: "E0318",
             severity: "error",
             symbol: owner.to_string(),

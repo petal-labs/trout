@@ -670,3 +670,395 @@ fn main() -> i64 {
         "{text}"
     );
 }
+
+fn check_errors(source: &str) -> String {
+    let dir = scratch(source);
+    let out = trout(&dir, &["check", "main.tr"]);
+    assert!(!out.status.success(), "{out:?}");
+    String::from_utf8(out.stderr).unwrap()
+}
+
+/// #381: every command that reports an error says where it is.
+#[test]
+fn errors_have_a_position_in_every_command() {
+    let dir =
+        scratch("fn say() ! IO {\n    println(1)\n}\n\nfn main() -> i64 {\n    say()\n    0\n}\n");
+    for command in ["check", "build", "run", "test"] {
+        let mut args = vec![command];
+        if command == "build" {
+            args.extend(["--bin", "-o", "app"]);
+        }
+        args.push("main.tr");
+        let out = trout(&dir, &args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{command}: {err}");
+        assert!(err.contains("main.tr:6:"), "{command}: {err}");
+    }
+}
+
+/// #383: a function that cannot be stored is rejected where it is stored.
+#[test]
+fn a_stored_function_is_rejected_by_check() {
+    let declared = check_errors(
+        "fn two(n: i64) -> i64 {
+    n + 2
+}
+
+struct Route {
+    handler: fn(i64) -> i64,
+}
+
+enum Event {
+    On(fn(i64) -> i64),
+}
+
+fn pick() -> fn(i64) -> i64 {
+    two
+}
+
+fn main() -> i64 {
+    0
+}
+",
+    );
+    let stored = check_errors(
+        "fn two(n: i64) -> i64 {
+    n + 2
+}
+
+fn named() -> i64 {
+    let h = two
+    h(40)
+}
+
+fn listed() -> i64 {
+    let hs = [|n| n + 1]
+    1
+}
+
+fn main() -> i64 {
+    0
+}
+",
+    );
+    for (errors, lines) in [(declared, [6, 10, 13].as_slice()), (stored, &[6, 11])] {
+        assert_eq!(errors.matches("[E0327]").count(), lines.len(), "{errors}");
+        assert!(errors.contains("Box[dyn Spec]"), "{errors}");
+        for line in lines {
+            assert!(errors.contains(&format!("main.tr:{line}:")), "{errors}");
+        }
+    }
+}
+
+#[test]
+fn a_function_can_still_be_passed_and_a_closure_named() {
+    prints(
+        "fn twice(f: fn(i64) -> i64, n: i64) -> i64 {
+    f(f(n))
+}
+
+fn two(n: i64) -> i64 {
+    n + 2
+}
+
+fn main() -> i64 ! IO {
+    let h = |n| n * 3
+    println(twice(two, 1))
+    println(twice(|n| n + 5, h(1)))
+    0
+}
+",
+        "5\n13\n",
+    );
+}
+
+/// #384: `A::f` runs the function of the type that `A` stands for.
+#[test]
+fn receiverless_spec_functions_are_called_through_a_type_parameter() {
+    prints(
+        r#"spec Make {
+    fn make(n: i64) -> i64
+
+    fn name() -> Str
+}
+
+spec Parse {
+    fn parse(s: Str) -> Option[Self]
+
+    fn merge(a: Self, b: Self) -> Result[Self, Str]
+
+    fn size(self) -> i64
+}
+
+struct Id {
+    value: i64,
+}
+
+struct Name {
+    text: Str,
+    n: i64,
+}
+
+struct Pair[T] {
+    a: T,
+    b: T,
+}
+
+impl Make for Id {
+    fn make(n: i64) -> i64 {
+        n + 1
+    }
+
+    fn name() -> Str {
+        "Id"
+    }
+}
+
+impl Make for Name {
+    fn make(n: i64) -> i64 {
+        helper(n) * 2
+    }
+
+    fn name() -> Str {
+        "Name"
+    }
+}
+
+fn helper(n: i64) -> i64 {
+    n + 100
+}
+
+impl[T] Make for Pair[T] {
+    fn make(n: i64) -> i64 {
+        n * 7
+    }
+
+    fn name() -> Str {
+        "Pair"
+    }
+}
+
+impl Make for i64 {
+    fn make(n: i64) -> i64 {
+        -n
+    }
+
+    fn name() -> Str {
+        "i64"
+    }
+}
+
+impl Parse for Id {
+    fn parse(s: Str) -> Option[Self] {
+        if s.len == 0 {
+            return None
+        }
+        Some(Self { value: s.len })
+    }
+
+    fn merge(a: Self, b: Self) -> Result[Self, Str] {
+        Ok(Self { value: a.value + b.value })
+    }
+
+    fn size(self) -> i64 {
+        self.value
+    }
+}
+
+impl Parse for Name {
+    fn parse(s: Str) -> Option[Self] {
+        Some(Name { text: s, n: 1 })
+    }
+
+    fn merge(a: Self, b: Self) -> Result[Self, Str] {
+        Err("no")
+    }
+
+    fn size(self) -> i64 {
+        self.text.len * 10
+    }
+}
+
+fn build[A: Make](n: i64) -> i64 {
+    A::make(n)
+}
+
+fn both[A: Make + Parse](s: Str) -> i64 {
+    let x: A = match A::parse(s) {
+        Some(v) => v,
+        None => return -1,
+    }
+    let y = match A::merge(x, x) {
+        Ok(v) => v,
+        Err(_) => x,
+    }
+    y.size() + A::make(1000) + build[A](0)
+}
+
+fn names[A: Make, B: Make]() ! IO {
+    println(A::name())
+    println(B::name())
+}
+
+fn main() -> i64 ! IO {
+    println(build[Id](41))
+    println(build[Name](1))
+    println(build[i64](5))
+    println(build[Pair[Str]](6))
+    println(both[Id]("abc"))
+    println(both[Name]("abc"))
+    println(both[Id](""))
+    names[Id, Name]()
+    println(Id::make(1))
+    println(Name::make(1))
+    0
+}
+"#,
+        "42\n202\n-5\n42\n1008\n2430\n-1\nId\nName\n2\n202\n",
+    );
+}
+
+#[test]
+fn wrong_receiverless_calls_are_explained() {
+    let errors = check_errors(
+        "spec A1 {
+    fn f() -> i64
+
+    fn m(self) -> i64
+}
+
+spec A2 {
+    fn f() -> i64
+}
+
+fn x[T: A1 + A2]() -> i64 {
+    T::f()
+}
+
+fn y[T: A1]() -> i64 {
+    T::g()
+}
+
+fn z[T: A1]() -> i64 {
+    T::f(1)
+}
+
+fn w[T: A1]() -> i64 {
+    T::m()
+}
+
+fn main() -> i64 {
+    0
+}
+",
+    );
+    for (line, message) in [
+        (12, "`T::f` is ambiguous: both `A1` and `A2` declare it"),
+        (16, "no bound of `T` declares a function `g` without `self`"),
+        (20, "`T::f` expects 0 arguments, got 1"),
+        (24, "no bound of `T` declares a function `m` without `self`"),
+    ] {
+        assert!(errors.contains(message), "{errors}");
+        assert!(errors.contains(&format!("main.tr:{line}:")), "{errors}");
+    }
+}
+
+/// #418: a local variable can have the name of a test.
+#[test]
+fn a_local_can_have_the_name_of_a_test() {
+    let dir = scratch(
+        "fn total(n: i64) -> i64 {
+    let keys = n * 2
+    keys + 1
+}
+
+fn main() -> i64 {
+    total(0) - 1
+}
+
+@test
+fn keys() {
+    assert_eq(total(2), 5)
+}
+",
+    );
+    let out = trout(&dir, &["test", "main.tr"]);
+    assert!(out.status.success(), "{out:?}");
+
+    let errors = check_errors(
+        "fn a() -> i64 {
+    if true {
+        let keys = 1
+        let _ = keys
+    }
+    keys()
+    1
+}
+
+fn main() -> i64 {
+    0
+}
+
+@test
+fn keys() {
+}
+",
+    );
+    assert!(errors.contains("[E0318]"), "{errors}");
+    assert!(errors.contains("main.tr:6:"), "{errors}");
+}
+
+/// #415: a function without a contract builds, and a bad index still traps.
+#[test]
+fn an_index_in_unmodeled_code_is_checked_at_run_time() {
+    let source = |words: &str| {
+        format!(
+            "fn second(words: Slice[Str]) -> Option[Str] {{
+    Some(words[1])
+}}
+
+fn main() -> i64 ! IO {{
+    match second({words}) {{
+        Some(s) => println(s),
+        None => {{}}
+    }}
+    0
+}}
+"
+        )
+    };
+    prints(&source(r#"["a", "bc"]"#), "bc\n");
+    let dir = scratch(&source(r#"["a"]"#));
+    for backend in ["cranelift", "llvm"] {
+        let out = Command::new(build(&dir, backend)).output().unwrap();
+        assert_eq!(out.status.code(), Some(105), "{backend}: {out:?}");
+    }
+}
+
+/// #415: a refused build names the expression it could not prove anything about.
+#[test]
+fn a_refused_build_names_the_expression_and_its_line() {
+    let dir = scratch(
+        "fn f(words: Slice[i64]) -> Option[i64]
+  ens true
+{
+    Some(words[1])
+}
+
+fn main() -> i64 {
+    0
+}
+",
+    );
+    for args in [
+        &["build", "--bin", "-o", "app", "main.tr"][..],
+        &["run", "main.tr"],
+        &["verify", "--strict", "main.tr"],
+    ] {
+        let out = trout(&dir, args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}: {err}");
+        assert!(err.contains("`Some(words[1])`"), "{args:?}: {err}");
+        assert!(err.contains("main.tr:4:5"), "{args:?}: {err}");
+    }
+}

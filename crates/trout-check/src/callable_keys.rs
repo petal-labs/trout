@@ -118,6 +118,9 @@ pub struct CallableNames {
     exact: BTreeMap<String, Option<String>>,
     members: BTreeSet<String>,
     methods: BTreeSet<String>,
+    /// `Spec::name` of receiverless spec functions that several types implement. Each
+    /// implementation is then known as `Type::name`, and the spec's own path names none.
+    shared: BTreeSet<String>,
     /// Bare name to its distinct receiverless definitions.
     paths: BTreeMap<String, BTreeSet<String>>,
 }
@@ -125,7 +128,28 @@ pub struct CallableNames {
 impl CallableNames {
     pub fn index<'a>(files: impl IntoIterator<Item = &'a SourceFile>) -> Self {
         let mut names = Self::default();
-        for item in files.into_iter().flat_map(|f| &f.items) {
+        let items: Vec<_> = files.into_iter().flat_map(|f| &f.items).collect();
+        let mut implemented: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for item in &items {
+            let TopItemKind::Impl(imp) = &item.kind else {
+                continue;
+            };
+            for m in &imp.members {
+                if let ImplMemberKind::Fn(f) = &m.kind
+                    && !has_receiver(&f.sig)
+                    && let Some(alias) = type_call_path(imp, &f.sig.name)
+                {
+                    let path = static_call_path(imp, &f.sig.name);
+                    implemented.entry(path).or_default().insert(alias);
+                }
+            }
+        }
+        names.shared = implemented
+            .into_iter()
+            .filter(|(_, types)| types.len() > 1)
+            .map(|(path, _)| path)
+            .collect();
+        for item in items {
             match &item.kind {
                 TopItemKind::Fn(f) => {
                     names.free.insert(f.sig.name.clone());
@@ -148,7 +172,11 @@ impl CallableNames {
                             && !has_receiver(sig)
                         {
                             let path = format!("{spec}::{}", sig.name);
-                            names.add(&sig.name, &path, path.clone());
+                            if names.shared.contains(&path) {
+                                names.exact.insert(path, None);
+                            } else {
+                                names.add(&sig.name, &path, path.clone());
+                            }
                         }
                     }
                 }
@@ -169,7 +197,7 @@ impl CallableNames {
                         if let ImplMemberKind::Fn(f) = &m.kind
                             && !has_receiver(&f.sig)
                         {
-                            let path = static_call_path(imp, &f.sig.name);
+                            let path = names.static_path(imp, &f.sig.name);
                             names.add(&f.sig.name, &path, path.clone());
                             if let Some(alias) = type_call_path(imp, &f.sig.name) {
                                 names.add(&f.sig.name, &path, alias);
@@ -181,6 +209,19 @@ impl CallableNames {
             }
         }
         names
+    }
+
+    /// The canonical path of a receiverless impl function: lowering's `qualified_fns` key and
+    /// the verifier's callee key. This is [`static_call_path`], or `Type::name` when several
+    /// types implement the same spec function.
+    pub fn static_path(&self, imp: &ImplDecl, name: &str) -> String {
+        let path = static_call_path(imp, name);
+        if self.shared.contains(&path)
+            && let Some(own) = type_call_path(imp, name)
+        {
+            return own;
+        }
+        path
     }
 
     fn add(&mut self, name: &str, path: &str, spelling: String) {
@@ -233,7 +274,8 @@ impl CallableNames {
     /// Public singleton statics retain their documented leaf export. Disambiguate
     /// every colliding static by owner, independent of file or declaration order.
     pub fn static_member_linkage(&self, imp: &ImplDecl, name: &str) -> String {
-        let owner = imp.path.owner_key();
+        let path = self.static_path(imp, name);
+        let owner = path.strip_suffix(&format!("::{name}")).unwrap_or(&path);
         if !owner.starts_with("pkg__")
             && !self.is_free(name)
             && self.paths.get(name).is_some_and(|paths| paths.len() == 1)
@@ -242,7 +284,7 @@ impl CallableNames {
         }
         format!(
             "static.{}.{}",
-            crate::pkg::bind::encode_segment(&owner),
+            crate::pkg::bind::encode_segment(owner),
             name
         )
     }

@@ -118,7 +118,7 @@ const fn simple_diag(
 }
 
 /// Non-registry active diagnostics (67 entries); combined with the 22 `ErrorKind::ALL`
-/// registry diagnostics (`E0500`–`E0521`) to form all 96 audited active codes.
+/// registry diagnostics (`E0500`–`E0521`) to form all 97 audited active codes.
 const CORE_DIAGNOSTICS: &[DiagnosticEntry] = &[
     // --- Lexer (E0001-E0003) ---
     simple_diag(
@@ -1004,6 +1004,19 @@ pub fn good_group() -> i64 ! Async {\n\
         )],
         &["E0324"],
     ),
+    simple_diag(
+        "E0327",
+        "checker",
+        "check",
+        "A function is stored instead of passed.",
+        "A function or closure is an argument of a call, or a closure has a name in the function that declares it. It can't be a field, an element, an enum payload, a return value or a constant.",
+        "Declare a `spec` with a method for the work, implement it once per variant, and store a `Box[dyn Spec]`.",
+        &[single_error_variant(
+            "stored_function",
+            "A type or an expression stores a function.",
+        )],
+        &["E0325"],
+    ),
     // --- Runtime inline code (E0412) ---
     simple_diag(
         "E0412",
@@ -1740,7 +1753,7 @@ mod tests {
     #[test]
     fn all_active_diagnostics_are_unique_cross_linked_and_exclude_retired_codes() {
         let all = all_diagnostics();
-        assert_eq!(all.len(), 96);
+        assert_eq!(all.len(), 97);
 
         let codes: BTreeSet<&str> = all.iter().map(|d| d.code).collect();
         assert_eq!(codes.len(), all.len(), "duplicate diagnostic code");

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -276,7 +277,8 @@ def collect_run_result(
             "blocked_by_verification": True,
             "exit_code": proc.returncode,
             "stdout": proc.stdout,
-            "stderr": proc.stderr,
+            # Locations name the file, not the temporary directory that it is in.
+            "stderr": re.sub(r"--> .*[/\\]", "--> ", proc.stderr),
         }
     parsed = parse_json_output(proc, f"{variant_id} run")
     return {

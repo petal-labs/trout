@@ -544,6 +544,9 @@ impl[K: Hash + Eq, V] HashMap[K, V] {
         self.len <= 0
     }
 
+    /// Adds an entry, or replaces both the key and the value of an equal one. The map keeps
+    /// `key`, so it must live as long as the map. Use `update` to change only the value.
+    /// Returns `false` when the map is full.
     // Same probe sequence as `locate`, writing at the first matching or empty slot.
     pub fn insert(mut self, key: K, value: V) -> bool {
         let mut slots = self.slots
@@ -578,6 +581,20 @@ impl[K: Hash + Eq, V] HashMap[K, V] {
             }
         }
         false
+    }
+
+    /// Replaces the value of an existing key and keeps the stored key, so `key` can be
+    /// short-lived. Returns `false` when the key is absent.
+    pub fn update(mut self, key: K, value: V) -> bool {
+        let i = locate[K, V](self, key)
+        let mut slots = self.slots
+        match self.entry(i) {
+            Some(pair) => {
+                let (stored, _) = pair
+                core::set(mut slots, i, Some((stored, value)))
+            },
+            None => false,
+        }
     }
 
     // Same probe sequence as `locate`, returning the value without a second slot read.
@@ -811,6 +828,10 @@ fn locate[K: Hash + Eq, V](m: HashMap[K, V], key: K) -> i64 {
 
 pub fn insert[K: Hash + Eq, V](mut m: HashMap[K, V], key: K, value: V) -> bool {
     m.insert(key, value)
+}
+
+pub fn update[K: Hash + Eq, V](mut m: HashMap[K, V], key: K, value: V) -> bool {
+    m.update(key, value)
 }
 
 pub fn lookup[K: Hash + Eq, V](m: HashMap[K, V], key: K) -> Option[V] {
@@ -1425,6 +1446,28 @@ impl[K: slice::Ord, V] BTreeMap[K, V] {
         }
     }
 
+    /// Replaces the value of an existing key and keeps the stored key, so `key` can be
+    /// short-lived. Returns `false` when the key is absent.
+    pub fn update(mut self, key: K, value: V) -> bool {
+        let id = self.find_leaf(key)
+        if id < 0 || self.compare_leaf(id, key) != 0 {
+            return false
+        }
+        let mut n = self.node(id)
+        match n.pair {
+            Some(pair) => {
+                let (stored, _) = pair
+                n.pair = Some((stored, value))
+                self.save(id, n)
+                true
+            },
+            None => false,
+        }
+    }
+
+    /// Adds an entry, or replaces both the key and the value of an equal one. The map keeps
+    /// `key`, so it must live as long as the map. Use `update` to change only the value.
+    /// Returns `false` when the map is full.
     pub fn insert(mut self, key: K, value: V) -> bool {
         let leaf = self.find_leaf(key)
         let order = self.compare_leaf(leaf, key)
@@ -2290,6 +2333,27 @@ impl[K: Hash + Eq, V] LruCache[K, V] {
         Some(result)
     }
 
+    /// Replaces the value of an existing key, keeps the stored key and makes it the most
+    /// recently used, so `key` can be short-lived. Returns `false` when the key is absent.
+    pub fn update(mut self, key: K, value: V) -> bool {
+        let i = self.find_slot(key)
+        let mut values = self.values
+        let pair = match core::get(self.values, i) {
+            Some(slot) => match slot {
+                Some(pair) => pair,
+                None => return false,
+            },
+            None => return false,
+        }
+        let (stored, _) = pair
+        let _ = core::set(mut values, i, Some((stored, value)))
+        self.promote(i)
+        true
+    }
+
+    /// Adds an entry, or replaces both the key and the value of an equal one, and makes it the
+    /// most recently used. The cache keeps `key`, so it must live as long as the cache. Use
+    /// `update` to change only the value. Returns `false` when the capacity is zero.
     pub fn put(mut self, key: K, value: V) -> bool {
         let n = self.values.len
         if n == 0 {
@@ -2564,5 +2628,56 @@ fn lru_cache_randomized_against_reference() {
             }
         }
         assert_eq(cache.len(), n)
+    }
+}
+
+/// The maps outlive `line`, which holds every lookup key after the first insertion.
+@test
+fn update_keeps_the_stored_key() {
+    pool p = StackPool::fixed(16384)
+    let mut counts = match hash_map[Str, i64](mut p, 2) {
+        Ok(m) => m,
+        Err(_) => return assert(false),
+    }
+    let mut ordered = match btree_map[Str, i64](mut p, 2) {
+        Ok(m) => m,
+        Err(_) => return assert(false),
+    }
+    let mut recent = match lru_cache[Str, i64](mut p, 2) {
+        Ok(m) => m,
+        Err(_) => return assert(false),
+    }
+    assert(!counts.update("a", 1) && !ordered.update("a", 1) && !recent.update("a", 1))
+    assert(counts.insert("a", 0) && ordered.insert("a", 0) && recent.put("a", 0))
+    assert(counts.insert("b", 0) && ordered.insert("b", 0) && recent.put("b", 0))
+    for i in 1..4 {
+        pool line = StackPool::fixed(64)
+        match Str::from_lit(mut line, "a") {
+            Ok(key) => assert(counts.update(key, i) && ordered.update(key, i) && recent.update(key, i)),
+            Err(_) => assert(false),
+        }
+    }
+    assert(!counts.update("c", 1) && !ordered.update("c", 1) && !recent.update("c", 1))
+    assert(counts.len() == 2 && ordered.len() == 2 && recent.len() == 2)
+    // `a` was updated last, so a third key replaces `b`.
+    assert(recent.put("c", 9) && !recent.contains_key("b"))
+    let mut stored = false
+    for slot in 0..counts.capacity() {
+        match counts.entry(slot) {
+            Some(pair) => {
+                let (key, value) = pair
+                stored = stored || key.eq("a") && value == 3
+            },
+            None => {
+            },
+        }
+    }
+    assert(stored)
+    let latest = [counts.get("a"), ordered.get("a"), recent.get("a")]
+    for i in 0..latest.len {
+        match latest[i] {
+            Some(value) => assert(value == 3),
+            None => assert(false),
+        }
     }
 }

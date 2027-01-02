@@ -234,7 +234,10 @@ impl FreezeCheck<'_> {
     fn freeze_ident(&mut self, name: &str, span: Span, env: &mut BufStates, kind: &str) {
         match env.get(name).copied() {
             Some(BufState::Frozen) => {
-                self.fail(span, &format!("use after move of a frozen {kind}"));
+                self.fail(
+                    span,
+                    &format!("use after move of a frozen {kind}: `{name}`"),
+                );
             }
             Some(BufState::Unique) => {
                 env.insert(name.to_owned(), BufState::Frozen);
@@ -242,7 +245,7 @@ impl FreezeCheck<'_> {
             Some(BufState::Aliased) | None => {
                 self.fail(
                     span,
-                    &format!("cannot freeze aliased or borrowed {kind} with into_str"),
+                    &format!("cannot freeze aliased or borrowed {kind} with into_str: `{name}`"),
                 );
             }
         }
@@ -252,7 +255,10 @@ impl FreezeCheck<'_> {
         if let Some(n) = expr_var_name(expr) {
             if let Some(st) = env.get_mut(n) {
                 if *st == BufState::Frozen {
-                    self.fail(expr.span, "use after move of a frozen Bytes buffer");
+                    self.fail(
+                        expr.span,
+                        &format!("use after move of a frozen Bytes buffer: `{n}`"),
+                    );
                 } else {
                     *st = BufState::Aliased;
                 }
@@ -269,7 +275,10 @@ impl FreezeCheck<'_> {
 
     fn check_not_frozen(&mut self, name: &str, span: Span, env: &BufStates) {
         if env.get(name) == Some(&BufState::Frozen) {
-            self.fail(span, "use after move of a frozen Bytes buffer");
+            self.fail(
+                span,
+                &format!("use after move of a frozen Bytes buffer: `{name}`"),
+            );
         }
     }
 
@@ -563,7 +572,10 @@ impl FreezeCheck<'_> {
                 self.block(body, env);
                 for (k, &after_st) in env.iter() {
                     if after_st == BufState::Frozen && before.get(k) != Some(&BufState::Frozen) {
-                        self.fail(e.span, "a loop may freeze a Bytes buffer more than once");
+                        self.fail(
+                            e.span,
+                            &format!("a loop may freeze a Bytes buffer more than once: `{k}`"),
+                        );
                     }
                 }
                 None
@@ -600,7 +612,10 @@ impl FreezeCheck<'_> {
                 self.expr(body, &mut closed, false);
                 for (k, &after_st) in closed.iter() {
                     if after_st == BufState::Frozen && env.get(k) != Some(&BufState::Frozen) {
-                        self.fail(e.span, "callback cannot freeze a captured Bytes buffer");
+                        self.fail(
+                            e.span,
+                            &format!("callback cannot freeze a captured Bytes buffer: `{k}`"),
+                        );
                     }
                 }
                 None

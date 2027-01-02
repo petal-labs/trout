@@ -1,5 +1,48 @@
 use super::*;
 
+/// A call in the caller's state, ready for the callee's body or its contract.
+struct Contract<'c, 'a> {
+    f: Callee<'a>,
+    /// The callee's view of its arguments on entry.
+    inner: &'c State,
+    /// The place of a `mut self` receiver, whose fields the caller has forgotten.
+    receiver: Option<&'c str>,
+    /// What is left in each pool that the call can allocate from.
+    pools: Vec<(String, LinExpr)>,
+    usable: bool,
+}
+
+fn ensures(sig: &FnSig) -> impl Iterator<Item = &ContractClause> {
+    sig.contracts.iter().filter(|c| c.kind == ContractKind::Ens)
+}
+
+fn equal(a: &LinExpr, b: &LinExpr) -> Option<Formula> {
+    dnf_and(&le(a, b)?, &le(b, a)?)
+}
+
+/// An expression as its first source line, for a message.
+pub(super) fn spelled(e: &Expr) -> String {
+    let text = trout_syntax::fmt::format_expr(e);
+    let mut lines = text.lines();
+    let first: String = lines
+        .next()
+        .unwrap_or_default()
+        .split_inclusive(|c: char| !c.is_alphanumeric() && c != '_')
+        .map(trout_check::checker::source_name)
+        .collect();
+    match lines.next() {
+        Some(_) => format!("{first} ..."),
+        None => first,
+    }
+}
+
+pub(super) fn check_at_runtime(ob: &mut ObligationResult, qname: &str) {
+    ob.code = "V0104";
+    ob.kind = crate::RUNTIME_CHECKED_KIND;
+    ob.message = format!("{qname}: index bounds checked at runtime (trap 105)");
+    ob.status = ProofStatus::proven_without_certificate();
+}
+
 impl State {
     pub(super) fn call_name(&self, target: &Expr) -> Option<String> {
         let name = direct_call_name(target)?;
@@ -13,7 +56,8 @@ impl Engine<'_> {
     /// `Str` and `Bytes` access with `check_index` (trap 105), so execution continues past
     /// the access only in range. A fixed array, an index inside a contract and an index in
     /// an inlined callee body keep the strict verdict. An access that is out of range on
-    /// every reaching path stays unknown: a runtime check would be a guaranteed trap.
+    /// every reaching path stays unknown: a runtime check would be a guaranteed trap. Each
+    /// path is seen on its own here, so `verify` compares them in the end.
     fn runtime_checked_index(
         &mut self,
         s: &mut State,
@@ -34,7 +78,18 @@ impl Engine<'_> {
         let Some(ob) = self.obligations.last() else {
             return Some(());
         };
-        if ob.kind != "index_bounds" || !matches!(ob.status, ProofStatus::Unknown { .. }) {
+        if ob.kind != "index_bounds" {
+            return Some(());
+        }
+        let span = ob.span;
+        if ob.status.is_proven() {
+            let mut rows = s.guards.iter();
+            if rows.any(|row| matches!(solve_fourier_motzkin(row), FmResult::Sat(_))) {
+                self.in_range.insert((span.start, span.end));
+            }
+            return Some(());
+        }
+        if !matches!(ob.status, ProofStatus::Unknown { .. }) {
             return Some(());
         }
         let in_range = range(&LinExpr::from_const(0), i, len)?;
@@ -58,10 +113,8 @@ impl Engine<'_> {
         let qname = self.qname;
         let ob = self.obligations.last_mut()?;
         if reachable {
-            ob.code = "V0104";
-            ob.kind = crate::RUNTIME_CHECKED_KIND;
-            ob.message = format!("{qname}: index bounds checked at runtime (trap 105)");
-            ob.status = ProofStatus::proven_without_certificate();
+            self.in_range.insert((span.start, span.end));
+            check_at_runtime(ob, qname);
             self.model = None;
             assume(s, &in_range)?;
         } else if !undecided {
@@ -74,7 +127,7 @@ impl Engine<'_> {
     pub(super) fn has_method(&self, s: &State, recv: &Expr, name: &str) -> bool {
         expr_place_key(recv)
             .and_then(|r| s.types.get(&r))
-            .is_some_and(|ty| self.callees.method(&format!("{ty}::{name}")).is_some())
+            .is_some_and(|ty| self.method(ty, name).is_some())
     }
 
     pub(super) fn check_machine_range(
@@ -117,6 +170,19 @@ impl Engine<'_> {
     }
 
     pub(super) fn formula(&mut self, s: &mut State, e: &Expr) -> Option<Formula> {
+        let attempt = self.attempt(s);
+        if let Some(f) = self.formula_model(s, e) {
+            return Some(f);
+        }
+        if attempt.is_none() {
+            self.note(e.span, || spelled(e));
+            return None;
+        }
+        let truth = self.skip_value(attempt, s, e)?;
+        le(&LinExpr::from_const(1), &truth)
+    }
+
+    fn formula_model(&mut self, s: &mut State, e: &Expr) -> Option<Formula> {
         match &e.kind {
             ExprKind::Grouped(x) => self.formula(s, x),
             ExprKind::BoolLit(true) => Some(truth()),
@@ -144,6 +210,16 @@ impl Engine<'_> {
                     either(left, right)
                 }
             }
+            // `not (a < b)` is not `b <= a` when one of them is NaN.
+            ExprKind::Binary { lhs, rhs, .. }
+                if self.lenient
+                    && [lhs, rhs].iter().any(|x| {
+                        self.operand_type(s, x)
+                            .is_some_and(|t| matches!(t.as_str(), "f32" | "f64" | "real"))
+                    }) =>
+            {
+                None
+            }
             ExprKind::Binary { op, lhs, rhs } => {
                 let a = self.linear(s, lhs)?;
                 let b = self.linear(s, rhs)?;
@@ -169,6 +245,19 @@ impl Engine<'_> {
     }
 
     pub(super) fn linear(&mut self, s: &mut State, e: &Expr) -> Option<LinExpr> {
+        let attempt = self.attempt(s);
+        let value = self.linear_model(s, e);
+        if value.is_some() {
+            return value;
+        }
+        if attempt.is_none() {
+            self.note(e.span, || spelled(e));
+            return None;
+        }
+        self.skip_value(attempt, s, e)
+    }
+
+    pub(super) fn linear_model(&mut self, s: &mut State, e: &Expr) -> Option<LinExpr> {
         match &e.kind {
             ExprKind::BoolLit(b) => Some(LinExpr::from_const(i128::from(*b))),
             ExprKind::IntLit(n) => Some(LinExpr::from_i256(I256::parse_trout_int(n)?)),
@@ -541,7 +630,10 @@ impl Engine<'_> {
                 return Some(self.fresh());
             }
         }
-        let (name, receiver) = match &target.kind {
+        // A contract can stand in for a body that is missing or has no model, as long as
+        // every function that runs here was proven to keep it.
+        let mut proven = true;
+        let (name, receiver, f) = match &target.kind {
             ExprKind::Field { target, name } => {
                 let target = unwrap_grouped(target);
                 let r = if matches!(target.kind, ExprKind::StructLit { .. }) {
@@ -552,25 +644,36 @@ impl Engine<'_> {
                 } else {
                     expr_place_key(target)?
                 };
-                (format!("{}::{name}", s.types.get(&r)?), Some(r))
+                let ty = s.types.get(&r)?;
+                {
+                    let owner = ty.strip_prefix("dyn ").unwrap_or(ty);
+                    (format!("{owner}::{name}"), Some(r), self.method(ty, name)?)
+                }
             }
-            _ => (self.known_function(s, target)?, None),
-        };
-        let f = if receiver.is_some() {
-            *self.callees.method(&name)?
-        } else {
-            *self.callees.get(&name)?
+            _ => match self.bounded_static(target) {
+                Some(f) => (direct_call_name(target)?, None, f),
+                None => {
+                    let name = self.known_function(s, target)?;
+                    let f = *self.callees.get(&name)?;
+                    proven = f.body.is_some()
+                        || name
+                            .rsplit_once("::")
+                            .is_some_and(|(spec, m)| self.callees.spec_member(spec, m).is_some());
+                    (name, None, f)
+                }
+            },
         };
         let concrete = self.substitutions(s, f.sig, explicit, args)?;
-        if self.depth >= 8 || self.checking_fact {
+        if self.checking_fact {
             return None;
         }
         let mut inner = State::default();
         let mut mutable_receiver = None;
+        let mut pools = Vec::new();
         let mut actual = args.iter();
         for p in &f.sig.params {
             match p {
-                Param::Receiver { mode, .. } if matches!(mode, ParamMode::In | ParamMode::Mut) => {
+                Param::Receiver { mode, .. } => {
                     let r = receiver.as_ref()?;
                     for (key, v) in &s.env {
                         if let Some(rest) = key.strip_prefix(&format!("{r}.")) {
@@ -581,7 +684,7 @@ impl Engine<'_> {
                         }
                     }
                     // Lazily materialize fields referenced for the first time inside this call.
-                    for (key, v) in self.receiver_fields(f.body?, r, s) {
+                    for (key, v) in self.receiver_fields(&f, r, s) {
                         inner.env.insert(key, v);
                     }
                     if *mode == ParamMode::Mut {
@@ -605,7 +708,9 @@ impl Engine<'_> {
                         .insert(name.clone(), s.pools.get(&pool)?.clone());
                     if *mode == ParamMode::Mut {
                         // The callee may consume an unknown amount of space.
-                        s.pools.insert(pool, self.fresh());
+                        let left = self.fresh();
+                        pools.push((name.clone(), left.clone()));
+                        s.pools.insert(pool, left);
                     }
                 }
                 Param::Named {
@@ -658,6 +763,14 @@ impl Engine<'_> {
                             inner.types.insert(name.clone(), t.clone());
                         }
                     }
+                    if let ParamType::Type(t) = ty
+                        && !self
+                            .operand_type(s, &arg.expr)
+                            .is_some_and(|t| t.starts_with("dyn "))
+                        && let Some(t) = super::specialize::spec_type(t, &f.sig.generics)
+                    {
+                        inner.types.insert(name.clone(), t);
+                    }
                     if matches!(ty,ParamType::Type(TypeExpr{kind:TypeKind::Named{path,..},..}) if matches!(path.last_ident(),"f32"|"f64"|"real"))
                     {
                         return None;
@@ -673,7 +786,6 @@ impl Engine<'_> {
         inner.guards = s.guards.clone();
         inner.facts = s.facts.clone();
         let outer_exec = std::mem::replace(&mut self.executable, false);
-        let old = inner.env.clone();
         for c in f.requirements() {
             self.check_clause(&mut inner, &c.expr, "call_precondition")?;
             let failure = self.model.as_ref().and_then(|_| {
@@ -709,11 +821,62 @@ impl Engine<'_> {
             mutable_receiver.is_some() && inner.env.values().all(|v| v.as_const().is_some());
         let opaque = !f.sig.effects.is_empty()
             || (self.calls_only && !concrete_update && (discarded || f.sig.ret_type.is_none()));
-        if f.body.is_none() || (opaque && inner.callbacks.is_empty()) {
+        let contract = Contract {
+            f,
+            inner: &inner,
+            receiver: mutable_receiver.map(String::as_str),
+            pools,
+            usable: proven
+                && inner.callbacks.is_empty()
+                && self.proven_for(f.sig, &concrete)
+                && !self.callees.reaches(&f, &self.decl.body),
+        };
+        let inline = f.body.filter(|_| self.depth < 8);
+        let Some(body) = inline.filter(|_| !opaque || !inner.callbacks.is_empty()) else {
+            let result = self.assume_contract(s, &contract).or_else(|| {
+                // A callback's contract must be checked at each invocation in the body.
+                (self.calls_only && inner.callbacks.is_empty()).then(|| self.fresh())
+            });
             self.executable = outer_exec;
-            // A callback's contract must be checked at each invocation in the body.
-            return (self.calls_only && inner.callbacks.is_empty()).then(|| self.fresh());
+            return result;
+        };
+        let before = (s.clone(), self.obligations.len(), self.blocked.clone());
+        let site = self.site;
+        self.site = site.or(Some(span));
+        let result = self.inline(s, &contract, body, opaque, discarded);
+        self.site = site;
+        self.executable = outer_exec;
+        let complete = result.is_some()
+            && self.obligations[before.1..]
+                .iter()
+                .all(|o| o.status.is_proven());
+        if complete || !contract.usable {
+            return result;
         }
+        // The body was verified on its own, so its contract holds without this second look.
+        let mut state = before.0;
+        let Some(value) = self.assume_contract(&mut state, &contract) else {
+            return result;
+        };
+        self.obligations.truncate(before.1);
+        self.blocked = before.2;
+        self.model = None;
+        *s = state;
+        Some(value)
+    }
+
+    /// Runs the body of a callee in its caller's state.
+    fn inline(
+        &mut self,
+        s: &mut State,
+        call: &Contract<'_, '_>,
+        body: &Block,
+        opaque: bool,
+        discarded: bool,
+    ) -> Option<LinExpr> {
+        let mut inner = call.inner.clone();
+        let old = inner.env.clone();
+        self.executable = false;
         // The callee body executes with machine-typed parameters, including
         // when the caller supplied an otherwise unconstrained struct field.
         for (arg, ty) in &inner.types {
@@ -724,27 +887,36 @@ impl Engine<'_> {
             }
         }
         self.depth += 1;
-        let paths = self.block(f.body?, vec![inner], true);
+        let paths = self.block(body, vec![inner], true);
         self.depth -= 1;
         let paths = paths?;
         if opaque {
-            self.executable = outer_exec;
             return self.calls_only.then(|| self.fresh());
         }
-        // A unique exit carries the receiver's updated fields. Keep them
-        // forgotten when the callee has multiple possible exit states.
-        if let (Some(receiver), [path]) = (mutable_receiver, paths.as_slice()) {
+        let single_exit = paths.len() == 1;
+        if let (Some(receiver), [path]) = (call.receiver, paths.as_slice()) {
             for (key, value) in &path.env {
                 if let Some(field) = key.strip_prefix("self.") {
                     s.env.insert(format!("{receiver}.{field}"), value.clone());
                 }
             }
             if discarded && matches!(path.control, Control::Next) {
-                self.executable = outer_exec;
                 return Some(self.fresh());
             }
         }
-        let single_exit = paths.len() == 1;
+        // Each exit leaves its own values in the receiver. Name them once for the caller.
+        let mut fields = Vec::new();
+        if let (Some(receiver), false, [first, ..]) = (call.receiver, single_exit, paths.as_slice())
+        {
+            for key in first.env.keys().filter(|k| k.starts_with("self.")) {
+                if paths.iter().all(|p| p.env.contains_key(key)) {
+                    let value = self.fresh();
+                    s.env
+                        .insert(format!("{receiver}{}", &key[4..]), value.clone());
+                    fields.push((key.clone(), value));
+                }
+            }
+        }
         let result = self.fresh();
         let mut alternatives = vec![];
         for mut path in paths {
@@ -756,43 +928,115 @@ impl Engine<'_> {
                 for (k, v) in &old {
                     path.env.insert(format!("old.{k}"), v.clone());
                 }
-                for c in f
-                    .sig
-                    .contracts
-                    .iter()
-                    .filter(|c| c.kind == ContractKind::Ens)
-                {
+                for c in ensures(call.f.sig) {
                     self.check_clause(&mut path, &c.expr, "specialized_contract")?;
                 }
             }
             // Keep the actual result when there is no branch to merge.
             if single_exit {
-                self.executable = outer_exec;
                 s.guards = path.guards;
                 return Some(v);
             }
-            assume(&mut path, &dnf_and(&le(&result, &v)?, &le(&v, &result)?)?)?;
+            assume(&mut path, &equal(&result, &v)?)?;
+            for (key, value) in &fields {
+                let left = path.env.get(key)?.clone();
+                assume(&mut path, &equal(value, &left)?)?;
+            }
             alternatives = either(alternatives, path.guards)?;
         }
-        self.executable = outer_exec;
         s.guards = alternatives;
+        Some(result)
+    }
+
+    /// Uses only what the contract says: a new result, new values for everything the call can
+    /// change, and the `ens` clauses between them. A clause without a model is left out.
+    fn assume_contract(&mut self, s: &mut State, call: &Contract<'_, '_>) -> Option<LinExpr> {
+        if !call.usable {
+            return None;
+        }
+        let sig = call.f.sig;
+        let result = self.fresh();
+        let mut after = call.inner.clone();
+        for (key, v) in &call.inner.env {
+            after.env.insert(format!("old.{key}"), v.clone());
+        }
+        if let Some(t) = &sig.ret_type
+            && let TypeKind::Named { path, .. } = &t.kind
+        {
+            let ty = path.owner_key();
+            let bounds = if ty == "bool" {
+                range(&LinExpr::from_const(0), &result, &LinExpr::from_const(2))
+            } else {
+                integer_range(&result, &ty)
+            };
+            if let Some(bounds) = bounds {
+                assume(&mut after, &bounds)?;
+                after.types.insert("ret".into(), ty.into_owned());
+            }
+        }
+        after.env.insert("ret".into(), result.clone());
+        for (name, left) in &call.pools {
+            after.pools.insert(name.clone(), left.clone());
+        }
+        let mut fields = Vec::new();
+        if let Some(receiver) = call.receiver {
+            let keys: Vec<_> = after
+                .env
+                .keys()
+                .filter(|k| k.starts_with("self."))
+                .cloned()
+                .collect();
+            for key in keys {
+                let value = self.fresh();
+                if let Some(bounds) = after
+                    .types
+                    .get(&key)
+                    .and_then(|ty| integer_range(&value, ty))
+                {
+                    assume(&mut after, &bounds)?;
+                }
+                fields.push((format!("{receiver}{}", &key[4..]), value.clone()));
+                after.env.insert(key, value);
+            }
+        }
+        // An async call has only produced a future.
+        if !sig.effects.iter().any(|e| e.name == "Async") {
+            let obligations = self.obligations.len();
+            for c in ensures(sig) {
+                let mut next = after.clone();
+                if self.premise(&mut next, &c.expr).is_some() {
+                    after = next;
+                }
+                self.obligations.truncate(obligations);
+            }
+            self.model = None;
+        }
+        s.guards = after.guards;
+        s.facts = after.facts;
+        s.env.extend(fields);
         Some(result)
     }
 
     fn receiver_fields(
         &mut self,
-        body: &Block,
+        f: &Callee<'_>,
         receiver: &str,
         s: &mut State,
     ) -> Vec<(String, LinExpr)> {
         let mut fields = BTreeSet::new();
-        super::exec::visit_block(body, &mut |e| {
+        let mut field = |e: &Expr| {
             if let Some(k) = expr_place_key(e)
                 && k.starts_with("self.")
             {
                 fields.insert(k);
             }
-        });
+        };
+        if let Some(body) = f.body {
+            super::exec::visit_block(body, &mut field);
+        }
+        for c in &f.sig.contracts {
+            trout_syntax::visit::expr(&c.expr, &mut field);
+        }
         fields
             .into_iter()
             .map(|k| {

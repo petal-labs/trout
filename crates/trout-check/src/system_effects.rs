@@ -1,5 +1,5 @@
 //! Check the authority of calls, effect-polymorphic callbacks, and simulator entry points.
-use crate::checker::{CallableSigs, CheckDiagnostic, ResolvedCalls};
+use crate::checker::{CallableSigs, CheckDiagnostic, ResolvedCalls, named, set_file};
 use std::collections::{BTreeSet, HashMap};
 use trout_syntax::{ast::*, span::Span, visit};
 
@@ -257,6 +257,7 @@ pub(super) fn check(
         }
     }
     for (file_idx, file) in files.iter().enumerate() {
+        let found = out.len();
         // Constants are expanded at each use. Contracts and invariants may also execute.
         // These contexts have no effect signature, even when their package holds a grant.
         super::declaration_exprs::walk(file, |_| false, false, &mut |owner, e| {
@@ -396,7 +397,10 @@ pub(super) fn check(
                         {
                             report(
                                 "E0316",
-                                "ownership transfer requires a move argument".into(),
+                                format!(
+                                    "ownership transfer requires a move argument{}",
+                                    named(&arg.expr)
+                                ),
                                 arg.span,
                             );
                         }
@@ -483,6 +487,7 @@ pub(super) fn check(
             super::linear::check(f, file, sigs, out);
             crate::bytes_freeze::check(f, sigs, file_idx, resolved_calls, out);
         }
+        set_file(&mut out[found..], file_idx);
     }
 }
 

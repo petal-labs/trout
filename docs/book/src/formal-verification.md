@@ -86,7 +86,7 @@ Trout calls each claim it needs to check an **obligation**. A function may have 
 | `unknown` | Trout could neither prove the claim nor confirm a counterexample. Check the reason, such as a resource limit or an unsupported operation. |
 | `checked (0 obligations)` | Trout generated no claims to prove for this function. This line gives no proof of its behavior. |
 
-`trout verify` fails on `refuted` or `unknown`. Use `trout verify --json spend.tr` to inspect each function's `obligations` list.
+`trout verify` fails on `refuted` or `unknown`. Below each claim without a proof it prints the source line, and for an `unknown` the expression it can't reason about. Use `trout verify --json spend.tr` to inspect each function's `obligations` list.
 
 ## What Alethe does
 
@@ -116,6 +116,47 @@ trout verify --lock-baseline trout.lock.spec budget.tr
 Try deleting `ens ret == left - 1` and run only the second command again. The shorter contract still holds, but Trout reports `L0101` because `Budget` changed.
 
 For a project, use `--manifest trout.toml` in place of `budget.tr`. The lock covers named specs, the types, constants and proof helpers they rely on, trust settings, and verifier policy. In CI, pass a copy of `trout.lock.spec` from the approved revision to `--lock-baseline`. Regenerating it from the proposed edits would hide the change.
+
+## Build on another contract
+
+A caller can use the contract of what it calls. Here `quote` needs to know only that a price is between 0 and 500:
+
+```trout
+pub spec Pricing {
+    fn price(self, units: i64) -> i64
+      req units >= 1
+      ens ret >= 0
+      ens ret <= 500
+}
+
+pub struct Flat {
+    pub fee: i64,
+}
+
+impl Pricing for Flat {
+    pub fn price(self, units: i64) -> i64 {
+        if self.fee < 0 || self.fee > 500 {
+            500
+        } else {
+            self.fee
+        }
+    }
+}
+
+pub fn quote[P: Pricing](plan: P) -> i64
+  ens ret >= 20
+  ens ret <= 520
+{
+    plan.price(3) + 20
+}
+
+@test
+fn test_quote() {
+    assert_eq(quote(Flat { fee: 100 }), 120)
+}
+```
+
+This works for functions and methods, for a type parameter such as `P`, and for `Box[dyn Pricing]`. With a type parameter or `dyn`, Trout uses the contract in the `spec`, and only when every implementation is verified.
 
 ## State changes and loops
 

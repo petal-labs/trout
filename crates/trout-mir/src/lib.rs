@@ -590,6 +590,8 @@ impl LowerError {
     pub(crate) const TYPE: &'static str = "E0324";
     pub(crate) const MATCH: &'static str = "E0326";
 
+    pub(crate) const STORED_FUNCTION: &'static str = "E0327";
+
     pub fn new(message: impl Into<String>) -> Self {
         Self(Box::new(LowerFailure {
             code: Self::OTHER,

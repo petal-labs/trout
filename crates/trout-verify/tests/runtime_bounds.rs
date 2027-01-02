@@ -347,3 +347,109 @@ fn loop_local_let_with_contracts_unchanged() {
     assert!(r.fully_proven(), "{r:?}");
     assert_eq!(r.total_obligations(), 17, "{r:?}");
 }
+
+/// #415: the rest of the body needs no model for the index to have its runtime check.
+#[test]
+fn unmodeled_code_keeps_the_runtime_check() {
+    let src = r#"
+fn second(words: Slice[Str]) -> Option[Str] {
+    if words.len < 2 {
+        return None
+    }
+    Some(words[1])
+}
+
+fn first_is(words: Slice[Str]) -> bool {
+    words[0].eq("add")
+}
+
+fn single(words: Slice[i64]) -> bool {
+    words.len == 1 && words[0] == 3
+}
+
+fn breaks(words: Slice[i64], t: Slice[i64]) -> i64 {
+    let mut last: i64 = 0
+    for i in 0..words.len {
+        match core::get(t, i) {
+            Some(v) => {
+                last = v
+                if v == 3 {
+                    break
+                }
+            }
+            None => {
+                continue
+            }
+        }
+    }
+    words[last]
+}
+"#;
+    for (symbol, checked) in [("second", 0), ("first_is", 1), ("single", 1), ("breaks", 3)] {
+        let r = verify(src, symbol);
+        assert!(r.overall.is_proven(), "{r:?}");
+        assert_eq!(r.runtime_checked_obligations(), checked, "{r:?}");
+    }
+}
+
+#[test]
+fn unmodeled_code_does_not_hide_an_index_that_always_fails() {
+    let src = r#"
+fn empty_only(words: Slice[Str]) -> Option[Str] {
+    if words.len >= 1 {
+        return None
+    }
+    Some(words[0])
+}
+
+fn past(words: Slice[Str]) -> Option[Str] {
+    Some(words[words.len])
+}
+"#;
+    for symbol in ["empty_only", "past"] {
+        let r = verify(src, symbol);
+        assert!(has_unknown_index(&r), "{r:?}");
+        assert_eq!(r.runtime_checked_obligations(), 0, "{r:?}");
+    }
+}
+
+#[test]
+fn unmodeled_code_stays_strict_with_a_contract() {
+    let src = r#"
+fn bare(words: Slice[i64]) -> Option[i64]
+  ens true
+{
+    Some(words[1])
+}
+
+fn annotated(words: Slice[i64], k: i64) -> Option[i64] {
+    let mut i: i64 = 0
+    while i < words.len
+      inv i >= 0
+      dec words.len - i
+    {
+        i += 1
+    }
+    Some(words[k])
+}
+"#;
+    for symbol in ["bare", "annotated"] {
+        let r = verify(src, symbol);
+        assert!(!r.overall.is_proven(), "{r:?}");
+    }
+}
+
+/// An index is only rejected when it fails on all paths, not on one of them.
+#[test]
+fn an_index_that_fails_on_one_path_is_runtime_checked() {
+    let src = "fn f(xs: Slice[i64]) -> i64 {
+    let mut i: i64 = 0
+    if xs.len == 0 {
+        i = 1
+    }
+    xs[i]
+}";
+    let r = verify(src, "f");
+    assert!(r.overall.is_proven(), "{r:?}");
+    assert_eq!(r.runtime_checked_obligations(), 1, "{r:?}");
+}
