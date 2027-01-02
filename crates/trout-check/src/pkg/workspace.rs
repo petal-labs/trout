@@ -1542,6 +1542,7 @@ fn spec_closure_for_files(
                 let sf = SourceFile {
                     origin: None,
                     unbound_values: None,
+                    local_values: Default::default(),
                     lock_reads: Default::default(),
                     std_module: None,
                     bundled_std: false,

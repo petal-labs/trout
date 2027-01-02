@@ -8,6 +8,7 @@ mod ghost;
 mod inputs;
 use inputs::Callees;
 pub use inputs::VerificationInput;
+use vc_gen::structured::Scope;
 mod moving_avg;
 pub mod vc_gen;
 
@@ -1102,7 +1103,11 @@ fn check_postcondition_obligations(
             callees,
             spec_hash,
             policy,
-            specialized,
+            if specialized {
+                Scope::Calls
+            } else {
+                Scope::Auto
+            },
         ) {
             let structured_unsupported = obs.iter().any(|o| o.kind == "unsupported_obligation")
                 && !obs
@@ -1330,7 +1335,13 @@ fn check_postcondition_obligations(
     }
 
     let structured_obs = vc_gen::structured::verify(
-        qname, spec_sig, impl_decl, callees, spec_hash, policy, false,
+        qname,
+        spec_sig,
+        impl_decl,
+        callees,
+        spec_hash,
+        policy,
+        Scope::Auto,
     );
     if let Some(obs) = &structured_obs {
         let structured_unsupported = obs.iter().any(|o| o.kind == "unsupported_obligation")
@@ -1359,13 +1370,33 @@ fn check_postcondition_obligations(
         return;
     }
 
+    // Neither engine claimed the function. The structured one covers more expressions, so let
+    // it try the whole body, and otherwise say what it has no model for.
+    let whole = vc_gen::structured::verify(
+        qname,
+        spec_sig,
+        impl_decl,
+        callees,
+        spec_hash,
+        policy,
+        Scope::Whole,
+    )
+    .unwrap_or_default();
+    let gave_up = whole.iter().find(|o| o.kind == "unsupported_obligation");
+    if gave_up.is_none() && !whole.is_empty() {
+        obligations.extend(whole);
+        return;
+    }
+    let (span, reason) = gave_up
+        .and_then(|o| Some((o.span, o.message.split_once(": ")?.1)))
+        .unwrap_or((impl_decl.sig.span, "no counterexample fabricated"));
     obligations.push(ObligationResult {
         code: "V0402",
         kind: "unsupported_theory_tier0",
         message: format!(
-            "Verification inconclusive for `{qname}`: predicate falls outside the supported Tier 0 fragment (no counterexample fabricated)."
+            "Verification inconclusive for `{qname}`: predicate falls outside the supported Tier 0 fragment ({reason})."
         ),
-        span: impl_decl.sig.span,
+        span,
         contract_span: Some(ens_clauses[0].span),
         status: ProofStatus::Unknown {
             reason: UnknownReason::UnsupportedTheory,

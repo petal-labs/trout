@@ -17,6 +17,13 @@
 
 ### Changes
 
+- **Proofs build on methods.** A caller can now use the contract of a method it calls with a dot, for `self` and `mut self`, and the contract of a spec for calls through a type parameter or `dyn`. The result used to be `unknown`. (#387)
+- A function without a contract builds even if the verifier has no model for part of it. Its indexes are checked at run time. When the verifier gives up on a function with a contract, it names the expression. `verify`, `build`, `run` and `test` print the file, line and column of each claim without a proof. (#415)
+- `A::make(x)` calls the function of the type that the type parameter `A` stands for, and several types can implement the same spec function without `self`. Specs and impls can use `Self`. (#384)
+- **Changed error.** `trout check` rejects a function that is stored in a field, a collection, an enum or a return value (`E0327`). Before, only the build failed. [Use a `Box[dyn Spec]`](docs/book/src/values-and-mvs.md#choosing-code-at-run-time). (#383)
+- Every diagnostic has a file, line and column in `check`, `build`, `run` and `test`, and messages about ownership name the value. (#381)
+- Added `update(key, value)` to `HashMap`, `BTreeMap` and `LruCache`. It changes the value of a key that is already there and doesn't keep the key you pass, so that key can come from a short-lived pool. (#419)
+- A local variable can have the same name as a test. (#418)
 - `trout check`, the editor and MCP now report what only a build used to find: wrong struct fields (`E0322`), values that outlive their pool (`E0323`), type mismatches (`E0324`), and anything else the compiler can't build (`E0325`). Diagnostics show the file, line and column, and `--json` adds `location`. (#368)
 - **Stricter types.** Every argument, return value, field, element, assignment, condition and branch must have the expected type, and a method called through `dyn` must match its `spec`. Integer types still convert implicitly. Some programs that built before now need a fix. (#368)
 - **Matches must cover every value.** The error shows a pattern that no arm covers (`E0326`). A `match` on a number needs a `_` arm. (#368)
@@ -72,7 +79,7 @@
 
 - Fixed `std::io::stdin` returning only the first piece of piped input. It now reads to the end of the input or the limit, and returns an error if a read fails part-way. A program that used it to get one line from a terminal should use `io::reader` and `read_line`, because `stdin` now waits for the end of the input. (#403)
 
-- Hardened `trusted extern "C"`: `trout check` now rejects unknown ABI strings, generic, receiver, `mut`/`move`, pool, closure, aggregate and other non-scalar C signatures, reserved `trout_` symbol names, and wrong call arity, argument types or passing modes (`E0327`, `E0216`) before any object is emitted. WebAssembly targets refuse `trusted extern`. Only externs a program calls are imported, guarded wrappers use a collision-free `trout.ffi.<name>` symbol, and packages may bind the same C symbol when they agree on its signature. `@link_name("c_symbol")` binds a C symbol under a different Trout name.
+- Hardened `trusted extern "C"`: `trout check` now rejects unknown ABI strings, generic, receiver, `mut`/`move`, pool, closure, aggregate and other non-scalar C signatures, reserved `trout_` symbol names, and wrong call arity, argument types or passing modes (`E0328`, `E0216`) before any object is emitted. WebAssembly targets refuse `trusted extern`. Only externs a program calls are imported, guarded wrappers use a collision-free `trout.ffi.<name>` symbol, and packages may bind the same C symbol when they agree on its signature. `@link_name("c_symbol")` binds a C symbol under a different Trout name.
 
 - `trusted extern "C"` calls now use the exact C types. `i8`, `i16`, `i32`, `u8`, `u16`, `u32` and `bool` are declared at their real width with `signext`/`zeroext`, passed narrowed, and extended from the return value before `ens` runs. A C `int32_t` returning `-1` is now `-1`, not `4294967295`. `isize` is accepted.
 

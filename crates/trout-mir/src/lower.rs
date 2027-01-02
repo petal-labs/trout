@@ -35,6 +35,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use trout_check::callable_keys::{CallableNames, Resolution};
+use trout_check::checker::source_name;
 use trout_check::checker::{cannot_infer, explicit_bindings, infer_type_arguments};
 use trout_syntax::ast::*;
 use trout_syntax::span::Span;
@@ -153,14 +154,6 @@ pub enum ResolvedTy {
         type_args: Vec<ResolvedTy>,
     },
     Tuple(Vec<ResolvedTy>),
-}
-
-/// A linked name such as `std__fmt__Writer` as the path `fmt::Writer`.
-fn source_name(name: &str) -> String {
-    match name.split_once("__") {
-        Some(("std" | "pkg", path)) => path.replace("__", "::"),
-        _ => name.to_string(),
-    }
 }
 
 /// The type as source spells it.
@@ -339,6 +332,8 @@ struct FnTemplate {
     /// `@unverified`: its `req`/`ens` clauses are checked at run time.
     unverified: bool,
     receiver_type: Option<TypeExpr>,
+    /// The type an impl function without a receiver belongs to.
+    owner_type: Option<TypeExpr>,
     channel_library: bool,
     /// Position of the declaring file in the lowered workspace, for error locations.
     file: usize,
@@ -599,6 +594,7 @@ impl WorkspaceIndex {
                                     proven,
                                     unverified: item.attrs.iter().any(|a| a.name == "unverified"),
                                     receiver_type: None,
+                                    owner_type: None,
                                     channel_library: f.bundled_std
                                         && f.std_module.as_deref() == Some("std::channel"),
                                     file,
@@ -677,6 +673,7 @@ impl WorkspaceIndex {
                                             .any(|a| a.name == "unverified")
                                             || m.attrs.iter().any(|a| a.name == "unverified"),
                                         receiver_type: recv.map(|_| receiver_type.clone()),
+                                        owner_type: (!has_recv).then(|| receiver_type.clone()),
                                         channel_library: f.bundled_std
                                             && f.std_module.as_deref() == Some("std::channel"),
                                         file,
@@ -686,11 +683,7 @@ impl WorkspaceIndex {
                                     };
                                     if !has_recv {
                                         // Calls name a static by its source path.
-                                        let call_path =
-                                            trout_check::callable_keys::static_call_path(
-                                                imp,
-                                                &decl.sig.name,
-                                            );
+                                        let call_path = idx.names.static_path(imp, &decl.sig.name);
                                         idx.qualified_fns.insert(call_path, fn_key.clone());
                                     }
                                     idx.fns.insert(fn_key, template);
@@ -2161,6 +2154,9 @@ impl<'a> FnLowerer<'a> {
     ) -> Result<(), LowerError> {
         match &target.kind {
             ExprKind::Ident(name) => {
+                if self.closures.contains_key(name) {
+                    return Err(stored_function());
+                }
                 let binding = self
                     .vars
                     .get(name)
@@ -2705,6 +2701,9 @@ impl<'a> FnLowerer<'a> {
                 if let Some((cty, cexpr)) = self.index.consts.get(name).cloned() {
                     let rty = self.index.resolve_type(&cty, &self.subst)?;
                     return self.lower_expr(&cexpr, Some(&rty));
+                }
+                if self.closures.contains_key(name) || self.index.fns.contains_key(name) {
+                    return Err(stored_function());
                 }
                 Err(err(format!("unknown identifier `{name}`")))
             }
@@ -3513,10 +3512,8 @@ impl<'a> FnLowerer<'a> {
                 }
                 self.lower_call(callee, args, expected)
             }
-            _ => Err(err(format!(
-                "unsupported expression in general MIR lowerer: {:?}",
-                expr.kind
-            ))),
+            ExprKind::Closure { .. } => Err(stored_function()),
+            _ => Err(err("this expression can't be used here")),
         }
     }
 
@@ -5248,6 +5245,7 @@ impl<'a> FnLowerer<'a> {
                     &method_type_args,
                     &Self::call_effects(callee),
                     Some((ptr, normalized_recv_ty, regions::value_name(recv_expr))),
+                    None,
                 )?;
                 if let Some((b, slot)) = scalar_writeback {
                     self.write_back(vec![(b, slot)])?;
@@ -5536,11 +5534,11 @@ impl<'a> FnLowerer<'a> {
         // 3. Direct or generic function call (`foo(a, b)` or `foo[f64, !Async](a, b)`)
         let (fn_name, explicit_targs) = match &callee.kind {
             ExprKind::Ident(n) => (self.index.callable_key(n)?, Vec::new()),
-            ExprKind::Path(p) => (self.index.function_key(p)?, Vec::new()),
+            ExprKind::Path(p) => (self.function_key(p)?, Vec::new()),
             ExprKind::Bracket { target, items } => {
                 let name = match &target.kind {
                     ExprKind::Ident(n) => self.index.callable_key(n)?,
-                    ExprKind::Path(p) => self.index.function_key(p)?,
+                    ExprKind::Path(p) => self.function_key(p)?,
                     _ => return Err(err("unsupported generic callee target")),
                 };
                 (name, self.type_arguments(items)?)
@@ -5559,6 +5557,7 @@ impl<'a> FnLowerer<'a> {
             &explicit_targs,
             &Self::call_effects(callee),
             None,
+            self.type_parameter(callee).cloned().as_ref(),
         )
     }
 
@@ -5596,6 +5595,28 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    /// The type that the parameter `A` stands for in the callee `A::name`.
+    fn type_parameter(&self, callee: &Expr) -> Option<&ResolvedTy> {
+        match &callee.kind {
+            ExprKind::Path(p) => match p.segments.as_slice() {
+                [owner, _] => self.subst.get(&owner.name),
+                _ => None,
+            },
+            ExprKind::Bracket { target, .. } => self.type_parameter(target),
+            _ => None,
+        }
+    }
+
+    fn function_key(&self, path: &Path) -> Result<String, LowerError> {
+        if let [owner, member] = path.segments.as_slice()
+            && let Some(ty) = self.subst.get(&owner.name)
+        {
+            let name = ty.type_name().unwrap_or_default();
+            return self.index.callable_key(&format!("{name}::{}", member.name));
+        }
+        self.index.function_key(path)
+    }
+
     fn lower_template_call(
         &mut self,
         fn_name: &str,
@@ -5603,6 +5624,8 @@ impl<'a> FnLowerer<'a> {
         explicit: &[ResolvedTy],
         explicit_effects: &[String],
         receiver: Option<(String, ResolvedTy, Option<String>)>,
+        // The type that a call such as `A::make(...)` goes through.
+        owner: Option<&ResolvedTy>,
     ) -> Result<LoweredVal, LowerError> {
         let call_site = (self.regions.at.start, self.regions.at.end);
         let tmpl = self
@@ -5622,6 +5645,16 @@ impl<'a> FnLowerer<'a> {
         }
         let mut call_subst =
             explicit_bindings(fn_name, sig.declared_generics(), explicit).map_err(err)?;
+        if let (Some(formal), Some(actual)) = (&tmpl.owner_type, owner) {
+            infer_type_arguments(
+                formal,
+                actual,
+                &sig.generics,
+                &mut call_subst,
+                ResolvedTy::type_arguments,
+            )
+            .map_err(err)?;
+        }
         let mut mir_args = Vec::new();
         // One entry per MIR argument, describing what the callee could keep in it.
         let mut flow: Vec<regions::Arg> = Vec::new();
@@ -5703,11 +5736,10 @@ impl<'a> FnLowerer<'a> {
                     }
                     ExprKind::Path(p)
                         if self
-                            .index
                             .function_key(p)
                             .map_or(true, |k| self.index.fns.contains_key(&k)) =>
                     {
-                        let key = self.index.function_key(p)?;
+                        let key = self.function_key(p)?;
                         closure_bindings
                             .insert(name.clone(), self.closure_from_fn_ref(&key, &a.expr)?);
                     }
@@ -6359,7 +6391,7 @@ impl<'a> FnLowerer<'a> {
             ExprKind::Call { callee, .. } => {
                 let name = match &callee.kind {
                     ExprKind::Ident(name) => self.index.callable_key(name).ok()?,
-                    ExprKind::Path(path) => self.index.function_key(path).ok()?,
+                    ExprKind::Path(path) => self.function_key(path).ok()?,
                     _ => return None,
                 };
                 let sig = &self.index.fns.get(&name)?.decl.sig;
@@ -7351,6 +7383,10 @@ fn assign_to_binop(op: AssignOp) -> BinOp {
         AssignOp::SlashEq => BinOp::Div,
         AssignOp::Eq => unreachable!(),
     }
+}
+
+fn stored_function() -> LowerError {
+    err(trout_check::stored_functions::STORED_FUNCTION).code(LowerError::STORED_FUNCTION)
 }
 
 fn err(msg: impl Into<String>) -> LowerError {

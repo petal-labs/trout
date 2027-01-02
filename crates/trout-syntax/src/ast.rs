@@ -8,6 +8,8 @@ pub struct SourceFile {
     pub origin: Option<ModuleSource>,
     /// Identifiers with no lexical value binding, for diagnostics on unqualified statics.
     pub unbound_values: Option<std::collections::BTreeSet<usize>>,
+    /// Identifiers that the binder resolved to a parameter or local variable, by position.
+    pub local_values: std::collections::BTreeSet<usize>,
     /// External names read by lockable declarations during binding, indexed by item start.
     pub lock_reads: std::collections::BTreeMap<usize, Vec<LockRead>>,
     /// Set by the toolchain module resolver after parsing.

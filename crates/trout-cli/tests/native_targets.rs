@@ -356,7 +356,7 @@ fn win64_interpreter_reference_and_unsupported_imports() {
             trout_check::CheckOptions::default(),
         );
         assert!(
-            checked.diagnostics.iter().any(|d| d.code == "E0327"),
+            checked.diagnostics.iter().any(|d| d.code == "E0328"),
             "{:?}",
             checked.diagnostics
         );

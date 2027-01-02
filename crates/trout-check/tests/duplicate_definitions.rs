@@ -104,12 +104,22 @@ fn receiverless_functions_with_one_call_path_are_refused() {
          impl S {\n    fn new() -> i64 {\n        2\n    }\n}\n",
         "S::new",
     );
-    assert_duplicate(
-        "struct S {\n    v: i64,\n}\n\nstruct T {\n    v: i64,\n}\n\n\
+    // Two types may implement one spec function. Each is called by its type's path, so the
+    // spec's path names neither, and an inherent function can't take the same one.
+    let two = "struct S {\n    v: i64,\n}\n\nstruct T {\n    v: i64,\n}\n\n\
          spec Make {\n    pub fn new() -> i64\n}\n\n\
          impl Make for S {\n    pub fn new() -> i64 {\n        1\n    }\n}\n\n\
-         impl Make for T {\n    pub fn new() -> i64 {\n        2\n    }\n}\n",
+         impl Make for T {\n    pub fn new() -> i64 {\n        2\n    }\n}\n\n";
+    assert_accepted(&format!(
+        "{two}fn calls() -> i64 {{\n    S::new() + T::new()\n}}\n"
+    ));
+    assert_duplicate(
+        &format!("{two}fn call() -> i64 {{\n    Make::new()\n}}\n"),
         "Make::new",
+    );
+    assert_duplicate(
+        &format!("{two}impl S {{\n    fn new() -> i64 {{\n        3\n    }}\n}}\n"),
+        "S::new",
     );
 }
 

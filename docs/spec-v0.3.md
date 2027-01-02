@@ -224,6 +224,14 @@ An async method called through `dyn` inside a spawned task suspends that task, a
 
 The arms of a `match` must cover every value of the matched type, at any nesting depth (`E0326`). Number patterns never cover every number, so such a match needs `_` or a name.
 
+### 1.12 Function values and functions of a type parameter
+
+A value of type `fn(T) -> U` can be a parameter, and a caller can pass a named function, a closure or another function parameter. A `let` can name a closure. A function can't be stored: not in a field, an enum payload, a collection, a constant or a type alias, and not as a return value (`E0327`). Store a `Box[dyn Spec]` instead.
+
+A spec can declare functions without `self`. In a function with the type parameter `A: Spec`, `A::f(x)` calls the `f` of the type that `A` stands for. If two bounds of `A` declare `f`, the call is ambiguous and rejected (`E0216`). Outside generic code, `Type::f(x)` names one implementation. `Spec::f(x)` also works as long as only one type implements it. Inside an `impl`, `Self` is the implementing type.
+
+A call to a method proves the method's `req` and can then use its `ens`, including for the fields of a `mut self` receiver. When the method that runs isn't known, in a call through a type parameter or `dyn`, the contract is the one that the spec declares. It counts only if every implementation is verified.
+
 ---
 
 ## 2. Cross-OS Standalone Binary Linking (`trout build --bin --target`)
@@ -356,7 +364,7 @@ Interface enumeration returns typed addresses grouped by interface index. IPv6 m
 
 ## 8. `trusted extern` signatures and `@link_name`
 
-- A `trusted extern` block names the ABI `"C"` (no other ABI is accepted) and declares non-generic, receiverless functions whose parameters (passed by value) and return type are C scalars: `bool`, `i8`–`i64`, `u8`–`u64`, `usize`, `f32`, `f64`. Violations are `E0327`; wrong call arity, argument types or passing modes are `E0216`. `pub` is not allowed inside the block, and `trusted extern` is rejected on WebAssembly targets.
+- A `trusted extern` block names the ABI `"C"` (no other ABI is accepted) and declares non-generic, receiverless functions whose parameters (passed by value) and return type are C scalars: `bool`, `i8`–`i64`, `u8`–`u64`, `usize`, `f32`, `f64`. Violations are `E0328`; wrong call arity, argument types or passing modes are `E0216`. `pub` is not allowed inside the block, and `trusted extern` is rejected on WebAssembly targets.
 - By default a function binds the C symbol of its own name. `@link_name("c_symbol")` before a declaration binds that C symbol under the declared Trout name instead. The argument is one string literal naming a C identifier; no other attribute is accepted. Calls, duplicate detection (`E0319`) and effects use the Trout name; the linker sees the C symbol.
 - C symbols starting with `trout_` or `pkg__` are reserved. Packages may bind one C symbol, under the same or different Trout names, if they agree on its C signature; one Trout name may bind only one C symbol. `trout query trust-audit` reports the bound C symbol when it differs from the Trout name.
 - Only externs a program calls are imported. The compiler's guarded wrapper for a Trout name is exported as `trout.ffi.<name>`, which no Trout identifier can produce.
@@ -371,7 +379,7 @@ Interface enumeration returns typed addresses grouped by interface index. IPv6 m
 - `trout query trust-audit` lists a `reverse_caller` entry for every caller that transitively reaches a trusted or `@unverified` root (for example `c_sum` → `wrap` → `main`).
 - The spec lock hashes each extern block (`extern:<first fn>`), so changing a signature, `@link_name` or guard fails `spec lock --check` (`L0101` for a new block absent from the baseline). Workspaces without externs keep their existing lock hash.
 - Effects declared on an extern propagate to callers; a missing non-`FFI` effect is `E0316`. `FFI` is rejected in const and contract expressions.
-- Extern `req`/`ens` guards are runtime-checked (`req` traps 101 before the call, `ens` traps 102 after). They may use parameters, `ret` (in `ens` of a value-returning function), consts and ghost names; `old(..)` and quantifiers are `V0302`, and unknown names or other clause kinds are `E0327`.
+- Extern `req`/`ens` guards are runtime-checked (`req` traps 101 before the call, `ens` traps 102 after). They may use parameters, `ret` (in `ens` of a value-returning function), consts and ghost names; `old(..)` and quantifiers are `V0302`, and unknown names or other clause kinds are `E0328`.
 
 ### 8.3 Runtime-checked contracts on `@unverified` functions
 

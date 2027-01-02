@@ -27,9 +27,9 @@
 //! does. A diagnostic names the package it is in.
 
 use crate::callable_keys;
-use crate::checker::CheckDiagnostic;
+use crate::checker::{CheckDiagnostic, set_file};
 use crate::pkg::display_pkg_symbol;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use trout_syntax::ast::*;
 use trout_syntax::span::Span;
 
@@ -86,8 +86,10 @@ pub fn check_definitions(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagno
         })
         .collect();
     let mut keys = Keys::default();
+    let names = callable_keys::CallableNames::index(files);
     let mut constants = BTreeSet::new();
-    for file in files {
+    for (file_idx, file) in files.iter().enumerate() {
+        let found = diagnostics.len();
         let pkg = file.package_id.as_deref();
         for item in &file.items {
             match &item.kind {
@@ -140,7 +142,7 @@ pub fn check_definitions(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagno
                             continue;
                         }
                         if !callable_keys::has_receiver(&d.sig) {
-                            let path = callable_keys::static_call_path(imp, name);
+                            let path = names.static_path(imp, name);
                             if !keys.statics.insert(path.clone()) {
                                 diagnostics.push(duplicate(&path, pkg, d.sig.span));
                             }
@@ -159,9 +161,11 @@ pub fn check_definitions(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagno
                 _ => {}
             }
         }
+        set_file(&mut diagnostics[found..], file_idx);
     }
     // A free function and an extern cannot occupy the same module value slot.
-    for file in files {
+    for (file_idx, file) in files.iter().enumerate() {
+        let found = diagnostics.len();
         let pkg = file.package_id.as_deref();
         for item in &file.items {
             if let TopItemKind::ExternBlock(ex) = &item.kind {
@@ -172,6 +176,7 @@ pub fn check_definitions(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagno
                 }
             }
         }
+        set_file(&mut diagnostics[found..], file_idx);
     }
 }
 
@@ -183,8 +188,10 @@ pub fn check_definitions(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagno
 /// parameters and variables can safely shadow an associated function.
 fn ambiguous_references(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>) {
     let names = callable_keys::CallableNames::index(files);
-    for file in files {
+    for (file_idx, file) in files.iter().enumerate() {
+        let found = diagnostics.len();
         let pkg = file.package_id.as_deref();
+        let through_parameter = type_parameter_paths(file);
         crate::declaration_exprs::walk(file, |_| false, true, &mut |owner, target| {
             let reference = match &target.kind {
                 // An identifier with `::` is a generic method call the checker rewrote.
@@ -197,6 +204,7 @@ fn ambiguous_references(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnos
                 {
                     n.clone()
                 }
+                ExprKind::Path(_) if through_parameter.contains(&target.span) => return,
                 ExprKind::Path(p) => p.owner_key().into_owned(),
                 _ => return,
             };
@@ -226,7 +234,29 @@ fn ambiguous_references(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnos
                 });
             }
         });
+        set_file(&mut diagnostics[found..], file_idx);
     }
+}
+
+/// Paths such as `A::make`, where `A` is a type parameter of the enclosing function. The
+/// checker resolves these through the bounds of `A`.
+fn type_parameter_paths(file: &SourceFile) -> HashSet<Span> {
+    let mut paths = HashSet::new();
+    for f in trout_syntax::visit::functions(file) {
+        let mut scan = |e: &Expr| {
+            if let ExprKind::Path(p) = &e.kind
+                && let [owner, _] = p.segments.as_slice()
+                && (f.sig.generics.iter()).any(|g| !g.is_effect && g.name == owner.name)
+            {
+                paths.insert(e.span);
+            }
+        };
+        for c in &f.sig.contracts {
+            trout_syntax::visit::expr(&c.expr, &mut scan);
+        }
+        trout_syntax::visit::block(&f.body, &mut scan);
+    }
+    paths
 }
 
 /// `E0319` for `key`, defined (again) in package `pkg` (`None` outside any package).

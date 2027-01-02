@@ -207,6 +207,7 @@ mod duplicates;
 pub use duplicates::check_definitions;
 mod extern_abi;
 pub use extern_abi::check_target as check_extern_target;
+pub mod stored_functions;
 mod system_effects;
 pub mod test_items;
 mod test_refs;

@@ -1,4 +1,4 @@
-//! Validate `trusted extern` declarations (`E0327`): the ABI string, the C-ABI type
+//! Validate `trusted extern` declarations (`E0328`): the ABI string, the C-ABI type
 //! allowlist, parameter shapes, reserved symbol names, and the target.
 //!
 //! Call sites are checked against these signatures by the call checker, so an invalid
@@ -52,12 +52,19 @@ fn describe(ty: &TypeExpr) -> String {
 
 fn diag(sig: &FnSig, span: Span, message: String) -> CheckDiagnostic {
     CheckDiagnostic {
-        code: "E0327",
+        code: "E0328",
         severity: "error",
         symbol: sig.name.clone(),
         message,
         file: None,
         span,
+    }
+}
+
+fn diag_in(file: usize, sig: &FnSig, span: Span, message: String) -> CheckDiagnostic {
+    CheckDiagnostic {
+        file: Some(file),
+        ..diag(sig, span, message)
     }
 }
 
@@ -188,7 +195,7 @@ pub fn check_target(files: &[SourceFile], target: TargetProfile) -> Vec<CheckDia
 pub(crate) fn check_shared_symbols(files: &[SourceFile], out: &mut Vec<CheckDiagnostic>) {
     let mut by_symbol: BTreeMap<&str, (Option<&str>, &FnSig)> = BTreeMap::new();
     let mut by_name: BTreeMap<&str, (Option<&str>, &str)> = BTreeMap::new();
-    for file in files {
+    for (file_idx, file) in files.iter().enumerate() {
         let pkg = file.package_id.as_deref();
         let place = |p: Option<&str>| p.map_or_else(String::new, |p| format!(" (package `{p}`)"));
         for item in &file.items {
@@ -198,7 +205,8 @@ pub(crate) fn check_shared_symbols(files: &[SourceFile], out: &mut Vec<CheckDiag
             for (sig, symbol) in ex.bindings() {
                 match by_symbol.get(symbol) {
                     Some((first_pkg, first)) if !same_c_signature(first, sig) => {
-                        out.push(diag(
+                        out.push(diag_in(
+                            file_idx,
                             sig,
                             sig.span,
                             format!(
@@ -215,7 +223,8 @@ pub(crate) fn check_shared_symbols(files: &[SourceFile], out: &mut Vec<CheckDiag
                 }
                 match by_name.get(sig.name.as_str()) {
                     Some((first_pkg, first)) if *first != symbol => {
-                        out.push(diag(
+                        out.push(diag_in(
+                            file_idx,
                             sig,
                             sig.span,
                             format!(
@@ -308,7 +317,7 @@ pub(crate) fn check_contracts(
                     || (n == "ret" && is_ens && returns_value);
                 if !known && !ghosts.contains(n) {
                     bad.push((
-                        "E0327",
+                        "E0328",
                         e.span,
                         format!("unknown name `{n}` in extern guard"),
                     ));

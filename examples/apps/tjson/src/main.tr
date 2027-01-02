@@ -103,22 +103,6 @@ fn config_from_args(args: cli::Args) -> Result[Config, ParseConfigError] {
     Ok(cfg)
 }
 
-fn find_existing_slot(counts: collections::HashMap[Str, i64], target: Str) -> i64 {
-    for i in 0..counts.capacity() {
-        match counts.entry(i) {
-            Some(pair) => {
-                let (k, _) = pair
-                if k.eq(target) {
-                    return i
-                }
-            },
-            None => {
-            },
-        }
-    }
-    return -1
-}
-
 enum ParsedLine @p {
     Blank,
     Invalid,
@@ -216,18 +200,10 @@ fn next_service_count(prev: i64) -> i64 {
     }
 }
 
-fn commit_existing_service(slot_idx: i64, prev: i64, latency: i64, mut counts: collections::HashMap[Str, i64], mut summary: stats::Summary) {
-    match counts.entry(slot_idx) {
-        Some(pair) => {
-            let (existing_key, _) = pair
-            let next_count = next_service_count(prev)
-            let _ = counts.insert(existing_key, next_count)
-            stats::note_match(mut summary, latency)
-        },
-        None => {
-            stats::note_oversized(mut summary)
-        },
-    }
+fn commit_existing_service(service: Str, prev: i64, latency: i64, mut counts: collections::HashMap[Str, i64], mut summary: stats::Summary) {
+    // `service` belongs to one record, and `update` doesn't keep it.
+    let _ = counts.update(service, next_service_count(prev))
+    stats::note_match(mut summary, latency)
 }
 
 fn commit_new_service(owned_key: Str, latency: i64, mut counts: collections::HashMap[Str, i64], mut summary: stats::Summary) {
@@ -262,8 +238,7 @@ fn process_line(line: Str, cfg: Config, mut stats_pool: @stack, mut counts: coll
         },
         Matched(svc, latency) => match counts.get(svc) {
             Some(prev) => {
-                let slot_idx = find_existing_slot(counts, svc)
-                commit_existing_service(slot_idx, prev, latency, mut counts, mut summary)
+                commit_existing_service(svc, prev, latency, mut counts, mut summary)
             },
             None => {
                 let svc_bytes = match Bytes::from_str(mut record_pool, svc) {
@@ -348,8 +323,7 @@ fn read_and_process_stdin_line(r: io::Reader, cfg: Config, mut stats_pool: @stac
         },
         Matched(svc, latency) => match counts.get(svc) {
             Some(prev) => {
-                let slot_idx = find_existing_slot(counts, svc)
-                commit_existing_service(slot_idx, prev, latency, mut counts, mut summary)
+                commit_existing_service(svc, prev, latency, mut counts, mut summary)
             },
             None => {
                 let svc_bytes = match Bytes::from_str(mut record_pool, svc) {

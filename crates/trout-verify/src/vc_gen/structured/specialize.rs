@@ -1,7 +1,34 @@
 //! Resolve the scalar types used by the integer proof model at each concrete call.
 use super::*;
 
+/// The spec behind `dyn Spec` or `Box[dyn Spec]`, spelled `dyn Spec`.
+fn dyn_type(t: &TypeExpr) -> Option<String> {
+    match &t.kind {
+        TypeKind::Dyn(path) => Some(format!("dyn {}", path.display_str())),
+        TypeKind::Named { path, args, .. } if path.owner_key() == "Box" => match args.as_slice() {
+            [TypeArg::Type(inner)] => dyn_type(inner),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// How a value of type `t` finds its methods when its own type is not known. A type
+/// parameter is spelled like `dyn`, with every spec that bounds it.
+pub(super) fn spec_type(t: &TypeExpr, generics: &[GenericParam]) -> Option<String> {
+    if let TypeKind::Named { path, .. } = &t.kind
+        && let Some(g) = generics.iter().find(|g| path.owner_key() == g.name)
+    {
+        let bounds: Vec<_> = g.bounds.iter().map(Path::display_str).collect();
+        return (!bounds.is_empty()).then(|| format!("dyn {}", bounds.join("+")));
+    }
+    dyn_type(t)
+}
+
 fn simple_type(t: &TypeExpr) -> Option<std::borrow::Cow<'_, str>> {
+    if let Some(ty) = dyn_type(t) {
+        return Some(ty.into());
+    }
     match &t.kind {
         TypeKind::Named { path, .. } => Some(path.owner_key()),
         _ => None,
@@ -19,7 +46,7 @@ fn type_argument(item: &BracketItem) -> Option<std::borrow::Cow<'_, str>> {
     }
 }
 
-pub(in crate::vc_gen) fn call_target(callee: &Expr) -> (&Expr, &[BracketItem]) {
+pub(crate) fn call_target(callee: &Expr) -> (&Expr, &[BracketItem]) {
     match &callee.kind {
         ExprKind::Grouped(inner) => call_target(inner),
         ExprKind::Bracket { target, items } => (call_target(target).0, items),
@@ -46,7 +73,43 @@ pub(in crate::vc_gen) fn forwarded_target(value: &Expr) -> Option<&Expr> {
     Some(callee)
 }
 
-impl Engine<'_> {
+impl<'a> Engine<'a> {
+    /// The method that `value.name(...)` runs, or the contract that stands for it.
+    pub(super) fn method(&self, ty: &str, name: &str) -> Option<Callee<'a>> {
+        match ty.strip_prefix("dyn ") {
+            Some(specs) => self.declared(specs.split('+'), name),
+            None => self.callees.method(&format!("{ty}::{name}")).copied(),
+        }
+    }
+
+    /// `A::make`, where `A` is a type parameter of the function being verified.
+    pub(super) fn bounded_static(&self, target: &Expr) -> Option<Callee<'a>> {
+        let ExprKind::Path(path) = &unwrap_grouped(target).kind else {
+            return None;
+        };
+        let [owner, name] = path.segments.as_slice() else {
+            return None;
+        };
+        // An inlined body has type parameters of its own.
+        if self.depth != 0 {
+            return None;
+        }
+        let parameter = self
+            .decl
+            .sig
+            .generics
+            .iter()
+            .find(|g| g.name == owner.name)?;
+        let bounds: Vec<_> = parameter.bounds.iter().map(Path::display_str).collect();
+        self.declared(bounds.iter().map(String::as_str), &name.name)
+    }
+
+    fn declared<'s>(&self, specs: impl Iterator<Item = &'s str>, name: &str) -> Option<Callee<'a>> {
+        let mut found = specs.filter_map(|spec| self.callees.spec_member(spec, name));
+        let member = *found.next()?;
+        found.next().is_none().then_some(member)
+    }
+
     // Resolve only function-valued expressions that have no work left to
     // execute. In particular, never skip a factory's own entry requirements.
     pub(super) fn known_function(&self, s: &State, value: &Expr) -> Option<String> {
@@ -101,7 +164,9 @@ impl Engine<'_> {
             ExprKind::IntLit(_) => Some("i64".into()),
             ExprKind::FloatLit(_) => Some("f64".into()),
             ExprKind::Ident(n) => s.types.get(n).cloned(),
+            ExprKind::SelfRef => s.types.get("self").cloned(),
             ExprKind::Field { name, .. } if name == "len" => Some("i64".into()),
+            ExprKind::Field { .. } => s.types.get(&expr_place_key(e)?).cloned(),
             ExprKind::Cast { ty, .. } => Some(simple_type(ty)?.into()),
             ExprKind::Grouped(x) | ExprKind::Unary { expr: x, .. } => self.operand_type(s, x),
             ExprKind::Binary { lhs, .. } => self.operand_type(s, lhs),
@@ -113,10 +178,12 @@ impl Engine<'_> {
                 let (target, explicit) = call_target(callee);
                 let f = match &target.kind {
                     ExprKind::Field { target, name } => {
-                        let key = format!("{}::{name}", self.operand_type(s, target)?);
-                        self.callees.method(&key)?
+                        self.method(&self.operand_type(s, target)?, name)?
                     }
-                    _ => self.callees.get(&s.call_name(target)?)?,
+                    _ => match self.bounded_static(target) {
+                        Some(f) => f,
+                        None => *self.callees.get(&s.call_name(target)?)?,
+                    },
                 };
                 let ty = simple_type(f.sig.ret_type.as_ref()?)?;
                 if !f.sig.generics.iter().any(|g| g.name == ty) {
@@ -168,11 +235,32 @@ impl Engine<'_> {
             let selected = map.entry(formal.into()).or_insert_with(|| actual.clone());
             let literal = matches!(arg.expr.kind, ExprKind::IntLit(_));
             if (!literal && *selected != actual)
-                || integer_range(&LinExpr::from_const(0), selected).is_none()
+                || (integer_limits(selected).is_none() && !self.is_object(selected))
             {
                 return None;
             }
         }
         Some(map)
+    }
+    fn is_object(&self, ty: &str) -> bool {
+        ty.starts_with("dyn ") || self.callees.record(ty).is_some()
+    }
+
+    /// Whether the contract of `f` means the same for these types as it did in the proof of
+    /// `f`. That proof treats a parameter of type `T` as an integer.
+    pub(super) fn proven_for(&self, sig: &FnSig, types: &Types) -> bool {
+        let named = sig.params.iter().filter_map(|p| match p {
+            Param::Named {
+                ty: ParamType::Type(t),
+                ..
+            } => Some(t),
+            _ => None,
+        });
+        named.chain(&sig.ret_type).all(|t| {
+            simple_type(t).is_none_or(|ty| {
+                !sig.generics.iter().any(|g| g.name == ty)
+                    || types.get(ty.as_ref()).is_some_and(|ty| self.is_object(ty))
+            })
+        })
     }
 }

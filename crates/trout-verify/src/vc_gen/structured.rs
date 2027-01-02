@@ -2,11 +2,13 @@
 //! and an affine index. A bounded universal premise can be instantiated only under its range.
 use super::*;
 mod exec;
+mod opaque;
 pub(super) mod pool;
 mod replay;
 mod specialize;
 mod terms;
-pub(super) use specialize::{call_target, forwarded_target};
+pub(crate) use specialize::call_target;
+pub(super) use specialize::forwarded_target;
 
 type Formula = Vec<Vec<LinIneq>>;
 type Env = BTreeMap<String, LinExpr>;
@@ -68,8 +70,18 @@ struct Engine<'a> {
     // A contract-free, non-specialized function: an unprovable plain index into a
     // runtime-checked sequence is discharged by the trap-105 check instead of unknown.
     runtime_bounds: bool,
+    // Nothing in the function has to be proven, so code without a model only loses precision.
+    lenient: bool,
+    // A closure changes its surroundings, so no fact survives a later call.
+    abandoned: bool,
+    // Spans of the indexes that some path reaches in range.
+    in_range: BTreeSet<(usize, usize)>,
+    // The first expression that has no model.
+    blocked: Option<(Span, String)>,
     // Nesting of contract evaluation. An index inside a contract is never runtime-checked.
     spec: usize,
+    // The call in the function being verified whose callee is being inlined.
+    site: Option<Span>,
 }
 
 fn truth() -> Formula {
@@ -228,7 +240,7 @@ impl Engine<'_> {
             code: if status.is_proven() { "V0104" } else { "V0402" },
             kind,
             message: format!("{}: {}", self.qname, kind.replace('_', " ")),
-            span,
+            span: self.site.unwrap_or(span),
             contract_span: Some(span),
             status,
         });
@@ -299,12 +311,19 @@ impl Engine<'_> {
         Some(())
     }
 
-    fn start(&mut self, sig: &FnSig, stmts: &[Stmt], tail: Option<&Expr>) -> Option<()> {
+    /// The facts that hold on entry.
+    fn entry_state(&mut self, sig: &FnSig) -> Option<State> {
         let mut s = State {
             guards: truth(),
             ..State::default()
         };
         for p in &sig.params {
+            if let Param::Receiver { .. } = p
+                && let Some(ty) = self.callees.receiver_type(&self.decl.body)
+            {
+                s.types.insert("self".into(), ty.into());
+                self.fields(&mut s, "self", ty)?;
+            }
             if let Param::Named {
                 name,
                 ty: ParamType::StackPool,
@@ -338,22 +357,15 @@ impl Engine<'_> {
                                 &mut s,
                                 &range(&LinExpr::from_const(0), &n, &LinExpr::from_const(2))?,
                             )?;
-                        } else if let Some(record) = self.callees.record(ty) {
-                            for field in &record.fields {
-                                let key = format!("{name}.{}", field.name);
-                                let value = LinExpr::from_var(&key);
-                                if let TypeKind::Named { path, .. } = &field.ty.kind
-                                    && let Some(bounds) = integer_range(&value, path.last_ident())
-                                {
-                                    assume(&mut s, &bounds)?;
-                                    s.types.insert(key.clone(), path.last_ident().into());
-                                    s.env.insert(key, value);
-                                }
-                            }
+                        } else {
+                            self.fields(&mut s, name, ty)?;
                         }
                         match ty {
                             "Slice" | "MutSlice" | "Str" | "Bytes" => Some(self.fresh()),
-                            "f64" | "f32" | "real" => return None,
+                            "f64" | "f32" | "real" if !self.lenient => {
+                                self.note(t.span, || format!("{name}: {ty}"));
+                                return None;
+                            }
                             _ => None,
                         }
                     }
@@ -364,6 +376,9 @@ impl Engine<'_> {
                     }
                     _ => None,
                 };
+                if let Some(ty) = specialize::spec_type(t, &sig.generics) {
+                    s.types.insert(name.clone(), ty);
+                }
                 if let Some(len) = len {
                     assume(&mut s, &integer_range(&len, "len")?)?;
                     s.env.insert(format!("{name}.len"), len);
@@ -375,6 +390,40 @@ impl Engine<'_> {
         for c in sig.contracts.iter().filter(|c| c.kind == ContractKind::Req) {
             self.premise(&mut s, &c.expr)?;
         }
+        Some(s)
+    }
+
+    fn fields(&mut self, s: &mut State, name: &str, ty: &str) -> Option<()> {
+        let Some(record) = self.callees.record(ty) else {
+            return Some(());
+        };
+        for field in &record.fields {
+            let key = format!("{name}.{}", field.name);
+            if let Some(ty) = specialize::spec_type(&field.ty, &record.generics) {
+                s.types.insert(key, ty);
+            } else if let TypeKind::Named { path, .. } = &field.ty.kind {
+                let value = LinExpr::from_var(&key);
+                if let Some(bounds) = integer_range(&value, path.last_ident()) {
+                    assume(s, &bounds)?;
+                    s.types.insert(key.clone(), path.last_ident().into());
+                    s.env.insert(key, value);
+                } else if self.callees.record(&path.owner_key()).is_some() {
+                    s.types.insert(key, path.owner_key().into_owned());
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// Remembers the innermost expression without a model, which is the first one reported.
+    fn note(&mut self, span: Span, text: impl FnOnce() -> String) {
+        if self.blocked.is_none() {
+            self.blocked = Some((self.site.unwrap_or(span), text()));
+        }
+    }
+
+    fn start(&mut self, sig: &FnSig, stmts: &[Stmt], tail: Option<&Expr>) -> Option<()> {
+        let s = self.entry_state(sig)?;
         let old = s.env.clone();
         let paths = self.execute(stmts, tail, vec![s], true)?;
         if self.calls_only {
@@ -398,6 +447,17 @@ impl Engine<'_> {
 
 pub(crate) use exec::call_prefix;
 
+/// How much of a function the engine takes on.
+#[derive(Clone, Copy)]
+pub(crate) enum Scope {
+    /// Only the requirements of the calls it makes.
+    Calls,
+    /// The constructs this engine is meant for, and otherwise just the calls.
+    Auto,
+    /// The whole body, whatever it contains.
+    Whole,
+}
+
 pub(crate) fn verify<'a>(
     qname: &'a str,
     sig: &'a FnSig,
@@ -405,10 +465,11 @@ pub(crate) fn verify<'a>(
     callees: &'a Callees<'a>,
     hash: &'a str,
     policy: &'a VerifierPolicy,
-    only_calls: bool,
+    scope: Scope,
 ) -> Option<Vec<ObligationResult>> {
+    let only_calls = matches!(scope, Scope::Calls);
     let has_ens = !only_calls && sig.contracts.iter().any(|c| c.kind == ContractKind::Ens);
-    let full = !only_calls && exec::applies(sig, decl, callees);
+    let full = matches!(scope, Scope::Whole) || !only_calls && exec::applies(sig, decl, callees);
     let whole = (decl.body.stmts.as_slice(), decl.body.tail.as_deref());
     let calls = call_prefix(decl, callees);
     let (stmts, tail) = if full {
@@ -446,17 +507,40 @@ pub(crate) fn verify<'a>(
         checking_fact: false,
         has_ens,
         runtime_bounds,
+        // A call with a requirement has to be modeled. So does a bound in a contract.
+        lenient: runtime_bounds && calls.is_none(),
+        abandoned: false,
+        in_range: BTreeSet::new(),
+        blocked: None,
         spec: 0,
+        site: None,
     };
     if engine.start(sig, stmts, tail).is_none() {
+        if engine.lenient {
+            return Some(engine.without_model(sig));
+        }
+        let (span, reason) = match engine.blocked.take() {
+            Some((span, text)) => (span, format!(": no model for `{text}`")),
+            None => (decl.sig.span, String::new()),
+        };
         engine.obligations.push(ObligationResult {
             code: "V0402",
             kind: "unsupported_obligation",
-            message: format!("Could not extract a bounded integer VC for {qname}"),
-            span: decl.sig.span,
+            message: format!("Could not extract a bounded integer VC for {qname}{reason}"),
+            span,
             contract_span: None,
             status: unknown("unsupported expression or symbolic path budget exhausted"),
         });
+    }
+    if runtime_bounds {
+        for ob in &mut engine.obligations {
+            if ob.kind == "index_bounds"
+                && matches!(ob.status, ProofStatus::Unknown { .. })
+                && engine.in_range.contains(&(ob.span.start, ob.span.end))
+            {
+                terms::check_at_runtime(ob, qname);
+            }
+        }
     }
     Some(engine.obligations)
 }

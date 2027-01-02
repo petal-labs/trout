@@ -66,6 +66,82 @@ fn test_account_and_generics() {
 }
 ```
 
+## Choosing code at run time
+
+You can pass a function to another function, but you can't store one in a struct or a list. To keep a table of commands, describe what they have in common in a `spec`, and store each one as a `Box[dyn Spec]`:
+
+```trout
+pub spec Command {
+    fn run(self, n: i64) -> i64
+}
+
+pub struct Scale {
+    pub by: i64,
+}
+
+pub struct Add {
+    pub by: i64,
+}
+
+impl Command for Scale {
+    pub fn run(self, n: i64) -> i64 {
+        n *| self.by
+    }
+}
+
+impl Command for Add {
+    pub fn run(self, n: i64) -> i64 {
+        n +| self.by
+    }
+}
+
+@test
+fn test_command_table() {
+    pool p = StackPool::fixed(256)
+    let double = p.alloc_box[dyn Command](Scale { by: 2 })
+    let add = p.alloc_box[dyn Command](Add { by: 5 })
+    let table: Slice[Box[dyn Command]] = [double, add]
+    assert_eq(table[0].run(10), 20)
+    assert_eq(table[1].run(10), 15)
+}
+```
+
+If the type is known when you compile, use a type parameter instead. It also reaches functions without `self`, such as `A::default_size()` below:
+
+```trout
+pub spec Sized {
+    fn default_size() -> i64
+}
+
+pub struct Small {
+}
+
+pub struct Large {
+}
+
+impl Sized for Small {
+    pub fn default_size() -> i64 {
+        16
+    }
+}
+
+impl Sized for Large {
+    pub fn default_size() -> i64 {
+        4096
+    }
+}
+
+pub fn pages[A: Sized](count: i64) -> i64 {
+    A::default_size() *| count
+}
+
+@test
+fn test_type_parameter() {
+    assert_eq(pages[Small](2), 32)
+    assert_eq(pages[Large](2), 8192)
+}
+```
+
 ## Explicit Overflow Arithmetic
 
 Default `+`, `-`, and `*` require overflow freedom. When wrapping, saturating, or checked behavior is intended, spell the overflow mode explicitly:

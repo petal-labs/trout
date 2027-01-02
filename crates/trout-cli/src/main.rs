@@ -408,6 +408,77 @@ fn load_analysis_db(
     Ok(db)
 }
 
+fn print_diagnostics(db: &TroutDb, diagnostics: &[trout_check::CheckDiagnostic]) {
+    for d in diagnostics {
+        eprintln!("{} [{}] {}: {}", d.severity, d.code, d.symbol, d.message);
+        if let Some(location) = trout_lsp::diagnostic_location(db, d) {
+            eprintln!("  --> {location}");
+        }
+    }
+}
+
+/// Where an obligation of `report` is, as `path:line:col`. An obligation that points into
+/// another function, such as a spec's contract, is shown at the report's own function.
+fn obligation_location(
+    db: &TroutDb,
+    files: &[trout_syntax::SourceFile],
+    report: &VerificationReport,
+    span: trout_syntax::Span,
+) -> Option<String> {
+    use trout_syntax::ast::{ImplMemberKind, TopItemKind};
+    let (file, item, signature) = files.iter().enumerate().find_map(|(i, f)| {
+        let package = f.package_id.as_deref().unwrap_or("");
+        f.items
+            .iter()
+            .filter(|_| package == report.package)
+            .find_map(|item| match &item.kind {
+                TopItemKind::Fn(f) if f.sig.name == report.symbol => {
+                    Some((i, item.span, f.sig.span))
+                }
+                TopItemKind::Impl(imp) => imp.members.iter().find_map(|m| match &m.kind {
+                    ImplMemberKind::Fn(f)
+                        if trout_check::callable_keys::member_symbol(imp, &f.sig.name)
+                            == report.symbol =>
+                    {
+                        Some((i, m.span, f.sig.span))
+                    }
+                    _ => None,
+                }),
+                _ => None,
+            })
+    })?;
+    let inside = item.start <= span.start && span.end <= item.end;
+    db.location(file, if inside { span } else { signature })
+}
+
+fn print_unproven(db: &TroutDb, files: &[trout_syntax::SourceFile], r: &VerificationReport) {
+    for ob in r.obligations.iter().filter(|o| !o.status.is_proven()) {
+        eprintln!("  [{}] {}: {}", ob.code, ob.kind, ob.message);
+        if let Some(location) = obligation_location(db, files, r, ob.span) {
+            eprintln!("  --> {location}");
+        }
+    }
+}
+
+/// Reports the first function without a proof. `refusal` says what does not happen then.
+fn refuse_unproven(
+    db: &TroutDb,
+    files: &[trout_syntax::SourceFile],
+    reports: &[VerificationReport],
+    refusal: &str,
+) -> bool {
+    let Some(r) = reports.iter().find(|r| !r.overall.is_proven()) else {
+        return false;
+    };
+    eprintln!(
+        "error: refusing to {refusal} — `{}` is `{}`",
+        r.symbol,
+        r.overall.tag()
+    );
+    print_unproven(db, files, r);
+    true
+}
+
 fn cmd_check(args: &[String]) -> ExitCode {
     let mut json = false;
     let mut strict = true;
@@ -481,12 +552,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
     } else if diagnostics.is_empty() {
         println!("check passed: 0 diagnostics");
     } else {
-        for d in &diagnostics {
-            eprintln!("{} [{}] {}: {}", d.severity, d.code, d.symbol, d.message);
-            if let Some(location) = trout_lsp::diagnostic_location(&db, d) {
-                eprintln!("  --> {location}");
-            }
-        }
+        print_diagnostics(&db, &diagnostics);
     }
 
     if diagnostics.is_empty() {
@@ -1311,13 +1377,10 @@ fn cmd_verify(args: &[String]) -> ExitCode {
                 format_verify_status(r),
                 r.spec_closure_hash
             );
-            for ob in &r.obligations {
-                if ob.is_runtime_checked() {
-                    println!("  [{}] {}: {}", ob.code, ob.kind, ob.message);
-                } else if !ob.status.is_proven() {
-                    eprintln!("  [{}] {}: {}", ob.code, ob.kind, ob.message);
-                }
+            for ob in r.obligations.iter().filter(|o| o.is_runtime_checked()) {
+                println!("  [{}] {}: {}", ob.code, ob.kind, ob.message);
             }
+            print_unproven(&db, &files, r);
         }
         println!("{}", format_verify_summary(&summary));
         for line in format_package_counts(&package_counts) {
@@ -1528,22 +1591,13 @@ fn cmd_build(args: &[String]) -> ExitCode {
         strict_verify: !allow_unverified,
     });
     if !checked.diagnostics.is_empty() {
-        for d in &checked.diagnostics {
-            eprintln!("error [{}] {}: {}", d.code, d.symbol, d.message);
-        }
+        print_diagnostics(&db, &checked.diagnostics);
         return ExitCode::FAILURE;
     }
 
     let reports = verify_with_cache(&files, &mut db);
-    for r in &reports {
-        if !r.overall.is_proven() && !allow_unverified {
-            eprintln!(
-                "error: refusing to emit verified build — `{}` is `{}`",
-                r.symbol,
-                r.overall.tag()
-            );
-            return ExitCode::FAILURE;
-        }
+    if !allow_unverified && refuse_unproven(&db, &files, &reports, "emit verified build") {
+        return ExitCode::FAILURE;
     }
     let proven = mir_proven_map(&reports);
 
@@ -1920,22 +1974,14 @@ fn cmd_run(args: &[String]) -> ExitCode {
         strict_verify: !options.allow_unverified,
     });
     if !checked.diagnostics.is_empty() {
-        for d in &checked.diagnostics {
-            eprintln!("error [{}] {}: {}", d.code, d.symbol, d.message);
-        }
+        print_diagnostics(&db, &checked.diagnostics);
         return ExitCode::FAILURE;
     }
 
     let reports = verify_with_cache(&files, &mut db);
-    for r in &reports {
-        if !r.overall.is_proven() && !options.allow_unverified {
-            eprintln!(
-                "error: refusing to run unverified program — `{}` is `{}`",
-                r.symbol,
-                r.overall.tag()
-            );
-            return ExitCode::FAILURE;
-        }
+    if !options.allow_unverified && refuse_unproven(&db, &files, &reports, "run unverified program")
+    {
+        return ExitCode::FAILURE;
     }
     let proven = mir_proven_map(&reports);
 
@@ -2112,22 +2158,13 @@ fn cmd_test(args: &[String]) -> ExitCode {
         strict_verify: !options.allow_unverified,
     });
     if !checked.diagnostics.is_empty() {
-        for d in &checked.diagnostics {
-            eprintln!("error [{}] {}: {}", d.code, d.symbol, d.message);
-        }
+        print_diagnostics(&db, &checked.diagnostics);
         return ExitCode::FAILURE;
     }
 
     let reports = verify_with_cache(&files, &mut db);
-    for r in &reports {
-        if !r.overall.is_proven() && !options.allow_unverified {
-            eprintln!(
-                "error: refusing to run tests — `{}` is `{}`",
-                r.symbol,
-                r.overall.tag()
-            );
-            return ExitCode::FAILURE;
-        }
+    if !options.allow_unverified && refuse_unproven(&db, &files, &reports, "run tests") {
+        return ExitCode::FAILURE;
     }
     let proven = mir_proven_map(&reports);
 

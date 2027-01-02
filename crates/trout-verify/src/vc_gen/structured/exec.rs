@@ -1,3 +1,4 @@
+use super::opaque::{Scan, forget};
 use super::*;
 
 pub(super) fn visit_block(block: &Block, f: &mut impl FnMut(&Expr)) {
@@ -113,9 +114,15 @@ fn matches_callee(
                     .and_then(|base| callees.direct(&format!("{base}::{name}")))
                     .is_some_and(&check)
         }
-        _ => direct_call_name(target)
-            .and_then(|name| callees.get(&name).or_else(|| callees.method(&name)))
-            .is_some_and(check),
+        _ => direct_call_name(target).is_some_and(|name| {
+            match callees.get(&name).or_else(|| callees.method(&name)) {
+                Some(f) => check(f),
+                // `A::make`, where `A` is a type parameter.
+                None => name
+                    .rsplit_once("::")
+                    .is_some_and(|(_, member)| callees.spec_statics(member).any(check)),
+            }
+        }),
     }
 }
 
@@ -369,91 +376,19 @@ impl Engine<'_> {
         let mut locals = BTreeSet::new();
         for st in stmts {
             let mut out = vec![];
-            for mut s in paths {
+            for s in paths {
                 if !matches!(s.control, Control::Next) {
                     out.push(s);
                     continue;
                 }
-                match &st.kind {
-                    StmtKind::Expr(e) => out.extend(self.step(s, e, false)?),
-                    StmtKind::Pool { name, value } => {
-                        let ExprKind::Call { callee, args } = &value.kind else {
-                            return None;
-                        };
-                        if !matches!(&callee.kind, ExprKind::Path(p) if matches!(p.display_str().as_str(), "StackPool::fixed" | "StackPool::virtual"))
-                        {
-                            return None;
-                        }
-                        let [cap] = args.as_slice() else {
-                            return None;
-                        };
-                        let available = self.eval(&mut s, &cap.expr)?;
-                        if s.pools.insert(name.clone(), available).is_some() {
-                            return None;
-                        }
-                        locals.insert(name.clone());
-                        out.push(s);
-                    }
-                    StmtKind::Let {
-                        pattern, value, ty, ..
-                    } => {
-                        if let Pattern::Ident(n, _) | Pattern::MutIdent(n, _) = pattern {
-                            // Shadowing needs a distinct lexical environment on this path.
-                            if s.env.contains_key(n) {
-                                return None;
-                            }
-                            let inferred = ty
-                                .as_ref()
-                                .and_then(|t| match &t.kind {
-                                    TypeKind::Named { path, .. } => {
-                                        Some(path.owner_key().into_owned())
-                                    }
-                                    _ => None,
-                                })
-                                .or_else(|| self.operand_type(&s, value));
-                            let v = self.binding(&mut s, n, value)?;
-                            if let Some(t) = inferred {
-                                s.types.insert(n.clone(), t);
-                            }
-                            s.env.insert(n.clone(), v);
-                            locals.insert(n.clone());
-                        } else if matches!(pattern, Pattern::Wildcard(_)) {
-                            self.discard(&mut s, value)?;
-                        } else {
-                            return None;
-                        }
-                        out.push(s);
-                    }
-                    StmtKind::Assign { target, op, value } => {
-                        let rhs = self.eval(&mut s, value)?;
-                        if let ExprKind::Bracket { target: array, .. } = &target.kind {
-                            self.linear(&mut s, target)?;
-                            let _ = expr_place_key(array)?;
-                            self.havoc_arrays(&mut s);
-                        } else {
-                            let name = expr_place_key(target)?;
-                            let v = match op {
-                                AssignOp::Eq => rhs,
-                                AssignOp::PlusEq => self.linear(&mut s, target)?.add(&rhs)?,
-                                AssignOp::MinusEq => self.linear(&mut s, target)?.sub(&rhs)?,
-                                AssignOp::StarEq => self.linear(&mut s, target)?.mul(&rhs)?,
-                                _ => return None,
-                            };
-                            if *op != AssignOp::Eq {
-                                self.check_machine_range(&s, &v, target, target.span)?;
-                            }
-                            let prefix = format!("{name}.");
-                            s.env.retain(|key, _| !key.starts_with(&prefix));
-                            if s.arrays.contains_key(&name) || s.callbacks.contains_key(&name) {
-                                return None;
-                            }
-                            s.env.insert(name, v);
-                        }
-                        out.push(s);
-                    }
+                let attempt = self.attempt(&s);
+                match self.statement(s, st, &mut locals) {
+                    Some(next) => out.extend(next),
+                    None => out.extend(self.skip(attempt, Scan::statement(st))?),
                 }
             }
             if out.len() > MAX_PATHS {
+                self.note(st.span, || "too many paths".into());
                 return None;
             }
             paths = out;
@@ -461,7 +396,11 @@ impl Engine<'_> {
         if let Some(t) = tail {
             let mut out = vec![];
             for s in paths {
-                out.extend(self.step(s, t, returns)?);
+                let attempt = self.attempt(&s);
+                match self.step(s, t, returns) {
+                    Some(next) => out.extend(next),
+                    None => out.extend(self.skip(attempt, Scan::expr(t))?),
+                }
             }
             paths = out;
         }
@@ -478,6 +417,93 @@ impl Engine<'_> {
             }
         }
         Some(paths)
+    }
+
+    fn statement(
+        &mut self,
+        mut s: State,
+        st: &Stmt,
+        locals: &mut BTreeSet<String>,
+    ) -> Option<Vec<State>> {
+        let mut out = vec![];
+        match &st.kind {
+            StmtKind::Expr(e) => out.extend(self.step(s, e, false)?),
+            StmtKind::Pool { name, value } => {
+                let ExprKind::Call { callee, args } = &value.kind else {
+                    return None;
+                };
+                if !matches!(&callee.kind, ExprKind::Path(p) if matches!(p.display_str().as_str(), "StackPool::fixed" | "StackPool::virtual"))
+                {
+                    return None;
+                }
+                let [cap] = args.as_slice() else {
+                    return None;
+                };
+                let available = self.eval(&mut s, &cap.expr)?;
+                if s.pools.insert(name.clone(), available).is_some() {
+                    return None;
+                }
+                locals.insert(name.clone());
+                out.push(s);
+            }
+            StmtKind::Let {
+                pattern, value, ty, ..
+            } => {
+                if let Pattern::Ident(n, _) | Pattern::MutIdent(n, _) = pattern {
+                    // Shadowing needs a distinct lexical environment on this path.
+                    if s.env.contains_key(n) {
+                        self.note(st.span, || format!("shadowed name {n}"));
+                        return None;
+                    }
+                    let inferred = ty
+                        .as_ref()
+                        .and_then(|t| match &t.kind {
+                            TypeKind::Named { path, .. } => Some(path.owner_key().into_owned()),
+                            _ => None,
+                        })
+                        .or_else(|| self.operand_type(&s, value));
+                    let v = self.binding(&mut s, n, value)?;
+                    if let Some(t) = inferred {
+                        s.types.insert(n.clone(), t);
+                    }
+                    s.env.insert(n.clone(), v);
+                    locals.insert(n.clone());
+                } else if matches!(pattern, Pattern::Wildcard(_)) {
+                    self.discard(&mut s, value)?;
+                } else {
+                    return None;
+                }
+                out.push(s);
+            }
+            StmtKind::Assign { target, op, value } => {
+                let rhs = self.eval(&mut s, value)?;
+                if let ExprKind::Bracket { target: array, .. } = &target.kind {
+                    self.linear(&mut s, target)?;
+                    let _ = expr_place_key(array)?;
+                    self.havoc_arrays(&mut s);
+                } else {
+                    let name = expr_place_key(target)?;
+                    let v = match op {
+                        AssignOp::Eq => rhs,
+                        AssignOp::PlusEq => self.linear(&mut s, target)?.add(&rhs)?,
+                        AssignOp::MinusEq => self.linear(&mut s, target)?.sub(&rhs)?,
+                        AssignOp::StarEq => self.linear(&mut s, target)?.mul(&rhs)?,
+                        _ => return None,
+                    };
+                    if *op != AssignOp::Eq {
+                        self.check_machine_range(&s, &v, target, target.span)?;
+                    }
+                    let prefix = format!("{name}.");
+                    s.env.retain(|key, _| !key.starts_with(&prefix));
+                    if s.arrays.contains_key(&name) || s.callbacks.contains_key(&name) {
+                        return None;
+                    }
+                    s.env.insert(name, v);
+                }
+                out.push(s);
+            }
+        }
+        Some(out)
     }
 
     pub(super) fn binding(&mut self, s: &mut State, name: &str, value: &Expr) -> Option<LinExpr> {
@@ -513,8 +539,13 @@ impl Engine<'_> {
             value
         };
         if let ExprKind::Closure { body, .. } = &inner.kind {
-            // The closure's invocation environment is not modeled here.
-            if contains_required_call(body, self.callees, &BTreeSet::new()) {
+            // The closure's invocation environment is not modeled here, so a call must not
+            // change anything outside it.
+            if contains_required_call(body, self.callees, &BTreeSet::new())
+                || Scan::expr(inner).changes_outside()
+            {
+                self.note(inner.span, || super::terms::spelled(inner));
+                self.abandoned = true;
                 return None;
             }
             s.types.insert(name.into(), "closure".into());
@@ -621,10 +652,25 @@ impl Engine<'_> {
             ExprKind::Match { scrutinee, arms } => {
                 let value = self.eval(&mut s, scrutinee)?;
                 let mut out = Vec::new();
+                let mut opaque_arm = false;
                 for arm in arms {
                     let n = match &arm.pattern {
                         Pattern::IntLit(n, _) => n.replace('_', "").parse::<i128>().ok()?,
                         Pattern::BoolLit(b, _) => i128::from(*b),
+                        pattern if self.is_lenient() => {
+                            opaque_arm = true;
+                            let mut names = BTreeSet::new();
+                            super::opaque::pattern_names(pattern, &mut names);
+                            let mut taken = s.clone();
+                            forget(&mut taken, &names);
+                            let mut next = self.step(taken, &arm.body, returns)?;
+                            next.iter_mut().for_each(|s| forget(s, &names));
+                            out.extend(next);
+                            if out.len() > MAX_PATHS {
+                                return None;
+                            }
+                            continue;
+                        }
                         Pattern::Wildcard(_) => {
                             out.extend(self.step(s, &arm.body, returns)?);
                             return (out.len() <= MAX_PATHS).then_some(out);
@@ -640,6 +686,9 @@ impl Engine<'_> {
                     }
                     // Only paths missed by earlier arms reach the next pattern.
                     assume(&mut s, &either(lt(&value, &lit)?, lt(&lit, &value)?)?)?;
+                }
+                if opaque_arm {
+                    return Some(out);
                 }
                 // An uncovered case must never silently disappear.
                 self.prove(&s, &vec![], "match_exhaustive", e.span)?;
@@ -915,42 +964,24 @@ impl Engine<'_> {
     }
 }
 
+/// Every place that running `b` can assign, in any expression or closure inside it.
 fn modifications(b: &Block, keys: &mut BTreeSet<String>) -> Option<()> {
-    fn walk(e: &Expr, keys: &mut BTreeSet<String>) -> Option<()> {
-        match &e.kind {
-            ExprKind::For { body, .. } | ExprKind::While { body, .. } | ExprKind::Block(body) => {
-                modifications(body, keys)?
-            }
-            ExprKind::If {
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                modifications(then_branch, keys)?;
-                if let Some(b) = else_branch {
-                    walk(b, keys)?;
+    let mut known = true;
+    super::opaque::statements(b, &mut |st| match &st.kind {
+        StmtKind::Assign { target, .. } => {
+            let base = match &target.kind {
+                ExprKind::Bracket { target, .. } => target.as_ref(),
+                _ => target,
+            };
+            match expr_place_key(base) {
+                Some(key) => {
+                    keys.insert(key);
                 }
+                None => known = false,
             }
-            _ => {}
         }
-        Some(())
-    }
-    for st in &b.stmts {
-        match &st.kind {
-            StmtKind::Assign { target, value, .. } => {
-                let base = match &target.kind {
-                    ExprKind::Bracket { target, .. } => target.as_ref(),
-                    _ => target,
-                };
-                keys.insert(expr_place_key(base)?);
-                walk(value, keys)?;
-            }
-            StmtKind::Let { value, .. } | StmtKind::Expr(value) => walk(value, keys)?,
-            _ => return None,
-        }
-    }
-    if let Some(t) = &b.tail {
-        walk(t, keys)?;
-    }
-    Some(())
+        StmtKind::Pool { .. } => known = false,
+        _ => {}
+    });
+    known.then_some(())
 }

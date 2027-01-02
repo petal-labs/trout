@@ -1,4 +1,4 @@
-//! `trusted extern` signature checking (`E0327`, `E0216`): invalid ABI strings, signatures
+//! `trusted extern` signature checking (`E0328`, `E0216`): invalid ABI strings, signatures
 //! and calls fail in `trout check` rather than in lowering or code generation.
 
 use trout_check::{CheckOptions, TargetProfile, check_extern_target, check_workspace};
@@ -40,7 +40,7 @@ fn a_valid_signature_and_call_pass() {
 fn unknown_abi_is_refused() {
     assert_refused(
         "trusted extern \"bogus\" {\n    fn f() ! FFI\n}\n",
-        "E0327",
+        "E0328",
         "unsupported ABI \"bogus\"",
     );
 }
@@ -61,7 +61,7 @@ fn unsupported_signature_shapes_are_refused_even_when_unused() {
     ] {
         assert_refused(
             &format!("trusted extern \"C\" {{\n    {decl}\n}}\n"),
-            "E0327",
+            "E0328",
             needle,
         );
     }
@@ -121,7 +121,7 @@ fn two_packages_may_bind_one_c_symbol_when_they_agree() {
     assert!(
         diags
             .iter()
-            .any(|(c, m)| *c == "E0327" && m.contains("conflicting signatures")),
+            .any(|(c, m)| *c == "E0328" && m.contains("conflicting signatures")),
         "{diags:?}"
     );
 }
@@ -210,7 +210,7 @@ fn guards_outside_the_runtime_subset_are_refused() {
     let decl = |g: &str| {
         format!("trusted extern \"C\" {{\n    fn f(x: i64) -> i64 ! FFI\n      {g}\n}}\n")
     };
-    assert_refused(&decl("req nope > 0"), "E0327", "unknown name `nope`");
+    assert_refused(&decl("req nope > 0"), "E0328", "unknown name `nope`");
     assert_refused(&decl("ens ret == old(x)"), "V0302", "old");
     assert_refused(
         &decl("ens forall i in 0..3 => ret > i"),
