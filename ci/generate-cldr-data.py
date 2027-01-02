@@ -40,7 +40,7 @@ FEATURE_BITS = {
     "collation": 64,    # CAP_COLLATION
     "casing": 128,      # CAP_CASE_MAPPING
 }
-DEFAULT_FEATURES = ("plurals", "decimals", "currency", "dates")
+DEFAULT_FEATURES = ("plurals", "decimals", "currency", "dates", "collation", "casing")
 
 
 def fnv1a64(data: bytes) -> str:

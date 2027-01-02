@@ -8,6 +8,8 @@
 //   OS locale calls, and zero runtime network access.
 // - Rejects missing, truncated, corrupted, invalid-version, and unsupported-feature data
 //   deterministically with typed `I18nError` and zero partial state.
+use std::i18n::collation
+
 use std::i18n::provider
 
 use std::i18n::tag
@@ -1379,11 +1381,14 @@ impl provider::LocaleProvider for NativeProvider {
     }
 
     pub fn compare_strings(self, locale: Str, left: Str, right: Str, options: provider::CollationOptions) -> Result[slice::Ordering, provider::I18nError] {
-        let _ = locale
-        let _ = left
-        let _ = right
-        let _ = options
-        Err(provider::UnsupportedFeature)
+        if self.disabled || (self.enabled_flags & provider::CAP_COLLATION) == 0 {
+            return Err(provider::UnsupportedFeature)
+        }
+        let rec = match find_locale_record(self.bundle, locale) {
+            Some(r) => r,
+            None => return Err(provider::UnsupportedLocale),
+        }
+        collation::compare_strings_with_profile(self.contract, self.bundle.cldr_version, self.bundle.unicode_version, rec.locale, rec.collation_profile, left, right, options)
     }
 
     pub fn select_message(self, mut p: @stack, request: provider::MessageRequest, args: Slice[provider::MessageArg]) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
@@ -2291,4 +2296,95 @@ pub fn format_zoned_date(prov: NativeProvider, mut p: @stack, locale: Str, input
         }
     }
     render_date_plan(mut p, prov.bundle, plan, input.time_zone, zi, options)
+}
+
+// --- N05: Locale-Aware Case Conversion & Keyed Collation (#305) ---
+fn resolve_case_profile(prov: NativeProvider, locale: Str) -> Result[Str, provider::I18nError] {
+    if prov.disabled || (prov.enabled_flags & provider::CAP_CASE_MAPPING) == 0 {
+        return Err(provider::UnsupportedFeature)
+    }
+    let rec = match find_locale_record(prov.bundle, locale) {
+        Some(r) => r,
+        None => return Err(provider::UnsupportedLocale),
+    }
+    Ok(rec.case_profile)
+}
+
+fn resolve_collation_record(prov: NativeProvider, locale: Str) -> Result[NativeLocaleRecord, provider::I18nError] {
+    if prov.disabled || (prov.enabled_flags & provider::CAP_COLLATION) == 0 {
+        return Err(provider::UnsupportedFeature)
+    }
+    match find_locale_record(prov.bundle, locale) {
+        Some(r) => Ok(r),
+        None => Err(provider::UnsupportedLocale),
+    }
+}
+
+/// Measures the exact UTF-8 byte length of locale-aware lowercase conversion.
+pub fn measure_lowercase_locale(prov: NativeProvider, locale: Str, s: Str) -> Result[i64, provider::I18nError] {
+    let prof = resolve_case_profile(prov, locale)?
+    collation::measure_lowercase_with_profile(prof, s)
+}
+
+/// Writes locale-aware lowercase conversion into caller-owned `dst` (Turkish `İ`/`I` + `I\u{0307}`, Greek `Final_Sigma`, Unicode expansions).
+pub fn to_lowercase_locale_into(prov: NativeProvider, locale: Str, s: Str, mut dst: Bytes) -> Result[i64, provider::I18nError] {
+    let prof = resolve_case_profile(prov, locale)?
+    collation::to_lowercase_into_with_profile(prof, s, mut dst)
+}
+
+/// Allocates and returns locale-aware lowercase conversion in caller pool `p`.
+pub fn to_lowercase_locale(prov: NativeProvider, mut p: @stack, locale: Str, s: Str) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
+    let prof = resolve_case_profile(prov, locale)?
+    collation::to_lowercase_with_profile(mut p, prof, s)
+}
+
+/// Measures the exact UTF-8 byte length of locale-aware uppercase conversion.
+pub fn measure_uppercase_locale(prov: NativeProvider, locale: Str, s: Str) -> Result[i64, provider::I18nError] {
+    let prof = resolve_case_profile(prov, locale)?
+    collation::measure_uppercase_with_profile(prof, s)
+}
+
+/// Writes locale-aware uppercase conversion into caller-owned `dst` (Turkish `i` -> `İ`, `ı` -> `I`, `ß` -> `SS`, `ﬁ` -> `FI`).
+pub fn to_uppercase_locale_into(prov: NativeProvider, locale: Str, s: Str, mut dst: Bytes) -> Result[i64, provider::I18nError] {
+    let prof = resolve_case_profile(prov, locale)?
+    collation::to_uppercase_into_with_profile(prof, s, mut dst)
+}
+
+/// Allocates and returns locale-aware uppercase conversion in caller pool `p`.
+pub fn to_uppercase_locale(prov: NativeProvider, mut p: @stack, locale: Str, s: Str) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
+    let prof = resolve_case_profile(prov, locale)?
+    collation::to_uppercase_with_profile(mut p, prof, s)
+}
+
+/// Measures the exact byte length of the collation sort key for `s` under `(locale, options)`.
+pub fn measure_sort_key(prov: NativeProvider, locale: Str, s: Str, options: provider::CollationOptions) -> Result[i64, provider::I18nError] {
+    let rec = resolve_collation_record(prov, locale)?
+    collation::measure_sort_key_with_profile(prov.contract, rec.collation_profile, s, options)
+}
+
+/// Writes collation sort key bytes directly into caller-owned `dst` and returns `(identity, bytes_written)`.
+pub fn write_sort_key_into(prov: NativeProvider, locale: Str, s: Str, options: provider::CollationOptions, mut dst: Bytes) -> Result[(collation::SortKeyIdentity, i64), provider::I18nError] {
+    let rec = resolve_collation_record(prov, locale)?
+    collation::write_sort_key_into_with_profile(prov.contract, prov.bundle.cldr_version, prov.bundle.unicode_version, rec.locale, rec.collation_profile, s, options, mut dst)
+}
+
+/// Builds an exact-fit `collation::SortKey` in caller pool `p` embedding locale, options, and CLDR/Unicode versions.
+pub fn build_sort_key(prov: NativeProvider, mut p: @stack, locale: Str, s: Str, options: provider::CollationOptions) -> Result[collation::SortKey, provider::I18nError] @p ! Alloc(p) {
+    let rec = resolve_collation_record(prov, locale)?
+    collation::build_sort_key_with_profile(mut p, prov.contract, prov.bundle.cldr_version, prov.bundle.unicode_version, rec.locale, rec.collation_profile, s, options)
+}
+
+/// Direct locale-aware comparison with deterministic UTF-8 tie-breaking on collation-equal strings.
+pub fn compare_strings_deterministic(prov: NativeProvider, locale: Str, left: Str, right: Str, options: provider::CollationOptions) -> Result[slice::Ordering, provider::I18nError] {
+    let rec = resolve_collation_record(prov, locale)?
+    collation::compare_strings_deterministic_with_profile(prov.contract, prov.bundle.cldr_version, prov.bundle.unicode_version, rec.locale, rec.collation_profile, left, right, options)
+}
+
+/// Returns true iff `left` and `right` are equivalent under `(locale, options)` collation.
+pub fn equals_under_collation(prov: NativeProvider, locale: Str, left: Str, right: Str, options: provider::CollationOptions) -> Result[bool, provider::I18nError] {
+    let ord = prov.compare_strings(locale, left, right, options)?
+    Ok(match ord {
+        slice::Equal => true,
+        _ => false,
+    })
 }
