@@ -1,0 +1,23 @@
+{
+  "locale": "fr-FR",
+  "messages": {
+    "greeting.simple": {
+      "text": "Bonjour {{literal}}"
+    },
+    "welcome.title": {
+      "text": "Bienvenue, {name} !"
+    },
+    "cart.items": {
+      "plural": {
+        "selector": "count",
+        "cases": {
+          "one": "{count} article ({total})",
+          "other": "{count} articles ({total})"
+        }
+      }
+    },
+    "optional.banner": {
+      "text": "Livraison gratuite"
+    }
+  }
+}

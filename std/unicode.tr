@@ -2,6 +2,34 @@ use std::text
 
 use std::unicode::tables
 
+pub use std::unicode::norm::{
+    DEFAULT_MAX_OUTPUT_BYTES,
+    DEFAULT_MAX_SEGMENT_SCALARS,
+    MAX_DECOMP_STACK,
+    NormError,
+    NormForm,
+    NormLimits,
+    QuickCheck,
+    combining_class,
+    default_norm_limits,
+    is_composition_excluded,
+    is_nfc,
+    is_nfd,
+    is_nfkc,
+    is_nfkd,
+    is_normalized,
+    is_normalized_with,
+    nfc,
+    nfd,
+    nfkc,
+    nfkd,
+    normalization_source_sha256,
+    normalize,
+    normalize_with,
+    quick_check,
+    quick_check_char,
+}
+
 /// Version of the Unicode Character Database used by all operations in this module.
 pub fn version() -> Str {
     tables::version()
@@ -623,4 +651,184 @@ fn grapheme_cursors_and_terminal_columns() {
         None => true,
         _ => false,
     })
+}
+
+@test
+fn normalization_forms_blocked_composition_hangul_and_idempotence() {
+    pool out = StackPool::fixed(8192)
+    pool scratch = StackPool::fixed(8192)
+    // Empty input allocates nothing and is normalized in all four forms.
+    assert(is_nfc("") && is_nfd("") && is_nfkc("") && is_nfkd(""))
+    pool zero_out = StackPool::fixed(0)
+    pool zero_scratch = StackPool::fixed(0)
+    assert(match nfc(mut zero_out, mut zero_scratch, "") {
+        Ok(s) => s.len == 0,
+        Err(_) => false,
+    })
+    assert(match nfkd(mut zero_out, mut zero_scratch, "") {
+        Ok(s) => s.len == 0,
+        Err(_) => false,
+    })
+    // Canonical vs compatibility differences: ligature U+FB01 ("ﬁ") and superscript U+00B2 ("²").
+    let lig = "ﬁ²"
+    assert(is_nfc(lig) && is_nfd(lig))
+    assert(!is_nfkc(lig) && !is_nfkd(lig))
+    assert_eq(match nfc(mut out, mut scratch, lig) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "ﬁ²")
+    assert_eq(match nfkc(mut out, mut scratch, lig) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "fi2")
+    assert_eq(match nfkd(mut out, mut scratch, lig) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "fi2")
+    // Decomposed Latin accents + canonical ordering (ccc=220 dot below before ccc=230 acute above).
+    let raw_accent = "e\u{0301}\u{0323}"
+    let nfd_accent = match nfd(mut out, mut scratch, raw_accent) {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+    assert_eq(nfd_accent, "e\u{0323}\u{0301}")
+    let nfc_accent = match nfc(mut out, mut scratch, raw_accent) {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+    assert_eq(nfc_accent, "\u{1EB9}\u{0301}")
+    // Idempotence on all four forms.
+    assert_eq(match nfc(mut out, mut scratch, nfc_accent) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, nfc_accent)
+    assert_eq(match nfd(mut out, mut scratch, nfd_accent) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, nfd_accent)
+    assert(is_nfc(nfc_accent) && is_nfd(nfd_accent))
+    // Blocked composition (UAX #15 §D105): intervening mark of same ccc=230 blocks acute from composing with 'a'.
+    let blocked = "a\u{0300}\u{0301}"
+    let blocked_nfc = match nfc(mut out, mut scratch, blocked) {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+    // 'a' + grave (ccc=230) composes to U+00E0, while second acute (ccc=230) stays separate (not blocked from 'a' before merge, Wait: 'a'+grave->U+00E0, then U+00E0+acute has no composition).
+    assert_eq(blocked_nfc, "\u{00E0}\u{0301}")
+    // True blocked case: 'a' + U+031B (ccc=216) + U+0301 (ccc=230) composes to U+00E1 + U+031B,
+    // whereas 'a' + U+0304 (ccc=230, composes to U+0101) vs 'e' + U+0306 (ccc=230, composes to U+0115) vs
+    // 'o' + U+0300 (ccc=230) -> U+00F2; test explicit non-composing blocker with ccc=230:
+    // 'a' + U+030A? Wait: U+0345 (ccc=240) after U+0301 (ccc=230), or U+0302 (ccc=230) + U+0301 (ccc=230) on 'q':
+    // Better: 'a' + U+030D (ccc=230, does not compose with 'a') + U+0301 (ccc=230, WOULD compose with 'a' if unblocked!):
+    let true_blocked = "a\u{030D}\u{0301}"
+    assert_eq(match nfc(mut out, mut scratch, true_blocked) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, true_blocked)
+    // Unblocked across lower ccc: 'a' + U+031B (ccc=216) + U+0301 (ccc=230) -> U+00E1 + U+031B!
+    let unblocked = "a\u{031B}\u{0301}"
+    assert_eq(match nfc(mut out, mut scratch, unblocked) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "\u{00E1}\u{031B}")
+    // Algorithmic Hangul LVT composition & decomposition (U+AC01 = U+1100 U+1161 U+11A8).
+    assert_eq(match nfd(mut out, mut scratch, "\u{AC01}") {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "\u{1100}\u{1161}\u{11A8}")
+    assert_eq(match nfc(mut out, mut scratch, "\u{1100}\u{1161}\u{11A8}") {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "\u{AC01}")
+    // Composition exclusion: U+212B (ANGSTROM SIGN) -> U+00C5 (LATIN CAPITAL LETTER A WITH RING ABOVE) in NFC.
+    assert(is_composition_excluded(test_char(8491)))
+    assert_eq(match nfc(mut out, mut scratch, "\u{212B}") {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "\u{00C5}")
+    assert_eq(combining_class(test_char(769)) as i64, 230)
+}
+
+@test
+fn normalization_exact_fit_pools_limits_and_long_combining_run() {
+    // Exact-fit and 1-byte-short output pool (Bytes header 16 + 2 bytes UTF-8 for "é" = 18 bytes).
+    pool scratch = StackPool::fixed(4096)
+    let decomposed = "e\u{0301}"
+    pool exact_out = StackPool::fixed(18)
+    assert_eq(match nfc(mut exact_out, mut scratch, decomposed) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "é")
+    assert_eq(exact_out.remaining(), 0)
+    pool short_out = StackPool::fixed(17)
+    assert(match nfc(mut short_out, mut scratch, decomposed) {
+        Err(std::unicode::norm::OutputPoolFull) => true,
+        _ => false,
+    })
+    // Input is preserved untouched on failure.
+    assert_eq(decomposed, "e\u{0301}")
+    // Explicit byte limit & segment scalar limit enforcement.
+    let tight_bytes = NormLimits { max_output_bytes: 1, max_segment_scalars: 16 }
+    pool big_out = StackPool::fixed(1024)
+    assert(match normalize_with(mut big_out, mut scratch, std::unicode::norm::Nfc, decomposed, tight_bytes) {
+        Err(std::unicode::norm::OutputLimitExceeded) => true,
+        _ => false,
+    })
+    let tight_seg = NormLimits { max_output_bytes: 1024, max_segment_scalars: 1 }
+    assert(match normalize_with(mut big_out, mut scratch, std::unicode::norm::Nfc, decomposed, tight_seg) {
+        Err(std::unicode::norm::SegmentLimitExceeded) => true,
+        _ => false,
+    })
+    // Tiny scratch pool fails cleanly with ScratchPoolFull without touching output pool.
+    pool tiny_scratch = StackPool::fixed(8)
+    let before_out = big_out.remaining()
+    assert(match nfc(mut big_out, mut tiny_scratch, decomposed) {
+        Err(std::unicode::norm::ScratchPoolFull) => true,
+        _ => false,
+    })
+    assert_eq(big_out.remaining(), before_out)
+    // Long combining run (> 16 marks, triggering O(m) counting sort) — never inserts U+034F CGJ!
+    // Build 'a' + 32 marks of ccc=230 (U+030D) + 32 marks of ccc=220 (U+0323) = 65 scalars, 129 UTF-8 bytes.
+    pool run_pool = StackPool::fixed(8192)
+    let mut raw_bytes = match Bytes::try_alloc(mut run_pool, 1 + 64 * 2, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    raw_bytes[0] = 97 as u8
+    for i in 0..32 {
+        // U+030D = 0xCC 0x8D (ccc=230)
+        raw_bytes[1 + i * 2] = 204 as u8
+        raw_bytes[2 + i * 2] = 141 as u8
+    }
+    for i in 0..32 {
+        // U+0323 = 0xCC 0xA3 (ccc=220)
+        raw_bytes[65 + i * 2] = 204 as u8
+        raw_bytes[66 + i * 2] = 163 as u8
+    }
+    let long_run = match Bytes::into_str(move raw_bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    pool run_scratch = StackPool::fixed(4096)
+    let norm_run = match nfd(mut run_pool, mut run_scratch, long_run) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    // Same exact byte length (no U+034F CGJ inserted!), all 32 ccc=220 marks now precede all 32 ccc=230 marks.
+    assert_eq(norm_run.len, 129)
+    assert_eq(core::octet(norm_run, 0), 97)
+    assert_eq(core::octet(norm_run, 1), 204)
+    assert_eq(core::octet(norm_run, 2), 163)
+    assert_eq(core::octet(norm_run, 65), 204)
+    assert_eq(core::octet(norm_run, 66), 141)
+    assert(is_nfd(norm_run))
 }

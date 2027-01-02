@@ -1,0 +1,554 @@
+{
+  "schema": "trout.i18n.native.collation.vectors.v1",
+  "cldr_version": "48.0",
+  "unicode_version": "17.0.0",
+  "reference_engine": "ICU 78.3 / ECMA-402 CLDR 48.0 + Unicode 17.0.0",
+  "coordinated_with": [
+    "#294",
+    "#296",
+    "#301",
+    "#305",
+    "#306"
+  ],
+  "casing_cases": [
+    {
+      "id": "tr-upper-istanbul",
+      "locale": "tr-TR",
+      "direction": "upper",
+      "input": "istanbul",
+      "expected": "İSTANBUL"
+    },
+    {
+      "id": "tr-upper-isparta-dotless",
+      "locale": "tr-TR",
+      "direction": "upper",
+      "input": "ısparta",
+      "expected": "ISPARTA"
+    },
+    {
+      "id": "tr-lower-istanbul-dotted",
+      "locale": "tr-TR",
+      "direction": "lower",
+      "input": "İSTANBUL",
+      "expected": "istanbul"
+    },
+    {
+      "id": "tr-lower-istanbul-decomposed-dot",
+      "locale": "tr-TR",
+      "direction": "lower",
+      "input": "I\u0307STANBUL",
+      "expected": "istanbul"
+    },
+    {
+      "id": "tr-lower-isparta-dotless",
+      "locale": "tr-TR",
+      "direction": "lower",
+      "input": "ISPARTA",
+      "expected": "ısparta"
+    },
+    {
+      "id": "tr-lower-I",
+      "locale": "tr-TR",
+      "direction": "lower",
+      "input": "I",
+      "expected": "ı"
+    },
+    {
+      "id": "tr-lower-Idot",
+      "locale": "tr-TR",
+      "direction": "lower",
+      "input": "İ",
+      "expected": "i"
+    },
+    {
+      "id": "tr-upper-i",
+      "locale": "tr-TR",
+      "direction": "upper",
+      "input": "i",
+      "expected": "İ"
+    },
+    {
+      "id": "tr-upper-dotless-i",
+      "locale": "tr-TR",
+      "direction": "upper",
+      "input": "ı",
+      "expected": "I"
+    },
+    {
+      "id": "en-upper-istanbul",
+      "locale": "en-US",
+      "direction": "upper",
+      "input": "istanbul",
+      "expected": "ISTANBUL"
+    },
+    {
+      "id": "en-upper-isparta-dotless",
+      "locale": "en-US",
+      "direction": "upper",
+      "input": "ısparta",
+      "expected": "ISPARTA"
+    },
+    {
+      "id": "en-lower-istanbul-dotted-expansion",
+      "locale": "en-US",
+      "direction": "lower",
+      "input": "İSTANBUL",
+      "expected": "i\u0307stanbul"
+    },
+    {
+      "id": "en-lower-isparta",
+      "locale": "en-US",
+      "direction": "lower",
+      "input": "ISPARTA",
+      "expected": "isparta"
+    },
+    {
+      "id": "en-upper-sharp-s-expansion",
+      "locale": "en-US",
+      "direction": "upper",
+      "input": "straße",
+      "expected": "STRASSE"
+    },
+    {
+      "id": "en-upper-fi-ligature-expansion",
+      "locale": "en-US",
+      "direction": "upper",
+      "input": "ﬁle",
+      "expected": "FILE"
+    },
+    {
+      "id": "en-lower-greek-final-sigma",
+      "locale": "en-US",
+      "direction": "lower",
+      "input": "ΟΔΥΣΣΕΥΣ",
+      "expected": "οδυσσευς"
+    },
+    {
+      "id": "en-lower-greek-standalone-sigma",
+      "locale": "en-US",
+      "direction": "lower",
+      "input": "Σ",
+      "expected": "σ"
+    },
+    {
+      "id": "en-lower-greek-final-sigma-before-period",
+      "locale": "en-US",
+      "direction": "lower",
+      "input": "ΟΣ.",
+      "expected": "ος."
+    },
+    {
+      "id": "en-lower-greek-initial-sigma",
+      "locale": "en-US",
+      "direction": "lower",
+      "input": "ΣΑΛΑΤΑ",
+      "expected": "σαλατα"
+    }
+  ],
+  "collation_pair_cases": [
+    {
+      "id": "canon-nfc-nfd-cafe-primary",
+      "locale": "en-US",
+      "strength": "primary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "left": "café",
+      "right": "cafe\u0301",
+      "expected": 0,
+      "icu_check": true
+    },
+    {
+      "id": "canon-nfc-nfd-cafe-tertiary",
+      "locale": "en-US",
+      "strength": "tertiary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "left": "café",
+      "right": "cafe\u0301",
+      "expected": 0,
+      "icu_check": true
+    },
+    {
+      "id": "canon-nfc-nfd-cafe-identical",
+      "locale": "en-US",
+      "strength": "identical",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "left": "café",
+      "right": "cafe\u0301",
+      "expected": 0,
+      "icu_check": false
+    },
+    {
+      "id": "canon-reordered-marks-tertiary",
+      "locale": "en-US",
+      "strength": "tertiary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "left": "a\u0323\u0302",
+      "right": "a\u0302\u0323",
+      "expected": 0,
+      "icu_check": true
+    },
+    {
+      "id": "canon-reordered-marks-identical",
+      "locale": "en-US",
+      "strength": "identical",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "left": "a\u0323\u0302",
+      "right": "a\u0302\u0323",
+      "expected": 0,
+      "icu_check": false
+    },
+    {
+      "id": "canon-turkish-Idot-nfc-nfd",
+      "locale": "tr-TR",
+      "strength": "tertiary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "left": "İ",
+      "right": "I\u0307",
+      "expected": 0,
+      "icu_check": true
+    },
+    {
+      "id": "accent-strength-primary-eq",
+      "locale": "en-US",
+      "strength": "primary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "left": "cafe",
+      "right": "café",
+      "expected": 0,
+      "icu_check": true
+    },
+    {
+      "id": "accent-strength-primary-case-eq",
+      "locale": "en-US",
+      "strength": "primary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "left": "cafe",
+      "right": "CAFE",
+      "expected": 0,
+      "icu_check": true
+    },
+    {
+      "id": "accent-strength-secondary-accent-lt",
+      "locale": "en-US",
+      "strength": "secondary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "left": "cafe",
+      "right": "café",
+      "expected": -1,
+      "icu_check": true
+    },
+    {
+      "id": "accent-strength-secondary-case-eq",
+      "locale": "en-US",
+      "strength": "secondary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "left": "cafe",
+      "right": "CAFE",
+      "expected": 0,
+      "icu_check": true
+    },
+    {
+      "id": "accent-strength-tertiary-case-lt",
+      "locale": "en-US",
+      "strength": "tertiary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "left": "cafe",
+      "right": "CAFE",
+      "expected": -1,
+      "icu_check": true
+    },
+    {
+      "id": "case-first-upper-lt",
+      "locale": "en-US",
+      "strength": "tertiary",
+      "numeric": false,
+      "case_first": "upper",
+      "ignore_punctuation": false,
+      "left": "CAFE",
+      "right": "cafe",
+      "expected": -1,
+      "icu_check": true
+    },
+    {
+      "id": "sharp-s-primary-eq",
+      "locale": "en-US",
+      "strength": "primary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "left": "ss",
+      "right": "ß",
+      "expected": 0,
+      "icu_check": true
+    },
+    {
+      "id": "sharp-s-secondary-lt",
+      "locale": "en-US",
+      "strength": "secondary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "left": "ss",
+      "right": "ß",
+      "expected": -1,
+      "icu_check": true
+    },
+    {
+      "id": "sharp-s-tertiary-SS-lt",
+      "locale": "en-US",
+      "strength": "tertiary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "left": "SS",
+      "right": "ß",
+      "expected": -1,
+      "icu_check": true
+    },
+    {
+      "id": "turkish-dotless-i-primary-lt-dotted-i",
+      "locale": "tr-TR",
+      "strength": "primary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "left": "ı",
+      "right": "i",
+      "expected": -1,
+      "icu_check": true
+    },
+    {
+      "id": "turkish-dotless-i-primary-eq-I",
+      "locale": "tr-TR",
+      "strength": "primary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "left": "ı",
+      "right": "I",
+      "expected": 0,
+      "icu_check": true
+    },
+    {
+      "id": "turkish-dotted-i-primary-eq-Idot",
+      "locale": "tr-TR",
+      "strength": "primary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "left": "i",
+      "right": "İ",
+      "expected": 0,
+      "icu_check": true
+    },
+    {
+      "id": "fr-FR-forward-accents",
+      "locale": "fr-FR",
+      "strength": "tertiary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "left": "coté",
+      "right": "côte",
+      "expected": -1,
+      "icu_check": true
+    },
+    {
+      "id": "fr-CA-backward-accents",
+      "locale": "fr-CA",
+      "strength": "tertiary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "left": "côte",
+      "right": "coté",
+      "expected": -1,
+      "icu_check": true
+    },
+    {
+      "id": "numeric-2-lt-10",
+      "locale": "en-US",
+      "strength": "tertiary",
+      "numeric": true,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "left": "file2",
+      "right": "file10",
+      "expected": -1,
+      "icu_check": true
+    },
+    {
+      "id": "numeric-leading-zero-eq",
+      "locale": "en-US",
+      "strength": "tertiary",
+      "numeric": true,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "left": "file02",
+      "right": "file2",
+      "expected": 0,
+      "icu_check": true
+    },
+    {
+      "id": "shifted-ignore-punctuation-tertiary-eq",
+      "locale": "en-US",
+      "strength": "tertiary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": true,
+      "left": "a-b",
+      "right": "ab",
+      "expected": 0,
+      "icu_check": true
+    },
+    {
+      "id": "shifted-ignore-punctuation-quaternary-lt",
+      "locale": "en-US",
+      "strength": "quaternary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": true,
+      "left": "a-b",
+      "right": "ab",
+      "expected": -1,
+      "icu_check": false
+    },
+    {
+      "id": "ja-dakuten-primary-eq",
+      "locale": "ja-JP",
+      "strength": "primary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "left": "か",
+      "right": "が",
+      "expected": 0,
+      "icu_check": true
+    },
+    {
+      "id": "ja-dakuten-secondary-lt",
+      "locale": "ja-JP",
+      "strength": "secondary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "left": "か",
+      "right": "が",
+      "expected": -1,
+      "icu_check": true
+    }
+  ],
+  "collation_sort_lists": [
+    {
+      "id": "en-US-default-latin",
+      "locale": "en-US",
+      "strength": "tertiary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "expected_order": ["a", "A", "á", "Á", "b", "B", "c", "ch", "d"]
+    },
+    {
+      "id": "en-US-sharp-s-expansion",
+      "locale": "en-US",
+      "strength": "tertiary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "expected_order": ["ss", "sS", "Ss", "SS", "ß"]
+    },
+    {
+      "id": "en-US-case-first-upper",
+      "locale": "en-US",
+      "strength": "tertiary",
+      "numeric": false,
+      "case_first": "upper",
+      "ignore_punctuation": false,
+      "expected_order": ["A", "a", "B", "b", "SS", "ss", "ß"]
+    },
+    {
+      "id": "en-US-numeric-files",
+      "locale": "en-US",
+      "strength": "tertiary",
+      "numeric": true,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "expected_order": ["file1", "file2", "file10", "file20", "file100"]
+    },
+    {
+      "id": "fr-FR-accents-forward",
+      "locale": "fr-FR",
+      "strength": "tertiary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "expected_order": ["cote", "coté", "côte", "côté"]
+    },
+    {
+      "id": "fr-CA-accents-backward",
+      "locale": "fr-CA",
+      "strength": "tertiary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "expected_order": ["cote", "côte", "coté", "côté"]
+    },
+    {
+      "id": "tr-TR-tailored-alphabet",
+      "locale": "tr-TR",
+      "strength": "tertiary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "expected_order": ["c", "ç", "d", "g", "ğ", "h", "ı", "I", "i", "İ", "j", "o", "ö", "p", "s", "ş", "t", "u", "ü", "v"]
+    },
+    {
+      "id": "pl-PL-tailored-alphabet",
+      "locale": "pl-PL",
+      "strength": "tertiary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "expected_order": ["a", "ą", "b", "c", "ć", "d", "e", "ę", "f", "l", "ł", "m", "n", "ń", "o", "ó", "p", "s", "ś", "t", "z", "ź", "ż"]
+    },
+    {
+      "id": "ar-EG-arabic-alphabet",
+      "locale": "ar-EG",
+      "strength": "tertiary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "expected_order": ["أ", "ب", "ت", "ث", "ج", "ح", "خ", "د", "ذ", "ر", "ز", "س", "ش", "ص", "ض", "ط", "ظ", "ع", "غ", "ف", "ق", "ك", "ل", "م", "ن", "ه", "و", "ي"]
+    },
+    {
+      "id": "ja-JP-kana-dakuten",
+      "locale": "ja-JP",
+      "strength": "tertiary",
+      "numeric": false,
+      "case_first": "default",
+      "ignore_punctuation": false,
+      "expected_order": ["あ", "い", "う", "え", "お", "か", "が", "き", "さ", "た", "な", "は", "ま", "や", "ら", "わ"]
+    }
+  ]
+}

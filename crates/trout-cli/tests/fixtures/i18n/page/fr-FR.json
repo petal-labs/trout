@@ -1,0 +1,29 @@
+{
+  "locale": "fr-FR",
+  "messages": {
+    "label.region": {
+      "text": "France"
+    },
+    "label.zone_dst": {
+      "text": "Heure de Paris"
+    },
+    "page.title": {
+      "text": "Commande pour {customer} ({region_label})"
+    },
+    "order.summary": {
+      "plural": {
+        "selector": "count",
+        "cases": {
+          "one": "{count} article — Total : {total}",
+          "other": "{count} articles — Total : {total}"
+        }
+      }
+    },
+    "order.delivery": {
+      "text": "Livraison prévue ({zone_label}) : {ship_at}"
+    },
+    "order.reference": {
+      "text": "Commande n° {order_id}"
+    }
+  }
+}

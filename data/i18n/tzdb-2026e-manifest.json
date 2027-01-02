@@ -1,0 +1,112 @@
+{
+  "schema": "trout.i18n.tzdb.manifest.v1",
+  "bundle_schema": "TRTZ1 v1.0",
+  "tzdb_version": "2026e",
+  "license": "Public Domain (IANA Time Zone Database)",
+  "horizon": {
+    "min_year": 1900,
+    "max_year": 2100,
+    "min_epoch_secs": -2208988800,
+    "max_epoch_secs": 4133980799
+  },
+  "zones": [
+    "Africa/Cairo",
+    "America/Los_Angeles",
+    "America/New_York",
+    "Asia/Kathmandu",
+    "Asia/Tokyo",
+    "Australia/Lord_Howe",
+    "Europe/Istanbul",
+    "Europe/Paris",
+    "Europe/Warsaw",
+    "UTC"
+  ],
+  "aliases": {
+    "Asia/Istanbul": "Europe/Istanbul",
+    "Asia/Katmandu": "Asia/Kathmandu",
+    "Australia/LHI": "Australia/Lord_Howe",
+    "Egypt": "Africa/Cairo",
+    "Etc/UCT": "UTC",
+    "Etc/UTC": "UTC",
+    "Etc/Universal": "UTC",
+    "Etc/Zulu": "UTC",
+    "Japan": "Asia/Tokyo",
+    "Poland": "Europe/Warsaw",
+    "Turkey": "Europe/Istanbul",
+    "UCT": "UTC",
+    "US/Eastern": "America/New_York",
+    "US/Pacific": "America/Los_Angeles",
+    "Universal": "UTC",
+    "Zulu": "UTC"
+  },
+  "zone_count": 10,
+  "alias_count": 16,
+  "transition_count": 1165,
+  "bundle_bytes": 15607,
+  "bundle_fnv1a64": "84503b16946128f5",
+  "bundle_sha256": "f20910047c723d817dc5aba1df8312826d4cdba9b0245b17858da9798ffe0479",
+  "per_zone": {
+    "Africa/Cairo": {
+      "types": 4,
+      "transitions": 157,
+      "posix_rule": "EET-2EEST,M4.5.5/0,M10.5.4/24",
+      "record_bytes": 1997
+    },
+    "America/Los_Angeles": {
+      "types": 5,
+      "transitions": 185,
+      "posix_rule": "PST8PDT,M3.2.0,M11.1.0",
+      "record_bytes": 2361
+    },
+    "America/New_York": {
+      "types": 5,
+      "transitions": 235,
+      "posix_rule": "EST5EDT,M3.2.0,M11.1.0",
+      "record_bytes": 2958
+    },
+    "Asia/Kathmandu": {
+      "types": 3,
+      "transitions": 3,
+      "posix_rule": "<+0545>-5:45",
+      "record_bytes": 112
+    },
+    "Asia/Tokyo": {
+      "types": 3,
+      "transitions": 8,
+      "posix_rule": "JST-9",
+      "record_bytes": 162
+    },
+    "Australia/Lord_Howe": {
+      "types": 4,
+      "transitions": 115,
+      "posix_rule": "<+1030>-10:30<+11>-11,M10.1.0,M4.1.0",
+      "record_bytes": 1509
+    },
+    "Europe/Istanbul": {
+      "types": 9,
+      "transitions": 115,
+      "posix_rule": "<+03>-3",
+      "record_bytes": 1524
+    },
+    "Europe/Paris": {
+      "types": 12,
+      "transitions": 183,
+      "posix_rule": "CET-1CEST,M3.5.0,M10.5.0/3",
+      "record_bytes": 2395
+    },
+    "Europe/Warsaw": {
+      "types": 10,
+      "transitions": 164,
+      "posix_rule": "CET-1CEST,M3.5.0,M10.5.0/3",
+      "record_bytes": 2152
+    },
+    "UTC": {
+      "types": 1,
+      "transitions": 0,
+      "posix_rule": "UTC0",
+      "record_bytes": 27
+    }
+  },
+  "source_file": "data/i18n/tzdb-2026e-subset.json",
+  "source_sha256": "6f621fb18a676d78ec538d27d0f21e239d7434252a6f5030ff0ef6522090010a"
+}

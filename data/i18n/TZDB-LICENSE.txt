@@ -1,0 +1,11 @@
+IANA Time Zone Database (tzdb) Public Domain Notice
+
+This repository's pinned time zone transition and alias data under
+`data/i18n/tzdb-2026e-subset.json` (and generated `std/i18n/tz_data.tr`) is
+derived from the IANA Time Zone Database (release `2026e`).
+
+With few exceptions, all files in the IANA Time Zone Database (including the
+compiled TZif files and `tzdata.zi` source) are in the public domain as
+documented in the upstream tzdb `LICENSE` file:
+https://www.iana.org/time-zones
+https://github.com/eggert/tz/blob/main/LICENSE

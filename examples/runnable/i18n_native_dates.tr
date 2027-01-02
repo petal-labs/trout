@@ -1,0 +1,156 @@
+// Localized Gregorian date and time formatting over N03 time zones (#304 / #294).
+//
+// Demonstrates explicit locale, zone, instant, style, resolved settings,
+// bounded pattern caching, DST overlap offset distinction, date-boundary
+// crossing, and fail-closed rejection of unsupported calendars/zones without
+// touching machine-readable `std::time::format_rfc3339`.
+use std::i18n
+
+use std::i18n::native
+
+use std::i18n::native_data
+
+use std::i18n::provider
+
+use std::i18n::tz
+
+use std::i18n::tz_data
+
+use std::time
+
+fn build_provider() -> Result[native::NativeProvider, i18n::I18nError] {
+    let cldr = native::load_bundle(native_data::default_bundle_raw(), i18n::current_contract_version())?
+    let tzb = match tz::load_bundle(tz_data::default_tz_bundle_raw()) {
+        Ok(b) => b,
+        Err(_) => return Err(provider::MissingData),
+    }
+    native::native_provider_with_tz(cldr, tz::tz_provider(tzb))
+}
+
+@test
+fn native_dates_cover_japanese_french_arabic_leap_day_boundary_overlap_and_cache() {
+    pool p = StackPool::fixed(16384)
+    let prov = match build_provider() {
+        Ok(pr) => pr,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut cache = match native::date_pattern_cache(4) {
+        Ok(c) => c,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    // 1. One UTC instant (2026-07-15T01:30:00Z) crossing a date boundary across zones.
+    let instant = time::SystemTime { secs: 1784079000, nanos: 0 }
+    let mut med_long = provider::default_date_options()
+    med_long.date_style = provider::DateStyleMedium
+    med_long.time_style = provider::TimeStyleLong
+    med_long.time_zone_name = provider::TzNameNone
+    let la = match native::format_instant_cached(prov, mut cache, mut p, "en-US", instant, "America/Los_Angeles", med_long) {
+        Ok(r) => r,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(la.text, "Jul 14, 2026, 6:30:00 PM PDT")
+    assert_eq(la.resolved.calendar, "gregory")
+    assert_eq(la.resolved.hour_cycle, "h12")
+    assert_eq(la.resolved.canonical_time_zone, "America/Los_Angeles")
+    let tokyo = match native::format_instant_cached(prov, mut cache, mut p, "ja-JP", instant, "Asia/Tokyo", med_long) {
+        Ok(r) => r,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(tokyo.text, "2026/07/15 10:30:00 JST")
+    assert_eq(tokyo.resolved.calendar, "gregory")
+    assert_eq(tokyo.resolved.hour_cycle, "h23")
+    let paris = match native::format_instant_cached(prov, mut cache, mut p, "fr-FR", instant, "Europe/Paris", med_long) {
+        Ok(r) => r,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(paris.text, "15 juil. 2026, 03:30:00 UTC+2")
+    // Repeat en-US query -> bounded pattern cache hit!
+    let ktm = match native::format_instant_cached(prov, mut cache, mut p, "en-US", instant, "Asia/Kathmandu", med_long) {
+        Ok(r) => r,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(ktm.text, "Jul 15, 2026, 7:15:00 AM GMT+5:45")
+    assert_eq(cache.hits, 1)
+    assert_eq(cache.misses, 3)
+    // 2. Two instants inside America/New_York fall-back overlap remain distinct by offset.
+    let ov_date = time::Date { year: 2026 as i32, month: 11 as u8, day: 1 as u8 }
+    let ov_time = time::TimeOfDay { hour: 1 as u8, minute: 30 as u8, second: 0 as u8, nanos: 0 as u32 }
+    let z_edt = match provider::zoned_date_with_offset(time::DateTime { date: ov_date, time: ov_time, offset_secs: -14400 as i32 }, "America/New_York", "gregory") {
+        Ok(z) => z,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let z_est = match provider::zoned_date_with_offset(time::DateTime { date: ov_date, time: ov_time, offset_secs: -18000 as i32 }, "America/New_York", "gregory") {
+        Ok(z) => z,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let r_edt = match prov.format_date(mut p, "en-US", z_edt, med_long) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let r_est = match prov.format_date(mut p, "en-US", z_est, med_long) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(r_edt, "Nov 1, 2026, 1:30:00 AM EDT")
+    assert_eq(r_est, "Nov 1, 2026, 1:30:00 AM EST")
+    // 3. Unsupported calendar ("japanese" era calendar) and unknown zone fail closed.
+    let mut bad_cal = med_long
+    bad_cal.calendar = "japanese"
+    assert(match native::format_instant(prov, mut p, "ja-JP", instant, "Asia/Tokyo", bad_cal) {
+        Err(provider::UnsupportedFeature) => true,
+        _ => false,
+    })
+    assert(match native::format_instant(prov, mut p, "en-US", instant, "Mars/Olympus_Mons", med_long) {
+        Err(provider::InvalidTimeZone) => true,
+        _ => false,
+    })
+}
+
+fn main() -> i64 ! IO {
+    pool p = StackPool::fixed(8192)
+    let prov = match build_provider() {
+        Ok(pr) => pr,
+        Err(_) => return 1,
+    }
+    let instant = time::SystemTime { secs: 1784079000, nanos: 0 }
+    let mut opts = provider::default_date_options()
+    opts.date_style = provider::DateStyleMedium
+    opts.time_style = provider::TimeStyleLong
+    opts.time_zone_name = provider::TzNameNone
+    let res = match native::format_instant(prov, mut p, "ja-JP", instant, "Asia/Tokyo", opts) {
+        Ok(r) => r,
+        Err(_) => return 2,
+    }
+    println(res.text)
+    0
+}

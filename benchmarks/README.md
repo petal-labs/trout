@@ -378,3 +378,40 @@ To reproduce the Wasm checks, build each runtime with `ci/package-wasm-sysroot.s
 
 
 The [#398 visibility comparison](namespace-398-visibility.md) measures binding, checking and public surface generation across 10,000 declarations, including a dependent rebuild after a visibility edit.
+
+## Internationalization Suite (#292 / #294)
+
+`benchmarks/i18n_bench.py` measures the completed portable (`#292`: `#295`–`#300`) and opt-in native (`#294`: `#301`–`#306`) internationalization series under the shared `#224` / `#292` / `#294` performance gate. It reuses `benchmarks/run.py` (`measure_rss.c` `wait4` launcher), `benchmarks/describe_bench.py` (`measure_command`), and `benchmarks/concurrency.py` (`paired_delta_ci95`, `classify_gate` with 2% median / 5% p95 precision targets).
+
+Workloads cover:
+- **7 protected controls** (`noop`, `sieve`, `json_parse`, `unicode_case_fold_control`, `str_cmp_hash_control`, `time_rfc3339_control`, `fmt_ascii_control`) run across Cranelift and LLVM `--release` with alternating AB/BA pairs and independent caches.
+- **16 series workloads** spanning `#295` BCP 47 parsing/lookup, `#296` UAX #15 normalization (ASCII fast path + mixed NFC/NFD), `#297` HTTP `Accept-Language` negotiation, `#298` catalog rendering (stub + native), `#299` web hydration JSON, `#301`/`#303` cold `TRLD1`/`TRTZ1` bundle load & checksum validation, `#302` decimal/currency/plural formatting, `#303` tzdb instant/local resolution, `#304` uncached vs `DatePatternCache(8)` date formatting, and `#305` locale casing + direct vs `SortKey` Turkish collation.
+- **6-rung cumulative footprint ladder** (`zero_providers` → `native_disabled_control` → `portable_292_only` → `native_1loc_decimals` → `native_6loc_numbers` → `native_6loc_full_10zone`), offline CLDR/tzdb generator checks, and matched Node 22 ICU 78.3 reference comparisons.
+
+```sh
+# 1. Build release CLI and runtime archive
+cargo build --locked --release -p trout-cli && cargo build --locked --profile runtime -p trout-rt-abi
+
+# 2. Run harness unit tests and fast smoke verification
+python3 -m unittest -v benchmarks/test_i18n_bench.py
+python3 benchmarks/i18n_bench.py smoke \
+  --cand-trout target/release/trout --cand-rt target/runtime/libtrout_rt.a
+
+# 3. Controlled single-toolchain capture or paired AB/BA comparison against a pre-series worktree
+python3 benchmarks/i18n_bench.py capture \
+  --suite controlled --trials 30 --warmup 2 \
+  --cand-trout target/release/trout --cand-rt target/runtime/libtrout_rt.a \
+  --out benchmarks/out/i18n-capture.json.gz
+
+python3 benchmarks/i18n_bench.py ab \
+  --suite controlled --trials 30 --warmup 2 \
+  --base-trout "$BASE_TROUT" --base-rt "$BASE_RT" --base-repo "$BASE_REPO" \
+  --cand-trout target/release/trout --cand-rt target/runtime/libtrout_rt.a \
+  --out benchmarks/out/i18n-ab.json.gz
+
+# 4. Re-evaluate two saved captures
+python3 benchmarks/i18n_bench.py compare base.json.gz cand.json.gz --strict-gate
+```
+
+See the [v1 controlled benchmarks report](../docs/design/i18n-benchmarks-report-v1.md) and archived Linux x86-64 baseline ([`baselines/i18n-292-294-linux-x86_64.json.gz`](baselines/i18n-292-294-linux-x86_64.json.gz)) for provenance, paired 95% confidence intervals, series baselines, Node ICU 78.3 comparisons, and explicit open hardware targets (Apple Silicon macOS and Windows x64).
+

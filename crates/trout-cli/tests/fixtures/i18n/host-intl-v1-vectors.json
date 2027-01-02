@@ -1,0 +1,235 @@
+{
+  "schema": "trout.i18n.host-intl.vectors.v1",
+  "contract_version": { "major": 1, "minor": 0 },
+  "catalog_manifest": "page/catalogs.json",
+  "coordinated_with": ["#292", "#294", "#299", "#306"],
+  "notes": "Shared SSR/hydration and host-Intl vs native-provider comparison vectors covering English, French, Japanese, Arabic, and Polish, French currency spacing, DST boundaries, missing locale data, large integers (> 2^53), translated placeholders, concurrent requests, and intentional host-data mismatches.",
+  "page_cases": [
+    {
+      "id": "en-us-dst-spring-after",
+      "locale": "en-US",
+      "dir": "ltr",
+      "calendar": "gregory",
+      "numbering_system": "latn",
+      "time_zone": "America/New_York",
+      "currency": "USD",
+      "amount_decimal": "1234.50",
+      "count": "1",
+      "expected_plural_category": "one",
+      "order_id_i64": "9007199254740993",
+      "utc_instant": "2026-03-08T07:30:00Z",
+      "customer_name": "Ada & <Grace>",
+      "expected_substrings": {
+        "title": "United States",
+        "plural": "1 item",
+        "currency": "$1,234.50",
+        "date": "EDT",
+        "reference": "9007199254740993"
+      }
+    },
+    {
+      "id": "fr-fr-currency-spacing-dst",
+      "locale": "fr-FR",
+      "dir": "ltr",
+      "calendar": "gregory",
+      "numbering_system": "latn",
+      "time_zone": "Europe/Paris",
+      "currency": "EUR",
+      "amount_decimal": "1234.50",
+      "count": "2",
+      "expected_plural_category": "other",
+      "order_id_i64": "9007199254740995",
+      "utc_instant": "2026-03-29T01:30:00Z",
+      "customer_name": "Camille </script>",
+      "require_french_currency_spacing": true,
+      "expected_substrings": {
+        "title": "France",
+        "plural": "2 articles",
+        "currency": "€",
+        "date": "Heure de Paris",
+        "reference": "9007199254740995"
+      }
+    },
+    {
+      "id": "ja-jp-jpy-zero-fraction",
+      "locale": "ja-JP",
+      "dir": "ltr",
+      "calendar": "gregory",
+      "numbering_system": "latn",
+      "time_zone": "Asia/Tokyo",
+      "currency": "JPY",
+      "amount_decimal": "12345",
+      "count": "3",
+      "expected_plural_category": "other",
+      "order_id_i64": "9007199254740993",
+      "utc_instant": "2026-07-15T00:00:00Z",
+      "customer_name": "佐藤 {count}",
+      "expected_substrings": {
+        "title": "日本",
+        "plural": "3 点",
+        "currency": "12,345",
+        "date": "日本標準時",
+        "reference": "9007199254740993"
+      }
+    },
+    {
+      "id": "ar-eg-rtl-arab-digits-few",
+      "locale": "ar-EG",
+      "dir": "rtl",
+      "calendar": "gregory",
+      "numbering_system": "arab",
+      "time_zone": "Africa/Cairo",
+      "currency": "EGP",
+      "amount_decimal": "1234.50",
+      "count": "5",
+      "expected_plural_category": "few",
+      "order_id_i64": "9007199254740993",
+      "utc_instant": "2026-06-15T10:00:00Z",
+      "customer_name": "ليلى",
+      "expected_substrings": {
+        "title": "مصر",
+        "plural": "عناصر",
+        "currency": "ج.م.",
+        "date": "توقيت القاهرة",
+        "reference": "٩٠٠٧١٩٩٢٥٤٧٤٠٩٩٣"
+      }
+    },
+    {
+      "id": "pl-pl-plural-few-pln",
+      "locale": "pl-PL",
+      "dir": "ltr",
+      "calendar": "gregory",
+      "numbering_system": "latn",
+      "time_zone": "Europe/Warsaw",
+      "currency": "PLN",
+      "amount_decimal": "1234.50",
+      "count": "2",
+      "expected_plural_category": "few",
+      "order_id_i64": "9007199254740995",
+      "utc_instant": "2026-10-25T00:30:00Z",
+      "customer_name": "Marek \"&\" Anna",
+      "expected_substrings": {
+        "title": "Polska",
+        "plural": "2 produkty",
+        "currency": "zł",
+        "date": "Czas warszawski",
+        "reference": "9007199254740995"
+      }
+    }
+  ],
+  "dst_boundary_cases": [
+    {
+      "id": "ny-spring-forward",
+      "locale": "en-US",
+      "time_zone": "America/New_York",
+      "calendar": "gregory",
+      "numbering_system": "latn",
+      "before_utc": "2026-03-08T06:30:00Z",
+      "after_utc": "2026-03-08T07:30:00Z",
+      "before_must_contain": "EST",
+      "after_must_contain": "EDT",
+      "before_hour_marker": "1:30",
+      "after_hour_marker": "3:30"
+    },
+    {
+      "id": "ny-fall-back-overlap",
+      "locale": "en-US",
+      "time_zone": "America/New_York",
+      "calendar": "gregory",
+      "numbering_system": "latn",
+      "before_utc": "2026-11-01T05:30:00Z",
+      "after_utc": "2026-11-01T06:30:00Z",
+      "before_must_contain": "EDT",
+      "after_must_contain": "EST",
+      "before_hour_marker": "1:30",
+      "after_hour_marker": "1:30"
+    },
+    {
+      "id": "paris-spring-forward",
+      "locale": "fr-FR",
+      "time_zone": "Europe/Paris",
+      "calendar": "gregory",
+      "numbering_system": "latn",
+      "before_utc": "2026-03-29T00:30:00Z",
+      "after_utc": "2026-03-29T01:30:00Z",
+      "before_must_contain": "01:30",
+      "after_must_contain": "03:30"
+    }
+  ],
+  "large_integer_cases": [
+    {
+      "decimal_str": "9007199254740993",
+      "wasm_base": "9007199254740992",
+      "wasm_delta": "1",
+      "en_plural_category": "other",
+      "pl_plural_category": "few",
+      "ar_plural_category": "many"
+    },
+    {
+      "decimal_str": "9007199254740995",
+      "wasm_base": "9007199254740992",
+      "wasm_delta": "3",
+      "en_plural_category": "other",
+      "pl_plural_category": "many",
+      "ar_plural_category": "many"
+    },
+    {
+      "decimal_str": "9223372036854775807",
+      "wasm_base": "9223372036854775806",
+      "wasm_delta": "1",
+      "en_plural_category": "other",
+      "pl_plural_category": "many",
+      "ar_plural_category": "few"
+    },
+    {
+      "decimal_str": "-9223372036854775808",
+      "wasm_base": "-9223372036854775807",
+      "wasm_delta": "-1",
+      "en_plural_category": "other",
+      "pl_plural_category": "many",
+      "ar_plural_category": "few"
+    }
+  ],
+  "unsupported_option_cases": [
+    {
+      "id": "missing-time-zone",
+      "locale": "en-US",
+      "time_zone": "",
+      "calendar": "gregory",
+      "numbering_system": "latn",
+      "expected_error": "InvalidTimeZone"
+    },
+    {
+      "id": "unknown-time-zone",
+      "locale": "en-US",
+      "time_zone": "Mars/Olympus_Mons",
+      "calendar": "gregory",
+      "numbering_system": "latn",
+      "expected_error": "InvalidTimeZone"
+    },
+    {
+      "id": "unsupported-calendar",
+      "locale": "en-US",
+      "time_zone": "UTC",
+      "calendar": "nonexistentcal",
+      "numbering_system": "latn",
+      "expected_error": "UnsupportedFeature"
+    },
+    {
+      "id": "unsupported-numbering-system",
+      "locale": "en-US",
+      "time_zone": "UTC",
+      "calendar": "gregory",
+      "numbering_system": "invalidnu",
+      "expected_error": "UnsupportedFeature"
+    },
+    {
+      "id": "missing-host-locale-data",
+      "locale": "qaa-ZZ",
+      "time_zone": "UTC",
+      "calendar": "gregory",
+      "numbering_system": "latn",
+      "expected_error": "MissingData"
+    }
+  ]
+}
