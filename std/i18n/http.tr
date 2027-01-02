@@ -1,0 +1,1898 @@
+// Opt-in HTTP `Accept-Language` content negotiation and cache-correct response
+// header helpers (`std::i18n::http`, RFC 9110 §12.5.4 / §12.4.2 / §12.5.5,
+// RFC 4647 §3.4).
+//
+// Design invariants:
+// - Strictly opt-in: never imported by `std::http` so disabled negotiation adds
+//   zero per-request allocation, code size, or effect to the HTTP parser hot path.
+// - Pure, offline, deterministic: zero host calls, zero ambient locale state,
+//   identical decisions on native and WebAssembly targets.
+// - Bounded parsing: explicit limits on total header bytes, range count, and
+//   BCP 47 tag size; integer thousandths (`0..=1000`) for `q` weights; stable
+//   tie resolution preserving appearance order across repeated header fields.
+// - Explicit separation of matched, absent, malformed, all-excluded, and
+//   unsupported outcomes; an explicitly excluded (`q=0`) representation is
+//   never chosen through wildcard (`*`) fallback.
+// - Cache & privacy hygiene: emits `Content-Language`, merges `Vary: Accept-Language`
+//   while preserving existing `Vary` values and `Vary: *`, enforces
+//   `Cache-Control: private` on personalized responses, and never embeds raw
+//   `Accept-Language` headers in logs or error diagnostics.
+use std::http
+
+use std::i18n::lookup
+
+use std::i18n::provider
+
+use std::i18n::tag
+
+/// Default maximum number of language ranges parsed across all `Accept-Language`
+/// header fields on a single request.
+pub const MAX_ACCEPT_LANGUAGE_RANGES: i64 = 32
+
+/// Default maximum combined byte length across all `Accept-Language` header
+/// field values on a single request.
+pub const MAX_ACCEPT_LANGUAGE_BYTES: i64 = 1024
+
+/// Maximum HTTP quality value in integer thousandths (`1.000`).
+pub const MAX_Q_VALUE: u16 = 1000
+
+/// Maximum distinct `Vary` field names preserved when merging `Vary` headers.
+const MAX_VARY_TOKENS: i64 = 64
+
+/// Maximum distinct `Cache-Control` directives preserved when enforcing privacy.
+const MAX_CACHE_DIRECTIVES: i64 = 64
+
+/// Bounded parsing limits enforced during `Accept-Language` negotiation.
+pub struct NegotiationLimits {
+    pub max_ranges: i64,
+    pub max_header_bytes: i64,
+    pub tag_limits: tag::ParseLimits,
+}
+
+/// Returns the default bounded `Accept-Language` parsing limits.
+pub fn default_negotiation_limits() -> NegotiationLimits {
+    NegotiationLimits { max_ranges: MAX_ACCEPT_LANGUAGE_RANGES, max_header_bytes: MAX_ACCEPT_LANGUAGE_BYTES, tag_limits: tag::default_parse_limits() }
+}
+
+/// Explicit locale override applied ahead of `Accept-Language` negotiation.
+pub enum LocaleOverride {
+    /// No explicit override; negotiate from `Accept-Language`, then configured default.
+    OverrideNone,
+    /// Explicit route or URL locale (e.g. `/fr-FR/docs`). Shared-cacheable per
+    /// URL: does not vary on `Accept-Language` and is not personalized.
+    OverrideRoute(Str),
+    /// Explicit authenticated user or preference-cookie locale. Personalized:
+    /// must not be cached as `public` (`Cache-Control: private` enforced).
+    OverrideUser(Str),
+}
+
+/// Resolves precedence between an explicit route locale and a stored user
+/// preference: a non-empty route choice overrides a stored user preference.
+pub fn select_override(route_locale: Str, user_locale: Str) -> LocaleOverride {
+    if route_locale.len > 0 {
+        OverrideRoute(route_locale)
+    } else if user_locale.len > 0 {
+        OverrideUser(user_locale)
+    } else {
+        OverrideNone
+    }
+}
+
+/// Action taken when negotiation does not match a positive preference.
+pub enum FallbackAction {
+    /// Serve the configured default representation (suggested HTTP 200).
+    FallbackUseDefault,
+    /// Offer available representations for user/client choice (suggested HTTP 300).
+    FallbackOfferChoice,
+    /// Reject the request as not acceptable (suggested HTTP 406).
+    FallbackReject406,
+}
+
+/// Explicit configuration for HTTP language negotiation.
+pub struct NegotiationConfig {
+    pub default_locale: Str,
+    pub default_time_zone: Str,
+    pub aliases: lookup::AliasPolicy,
+    pub extensions: lookup::ExtensionPolicy,
+    pub on_absent: FallbackAction,
+    pub on_unsupported: FallbackAction,
+    pub on_all_excluded: FallbackAction,
+    pub on_malformed: FallbackAction,
+    pub limits: NegotiationLimits,
+    pub capabilities: provider::ProviderCapabilities,
+}
+
+/// Default web-friendly negotiation configuration:
+/// - Absent, unsupported, and malformed headers fall back to `default_locale` (HTTP 200).
+/// - All-excluded requests (`*;q=0` or every supported locale set to `q=0`)
+///   reject with HTTP 406 rather than silently serving an excluded representation.
+pub fn default_negotiation_config(default_locale: Str) -> NegotiationConfig {
+    NegotiationConfig { default_locale: default_locale, default_time_zone: "UTC", aliases: lookup::AliasesApplyRegistry, extensions: lookup::ExtensionsStripUnsupported, on_absent: FallbackUseDefault, on_unsupported: FallbackUseDefault, on_all_excluded: FallbackReject406, on_malformed: FallbackUseDefault, limits: default_negotiation_limits(), capabilities: provider::no_provider_capabilities() }
+}
+
+/// Strict API negotiation configuration:
+/// - Absent header uses `default_locale` (HTTP 200).
+/// - Unsupported, all-excluded, and malformed headers reject with HTTP 406.
+pub fn strict_negotiation_config(default_locale: Str) -> NegotiationConfig {
+    NegotiationConfig { default_locale: default_locale, default_time_zone: "UTC", aliases: lookup::AliasesApplyRegistry, extensions: lookup::ExtensionsStripUnsupported, on_absent: FallbackUseDefault, on_unsupported: FallbackReject406, on_all_excluded: FallbackReject406, on_malformed: FallbackReject406, limits: default_negotiation_limits(), capabilities: provider::no_provider_capabilities() }
+}
+
+/// Language-selector configuration for landing/choice endpoints:
+/// - Absent, unsupported, and malformed headers suggest HTTP 300 Multiple Choices.
+/// - All-excluded headers reject with HTTP 406.
+pub fn choice_negotiation_config(default_locale: Str) -> NegotiationConfig {
+    NegotiationConfig { default_locale: default_locale, default_time_zone: "UTC", aliases: lookup::AliasesApplyRegistry, extensions: lookup::ExtensionsStripUnsupported, on_absent: FallbackOfferChoice, on_unsupported: FallbackOfferChoice, on_all_excluded: FallbackReject406, on_malformed: FallbackOfferChoice, limits: default_negotiation_limits(), capabilities: provider::no_provider_capabilities() }
+}
+
+/// Typed negotiation and header-processing error.
+/// Never stores raw `Accept-Language` preference strings.
+pub enum NegotiationError {
+    MalformedSyntax,
+    InvalidQuality,
+    InvalidTag(tag::TagError),
+    TooManyRanges,
+    HeaderTooLarge,
+    InvalidConfig,
+    HttpFailure(http::HttpError),
+    NegotiationPoolFull,
+}
+
+/// Single parsed `Accept-Language` language range with integer thousandths quality.
+pub struct LanguageRange {
+    pub raw_tag: Str,
+    pub is_wildcard: bool,
+    pub quality: u16,
+    pub order: i64,
+}
+
+/// Distinct classification of how negotiation resolved.
+pub enum NegotiationOutcome {
+    /// Selected a representation via explicit override or positive `Accept-Language` match.
+    OutcomeMatched,
+    /// No `Accept-Language` header (or no ranges) was supplied and no explicit override was set.
+    OutcomeAbsent,
+    /// The `Accept-Language` header or explicit override was syntactically invalid, had an
+    /// invalid quality value, or exceeded configured range/byte bounds.
+    OutcomeMalformed,
+    /// Every supported representation was explicitly excluded via `q=0` (specific or `*;q=0`).
+    OutcomeAllExcluded,
+    /// Valid language ranges were provided, but none matched any supported locale.
+    OutcomeUnsupported,
+}
+
+/// How the negotiation decision was sourced, driving cache-correct headers.
+pub enum SelectionSource {
+    /// Selected via explicit URL/route override (shared-cacheable by URL; no `Vary: Accept-Language`).
+    SourceRouteOverride,
+    /// Selected via explicit user preference/cookie (personalized; requires `Cache-Control: private`).
+    SourceUserPreference,
+    /// Selected via `Accept-Language` header match.
+    SourceAcceptLanguage,
+    /// Fell back to configured default after consulting `Accept-Language` (still varies on `Accept-Language`).
+    SourceDefaultAfterHeader,
+    /// No representation was selected (HTTP 300 or 406).
+    SourceNone,
+}
+
+/// Specific match strategy when `outcome == OutcomeMatched`.
+pub enum MatchKind {
+    MatchNone,
+    MatchExact,
+    MatchAlias,
+    MatchTruncation,
+    MatchWildcard,
+}
+
+/// Cache-correctness directives derived from a negotiation decision.
+pub struct CachePolicy {
+    /// True when shared caches depend on `Accept-Language` and must merge `Vary: Accept-Language`.
+    pub vary_accept_language: bool,
+    /// True when the response is personalized and must enforce `Cache-Control: private`.
+    pub is_personalized: bool,
+}
+
+/// Pure, runtime-free negotiation decision referencing borrowed tags from
+/// `supported` or `config.default_locale`. Produces identical results on native
+/// and freestanding WebAssembly without requiring `Bytes::into_str`.
+pub struct LocaleSelection {
+    pub outcome: NegotiationOutcome,
+    pub source: SelectionSource,
+    pub match_kind: MatchKind,
+    pub applied_action: FallbackAction,
+    pub parse_error: Option[NegotiationError],
+    pub suggested_status: u16,
+    pub has_selected: bool,
+    /// Index into `supported` when a supported entry was selected, `-1` when
+    /// `config.default_locale` was selected outside `supported`, or `-2` when none.
+    pub supported_index: i64,
+    /// Borrowed tag from `supported` or `config.default_locale` (empty when `!has_selected`).
+    pub selected_tag: Str,
+    pub matched_quality: u16,
+    pub truncation_steps: i64,
+    pub inspected_ranges: i64,
+    pub cache: CachePolicy,
+}
+
+/// Complete, redacted HTTP language negotiation decision including canonical
+/// `Content-Language` and `LocaleContext` allocated in the caller's pool.
+pub struct NegotiationDecision {
+    pub outcome: NegotiationOutcome,
+    pub source: SelectionSource,
+    pub match_kind: MatchKind,
+    pub applied_action: FallbackAction,
+    pub parse_error: Option[NegotiationError],
+    pub suggested_status: u16,
+    pub has_selected: bool,
+    pub content_language: Str,
+    pub matched_quality: u16,
+    pub truncation_steps: i64,
+    pub inspected_ranges: i64,
+    pub cache: CachePolicy,
+    pub context: Option[lookup::LocaleContext],
+}
+
+/// Stable lowercase name for `NegotiationOutcome` (safe for logs and fixtures).
+pub fn outcome_name(outcome: NegotiationOutcome) -> Str {
+    match outcome {
+        OutcomeMatched => "matched",
+        OutcomeAbsent => "absent",
+        OutcomeMalformed => "malformed",
+        OutcomeAllExcluded => "all_excluded",
+        OutcomeUnsupported => "unsupported",
+    }
+}
+
+/// Stable lowercase name for `SelectionSource` (safe for logs and fixtures).
+pub fn source_name(source: SelectionSource) -> Str {
+    match source {
+        SourceRouteOverride => "route_override",
+        SourceUserPreference => "user_preference",
+        SourceAcceptLanguage => "accept_language",
+        SourceDefaultAfterHeader => "default_after_header",
+        SourceNone => "none",
+    }
+}
+
+/// Stable lowercase name for `MatchKind` (safe for logs and fixtures).
+pub fn match_kind_name(kind: MatchKind) -> Str {
+    match kind {
+        MatchNone => "none",
+        MatchExact => "exact",
+        MatchAlias => "alias",
+        MatchTruncation => "truncation",
+        MatchWildcard => "wildcard",
+    }
+}
+
+/// Stable lowercase name for `NegotiationError` (safe for logs; never exposes raw headers).
+pub fn error_name(err: NegotiationError) -> Str {
+    match err {
+        MalformedSyntax => "malformed_syntax",
+        InvalidQuality => "invalid_quality",
+        InvalidTag(_) => "invalid_tag",
+        TooManyRanges => "too_many_ranges",
+        HeaderTooLarge => "header_too_large",
+        InvalidConfig => "invalid_config",
+        HttpFailure(_) => "http_failure",
+        NegotiationPoolFull => "pool_full",
+    }
+}
+
+fn is_ows(b: i64) -> bool {
+    b == 32 || b == 9
+}
+
+fn slice_str(s: Str, lo: i64, hi: i64) -> Str {
+    match core::view(s, lo, hi) {
+        Some(v) => v,
+        None => "",
+    }
+}
+
+fn trim_ows(s: Str) -> Str {
+    let mut lo = 0
+    let mut hi = s.len
+    while lo < hi && is_ows(core::octet(s, lo)) {
+        lo += 1
+    }
+    while hi > lo && is_ows(core::octet(s, hi - 1)) {
+        hi -= 1
+    }
+    slice_str(s, lo, hi)
+}
+
+fn get_str(xs: Slice[Str], idx: i64) -> Str {
+    match core::get(xs, idx) {
+        Some(s) => s,
+        None => "",
+    }
+}
+
+fn get_range(xs: Slice[LanguageRange], idx: i64) -> LanguageRange {
+    match core::get(xs, idx) {
+        Some(r) => r,
+        None => LanguageRange { raw_tag: "", is_wildcard: false, quality: 0 as u16, order: 0 },
+    }
+}
+
+fn set_range(mut xs: Slice[LanguageRange], idx: i64, val: LanguageRange) {
+    let _ = core::set(mut xs, idx, val)
+}
+
+fn put_byte(mut b: Bytes, idx: i64, val: u8) {
+    if idx >= 0 && idx < b.len {
+        b[idx] = val
+    }
+}
+
+fn write_str_into(mut buf: Bytes, start: i64, s: Str) -> i64 {
+    let mut pos = start
+    for i in 0..s.len {
+        put_byte(mut buf, pos, core::octet(s, i) as u8)
+        pos += 1
+    }
+    pos
+}
+
+fn copy_str(mut p: @stack, s: Str) -> Result[Str, NegotiationError] @p ! Alloc(p) {
+    if s.len == 0 {
+        return Ok("")
+    }
+    let mut out = match Bytes::try_alloc(mut p, s.len, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(NegotiationPoolFull),
+    }
+    let _ = write_str_into(mut out, 0, s)
+    match Bytes::into_str_prefix(move out, s.len) {
+        Ok(res) => Ok(res),
+        Err(_) => Err(NegotiationPoolFull),
+    }
+}
+
+fn apply_aliases_enabled(policy: lookup::AliasPolicy) -> bool {
+    match policy {
+        lookup::AliasesApplyRegistry => true,
+        lookup::AliasesSyntacticOnly => false,
+    }
+}
+
+/// Parses an RFC 9110 §12.4.2 quality value (`qvalue`) into integer thousandths
+/// in `0..=1000`. Returns `None` on any invalid syntax or out-of-range value.
+///
+/// Grammar:
+/// `qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )`
+pub fn parse_q_thousandths(raw: Str) -> Option[u16] {
+    if raw.len <= 0 || raw.len > 5 {
+        return None
+    }
+    let b0 = core::octet(raw, 0)
+    if b0 == 48 {
+        if raw.len == 1 {
+            return Some(0 as u16)
+        }
+        if core::octet(raw, 1) != 46 {
+            return None
+        }
+        let mut val = 0
+        let mut mult = 100
+        let mut i = 2
+        while i < raw.len {
+            let d = core::octet(raw, i)
+            if d < 48 || d > 57 {
+                return None
+            }
+            val += (d - 48) * mult
+            mult = mult / 10
+            i += 1
+        }
+        Some(val as u16)
+    } else if b0 == 49 {
+        if raw.len == 1 {
+            return Some(MAX_Q_VALUE)
+        }
+        if core::octet(raw, 1) != 46 {
+            return None
+        }
+        let mut i = 2
+        while i < raw.len {
+            if core::octet(raw, i) != 48 {
+                return None
+            }
+            i += 1
+        }
+        Some(MAX_Q_VALUE)
+    } else {
+        None
+    }
+}
+
+fn find_byte(s: Str, needle: i64, start: i64) -> i64 {
+    let mut i = start
+    while i < s.len {
+        if core::octet(s, i) == needle {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+fn parse_range_item(item: Str, order: i64, tag_limits: tag::ParseLimits) -> Result[LanguageRange, NegotiationError] {
+    let semi = find_byte(item, 59, 0)
+    let mut tag_part = item
+    let mut q = MAX_Q_VALUE
+    if semi >= 0 {
+        tag_part = trim_ows(slice_str(item, 0, semi))
+        let param = trim_ows(slice_str(item, semi + 1, item.len))
+        if find_byte(param, 59, 0) >= 0 {
+            return Err(MalformedSyntax)
+        }
+        if param.len < 2 {
+            return Err(MalformedSyntax)
+        }
+        let p0 = core::octet(param, 0)
+        let p1 = core::octet(param, 1)
+        if (p0 != 113 && p0 != 81) || p1 != 61 {
+            return Err(MalformedSyntax)
+        }
+        let q_str = slice_str(param, 2, param.len)
+        match parse_q_thousandths(q_str) {
+            Some(v) => {
+                q = v
+            },
+            None => return Err(InvalidQuality),
+        }
+    }
+    if tag_part.len == 0 {
+        return Err(MalformedSyntax)
+    }
+    if tag_part == "*" {
+        return Ok(LanguageRange { raw_tag: "*", is_wildcard: true, quality: q, order: order })
+    }
+    match tag::parse_with_limits(tag_part, tag_limits) {
+        Ok(_) => Ok(LanguageRange { raw_tag: tag_part, is_wildcard: false, quality: q, order: order }),
+        Err(e) => Err(InvalidTag(e)),
+    }
+}
+
+fn sort_ranges_stable(mut ranges: Slice[LanguageRange], count: i64) {
+    let mut i = 1
+    while i < count {
+        let cur = get_range(ranges, i)
+        let mut j = i - 1
+        let mut shifting = true
+        while j >= 0 && shifting {
+            let prev = get_range(ranges, j)
+            if prev.quality < cur.quality {
+                set_range(mut ranges, j + 1, prev)
+                j -= 1
+            } else {
+                shifting = false
+            }
+        }
+        set_range(mut ranges, j + 1, cur)
+        i += 1
+    }
+}
+
+fn parse_one_value_into_buffer(raw: Str, is_subsequent: bool, limits: NegotiationLimits, mut total_bytes: i64, mut count: i64, mut out: Slice[LanguageRange]) -> Result[bool, NegotiationError] {
+    if is_subsequent {
+        total_bytes += 1
+    }
+    total_bytes += raw.len
+    if total_bytes > limits.max_header_bytes {
+        return Err(HeaderTooLarge)
+    }
+    let mut pos = 0
+    while pos <= raw.len {
+        let comma = find_byte(raw, 44, pos)
+        let end = if comma < 0 {
+            raw.len
+        } else {
+            comma
+        }
+        let item = trim_ows(slice_str(raw, pos, end))
+        if item.len > 0 {
+            if count >= limits.max_ranges || count >= out.len {
+                return Err(TooManyRanges)
+            }
+            let parsed = parse_range_item(item, count, limits.tag_limits)?
+            set_range(mut out, count, parsed)
+            count += 1
+        }
+        if comma < 0 {
+            pos = raw.len + 1
+        } else {
+            pos = comma + 1
+        }
+    }
+    Ok(true)
+}
+
+fn parse_values_into_buffer(accept_values: Slice[Str], limits: NegotiationLimits, mut out: Slice[LanguageRange]) -> Result[i64, NegotiationError] {
+    if limits.max_ranges <= 0 || limits.max_header_bytes <= 0 {
+        return Err(InvalidConfig)
+    }
+    let mut total_bytes = 0
+    let mut count = 0
+    for idx in 0..accept_values.len {
+        let raw = get_str(accept_values, idx)
+        let _ = parse_one_value_into_buffer(raw, idx > 0, limits, mut total_bytes, mut count, mut out)?
+    }
+    sort_ranges_stable(mut out, count)
+    Ok(count)
+}
+
+fn copy_range_prefix(mut p: @stack, src: Slice[LanguageRange], count: i64) -> Result[Slice[LanguageRange], NegotiationError] @p ! Alloc(p) {
+    if count <= 0 {
+        let empty: Slice[LanguageRange] = []
+        return Ok(empty)
+    }
+    let blank = LanguageRange { raw_tag: "", is_wildcard: false, quality: 0 as u16, order: 0 }
+    let mut out = match p.try_alloc_slice[LanguageRange](count, blank) {
+        Ok(s) => s,
+        Err(_) => return Err(NegotiationPoolFull),
+    }
+    for i in 0..count {
+        set_range(mut out, i, get_range(src, i))
+    }
+    Ok(out)
+}
+
+/// Parses a single `Accept-Language` header field value into stably-sorted
+/// bounded ranges (descending `quality`, preserving input order on ties).
+pub fn parse_accept_language(mut p: @stack, raw: Str, limits: NegotiationLimits) -> Result[Slice[LanguageRange], NegotiationError] @p ! Alloc(p) {
+    if limits.max_ranges <= 0 || limits.max_header_bytes <= 0 {
+        return Err(InvalidConfig)
+    }
+    let blank = LanguageRange { raw_tag: "", is_wildcard: false, quality: 0 as u16, order: 0 }
+    let mut buf = match p.try_alloc_slice[LanguageRange](limits.max_ranges, blank) {
+        Ok(s) => s,
+        Err(_) => return Err(NegotiationPoolFull),
+    }
+    let mut total_bytes = 0
+    let mut count = 0
+    let _ = parse_one_value_into_buffer(raw, false, limits, mut total_bytes, mut count, mut buf)?
+    sort_ranges_stable(mut buf, count)
+    copy_range_prefix(mut p, buf, count)
+}
+
+/// Parses repeated `Accept-Language` header field values (in header appearance
+/// order) into stably-sorted bounded ranges.
+pub fn parse_accept_language_values(mut p: @stack, accept_values: Slice[Str], limits: NegotiationLimits) -> Result[Slice[LanguageRange], NegotiationError] @p ! Alloc(p) {
+    if limits.max_ranges <= 0 || limits.max_header_bytes <= 0 {
+        return Err(InvalidConfig)
+    }
+    let blank = LanguageRange { raw_tag: "", is_wildcard: false, quality: 0 as u16, order: 0 }
+    let mut buf = match p.try_alloc_slice[LanguageRange](limits.max_ranges, blank) {
+        Ok(s) => s,
+        Err(_) => return Err(NegotiationPoolFull),
+    }
+    let count = parse_values_into_buffer(accept_values, limits, mut buf)?
+    copy_range_prefix(mut p, buf, count)
+}
+
+/// Parses all repeated `Accept-Language` header fields from `headers` into
+/// stably-sorted bounded ranges without allocating intermediate header slices
+/// in the caller pool.
+pub fn parse_accept_language_headers(mut p: @stack, headers: http::Headers, limits: NegotiationLimits) -> Result[Slice[LanguageRange], NegotiationError] @p ! Alloc(p) {
+    if limits.max_ranges <= 0 || limits.max_header_bytes <= 0 {
+        return Err(InvalidConfig)
+    }
+    let blank = LanguageRange { raw_tag: "", is_wildcard: false, quality: 0 as u16, order: 0 }
+    let mut buf = match p.try_alloc_slice[LanguageRange](limits.max_ranges, blank) {
+        Ok(s) => s,
+        Err(_) => return Err(NegotiationPoolFull),
+    }
+    let mut total_bytes = 0
+    let mut count = 0
+    let mut seen_fields = 0
+    for i in 0..headers.len() {
+        match headers.at(i) {
+            Some(h) => {
+                if tag::eq_ignore_ascii_case(h.name, "Accept-Language") {
+                    if seen_fields > 0 {
+                        total_bytes += 1
+                    }
+                    seen_fields += 1
+                    total_bytes += h.value.len
+                    if total_bytes > limits.max_header_bytes {
+                        return Err(HeaderTooLarge)
+                    }
+                    let mut pos = 0
+                    while pos <= h.value.len {
+                        let comma = find_byte(h.value, 44, pos)
+                        let end = if comma < 0 {
+                            h.value.len
+                        } else {
+                            comma
+                        }
+                        let item = trim_ows(slice_str(h.value, pos, end))
+                        if item.len > 0 {
+                            if count >= limits.max_ranges || count >= buf.len {
+                                return Err(TooManyRanges)
+                            }
+                            let parsed = parse_range_item(item, count, limits.tag_limits)?
+                            set_range(mut buf, count, parsed)
+                            count += 1
+                        }
+                        if comma < 0 {
+                            pos = h.value.len + 1
+                        } else {
+                            pos = comma + 1
+                        }
+                    }
+                }
+            },
+            None => {
+            },
+        }
+    }
+    sort_ranges_stable(mut buf, count)
+    copy_range_prefix(mut p, buf, count)
+}
+
+fn validate_accept_values(accept_values: Slice[Str], limits: NegotiationLimits) -> Result[i64, NegotiationError] {
+    if limits.max_ranges <= 0 || limits.max_header_bytes <= 0 {
+        return Err(InvalidConfig)
+    }
+    let mut total_bytes = 0
+    let mut count = 0
+    for idx in 0..accept_values.len {
+        let raw = get_str(accept_values, idx)
+        if idx > 0 {
+            total_bytes += 1
+        }
+        total_bytes += raw.len
+        if total_bytes > limits.max_header_bytes {
+            return Err(HeaderTooLarge)
+        }
+        let mut pos = 0
+        while pos <= raw.len {
+            let comma = find_byte(raw, 44, pos)
+            let end = if comma < 0 {
+                raw.len
+            } else {
+                comma
+            }
+            let item = trim_ows(slice_str(raw, pos, end))
+            if item.len > 0 {
+                if count >= limits.max_ranges {
+                    return Err(TooManyRanges)
+                }
+                let _ = parse_range_item(item, count, limits.tag_limits)?
+                count += 1
+            }
+            if comma < 0 {
+                pos = raw.len + 1
+            } else {
+                pos = comma + 1
+            }
+        }
+    }
+    Ok(count)
+}
+
+fn range_matches_candidate_specificity(r: LanguageRange, candidate: Str, apply_aliases: bool, limits: tag::ParseLimits) -> i64 {
+    if r.is_wildcard {
+        return 0
+    }
+    if tag::tag_is_prefix_canonical(r.raw_tag, candidate, apply_aliases, limits) {
+        tag::canonical_subtag_count(r.raw_tag, apply_aliases, limits)
+    } else {
+        -1
+    }
+}
+
+/// Returns true when `candidate` is explicitly excluded by `q=0` across `accept_values`.
+///
+/// Specificity rule (RFC 9110 §12.5.4 / RFC 4647 §3.3.1):
+/// - A `q=0` range excludes `candidate` if it prefix-matches `candidate` and no
+///   strictly more specific positive (`q>0`) range matches `candidate`.
+/// - On equal specificity between `q=0` and `q>0` (conflicting duplicate range),
+///   exclusion wins safely.
+/// - Wildcard `q>0` (specificity 0) can never override any specific `q=0`
+///   exclusion (specificity >= 1).
+fn is_candidate_excluded_in_values(candidate: Str, accept_values: Slice[Str], apply_aliases: bool, limits: tag::ParseLimits) -> bool {
+    let mut max_excl = -1
+    let mut max_pos = -1
+    for idx in 0..accept_values.len {
+        let raw = get_str(accept_values, idx)
+        let mut pos = 0
+        while pos <= raw.len {
+            let comma = find_byte(raw, 44, pos)
+            let end = if comma < 0 {
+                raw.len
+            } else {
+                comma
+            }
+            let item = trim_ows(slice_str(raw, pos, end))
+            if item.len > 0 {
+                match parse_range_item(item, 0, limits) {
+                    Ok(r) => {
+                        let spec_score = range_matches_candidate_specificity(r, candidate, apply_aliases, limits)
+                        if spec_score >= 0 {
+                            if r.quality == (0 as u16) {
+                                if spec_score > max_excl {
+                                    max_excl = spec_score
+                                }
+                            } else if spec_score > max_pos {
+                                max_pos = spec_score
+                            }
+                        }
+                    },
+                    Err(_) => {
+                    },
+                }
+            }
+            if comma < 0 {
+                pos = raw.len + 1
+            } else {
+                pos = comma + 1
+            }
+        }
+    }
+    max_excl >= 0 && max_excl >= max_pos
+}
+
+fn has_wildcard_exclusion_in_values(accept_values: Slice[Str], limits: tag::ParseLimits) -> bool {
+    for idx in 0..accept_values.len {
+        let raw = get_str(accept_values, idx)
+        let mut pos = 0
+        while pos <= raw.len {
+            let comma = find_byte(raw, 44, pos)
+            let end = if comma < 0 {
+                raw.len
+            } else {
+                comma
+            }
+            let item = trim_ows(slice_str(raw, pos, end))
+            if item.len > 0 {
+                match parse_range_item(item, 0, limits) {
+                    Ok(r) => {
+                        if r.is_wildcard && r.quality == (0 as u16) {
+                            return true
+                        }
+                    },
+                    Err(_) => {
+                    },
+                }
+            }
+            if comma < 0 {
+                pos = raw.len + 1
+            } else {
+                pos = comma + 1
+            }
+        }
+    }
+    false
+}
+
+fn next_lower_positive_q(accept_values: Slice[Str], upper_exclusive: i64, limits: tag::ParseLimits) -> i64 {
+    let mut best = 0
+    for idx in 0..accept_values.len {
+        let raw = get_str(accept_values, idx)
+        let mut pos = 0
+        while pos <= raw.len {
+            let comma = find_byte(raw, 44, pos)
+            let end = if comma < 0 {
+                raw.len
+            } else {
+                comma
+            }
+            let item = trim_ows(slice_str(raw, pos, end))
+            if item.len > 0 {
+                match parse_range_item(item, 0, limits) {
+                    Ok(r) => {
+                        let q = r.quality as i64
+                        if q > best && q < upper_exclusive {
+                            best = q
+                        }
+                    },
+                    Err(_) => {
+                    },
+                }
+            }
+            if comma < 0 {
+                pos = raw.len + 1
+            } else {
+                pos = comma + 1
+            }
+        }
+    }
+    best
+}
+
+fn all_supported_excluded(supported: Slice[Str], accept_values: Slice[Str], apply_aliases: bool, limits: tag::ParseLimits) -> bool {
+    if supported.len == 0 {
+        return has_wildcard_exclusion_in_values(accept_values, limits)
+    }
+    for i in 0..supported.len {
+        let cand = get_str(supported, i)
+        if !is_candidate_excluded_in_values(cand, accept_values, apply_aliases, limits) {
+            return false
+        }
+    }
+    true
+}
+
+fn find_non_excluded_match(candidate: Str, supported: Slice[Str], accept_values: Slice[Str], check_exclusions: bool, apply_aliases: bool, limits: tag::ParseLimits) -> i64 {
+    for i in 0..supported.len {
+        let entry = get_str(supported, i)
+        if tag::tags_match_canonical(candidate, entry, apply_aliases, limits) {
+            if !check_exclusions || !is_candidate_excluded_in_values(entry, accept_values, apply_aliases, limits) {
+                return i
+            }
+        }
+    }
+    -1
+}
+
+/// Performs RFC 4647 §3.4 right-to-left lookup of `raw_tag` against `supported`,
+/// optionally skipping excluded candidates. Returns `(matched_index, truncation_steps, used_alias)`.
+fn lookup_tag_pure(raw_tag: Str, supported: Slice[Str], accept_values: Slice[Str], check_exclusions: bool, apply_aliases: bool, limits: tag::ParseLimits) -> (i64, i64, bool) {
+    let mut cur = raw_tag
+    let used_alias = if apply_aliases {
+        tag::has_registry_alias(raw_tag, limits)
+    } else {
+        false
+    }
+    if apply_aliases {
+        let gf = tag::grandfathered_replacement(raw_tag)
+        if gf.len > 0 {
+            cur = gf
+        }
+    }
+    let mut steps = 0
+    let mut searching = true
+    while searching {
+        let idx = find_non_excluded_match(cur, supported, accept_values, check_exclusions, apply_aliases, limits)
+        if idx >= 0 {
+            return (idx, steps, used_alias)
+        }
+        // Stop before truncating an aliased single-subtag replacement (e.g. zh-cmn -> cmn).
+        if tag::canonical_subtag_count(cur, apply_aliases, limits) <= 1 {
+            searching = false
+        } else {
+            match lookup::truncate_tag_once(cur) {
+                Some(shorter) => {
+                    cur = shorter
+                    steps += 1
+                },
+                None => {
+                    searching = false
+                },
+            }
+        }
+    }
+    (-1, 0, false)
+}
+
+fn find_wildcard_candidate(supported: Slice[Str], default_locale: Str, accept_values: Slice[Str], apply_aliases: bool, limits: tag::ParseLimits) -> i64 {
+    // Prefer the configured default locale if it is supported and not excluded.
+    for i in 0..supported.len {
+        let entry = get_str(supported, i)
+        if tag::tags_match_canonical(default_locale, entry, apply_aliases, limits) {
+            if !is_candidate_excluded_in_values(entry, accept_values, apply_aliases, limits) {
+                return i
+            }
+        }
+    }
+    // Otherwise pick the first non-excluded supported representation in order.
+    for i in 0..supported.len {
+        let entry = get_str(supported, i)
+        if !is_candidate_excluded_in_values(entry, accept_values, apply_aliases, limits) {
+            return i
+        }
+    }
+    -1
+}
+
+fn find_default_index(supported: Slice[Str], default_locale: Str, apply_aliases: bool, limits: tag::ParseLimits) -> i64 {
+    for i in 0..supported.len {
+        if tag::tags_match_canonical(default_locale, get_str(supported, i), apply_aliases, limits) {
+            return i
+        }
+    }
+    -1
+}
+
+fn validate_config(supported: Slice[Str], config: NegotiationConfig) -> Result[bool, NegotiationError] {
+    if config.limits.max_ranges <= 0 || config.limits.max_header_bytes <= 0 {
+        return Err(InvalidConfig)
+    }
+    match tag::parse_with_limits(config.default_locale, config.limits.tag_limits) {
+        Ok(_) => {
+        },
+        Err(_) => return Err(InvalidConfig),
+    }
+    match provider::validate_time_zone(config.default_time_zone) {
+        Ok(_) => {
+        },
+        Err(_) => return Err(InvalidConfig),
+    }
+    for i in 0..supported.len {
+        let entry = get_str(supported, i)
+        match tag::parse_with_limits(entry, config.limits.tag_limits) {
+            Ok(_) => {
+            },
+            Err(_) => return Err(InvalidConfig),
+        }
+    }
+    Ok(true)
+}
+
+fn make_fallback_selection(outcome: NegotiationOutcome, fallback_source: SelectionSource, action: FallbackAction, parse_error: Option[NegotiationError], supported: Slice[Str], default_locale: Str, inspected_ranges: i64, vary_accept_language: bool, is_personalized: bool, prefer_non_excluded: bool, accept_values: Slice[Str], apply_aliases: bool, limits: tag::ParseLimits) -> LocaleSelection {
+    let cache = CachePolicy { vary_accept_language: vary_accept_language, is_personalized: is_personalized }
+    match action {
+        FallbackOfferChoice => LocaleSelection { outcome: outcome, source: SourceNone, match_kind: MatchNone, applied_action: FallbackOfferChoice, parse_error: parse_error, suggested_status: 300 as u16, has_selected: false, supported_index: -2, selected_tag: "", matched_quality: 0 as u16, truncation_steps: 0, inspected_ranges: inspected_ranges, cache: cache },
+        FallbackReject406 => LocaleSelection { outcome: outcome, source: SourceNone, match_kind: MatchNone, applied_action: FallbackReject406, parse_error: parse_error, suggested_status: 406 as u16, has_selected: false, supported_index: -2, selected_tag: "", matched_quality: 0 as u16, truncation_steps: 0, inspected_ranges: inspected_ranges, cache: cache },
+        FallbackUseDefault => {
+            if prefer_non_excluded && inspected_ranges > 0 {
+                let idx = find_wildcard_candidate(supported, default_locale, accept_values, apply_aliases, limits)
+                if idx >= 0 {
+                    return LocaleSelection { outcome: outcome, source: fallback_source, match_kind: MatchNone, applied_action: FallbackUseDefault, parse_error: parse_error, suggested_status: 200 as u16, has_selected: true, supported_index: idx, selected_tag: get_str(supported, idx), matched_quality: 0 as u16, truncation_steps: 0, inspected_ranges: inspected_ranges, cache: cache }
+                }
+            }
+            let def_idx = find_default_index(supported, default_locale, apply_aliases, limits)
+            let chosen = if def_idx >= 0 {
+                get_str(supported, def_idx)
+            } else {
+                default_locale
+            }
+            LocaleSelection { outcome: outcome, source: fallback_source, match_kind: MatchNone, applied_action: FallbackUseDefault, parse_error: parse_error, suggested_status: 200 as u16, has_selected: true, supported_index: def_idx, selected_tag: chosen, matched_quality: 0 as u16, truncation_steps: 0, inspected_ranges: inspected_ranges, cache: cache }
+        },
+    }
+}
+
+/// Pure, zero-allocation, runtime-free negotiation over raw `Accept-Language`
+/// field values.
+///
+/// Precedence:
+/// 1. Explicit `override_choice` (`OverrideRoute` or `OverrideUser`).
+/// 2. Weighted `Accept-Language` ranges in descending `q` (stable tie order),
+///    honoring specific `q=0` exclusions, wildcard `*`, and RFC 4647 §3.4 lookup.
+/// 3. Configured fallback action (`FallbackUseDefault`, `FallbackOfferChoice`,
+///    or `FallbackReject406`).
+pub fn select_language_pure(accept_values: Slice[Str], override_choice: LocaleOverride, supported: Slice[Str], config: NegotiationConfig) -> Result[LocaleSelection, NegotiationError] {
+    let _ = validate_config(supported, config)?
+    let apply_aliases = apply_aliases_enabled(config.aliases)
+    let tag_limits = config.limits.tag_limits
+    let empty_values: Slice[Str] = []
+    // 1. Explicit route or user override takes precedence over Accept-Language.
+    let mut has_override = false
+    let mut override_tag = ""
+    let mut is_personalized = false
+    match override_choice {
+        OverrideNone => {
+        },
+        OverrideRoute(raw) => {
+            has_override = true
+            override_tag = raw
+            is_personalized = false
+        },
+        OverrideUser(raw) => {
+            has_override = true
+            override_tag = raw
+            is_personalized = true
+        },
+    }
+    if has_override {
+        let src = if is_personalized {
+            SourceUserPreference
+        } else {
+            SourceRouteOverride
+        }
+        let trimmed = trim_ows(override_tag)
+        match tag::parse_with_limits(trimmed, tag_limits) {
+            Err(tag_err) => {
+                return Ok(make_fallback_selection(OutcomeMalformed, src, config.on_malformed, Some(InvalidTag(tag_err)), supported, config.default_locale, 0, false, is_personalized, false, empty_values, apply_aliases, tag_limits))
+            },
+            Ok(_) => {
+            },
+        }
+        let (matched_idx, steps, used_alias) = lookup_tag_pure(trimmed, supported, empty_values, false, apply_aliases, tag_limits)
+        if matched_idx >= 0 {
+            let mk = if steps > 0 {
+                MatchTruncation
+            } else if used_alias {
+                MatchAlias
+            } else {
+                MatchExact
+            }
+            return Ok(LocaleSelection { outcome: OutcomeMatched, source: src, match_kind: mk, applied_action: FallbackUseDefault, parse_error: None, suggested_status: 200 as u16, has_selected: true, supported_index: matched_idx, selected_tag: get_str(supported, matched_idx), matched_quality: MAX_Q_VALUE, truncation_steps: steps, inspected_ranges: 0, cache: CachePolicy { vary_accept_language: false, is_personalized: is_personalized } })
+        }
+        return Ok(make_fallback_selection(OutcomeUnsupported, src, config.on_unsupported, None, supported, config.default_locale, 0, false, is_personalized, false, empty_values, apply_aliases, tag_limits))
+    }
+    // 2. Validate repeated Accept-Language values under bounded limits (zero allocation).
+    let count = match validate_accept_values(accept_values, config.limits) {
+        Ok(n) => n,
+        Err(perr) => {
+            return Ok(make_fallback_selection(OutcomeMalformed, SourceDefaultAfterHeader, config.on_malformed, Some(perr), supported, config.default_locale, 0, true, false, false, empty_values, apply_aliases, tag_limits))
+        },
+    }
+    if count == 0 {
+        return Ok(make_fallback_selection(OutcomeAbsent, SourceDefaultAfterHeader, config.on_absent, None, supported, config.default_locale, 0, true, false, false, empty_values, apply_aliases, tag_limits))
+    }
+    // 3. Evaluate positive-weight ranges in strictly descending q tiers, preserving
+    //    appearance order across repeated headers on every tie.
+    let mut upper_q = 1001
+    let mut scanning = true
+    while scanning {
+        let cur_q = next_lower_positive_q(accept_values, upper_q, tag_limits)
+        if cur_q <= 0 {
+            scanning = false
+        } else {
+            for idx in 0..accept_values.len {
+                let raw = get_str(accept_values, idx)
+                let mut pos = 0
+                while pos <= raw.len {
+                    let comma = find_byte(raw, 44, pos)
+                    let end = if comma < 0 {
+                        raw.len
+                    } else {
+                        comma
+                    }
+                    let item = trim_ows(slice_str(raw, pos, end))
+                    if item.len > 0 {
+                        match parse_range_item(item, 0, tag_limits) {
+                            Ok(r) => {
+                                if (r.quality as i64) == cur_q {
+                                    if r.is_wildcard {
+                                        let widx = find_wildcard_candidate(supported, config.default_locale, accept_values, apply_aliases, tag_limits)
+                                        if widx >= 0 {
+                                            return Ok(LocaleSelection { outcome: OutcomeMatched, source: SourceAcceptLanguage, match_kind: MatchWildcard, applied_action: FallbackUseDefault, parse_error: None, suggested_status: 200 as u16, has_selected: true, supported_index: widx, selected_tag: get_str(supported, widx), matched_quality: r.quality, truncation_steps: 0, inspected_ranges: count, cache: CachePolicy { vary_accept_language: true, is_personalized: false } })
+                                        }
+                                    } else {
+                                        let (matched_idx, steps, used_alias) = lookup_tag_pure(r.raw_tag, supported, accept_values, true, apply_aliases, tag_limits)
+                                        if matched_idx >= 0 {
+                                            let mk = if steps > 0 {
+                                                MatchTruncation
+                                            } else if used_alias {
+                                                MatchAlias
+                                            } else {
+                                                MatchExact
+                                            }
+                                            return Ok(LocaleSelection { outcome: OutcomeMatched, source: SourceAcceptLanguage, match_kind: mk, applied_action: FallbackUseDefault, parse_error: None, suggested_status: 200 as u16, has_selected: true, supported_index: matched_idx, selected_tag: get_str(supported, matched_idx), matched_quality: r.quality, truncation_steps: steps, inspected_ranges: count, cache: CachePolicy { vary_accept_language: true, is_personalized: false } })
+                                        }
+                                    }
+                                }
+                            },
+                            Err(_) => {
+                            },
+                        }
+                    }
+                    if comma < 0 {
+                        pos = raw.len + 1
+                    } else {
+                        pos = comma + 1
+                    }
+                }
+            }
+            upper_q = cur_q
+        }
+    }
+    // 4. Distinguish all-excluded from unsupported.
+    if all_supported_excluded(supported, accept_values, apply_aliases, tag_limits) {
+        return Ok(make_fallback_selection(OutcomeAllExcluded, SourceDefaultAfterHeader, config.on_all_excluded, None, supported, config.default_locale, count, true, false, false, accept_values, apply_aliases, tag_limits))
+    }
+    Ok(make_fallback_selection(OutcomeUnsupported, SourceDefaultAfterHeader, config.on_unsupported, None, supported, config.default_locale, count, true, false, true, accept_values, apply_aliases, tag_limits))
+}
+
+fn build_decision_from_selection(mut p: @stack, sel: LocaleSelection, config: NegotiationConfig) -> Result[NegotiationDecision, NegotiationError] @p ! Alloc(p) {
+    if !sel.has_selected {
+        return Ok(NegotiationDecision { outcome: sel.outcome, source: sel.source, match_kind: sel.match_kind, applied_action: sel.applied_action, parse_error: sel.parse_error, suggested_status: sel.suggested_status, has_selected: false, content_language: "", matched_quality: sel.matched_quality, truncation_steps: sel.truncation_steps, inspected_ranges: sel.inspected_ranges, cache: sel.cache, context: None })
+    }
+    let canon = match tag::canonicalize_with_limits(mut p, sel.selected_tag, config.limits.tag_limits) {
+        Ok(c) => c,
+        Err(tag::TagPoolFull) => return Err(NegotiationPoolFull),
+        Err(e) => return Err(InvalidTag(e)),
+    }
+    let resolved = match config.aliases {
+        lookup::AliasesApplyRegistry => canon.canonical,
+        lookup::AliasesSyntacticOnly => canon.syntactic,
+    }
+    // Privacy invariant: never retain raw Accept-Language preferences in LocaleContext.requested.
+    let redacted_requested = match sel.match_kind {
+        MatchWildcard => copy_str(mut p, "*")?,
+        MatchNone => "",
+        _ => copy_str(mut p, resolved)?,
+    }
+    let tz_copy = copy_str(mut p, config.default_time_zone)?
+    let cal = match canon.tag.unicode_keyword("ca") {
+        Some(v) => copy_str(mut p, v)?,
+        None => "",
+    }
+    let nu = match canon.tag.unicode_keyword("nu") {
+        Some(v) => copy_str(mut p, v)?,
+        None => "",
+    }
+    let fb_reason = match sel.match_kind {
+        MatchExact => lookup::FallbackExactMatch,
+        MatchAlias => lookup::FallbackAliasMatch,
+        MatchTruncation => lookup::FallbackTagTruncation,
+        _ => lookup::FallbackDefault,
+    }
+    let loc_policy = match config.on_unsupported {
+        FallbackUseDefault => lookup::LocaleUseDefault,
+        _ => lookup::LocaleReject,
+    }
+    let ctx = lookup::LocaleContext { contract: provider::current_contract_version(), requested: redacted_requested, resolved: resolved, alias_status: canon.alias_status, fallback_reason: fb_reason, truncation_steps: sel.truncation_steps, applied_locale_policy: loc_policy, applied_extension_policy: config.extensions, extension_outcome: lookup::ExtNoneRequested, direction: lookup::infer_direction(canon.tag), time_zone: tz_copy, calendar: cal, numbering_system: nu, capabilities: config.capabilities }
+    Ok(NegotiationDecision { outcome: sel.outcome, source: sel.source, match_kind: sel.match_kind, applied_action: sel.applied_action, parse_error: sel.parse_error, suggested_status: sel.suggested_status, has_selected: true, content_language: resolved, matched_quality: sel.matched_quality, truncation_steps: sel.truncation_steps, inspected_ranges: sel.inspected_ranges, cache: sel.cache, context: Some(ctx) })
+}
+
+/// Negotiates a locale from raw repeated `Accept-Language` field values,
+/// returning a full redacted `NegotiationDecision` and `LocaleContext` in `p`.
+pub fn negotiate_header_values(mut p: @stack, accept_values: Slice[Str], override_choice: LocaleOverride, supported: Slice[Str], config: NegotiationConfig) -> Result[NegotiationDecision, NegotiationError] @p ! Alloc(p) {
+    let sel = select_language_pure(accept_values, override_choice, supported, config)?
+    build_decision_from_selection(mut p, sel, config)
+}
+
+/// Negotiates a locale from `http::Headers`, honoring repeated `Accept-Language`
+/// fields, explicit route/user overrides, and configured fallback policies.
+pub fn negotiate_headers(mut p: @stack, headers: http::Headers, override_choice: LocaleOverride, supported: Slice[Str], config: NegotiationConfig) -> Result[NegotiationDecision, NegotiationError] @p ! Alloc(p) {
+    pool scratch = StackPool::fixed(4096)
+    let values = match headers.get_all(mut scratch, "Accept-Language") {
+        Ok(vs) => vs,
+        Err(http::HttpPoolFull) => return Err(NegotiationPoolFull),
+        Err(e) => return Err(HttpFailure(e)),
+    }
+    let sel = select_language_pure(values, override_choice, supported, config)?
+    build_decision_from_selection(mut p, sel, config)
+}
+
+/// Convenience helper negotiating directly from an `http::Request`.
+pub fn negotiate_request(mut p: @stack, request: http::Request, override_choice: LocaleOverride, supported: Slice[Str], config: NegotiationConfig) -> Result[NegotiationDecision, NegotiationError] @p ! Alloc(p) {
+    negotiate_headers(mut p, request.headers, override_choice, supported, config)
+}
+
+fn contains_token_ignore_case(tokens: Slice[Str], count: i64, needle: Str) -> bool {
+    for i in 0..count {
+        if tag::eq_ignore_ascii_case(get_str(tokens, i), needle) {
+            return true
+        }
+    }
+    false
+}
+
+fn collect_vary_tokens(val: Str, mut tokens: Slice[Str], mut count: i64) -> Result[bool, NegotiationError] {
+    let mut pos = 0
+    while pos <= val.len {
+        let comma = find_byte(val, 44, pos)
+        let end = if comma < 0 {
+            val.len
+        } else {
+            comma
+        }
+        let tok = trim_ows(slice_str(val, pos, end))
+        if tok.len > 0 {
+            if tok == "*" {
+                return Ok(true)
+            }
+            if !contains_token_ignore_case(tokens, count, tok) {
+                if count >= MAX_VARY_TOKENS {
+                    return Err(HeaderTooLarge)
+                }
+                let _ = core::set(mut tokens, count, tok)
+                count += 1
+            }
+        }
+        if comma < 0 {
+            pos = val.len + 1
+        } else {
+            pos = comma + 1
+        }
+    }
+    Ok(false)
+}
+
+fn format_vary_tokens(mut p: @stack, tokens: Slice[Str], count: i64, field_name: Str) -> Result[Str, NegotiationError] @p ! Alloc(p) {
+    let add_field = field_name.len > 0 && !contains_token_ignore_case(tokens, count, field_name)
+    if add_field && count >= MAX_VARY_TOKENS {
+        return Err(HeaderTooLarge)
+    }
+    let final_count = if add_field {
+        count + 1
+    } else {
+        count
+    }
+    if final_count == 0 {
+        return Ok("")
+    }
+    let mut total_len = 0
+    for i in 0..count {
+        if i > 0 {
+            total_len += 2
+        }
+        total_len += get_str(tokens, i).len
+    }
+    if add_field {
+        if count > 0 {
+            total_len += 2
+        }
+        total_len += field_name.len
+    }
+    let mut out = match Bytes::try_alloc(mut p, total_len, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(NegotiationPoolFull),
+    }
+    let mut write_pos = 0
+    for i in 0..count {
+        if i > 0 {
+            put_byte(mut out, write_pos, 44 as u8)
+            put_byte(mut out, write_pos + 1, 32 as u8)
+            write_pos += 2
+        }
+        write_pos = write_str_into(mut out, write_pos, get_str(tokens, i))
+    }
+    if add_field {
+        if count > 0 {
+            put_byte(mut out, write_pos, 44 as u8)
+            put_byte(mut out, write_pos + 1, 32 as u8)
+            write_pos += 2
+        }
+        write_pos = write_str_into(mut out, write_pos, field_name)
+    }
+    match Bytes::into_str_prefix(move out, write_pos) {
+        Ok(res) => Ok(res),
+        Err(_) => Err(NegotiationPoolFull),
+    }
+}
+
+/// Merges `field_name` (for example `"Accept-Language"`) into an existing `Vary`
+/// header value without duplicating entries and while keeping `Vary: *` intact.
+pub fn merge_vary_value(mut p: @stack, existing: Str, field_name: Str) -> Result[Str, NegotiationError] @p ! Alloc(p) {
+    pool scratch = StackPool::fixed(4096)
+    let mut tokens = match scratch.try_alloc_slice[Str](MAX_VARY_TOKENS, "") {
+        Ok(s) => s,
+        Err(_) => return Err(NegotiationPoolFull),
+    }
+    let mut count = 0
+    if collect_vary_tokens(existing, mut tokens, mut count)? {
+        return copy_str(mut p, "*")
+    }
+    format_vary_tokens(mut p, tokens, count, field_name)
+}
+
+fn merge_vary_values(mut p: @stack, existing_values: Slice[Str], field_name: Str) -> Result[Str, NegotiationError] @p ! Alloc(p) {
+    pool scratch = StackPool::fixed(4096)
+    let mut tokens = match scratch.try_alloc_slice[Str](MAX_VARY_TOKENS, "") {
+        Ok(s) => s,
+        Err(_) => return Err(NegotiationPoolFull),
+    }
+    let mut count = 0
+    for idx in 0..existing_values.len {
+        let val = get_str(existing_values, idx)
+        if collect_vary_tokens(val, mut tokens, mut count)? {
+            return copy_str(mut p, "*")
+        }
+    }
+    format_vary_tokens(mut p, tokens, count, field_name)
+}
+
+fn find_comma_unquoted(s: Str, start: i64) -> i64 {
+    let mut i = start
+    let mut in_quotes = false
+    let mut escaped = false
+    while i < s.len {
+        let b = core::octet(s, i)
+        if in_quotes {
+            if escaped {
+                escaped = false
+            } else if b == 92 {
+                escaped = true
+            } else if b == 34 {
+                in_quotes = false
+            }
+        } else if b == 34 {
+            in_quotes = true
+        } else if b == 44 {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+fn directive_name(directive: Str) -> Str {
+    let eq = find_byte(directive, 61, 0)
+    if eq < 0 {
+        trim_ows(directive)
+    } else {
+        trim_ows(slice_str(directive, 0, eq))
+    }
+}
+
+/// Ensures `headers` cannot be cached publicly by shared caches:
+/// - Strips any `public` and `s-maxage` directives from existing `Cache-Control` values.
+/// - Preserves all other directives (e.g. `max-age`, `no-store`, `must-revalidate`).
+/// - Ensures `private` is present.
+pub fn enforce_private_cache_control(mut p: @stack, mut headers: http::Headers) -> Result[bool, NegotiationError] @p ! Alloc(p) {
+    pool scratch = StackPool::fixed(4096)
+    let existing = match headers.get_all(mut scratch, "Cache-Control") {
+        Ok(vs) => vs,
+        Err(http::HttpPoolFull) => return Err(NegotiationPoolFull),
+        Err(e) => return Err(HttpFailure(e)),
+    }
+    let mut kept = match scratch.try_alloc_slice[Str](MAX_CACHE_DIRECTIVES, "") {
+        Ok(s) => s,
+        Err(_) => return Err(NegotiationPoolFull),
+    }
+    let mut count = 0
+    let mut has_private = false
+    for idx in 0..existing.len {
+        let val = get_str(existing, idx)
+        let mut pos = 0
+        while pos <= val.len {
+            let comma = find_comma_unquoted(val, pos)
+            let end = if comma < 0 {
+                val.len
+            } else {
+                comma
+            }
+            let dir = trim_ows(slice_str(val, pos, end))
+            if dir.len > 0 {
+                let name = directive_name(dir)
+                if tag::eq_ignore_ascii_case(name, "public") || tag::eq_ignore_ascii_case(name, "s-maxage") {
+                    // Strip shared-cache public directives from personalized responses.
+                } else {
+                    if tag::eq_ignore_ascii_case(name, "private") {
+                        has_private = true
+                    }
+                    if count >= MAX_CACHE_DIRECTIVES {
+                        return Err(HeaderTooLarge)
+                    }
+                    let _ = core::set(mut kept, count, dir)
+                    count += 1
+                }
+            }
+            if comma < 0 {
+                pos = val.len + 1
+            } else {
+                pos = comma + 1
+            }
+        }
+    }
+    let mut total_len = 0
+    if !has_private {
+        total_len += 7
+    }
+    for i in 0..count {
+        if total_len > 0 {
+            total_len += 2
+        }
+        total_len += get_str(kept, i).len
+    }
+    let mut out = match Bytes::try_alloc(mut p, total_len, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(NegotiationPoolFull),
+    }
+    let mut write_pos = 0
+    if !has_private {
+        write_pos = write_str_into(mut out, write_pos, "private")
+    }
+    for i in 0..count {
+        if write_pos > 0 {
+            put_byte(mut out, write_pos, 44 as u8)
+            put_byte(mut out, write_pos + 1, 32 as u8)
+            write_pos += 2
+        }
+        write_pos = write_str_into(mut out, write_pos, get_str(kept, i))
+    }
+    let merged = match Bytes::into_str_prefix(move out, total_len) {
+        Ok(res) => res,
+        Err(_) => return Err(NegotiationPoolFull),
+    }
+    match headers.set("Cache-Control", merged) {
+        Ok(_) => Ok(true),
+        Err(e) => Err(HttpFailure(e)),
+    }
+}
+
+/// Emits cache-correct localization response headers onto `headers`:
+/// - Sets `Content-Language` when a representation was selected.
+/// - Merges `Vary: Accept-Language` when `decision.cache.vary_accept_language`
+///   is true, preserving existing `Vary` values and keeping `Vary: *` intact.
+/// - Enforces `Cache-Control: private` (stripping `public` / `s-maxage`) when
+///   `decision.cache.is_personalized` is true.
+pub fn apply_response_headers(mut p: @stack, mut headers: http::Headers, decision: NegotiationDecision) -> Result[bool, NegotiationError] @p ! Alloc(p) {
+    if decision.has_selected && decision.content_language.len > 0 {
+        let cl = copy_str(mut p, decision.content_language)?
+        match headers.set("Content-Language", cl) {
+            Ok(_) => {
+            },
+            Err(e) => return Err(HttpFailure(e)),
+        }
+    }
+    if decision.cache.vary_accept_language {
+        pool scratch = StackPool::fixed(4096)
+        let existing_vary = match headers.get_all(mut scratch, "Vary") {
+            Ok(vs) => vs,
+            Err(http::HttpPoolFull) => return Err(NegotiationPoolFull),
+            Err(e) => return Err(HttpFailure(e)),
+        }
+        let merged_vary = merge_vary_values(mut p, existing_vary, "Accept-Language")?
+        match headers.set("Vary", merged_vary) {
+            Ok(_) => {
+            },
+            Err(e) => return Err(HttpFailure(e)),
+        }
+    }
+    if decision.cache.is_personalized {
+        let _ = enforce_private_cache_control(mut p, mut headers)?
+    }
+    Ok(true)
+}
+
+/// Applies `apply_response_headers` to an `http::Response`, returning the
+/// updated response with cache-correct `Content-Language`, `Vary`, and
+/// `Cache-Control` headers.
+pub fn apply_to_response(mut p: @stack, resp: http::Response, decision: NegotiationDecision) -> Result[http::Response, NegotiationError] @p ! Alloc(p) {
+    let mut hdrs = resp.headers
+    let _ = apply_response_headers(mut p, mut hdrs, decision)?
+    Ok(http::Response { version: resp.version, status: resp.status, reason: resp.reason, headers: hdrs, body: resp.body })
+}
+
+fn decimal_len_nonneg(n: i64) -> i64 {
+    if n <= 0 {
+        return 1
+    }
+    let mut rest = n
+    let mut digits = 0
+    while rest > 0 {
+        digits += 1
+        rest = rest / 10
+    }
+    digits
+}
+
+fn write_decimal_nonneg(mut buf: Bytes, start: i64, n: i64) -> i64 {
+    let digits = decimal_len_nonneg(n)
+    if n <= 0 {
+        put_byte(mut buf, start, 48 as u8)
+        return start + 1
+    }
+    let mut rest = n
+    let mut idx = start + digits - 1
+    while rest > 0 {
+        let d = rest % 10
+        put_byte(mut buf, idx, (48 + d) as u8)
+        rest = rest / 10
+        idx -= 1
+    }
+    start + digits
+}
+
+fn bool_str(v: bool) -> Str {
+    if v {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+/// Formats a privacy-safe, low-cardinality log summary for `decision`.
+/// Never emits raw `Accept-Language` header values or client-supplied unvalidated tags.
+pub fn format_redacted_summary(mut p: @stack, decision: NegotiationDecision) -> Result[Str, NegotiationError] @p ! Alloc(p) {
+    let out_s = outcome_name(decision.outcome)
+    let src_s = source_name(decision.source)
+    let mk_s = match_kind_name(decision.match_kind)
+    let lang_s = if decision.has_selected && decision.content_language.len > 0 {
+        decision.content_language
+    } else {
+        "none"
+    }
+    let status_i = decision.suggested_status as i64
+    let q_i = decision.matched_quality as i64
+    let ranges_i = if decision.inspected_ranges < 0 {
+        0
+    } else {
+        decision.inspected_ranges
+    }
+    let vary_s = bool_str(decision.cache.vary_accept_language)
+    let priv_s = bool_str(decision.cache.is_personalized)
+    let err_s = match decision.parse_error {
+        Some(e) => error_name(e),
+        None => "",
+    }
+    let mut total = 8 + out_s.len + 8 + src_s.len + 7 + mk_s.len + 8 + decimal_len_nonneg(status_i) + 6 + lang_s.len + 3 + decimal_len_nonneg(q_i) + 8 + decimal_len_nonneg(ranges_i) + 6 + vary_s.len + 9 + priv_s.len
+    if err_s.len > 0 {
+        total += 5 + err_s.len
+    }
+    let mut out = match Bytes::try_alloc(mut p, total, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(NegotiationPoolFull),
+    }
+    let mut pos = 0
+    pos = write_str_into(mut out, pos, "outcome=")
+    pos = write_str_into(mut out, pos, out_s)
+    pos = write_str_into(mut out, pos, " source=")
+    pos = write_str_into(mut out, pos, src_s)
+    pos = write_str_into(mut out, pos, " match=")
+    pos = write_str_into(mut out, pos, mk_s)
+    pos = write_str_into(mut out, pos, " status=")
+    pos = write_decimal_nonneg(mut out, pos, status_i)
+    pos = write_str_into(mut out, pos, " lang=")
+    pos = write_str_into(mut out, pos, lang_s)
+    pos = write_str_into(mut out, pos, " q=")
+    pos = write_decimal_nonneg(mut out, pos, q_i)
+    pos = write_str_into(mut out, pos, " ranges=")
+    pos = write_decimal_nonneg(mut out, pos, ranges_i)
+    pos = write_str_into(mut out, pos, " vary=")
+    pos = write_str_into(mut out, pos, vary_s)
+    pos = write_str_into(mut out, pos, " private=")
+    pos = write_str_into(mut out, pos, priv_s)
+    if err_s.len > 0 {
+        pos = write_str_into(mut out, pos, " err=")
+        pos = write_str_into(mut out, pos, err_s)
+    }
+    match Bytes::into_str_prefix(move out, pos) {
+        Ok(res) => Ok(res),
+        Err(_) => Err(NegotiationPoolFull),
+    }
+}
+
+@test
+fn test_parse_q_thousandths_rfc9110() {
+    assert(match parse_q_thousandths("0") {
+        Some(v) => v == (0 as u16),
+        None => false,
+    })
+    assert(match parse_q_thousandths("0.") {
+        Some(v) => v == (0 as u16),
+        None => false,
+    })
+    assert(match parse_q_thousandths("0.000") {
+        Some(v) => v == (0 as u16),
+        None => false,
+    })
+    assert(match parse_q_thousandths("0.5") {
+        Some(v) => v == (500 as u16),
+        None => false,
+    })
+    assert(match parse_q_thousandths("0.05") {
+        Some(v) => v == (50 as u16),
+        None => false,
+    })
+    assert(match parse_q_thousandths("0.005") {
+        Some(v) => v == (5 as u16),
+        None => false,
+    })
+    assert(match parse_q_thousandths("0.123") {
+        Some(v) => v == (123 as u16),
+        None => false,
+    })
+    assert(match parse_q_thousandths("1") {
+        Some(v) => v == (1000 as u16),
+        None => false,
+    })
+    assert(match parse_q_thousandths("1.") {
+        Some(v) => v == (1000 as u16),
+        None => false,
+    })
+    assert(match parse_q_thousandths("1.000") {
+        Some(v) => v == (1000 as u16),
+        None => false,
+    })
+    assert(match parse_q_thousandths("1.001") {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match parse_q_thousandths("0.1234") {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match parse_q_thousandths("1.0000") {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match parse_q_thousandths(".5") {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match parse_q_thousandths("-0.5") {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match parse_q_thousandths("2") {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match parse_q_thousandths("abc") {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match parse_q_thousandths("") {
+        None => true,
+        Some(_) => false,
+    })
+}
+
+@test
+fn test_weighted_ties_repeated_fields_and_mixed_case() {
+    pool p = StackPool::fixed(16384)
+    let mut hdrs = match http::headers(mut p, 16) {
+        Ok(h) => h,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match hdrs.append("accept-language", "FR-ca;Q=0.80, de-DE;q=0.7") {
+        Ok(_) => true,
+        Err(_) => false,
+    })
+    assert(match hdrs.append("ACCEPT-LANGUAGE", "en-US;q=0.8, zh-Hant-TW;q=0.95") {
+        Ok(_) => true,
+        Err(_) => false,
+    })
+    let ranges = match parse_accept_language_headers(mut p, hdrs, default_negotiation_limits()) {
+        Ok(rs) => rs,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(ranges.len == 4)
+    let r0 = get_range(ranges, 0)
+    let r1 = get_range(ranges, 1)
+    let r2 = get_range(ranges, 2)
+    let r3 = get_range(ranges, 3)
+    assert(r0.raw_tag == "zh-Hant-TW" && r0.quality == (950 as u16))
+    // Tie at q=800 preserves appearance order across repeated headers (FR-ca before en-US).
+    assert(r1.raw_tag == "FR-ca" && r1.quality == (800 as u16))
+    assert(r2.raw_tag == "en-US" && r2.quality == (800 as u16))
+    assert(r3.raw_tag == "de-DE" && r3.quality == (700 as u16))
+    let supported: Slice[Str] = ["en-US", "fr", "zh-Hant"]
+    let cfg = default_negotiation_config("en-US")
+    let res = match negotiate_headers(mut p, hdrs, OverrideNone, supported, cfg) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(res.has_selected)
+    assert(res.content_language == "zh-Hant")
+    assert(res.matched_quality == (950 as u16))
+    assert(res.truncation_steps == 1)
+    assert(res.cache.vary_accept_language)
+    assert(!res.cache.is_personalized)
+}
+
+@test
+fn test_exclusions_wildcard_aliases_and_distinct_outcomes() {
+    pool p = StackPool::fixed(32768)
+    let supported: Slice[Str] = ["en-US", "fr-FR", "he-IL"]
+    let cfg = default_negotiation_config("en-US")
+    // Specific exclusion never picked through wildcard fallback.
+    let v_excl: Slice[Str] = ["en-US;q=0, *;q=0.5"]
+    let d_excl = match negotiate_header_values(mut p, v_excl, OverrideNone, supported, cfg) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(d_excl.has_selected && d_excl.content_language == "fr-FR" && d_excl.matched_quality == (500 as u16))
+    assert(match_kind_name(d_excl.match_kind) == "wildcard")
+    // Specific positive range overrides broader language exclusion (en;q=0, en-US;q=0.8).
+    let v_spec: Slice[Str] = ["en;q=0, en-US;q=0.8"]
+    let d_spec = match negotiate_header_values(mut p, v_spec, OverrideNone, supported, cfg) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(d_spec.has_selected && d_spec.content_language == "en-US" && d_spec.matched_quality == (800 as u16))
+    // Alias match (iw-IL -> he-IL) and alias exclusion (iw;q=0 excludes he-IL).
+    let v_alias: Slice[Str] = ["iw-IL;q=0.9"]
+    let d_alias = match negotiate_header_values(mut p, v_alias, OverrideNone, supported, cfg) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(d_alias.has_selected && d_alias.content_language == "he-IL" && match_kind_name(d_alias.match_kind) == "alias")
+    let v_alias_excl: Slice[Str] = ["en;q=0, fr;q=0, iw;q=0, *;q=0.5"]
+    let d_alias_excl = match negotiate_header_values(mut p, v_alias_excl, OverrideNone, supported, cfg) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(!d_alias_excl.has_selected && d_alias_excl.suggested_status == (406 as u16) && outcome_name(d_alias_excl.outcome) == "all_excluded")
+    // All-excluded via *;q=0 rejects with 406 by default.
+    let v_all: Slice[Str] = ["de-DE;q=0.9, *;q=0"]
+    let d_all = match negotiate_header_values(mut p, v_all, OverrideNone, supported, cfg) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(!d_all.has_selected && d_all.suggested_status == (406 as u16) && outcome_name(d_all.outcome) == "all_excluded")
+    // Absent header differs from unsupported and malformed.
+    let v_empty: Slice[Str] = []
+    let d_abs = match negotiate_header_values(mut p, v_empty, OverrideNone, supported, cfg) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(d_abs.has_selected && d_abs.content_language == "en-US" && outcome_name(d_abs.outcome) == "absent" && d_abs.cache.vary_accept_language)
+    let v_unsup: Slice[Str] = ["ja-JP;q=0.9"]
+    let d_unsup = match negotiate_header_values(mut p, v_unsup, OverrideNone, supported, cfg) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(d_unsup.has_selected && d_unsup.content_language == "en-US" && outcome_name(d_unsup.outcome) == "unsupported")
+    // Choice policy returns HTTP 300; strict policy returns HTTP 406 on unsupported.
+    let d_choice = match negotiate_header_values(mut p, v_unsup, OverrideNone, supported, choice_negotiation_config("en-US")) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(!d_choice.has_selected && d_choice.suggested_status == (300 as u16))
+    let d_strict = match negotiate_header_values(mut p, v_unsup, OverrideNone, supported, strict_negotiation_config("en-US")) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(!d_strict.has_selected && d_strict.suggested_status == (406 as u16))
+    // Malformed header yields OutcomeMalformed with redacted summary (never leaks raw value).
+    let v_bad: Slice[Str] = ["en-US;q=1.5"]
+    let d_bad = match negotiate_header_values(mut p, v_bad, OverrideNone, supported, cfg) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(d_bad.has_selected && outcome_name(d_bad.outcome) == "malformed")
+    let summary = match format_redacted_summary(mut p, d_bad) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(summary == "outcome=malformed source=default_after_header match=none status=200 lang=en-US q=0 ranges=0 vary=true private=false err=invalid_quality")
+    // Oversized range list yields OutcomeMalformed / TooManyRanges.
+    let mut tiny_cfg = strict_negotiation_config("en-US")
+    tiny_cfg.limits.max_ranges = 2
+    let v_many: Slice[Str] = ["en-US, fr-FR, he-IL"]
+    let d_many = match negotiate_header_values(mut p, v_many, OverrideNone, supported, tiny_cfg) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(!d_many.has_selected && d_many.suggested_status == (406 as u16) && outcome_name(d_many.outcome) == "malformed")
+    assert(match d_many.parse_error {
+        Some(TooManyRanges) => true,
+        _ => false,
+    })
+}
+
+@test
+fn test_response_headers_vary_route_override_and_private_cache_control() {
+    pool p = StackPool::fixed(32768)
+    let supported: Slice[Str] = ["en-US", "fr-FR"]
+    let cfg = default_negotiation_config("en-US")
+    // 1. Accept-Language match merges Vary: Accept-Language alongside Accept-Encoding.
+    let v_fr: Slice[Str] = ["fr-FR;q=0.9, en-US;q=0.5"]
+    let d_fr = match negotiate_header_values(mut p, v_fr, OverrideNone, supported, cfg) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut h1 = match http::headers(mut p, 16) {
+        Ok(h) => h,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match h1.set("Vary", "Accept-Encoding") {
+        Ok(_) => true,
+        Err(_) => false,
+    })
+    assert(match apply_response_headers(mut p, mut h1, d_fr) {
+        Ok(_) => true,
+        Err(_) => false,
+    })
+    assert(match h1.get("Content-Language") {
+        Some(v) => v == "fr-FR",
+        None => false,
+    })
+    assert(match h1.get("Vary") {
+        Some(v) => v == "Accept-Encoding, Accept-Language",
+        None => false,
+    })
+    // Re-applying does not duplicate Accept-Language.
+    assert(match apply_response_headers(mut p, mut h1, d_fr) {
+        Ok(_) => true,
+        Err(_) => false,
+    })
+    assert(match h1.get("Vary") {
+        Some(v) => v == "Accept-Encoding, Accept-Language",
+        None => false,
+    })
+    // 2. Vary: * stays intact.
+    let mut h_star = match http::headers(mut p, 16) {
+        Ok(h) => h,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match h_star.set("Vary", "*") {
+        Ok(_) => true,
+        Err(_) => false,
+    })
+    assert(match apply_response_headers(mut p, mut h_star, d_fr) {
+        Ok(_) => true,
+        Err(_) => false,
+    })
+    assert(match h_star.get("Vary") {
+        Some(v) => v == "*",
+        None => false,
+    })
+    // 3. Explicit route override takes precedence over user choice and Accept-Language without adding Vary or private.
+    let route_choice = select_override("en-US", "fr-FR")
+    let d_route = match negotiate_header_values(mut p, v_fr, route_choice, supported, cfg) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(d_route.has_selected && d_route.content_language == "en-US" && !d_route.cache.vary_accept_language && !d_route.cache.is_personalized)
+    // 4. Personalized user preference strips `public` and `s-maxage` and enforces `private`.
+    let d_user = match negotiate_header_values(mut p, v_fr, OverrideUser("en-US"), supported, cfg) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut h_priv = match http::headers(mut p, 16) {
+        Ok(h) => h,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match h_priv.set("Cache-Control", "public, s-maxage=600, max-age=60") {
+        Ok(_) => true,
+        Err(_) => false,
+    })
+    assert(match apply_response_headers(mut p, mut h_priv, d_user) {
+        Ok(_) => true,
+        Err(_) => false,
+    })
+    assert(match h_priv.get("Content-Language") {
+        Some(v) => v == "en-US",
+        None => false,
+    })
+    assert(match h_priv.get("Cache-Control") {
+        Some(v) => v == "private, max-age=60",
+        None => false,
+    })
+    assert(!h_priv.contains("Vary"))
+}

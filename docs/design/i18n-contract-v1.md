@@ -152,3 +152,41 @@ Because `LocaleContext` and `LocaleProvider` hold no mutable global or ambient O
 | Caller `StackPool` exhausted | `I18nError::PoolExhausted` |
 
 Disabled features fail closed: `DisabledProvider` advertises `CAP_NONE` and returns `Err(UnsupportedFeature)` on every operation without allocating or falling back to host defaults. `StubProvider` supports toggling individual `CAP_*` flags via `stub_provider_with_flags` and restricting locales via `stub_provider_for_locales` so downstream consumers in #292 and #294 can verify identical signatures and error paths offline on native and Wasm.
+
+## 5. Opt-in HTTP `Accept-Language` Negotiation (`std::i18n::http`, #297)
+
+HTTP language negotiation lives in a dedicated opt-in module (`use std::i18n::http`) and is **never** imported by `std::http`. Applications that do not opt into negotiation pay zero per-request allocation, zero code size, and zero new effects on the `std::http` parser/serializer hot path.
+
+### 5.1 Precedence, Bounded Parsing, and Matching
+
+1. **Explicit override (`LocaleOverride`):** `select_override(route_locale, user_locale)` prioritizes an explicit URL/route choice (`OverrideRoute`) ahead of a stored user/cookie preference (`OverrideUser`), and both ahead of `Accept-Language`.
+2. **Weighted `Accept-Language` ranges (RFC 9110 §12.5.4 / §12.4.2):** Repeated `Accept-Language` header fields are parsed in appearance order under explicit limits (`MAX_ACCEPT_LANGUAGE_RANGES = 32`, `MAX_ACCEPT_LANGUAGE_BYTES = 1024`, plus `tag::ParseLimits`). Quality values (`q` / `Q`) are parsed strictly into integer thousandths (`0..=1000`). Ranges are evaluated in strictly descending `q` order with stable tie resolution preserving appearance order across repeated fields.
+3. **Specific exclusions (`q=0`) and wildcards (`*`):** A `q=0` range excludes any supported candidate matching its RFC 4647 §3.3.1 prefix (after optional pinned IANA alias resolution) unless a strictly more specific `q>0` range matches that candidate; on equal specificity, exclusion wins safely. A wildcard `*` (`q>0`) prefers the configured default if supported and non-excluded, otherwise the first non-excluded supported entry, and **never** selects an explicitly excluded representation.
+4. **RFC 4647 §3.4 lookup:** Each positive range matches supported tags using canonical equality (with pinned IANA aliases when `AliasesApplyRegistry` is active) and progressive right-to-left truncation without dangling singletons (`truncate_tag_once`).
+5. **Pure native/Wasm parity:** `select_language_pure` performs the complete decision with zero pool allocation and zero runtime calls, producing byte-for-byte identical decisions on Cranelift, LLVM release, and freestanding WebAssembly (`wasm32-unknown-unknown`) verified against [`accept-language-v1-vectors.json`](../../crates/trout-cli/tests/fixtures/i18n/accept-language-v1-vectors.json).
+
+### 5.2 Distinct Outcomes and When to Use Default (`200`), Choice (`300`), or Reject (`406`)
+
+`NegotiationDecision.outcome` distinguishes every non-match path explicitly:
+
+| Outcome | Meaning | Default (`default_negotiation_config`) | Strict API (`strict_negotiation_config`) | Choice endpoint (`choice_negotiation_config`) |
+| --- | --- | --- | --- | --- |
+| `OutcomeMatched` | Explicit override or positive `Accept-Language` range matched | Serve matched (`200`) | Serve matched (`200`) | Serve matched (`200`) |
+| `OutcomeAbsent` | No `Accept-Language` header (or zero ranges) and no override | `FallbackUseDefault` (`200`) | `FallbackUseDefault` (`200`) | `FallbackOfferChoice` (`300`) |
+| `OutcomeUnsupported` | Valid ranges supplied, none matched supported locales | `FallbackUseDefault` (`200`, skipping any `q=0` default) | `FallbackReject406` (`406`) | `FallbackOfferChoice` (`300`) |
+| `OutcomeAllExcluded` | Every supported locale excluded via `q=0` or `*;q=0` | `FallbackReject406` (`406`) | `FallbackReject406` (`406`) | `FallbackReject406` (`406`) |
+| `OutcomeMalformed` | Invalid syntax, invalid `q`, invalid tag, or exceeded bounds | `FallbackUseDefault` (`200`) | `FallbackReject406` (`406`) | `FallbackOfferChoice` (`300`) |
+
+**Guidance for choosing a fallback policy:**
+
+- **Use `FallbackUseDefault` (`200 OK`):** Standard HTML pages and public web apps where serving a canonical default language (with `Content-Language` and `Vary: Accept-Language`) is better than breaking navigation when a browser sends no header, an unsupported locale, or a malformed header.
+- **Use `FallbackOfferChoice` (`300 Multiple Choices`):** Locale-selector landing pages or region-picker entry routes where the server wants to present an explicit list of supported locales/links rather than guessing when the request has no matching preference.
+- **Use `FallbackReject406` (`406 Not Acceptable`):** Strict content-negotiated APIs, legal/regulated localized documents where substituting another language is unacceptable, and **`OutcomeAllExcluded`** (when the client explicitly sent `*;q=0` or excluded every available representation with `q=0`).
+
+### 5.3 Cache Correctness and Privacy Rules
+
+- **`Content-Language`:** `apply_response_headers` / `apply_to_response` sets `Content-Language` to the canonical selected BCP 47 tag whenever `has_selected` is true (omitted on `300`/`406` responses with no selected representation).
+- **`Vary: Accept-Language`:** Whenever negotiation consulted `Accept-Language` (including `OutcomeAbsent`, `OutcomeUnsupported`, `OutcomeMalformed`, and `OutcomeAllExcluded`), `cache.vary_accept_language` is `true` and `apply_response_headers` merges `Accept-Language` into existing `Vary` headers without duplicating entries (preserving existing fields such as `Vary: Accept-Encoding`) and keeping `Vary: *` intact. Explicit route overrides (`OverrideRoute`) leave `Vary` untouched because the URL itself selects the representation.
+- **Personalized responses (`Cache-Control: private`):** When selection comes from `OverrideUser`, `cache.is_personalized` is `true` and `apply_response_headers` calls `enforce_private_cache_control`, stripping `public` and `s-maxage` directives and ensuring `private` is present so shared caches never store or leak a personalized representation.
+- **Redacted logging:** `NegotiationError`, `NegotiationDecision`, and `format_redacted_summary` never retain or print raw `Accept-Language` header values or client-supplied unvalidated tags.
+
