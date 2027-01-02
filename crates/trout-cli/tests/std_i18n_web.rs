@@ -22,10 +22,21 @@ use std::{
 use trout_llvm::NativeScratch;
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .expect("repo root")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn file_url(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    if s.starts_with('/') {
+        format!("file://{s}")
+    } else {
+        format!("file:///{s}")
+    }
 }
 
 fn node_available() -> bool {
@@ -273,7 +284,7 @@ fn host_intl_ssr_hydration_pinned_pair_and_all_edge_cases() {
 
     // 2. Run the comprehensive verification harness covering every #299 acceptance criterion.
     let harness_path = scratch.join("verify_299.mjs");
-    let adapter_url = format!("file://{}/web/trout-i18n-intl.mjs", root.display());
+    let adapter_url = file_url(&root.join("web/trout-i18n-intl.mjs"));
     let vectors_path = root.join("crates/trout-cli/tests/fixtures/i18n/host-intl-v1-vectors.json");
     let catalog_dir = root.join("crates/trout-cli/tests/fixtures/i18n/page");
 

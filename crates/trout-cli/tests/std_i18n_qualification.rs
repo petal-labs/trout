@@ -19,10 +19,21 @@ use trout_llvm::NativeScratch;
 use trout_lsp::json_rpc::{json_obj_get, parse_json};
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .expect("repo root")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn file_url(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    if s.starts_with('/') {
+        format!("file://{s}")
+    } else {
+        format!("file:///{s}")
+    }
 }
 
 fn json_str<'a>(obj: &'a JsonVal, key: &str) -> &'a str {
@@ -211,7 +222,7 @@ fn offline_ci_qualification_gate_and_adapter_grapheme_editing_pass() {
 
     let scratch = NativeScratch::create().expect("scratch");
     let script_path = scratch.join("check_adapter_editing.mjs");
-    let adapter_url = format!("file://{}/web/trout-i18n-intl.mjs", root.display());
+    let adapter_url = file_url(&root.join("web/trout-i18n-intl.mjs"));
     let vectors_path = root.join("crates/trout-cli/tests/fixtures/i18n/rendering-v1-vectors.json");
 
     let script = format!(

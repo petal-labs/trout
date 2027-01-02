@@ -267,6 +267,21 @@ def render_trout_module(source_sha256: str, bundle: str, meta: dict) -> str:
     )
 
 
+def _clean_path(path: Path) -> Path:
+    s = str(path)
+    if s.startswith("\\\\?\\"):
+        return Path(s[4:])
+    return path
+
+
+def _posix_rel(path: Path) -> str:
+    clean_root = _clean_path(ROOT).resolve()
+    clean_path = _clean_path(path).resolve()
+    if clean_path.is_relative_to(clean_root):
+        return clean_path.relative_to(clean_root).as_posix()
+    return clean_path.as_posix()
+
+
 def render_manifest(source_path: Path, source_sha256: str, meta: dict) -> str:
     manifest = {
         "schema": "trout.i18n.cldr.manifest.v1",
@@ -275,7 +290,7 @@ def render_manifest(source_path: Path, source_sha256: str, meta: dict) -> str:
         "iana_tzdb_pin": meta["iana_tzdb_pin"],
         "license": "Unicode-3.0",
         "license_file": "data/i18n/LICENSE.txt",
-        "source_file": str(source_path.relative_to(ROOT)) if source_path.is_relative_to(ROOT) else str(source_path),
+        "source_file": _posix_rel(source_path),
         "source_sha256": source_sha256,
         "regeneration_command": "python3 ci/generate-cldr-data.py",
         "check_command": "python3 ci/generate-cldr-data.py --check",
@@ -311,7 +326,7 @@ def main() -> int:
     parser.add_argument("--check", action="store_true", help="Verify checked-in files match deterministic output")
     args = parser.parse_args()
 
-    source_bytes = args.input.read_bytes()
+    source_bytes = args.input.read_bytes().replace(b"\r\n", b"\n")
     source_sha256 = hashlib.sha256(source_bytes).hexdigest()
     source = json.loads(source_bytes.decode("utf-8"))
 
@@ -341,17 +356,17 @@ def main() -> int:
 
     if args.emit_bundle:
         args.emit_bundle.parent.mkdir(parents=True, exist_ok=True)
-        args.emit_bundle.write_text(bundle, encoding="utf-8")
+        args.emit_bundle.write_bytes(bundle.encode("utf-8"))
 
     if args.emit_trout or (not args.emit_bundle and not args.emit_manifest):
         out_tr = args.emit_trout or DEFAULT_TROUT_OUT
         out_tr.parent.mkdir(parents=True, exist_ok=True)
-        out_tr.write_text(trout_src, encoding="utf-8")
+        out_tr.write_text(trout_src, encoding="utf-8", newline="\n")
 
     if args.emit_manifest or (not args.emit_bundle and not args.emit_trout):
         out_mf = args.emit_manifest or DEFAULT_MANIFEST_OUT
         out_mf.parent.mkdir(parents=True, exist_ok=True)
-        out_mf.write_text(manifest_src, encoding="utf-8")
+        out_mf.write_text(manifest_src, encoding="utf-8", newline="\n")
 
     print(
         f"Generated CLDR {meta['cldr_version']} bundle: {len(meta['locales'])} locales "

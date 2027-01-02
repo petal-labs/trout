@@ -17,18 +17,16 @@
 #[allow(dead_code)]
 mod wasm_support;
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{fs, path::PathBuf, process::Command};
 use trout_llvm::NativeScratch;
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .expect("repo root")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
 }
 
 #[test]
@@ -138,6 +136,8 @@ def posix_mrule_utc(year, rule, prev_off):
     day_epoch = calendar.timegm((year, m, dom, 0, 0, 0, 0, 0, 0))
     return day_epoch + secs - prev_off
 
+EPOCH_UTC = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+
 def independent_lookup(zone_id, t_secs):
     canon = src["aliases"].get(zone_id, zone_id)
     z = src["zones"][canon]
@@ -152,7 +152,7 @@ def independent_lookup(zone_id, t_secs):
             ty = types[tidxs[i]]
         else:
             pr = z["posix"]
-            base_yr = dt.datetime.fromtimestamp(t_secs, tz=dt.timezone.utc).year
+            base_yr = (EPOCH_UTC + dt.timedelta(seconds=t_secs)).year
             last_t = times[-1]
             cands = [(last_t, types[tidxs[-1]])]
             for yr in (base_yr - 1, base_yr, base_yr + 1):
@@ -167,7 +167,7 @@ def independent_lookup(zone_id, t_secs):
             for ct, cty in cands:
                 if ct <= t_secs:
                     ty = cty
-    loc = dt.datetime.fromtimestamp(t_secs + ty["offset_secs"], tz=dt.timezone.utc)
+    loc = EPOCH_UTC + dt.timedelta(seconds=t_secs + ty["offset_secs"])
     return {
         "year": loc.year, "month": loc.month, "day": loc.day,
         "hour": loc.hour, "minute": loc.minute, "second": loc.second,

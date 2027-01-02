@@ -12,18 +12,16 @@
 //!   `LC_ALL`/`TZ`) and LLVM `--release`, plus full `ci/check_i18n_native_qualification.py`
 //!   verification (including portable `#292`-only zero-native-linkage check).
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{fs, path::PathBuf, process::Command};
 use trout_llvm::NativeScratch;
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .expect("repo root")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
 }
 
 fn node_available() -> bool {
@@ -546,7 +544,7 @@ import json, sys
 d = json.loads(open(sys.argv[1], encoding="utf-8").read())
 d["cldr_version"] = "48.1-sim"
 d["locales"]["fr-FR"]["group_sep"] = " "
-open(sys.argv[2], "w", encoding="utf-8").write(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
+open(sys.argv[2], "w", encoding="utf-8", newline="\n").write(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
 "#,
         )
         .arg(root.join("data/i18n/cldr-48-subset.json"))

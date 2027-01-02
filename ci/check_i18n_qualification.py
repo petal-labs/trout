@@ -13,6 +13,7 @@ Verifies strictly offline that CI catches:
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import shutil
@@ -22,7 +23,7 @@ import tempfile
 import unicodedata
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(str(Path(__file__).resolve().parent.parent).removeprefix("\\\\?\\"))
 FIXTURES_DIR = REPO_ROOT / "crates/trout-cli/tests/fixtures/i18n"
 EVIDENCE_PATH = REPO_ROOT / "docs/design/i18n-rendering-evidence-v1.json"
 
@@ -31,12 +32,15 @@ def trout_bin() -> Path:
     env_bin = os.environ.get("TROUT_BIN")
     if env_bin:
         return Path(env_bin)
-    dbg = REPO_ROOT / "target/debug/trout"
-    if dbg.exists():
-        return dbg
-    rel = REPO_ROOT / "target/release/trout"
-    if rel.exists():
-        return rel
+    for rel_path in (
+        "target/debug/trout",
+        "target/debug/trout.exe",
+        "target/release/trout",
+        "target/release/trout.exe",
+    ):
+        cand = REPO_ROOT / rel_path
+        if cand.exists():
+            return cand
     raise FileNotFoundError("trout binary not found; build with `cargo build --locked -p trout-cli`")
 
 
@@ -136,7 +140,8 @@ def check_rendering_evidence() -> None:
 
     # When Chrome + Playwright are available locally, re-verify live rendering right now.
     chrome = shutil.which("google-chrome") or shutil.which("chromium")
-    if chrome:
+    has_playwright = importlib.util.find_spec("playwright") is not None
+    if chrome and has_playwright:
         qual = run_cmd([sys.executable, str(REPO_ROOT / "ci/qualify_i18n_rendering.py"), "--check"])
         if qual.returncode != 0:
             raise AssertionError(f"live Chrome rendering qualification failed:\n{qual.stderr}")

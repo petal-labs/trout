@@ -22,7 +22,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(str(Path(__file__).resolve().parent.parent).removeprefix("\\\\?\\"))
 FIXTURES_DIR = REPO_ROOT / "crates/trout-cli/tests/fixtures/i18n"
 MATRIX_JSON_PATH = REPO_ROOT / "docs/design/i18n-native-qualification-v1.json"
 
@@ -31,12 +31,15 @@ def trout_bin() -> Path:
     env_bin = os.environ.get("TROUT_BIN")
     if env_bin:
         return Path(env_bin)
-    dbg = REPO_ROOT / "target/debug/trout"
-    if dbg.exists():
-        return dbg
-    rel = REPO_ROOT / "target/release/trout"
-    if rel.exists():
-        return rel
+    for rel_path in (
+        "target/debug/trout",
+        "target/debug/trout.exe",
+        "target/release/trout",
+        "target/release/trout.exe",
+    ):
+        cand = REPO_ROOT / rel_path
+        if cand.exists():
+            return cand
     raise FileNotFoundError("trout binary not found; build with `cargo build --locked -p trout-cli`")
 
 

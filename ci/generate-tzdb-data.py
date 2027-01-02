@@ -468,7 +468,7 @@ def main() -> int:
     if args.extract_from_zoneinfo is not None:
         extract_from_zoneinfo(args.extract_from_zoneinfo, args.source)
 
-    source_bytes = args.source.read_bytes()
+    source_bytes = args.source.read_bytes().replace(b"\r\n", b"\n")
     source = json.loads(source_bytes.decode("utf-8"))
     source_sha = sha256_hex(source_bytes)
 
@@ -478,7 +478,13 @@ def main() -> int:
         selected = sorted(source["zones"].keys())
 
     bundle_bytes, meta = build_bundle(source, selected, args.min_year, args.max_year)
-    meta["source_file"] = str(args.source.relative_to(REPO_ROOT)) if args.source.is_relative_to(REPO_ROOT) else str(args.source)
+    clean_root = Path(str(REPO_ROOT).removeprefix("\\\\?\\")).resolve()
+    clean_src = Path(str(args.source).removeprefix("\\\\?\\")).resolve()
+    meta["source_file"] = (
+        clean_src.relative_to(clean_root).as_posix()
+        if clean_src.is_relative_to(clean_root)
+        else clean_src.as_posix()
+    )
     meta["source_sha256"] = source_sha
 
     trout_src = render_trout_module(bundle_bytes, meta)
@@ -509,18 +515,18 @@ def main() -> int:
         wrote_any = True
     if args.emit_trout is not None:
         args.emit_trout.parent.mkdir(parents=True, exist_ok=True)
-        args.emit_trout.write_text(trout_src, encoding="utf-8")
+        args.emit_trout.write_text(trout_src, encoding="utf-8", newline="\n")
         wrote_any = True
     if args.emit_manifest is not None:
         args.emit_manifest.parent.mkdir(parents=True, exist_ok=True)
-        args.emit_manifest.write_text(manifest_src, encoding="utf-8")
+        args.emit_manifest.write_text(manifest_src, encoding="utf-8", newline="\n")
         wrote_any = True
 
     if not wrote_any:
         DEFAULT_TROUT_OUT.parent.mkdir(parents=True, exist_ok=True)
-        DEFAULT_TROUT_OUT.write_text(trout_src, encoding="utf-8")
+        DEFAULT_TROUT_OUT.write_text(trout_src, encoding="utf-8", newline="\n")
         DEFAULT_MANIFEST_OUT.parent.mkdir(parents=True, exist_ok=True)
-        DEFAULT_MANIFEST_OUT.write_text(manifest_src, encoding="utf-8")
+        DEFAULT_MANIFEST_OUT.write_text(manifest_src, encoding="utf-8", newline="\n")
 
     print(
         f"Generated IANA tzdb {meta['tzdb_version']} bundle: {meta['zone_count']} zones, "
