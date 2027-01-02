@@ -372,3 +372,9 @@ Interface enumeration returns typed addresses grouped by interface index. IPv6 m
 - The spec lock hashes each extern block (`extern:<first fn>`), so changing a signature, `@link_name` or guard fails `spec lock --check` (`L0101` for a new block absent from the baseline). Workspaces without externs keep their existing lock hash.
 - Effects declared on an extern propagate to callers; a missing non-`FFI` effect is `E0316`. `FFI` is rejected in const and contract expressions.
 - Extern `req`/`ens` guards are runtime-checked (`req` traps 101 before the call, `ens` traps 102 after). They may use parameters, `ret` (in `ens` of a value-returning function), consts and ghost names; `old(..)` and quantifiers are `V0302`, and unknown names or other clause kinds are `E0327`.
+
+### 8.3 Runtime-checked contracts on `@unverified` functions
+
+- `req` and `ens` on an `@unverified` function are enforced at run time like extern guards: a failing `req` traps 101 on entry, a failing `ens` traps 102 at every return (`ret` names the result). `ens` needs a scalar or unit return.
+- This narrows the v0.1 executable subset: `old(..)` and **all** quantifiers (bounded or not) are `V0302` in runtime-checked contracts, since neither can be evaluated at run time. Ghost calls and `int`/`real` casts remain `V0302`.
+- Call-site `req` obligations of a `trusted extern` are not discharged by `trout verify`; the guard is checked at run time only, and the caller is already `@unverified`.

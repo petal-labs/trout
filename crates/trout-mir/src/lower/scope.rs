@@ -897,6 +897,7 @@ mod tests {
             inline: Vec::new(),
             group_scope: None,
             loop_stack: Vec::new(),
+            ens_guards: Vec::new(),
         };
         for op in Op::ALL.iter().copied() {
             let s = op.subsystem();

@@ -1311,7 +1311,7 @@ pub fn good_group() -> i64 ! Async {\n\
         "checker",
         "check_and_verify",
         "Non-executable contract construct on an `@unverified` function.",
-        "Contracts on `@unverified` functions and `trusted extern` guards are checked at runtime, so they cannot reference erased `ghost fn` helpers, mathematical `int`/`real` casts, or unbounded quantifiers. Extern guards additionally reject `old(..)` and all quantifiers.",
+        "Contracts on `@unverified` functions and `trusted extern` guards are checked at runtime, so they cannot reference erased `ghost fn` helpers, mathematical `int`/`real` casts, `old(..)` or quantifiers.",
         "Prove the function without `@unverified`, or restrict its runtime-checked contract to executable finite expressions.",
         &[
             single_error_variant(

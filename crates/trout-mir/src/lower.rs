@@ -336,6 +336,8 @@ struct FnTemplate {
     qname: String,
     decl: FnDecl,
     proven: bool,
+    /// `@unverified`: its `req`/`ens` clauses are checked at run time.
+    unverified: bool,
     receiver_type: Option<TypeExpr>,
     channel_library: bool,
     /// Position of the declaring file in the lowered workspace, for error locations.
@@ -595,6 +597,7 @@ impl WorkspaceIndex {
                                     qname: decl.sig.name.clone(),
                                     decl: decl.clone(),
                                     proven,
+                                    unverified: item.attrs.iter().any(|a| a.name == "unverified"),
                                     receiver_type: None,
                                     channel_library: f.bundled_std
                                         && f.std_module.as_deref() == Some("std::channel"),
@@ -668,6 +671,11 @@ impl WorkspaceIndex {
                                         qname,
                                         decl: decl.clone(),
                                         proven,
+                                        unverified: item
+                                            .attrs
+                                            .iter()
+                                            .any(|a| a.name == "unverified")
+                                            || m.attrs.iter().any(|a| a.name == "unverified"),
                                         receiver_type: recv.map(|_| receiver_type.clone()),
                                         channel_library: f.bundled_std
                                             && f.std_module.as_deref() == Some("std::channel"),
@@ -1455,6 +1463,8 @@ struct FnLowerer<'a> {
     bb_id: usize,
     regions: Regions,
     loop_stack: Vec<(String, String, usize)>, // (continue_bb, break_bb)
+    /// `ens` clauses of an `@unverified` function, checked at every return (trap 102).
+    ens_guards: Vec<Expr>,
 }
 
 impl<'a> FnLowerer<'a> {
@@ -1832,12 +1842,52 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    fn check_ens_guards(&mut self, val: &LoweredVal) -> Result<(), LowerError> {
+        let guards = std::mem::take(&mut self.ens_guards);
+        let saved = self.vars.get("ret").cloned();
+        if let LoweredVal::Scalar { op, .. } = val {
+            let loc = self.fresh_local("ens_ret", self.ret_ty.scalar_mir_type());
+            self.emit(MirStmt::Assign {
+                dst: loc.clone(),
+                val: op.clone(),
+            });
+            self.vars.insert(
+                "ret".to_string(),
+                VarBinding {
+                    mir_name: loc,
+                    ty: self.ret_ty.clone(),
+                    is_ptr_to_scalar: false,
+                },
+            );
+        } else if self.ret_ty != ResolvedTy::Unit {
+            return Err(err(
+                "`ens` on an `@unverified` function is only supported for scalar returns",
+            ));
+        }
+        for g in &guards {
+            let cv = self.lower_expr(g, Some(&ResolvedTy::Int(IntKind::Bool)))?;
+            let LoweredVal::Scalar { op, .. } = cv else {
+                return Err(err("`ens` contract must evaluate to a boolean"));
+            };
+            self.emit_trap_if_zero(op, 102);
+        }
+        match saved {
+            Some(b) => self.vars.insert("ret".to_string(), b),
+            None => self.vars.remove("ret"),
+        };
+        self.ens_guards = guards;
+        Ok(())
+    }
+
     fn emit_return_val(&mut self, val: LoweredVal) -> Result<(), LowerError> {
         if self.ret_ty == ResolvedTy::Unit {
             self.terminate(MirTerminator::Return);
             return Ok(());
         }
         Self::validate_type(&self.ret_ty, &val.ty())?;
+        if !self.ens_guards.is_empty() {
+            self.check_ens_guards(&val)?;
+        }
         if let Some(out_ptr) = self.ret_out_ptr.clone() {
             self.store_val_into_words(&val, &out_ptr, 0)?;
             self.terminate(MirTerminator::Return);
@@ -6939,6 +6989,7 @@ fn synthesize_ffi_wrapper(
         inline: Vec::new(),
         group_scope: None,
         loop_stack: Vec::new(),
+        ens_guards: Vec::new(),
     };
 
     // 1. Check executable `req` guards BEFORE invoking foreign C symbol (trap 101).
@@ -7219,6 +7270,7 @@ fn lower_single_fn(
         inline: Vec::new(),
         group_scope: None,
         loop_stack: Vec::new(),
+        ens_guards: Vec::new(),
     };
 
     lowerer.regions.file = tmpl.file;
@@ -7235,6 +7287,21 @@ fn lower_single_fn(
             }
             if !lowerer.index.owns_resources(&ty) {
                 lowerer.regions.disown(i);
+            }
+        }
+    }
+    if tmpl.unverified {
+        for c in &sig.contracts {
+            match c.kind {
+                ContractKind::Req => {
+                    let cv = lowerer.lower_expr(&c.expr, Some(&ResolvedTy::Int(IntKind::Bool)))?;
+                    let LoweredVal::Scalar { op, .. } = cv else {
+                        return Err(err("`req` contract must evaluate to a boolean"));
+                    };
+                    lowerer.emit_trap_if_zero(op, 101);
+                }
+                ContractKind::Ens => lowerer.ens_guards.push(c.expr.clone()),
+                _ => {}
             }
         }
     }

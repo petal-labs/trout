@@ -1277,6 +1277,7 @@ impl FnLowerer<'_> {
             bb_id: 0,
             regions: Regions::default(),
             loop_stack: Vec::new(),
+            ens_guards: Vec::new(),
         };
         child_lowerer.locals.insert("__tg_pc".into(), MirType::I64);
         if !on_executor {

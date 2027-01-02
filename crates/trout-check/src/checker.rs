@@ -4122,33 +4122,35 @@ file: None,
             }
             scan_non_executable_expr(symbol, inner, ghost_names, diagnostics);
         }
-        ExprKind::Quant { domain, body, .. } => {
-            if !matches!(
-                domain.kind,
-                ExprKind::Binary {
-                    op: BinOp::Range,
-                    ..
-                }
-            ) {
-                diagnostics.push(CheckDiagnostic {
-file: None,
-                    code: "V0302",
-                    severity: "error",
-                    symbol: symbol.to_string(),
-                    message: format!(
-                        "runtime-checked contract on `{symbol}` uses unbounded quantifier (must use finite `lo..hi` range)"
-                    ),
-                    span: expr.span,
-                });
-            }
-            scan_non_executable_expr(symbol, domain, ghost_names, diagnostics);
-            scan_non_executable_expr(symbol, body, ghost_names, diagnostics);
+        ExprKind::Quant { .. } => {
+            diagnostics.push(CheckDiagnostic {
+                file: None,
+                code: "V0302",
+                severity: "error",
+                symbol: symbol.to_string(),
+                message: format!(
+                    "runtime-checked contract on `{symbol}` uses a quantifier, which the runtime cannot evaluate"
+                ),
+                span: expr.span,
+            });
+        }
+        ExprKind::Old(_) => {
+            diagnostics.push(CheckDiagnostic {
+                file: None,
+                code: "V0302",
+                severity: "error",
+                symbol: symbol.to_string(),
+                message: format!(
+                    "runtime-checked contract on `{symbol}` uses `old(..)`, which the runtime cannot evaluate"
+                ),
+                span: expr.span,
+            });
         }
         ExprKind::Binary { lhs, rhs, .. } => {
             scan_non_executable_expr(symbol, lhs, ghost_names, diagnostics);
             scan_non_executable_expr(symbol, rhs, ghost_names, diagnostics);
         }
-        ExprKind::Unary { expr: inner, .. } | ExprKind::Grouped(inner) | ExprKind::Old(inner) => {
+        ExprKind::Unary { expr: inner, .. } | ExprKind::Grouped(inner) => {
             scan_non_executable_expr(symbol, inner, ghost_names, diagnostics)
         }
         ExprKind::Match { scrutinee, arms } => {

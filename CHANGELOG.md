@@ -4,6 +4,7 @@
 
 ### FFI trust boundary (F03)
 
+- `req`/`ens` on `@unverified` functions are now enforced at run time (traps 101/102); `old(..)` and quantifiers in runtime-checked contracts are rejected with `V0302`.
 - Callers of `trusted extern` functions must be `@unverified`; `trout query trust-audit` now reports `reverse_caller` chains, extern blocks are hashed into the spec lock, extern effects propagate, `FFI` is rejected in const/contract expressions, and extern guards with `old(..)`, quantifiers or unknown names are rejected at check time.
 
 ### What to try first
