@@ -13,6 +13,10 @@ trout doctor
 
 To work from a checkout without installing Trout, use `cargo run -p trout-cli -- <command>`. The CLI bundles the matching native runtime and standard library.
 
+## Propose a language change
+
+If a change affects observable Trout behavior, use the [language design checklist](docs/design/language-design.md#review-checklist) in the issue or pull request. Link the rule and the tests that demonstrate it. Internal refactors that preserve behavior need no language proposal.
+
 ## Run the checks
 
 From the repository root, run the workspace checks before opening a pull request.
