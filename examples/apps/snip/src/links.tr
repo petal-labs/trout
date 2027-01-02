@@ -8,13 +8,12 @@ pub const CODE_LEN: i64 = 4
 
 const ALPHABET: Str = "0123456789abcdefghijklmnopqrstuvwxyz"
 
-/// Every link the server knows, in memory that is reserved once. All the state is behind
-/// slices, so each copy of the table sees the same links.
+/// Every link the server knows, in memory that is reserved once.
 pub struct Table @p {
     text: Bytes,
     lengths: Slice[i64],
     visits: Slice[i64],
-    count: Slice[i64],
+    count: i64,
 }
 
 pub enum LinkError {
@@ -41,8 +40,7 @@ pub fn table(mut p: @stack) -> Result[Table, PoolFull] @p ! Alloc(p) {
     }
     let lengths = p.try_alloc_slice[i64](MAX_LINKS, 0)?
     let visits = p.try_alloc_slice[i64](MAX_LINKS, 0)?
-    let count = p.try_alloc_slice[i64](1, 0)?
-    Ok(Table { text: text, lengths: lengths, visits: visits, count: count })
+    Ok(Table { text: text, lengths: lengths, visits: visits, count: 0 })
 }
 
 fn at(xs: Slice[i64], index: i64) -> i64 {
@@ -68,7 +66,7 @@ pub fn is_web_url(url: Str) -> bool {
 
 impl Table {
     pub fn len(self) -> i64 {
-        at(self.count, 0)
+        self.count
     }
 
     pub fn url(self, index: i64) -> Option[Bytes] {
@@ -102,7 +100,7 @@ impl Table {
     }
 
     /// Copies `url` into the table and returns its position. A known address keeps its link.
-    pub fn add(self, url: Str) -> Result[i64, LinkError] {
+    pub fn add(mut self, url: Str) -> Result[i64, LinkError] {
         if !is_web_url(url) {
             return Err(BadUrl)
         }
@@ -122,8 +120,7 @@ impl Table {
         }
         let mut lengths = self.lengths
         let _ = core::set(mut lengths, n, url.len)
-        let mut count = self.count
-        let _ = core::set(mut count, 0, n + 1)
+        self.count = n + 1
         Ok(n)
     }
 }

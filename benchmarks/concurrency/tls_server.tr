@@ -13,7 +13,7 @@ struct TlsBenchHandler {
 }
 
 impl http::Handler for TlsBenchHandler {
-    pub fn handle(mut self, mut p: @stack, _req: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
+    pub fn handle(self, mut p: @stack, _req: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
         http::response_text(mut p, http::status_ok(), "trout-tls-bench-ok\n")
     }
 }

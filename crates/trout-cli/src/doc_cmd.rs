@@ -489,10 +489,15 @@ fn format_type(ty: &TypeExpr, std_mod: Option<&str>) -> String {
         TypeKind::Array { elem, .. } => format!("[{}; _]", format_type(elem, std_mod)),
         TypeKind::Fn {
             params,
+            modes,
             ret,
             effects,
         } => {
-            let ps: Vec<String> = params.iter().map(|t| format_type(t, std_mod)).collect();
+            let ps: Vec<String> = params
+                .iter()
+                .zip(modes)
+                .map(|(t, mode)| format!("{}{}", mode.prefix(), format_type(t, std_mod)))
+                .collect();
             let mut s = format!("fn({})", ps.join(", "));
             if let Some(r) = ret {
                 let _ = write!(s, " -> {}", format_type(r, std_mod));

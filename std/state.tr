@@ -1,0 +1,85 @@
+/// One value shared by everything that runs on a scheduler: HTTP handlers, tasks in a group,
+/// and the function that started them.
+pub struct State[T] @p {
+    cell: Slice[Cell[T]],
+}
+
+struct Cell[T] {
+    lent: bool,
+    value: T,
+}
+
+pub enum StateError {
+    StatePoolFull,
+}
+
+/// Moves `value` into `p`. Every copy of the result refers to the same value, for as long as
+/// `p` lives.
+pub fn new[T](mut p: @stack, value: T) -> Result[State[T], StateError] @p ! Alloc(p) {
+    match p.try_alloc_slice[Cell[T]](1, Cell { lent: false, value: value }) {
+        Ok(cell) => Ok(State { cell: cell }),
+        Err(_) => Err(StatePoolFull),
+    }
+}
+
+impl[T] State[T] {
+    /// Calls `f` with the value and keeps its changes. `f` can't wait, so no other task sees
+    /// the value halfway through a change. Using the same state again inside `f` traps.
+    pub fn with[R, !E: Sync](self, f: fn(mut T) -> R ! E) -> R ! E {
+        let mut cell = self.cell
+        let mut current = cell[0]
+        assert(!current.lent)
+        current.lent = true
+        cell[0] = current
+        let mut value = current.value
+        let result = f(mut value)
+        cell[0] = Cell { lent: false, value: value }
+        result
+    }
+
+    /// A copy of the value.
+    pub fn get(self) -> T {
+        let cell = self.cell
+        let current = cell[0]
+        assert(!current.lent)
+        current.value
+    }
+
+    /// Replaces the value.
+    pub fn set(self, value: T) {
+        let mut cell = self.cell
+        let current = cell[0]
+        assert(!current.lent)
+        cell[0] = Cell { lent: false, value: value }
+    }
+}
+
+@test
+fn changes_reach_every_copy() {
+    pool p = StackPool::fixed(256)
+    let count = match new(mut p, 1) {
+        Ok(s) => s,
+        Err(_) => return assert(false),
+    }
+    let copy = count
+    assert_eq(count.with(|mut n| {
+        n += 4
+        n * 10
+    }), 50)
+    assert_eq(copy.get(), 5)
+    copy.set(7)
+    count.with(|mut n| {
+        n += 1
+    })
+    assert_eq(copy.get(), 8)
+}
+
+@test
+fn a_full_pool_is_an_error() {
+    pool p = StackPool::fixed(8)
+    match new(mut p, (1, 2, 3)) {
+        Ok(_) => assert(false),
+        Err(_) => {
+        },
+    }
+}

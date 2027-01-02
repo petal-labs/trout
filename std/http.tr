@@ -223,9 +223,13 @@ pub struct Server {
     pub config: ServerConfig,
 }
 
-/// Request handler interface for `serve_conn`, `serve_tls_conn`, and `Server`.
+/// Answers the requests of `serve_conn`, `serve_tls_conn` and `Server`. An implementation can
+/// also use effects such as `Async` and `Clock`.
+///
+/// Every connection works on its own copy of the handler, and `handle` can't change it. Keep
+/// data that requests share in a `std::state::State` field, and change it with `State::with`.
 pub spec Handler {
-    pub fn handle(mut self, mut p: @stack, request_msg: Request) -> Result[Response, HttpError] @p ! Alloc(p)
+    pub fn handle(self, mut p: @stack, request_msg: Request) -> Result[Response, HttpError] @p ! Alloc(p)
 }
 
 /// Default parser and framing bounds (100 headers, 16 KiB header block, 8 KiB line, 1 MiB body).
@@ -3330,7 +3334,7 @@ fn build_error_response(mut p: @stack, status: StatusCode) -> Result[Response, H
 }
 
 // Returns: Ok((1, pos, end)) served & keep-alive, Ok((0, pos, end)) served & close, Ok((-1, pos, end)) clean idle EOF/close.
-fn serve_one_tcp[H: Handler](mut stream: net::TcpStream, conn_in: ConnBuf, config: ServerConfig, is_first: bool, is_last: bool, mut handler: H) -> Result[(i64, i64, i64), HttpError] ! Async, Net, Clock {
+fn serve_one_tcp[H: Handler](mut stream: net::TcpStream, conn_in: ConnBuf, config: ServerConfig, is_first: bool, is_last: bool, handler: H) -> Result[(i64, i64, i64), HttpError] ! Async, Net, Clock {
     pool req_pool = StackPool::fixed(65536)
     let mut conn = conn_in
     let read_timeout = if is_first {
@@ -3415,7 +3419,7 @@ fn serve_one_tcp[H: Handler](mut stream: net::TcpStream, conn_in: ConnBuf, confi
     }
 }
 
-fn serve_one_tls[H: Handler](mut stream: tls::TlsStream, conn_in: ConnBuf, config: ServerConfig, is_first: bool, is_last: bool, mut handler: H) -> Result[(i64, i64, i64), HttpError] ! Async, Net, Clock {
+fn serve_one_tls[H: Handler](mut stream: tls::TlsStream, conn_in: ConnBuf, config: ServerConfig, is_first: bool, is_last: bool, handler: H) -> Result[(i64, i64, i64), HttpError] ! Async, Net, Clock {
     pool req_pool = StackPool::fixed(65536)
     let mut conn = conn_in
     let read_timeout = if is_first {
@@ -3506,7 +3510,6 @@ fn serve_one_tls[H: Handler](mut stream: tls::TlsStream, conn_in: ConnBuf, confi
 pub fn serve_conn[H: Handler](mut stream: net::TcpStream, config: ServerConfig, handler: H) -> Result[i64, HttpError] ! Async, Net, Clock {
     pool buf_pool = StackPool::fixed(16512)
     let mut conn = conn_buf(mut buf_pool, 16384, config.limits)?
-    let mut h = handler
     let max_reqs = if config.max_requests_per_conn > 0 {
         config.max_requests_per_conn
     } else {
@@ -3516,7 +3519,7 @@ pub fn serve_conn[H: Handler](mut stream: net::TcpStream, config: ServerConfig, 
     while served < max_reqs {
         let is_first = served == 0
         let is_last = served + 1 >= max_reqs
-        match serve_one_tcp[H](mut stream, conn, config, is_first, is_last, mut h).await {
+        match serve_one_tcp[H](mut stream, conn, config, is_first, is_last, handler).await {
             Ok((status, new_pos, new_end)) => {
                 conn.pos = new_pos
                 conn.end = new_end
@@ -3544,7 +3547,6 @@ pub fn serve_conn[H: Handler](mut stream: net::TcpStream, config: ServerConfig, 
 pub fn serve_tls_conn[H: Handler](mut stream: tls::TlsStream, config: ServerConfig, handler: H) -> Result[i64, HttpError] ! Async, Net, Clock {
     pool buf_pool = StackPool::fixed(16512)
     let mut conn = conn_buf(mut buf_pool, 16384, config.limits)?
-    let mut h = handler
     let max_reqs = if config.max_requests_per_conn > 0 {
         config.max_requests_per_conn
     } else {
@@ -3554,7 +3556,7 @@ pub fn serve_tls_conn[H: Handler](mut stream: tls::TlsStream, config: ServerConf
     while served < max_reqs {
         let is_first = served == 0
         let is_last = served + 1 >= max_reqs
-        match serve_one_tls[H](mut stream, conn, config, is_first, is_last, mut h).await {
+        match serve_one_tls[H](mut stream, conn, config, is_first, is_last, handler).await {
             Ok((status, new_pos, new_end)) => {
                 conn.pos = new_pos
                 conn.end = new_end
@@ -4351,12 +4353,10 @@ fn http_parser_serializer_chunked_and_smuggling_defenses() {
 }
 
 struct SimDemoHandler {
-    hits: i64,
 }
 
 impl Handler for SimDemoHandler {
-    pub fn handle(mut self, mut p: @stack, request_msg: Request) -> Result[Response, HttpError] @p ! Alloc(p) {
-        self.hits += 1
+    pub fn handle(self, mut p: @stack, request_msg: Request) -> Result[Response, HttpError] @p ! Alloc(p) {
         if request_msg.target.eq("/redirect") {
             let mut r = response_new(mut p, status_found())?
             let _ = r.headers.set("Location", "/hello")?
@@ -4372,7 +4372,7 @@ impl Handler for SimDemoHandler {
 }
 
 fn sim_server_task(move listener: net::TcpListener, stop: channel::Channel[bool]) -> Result[i64, HttpError] ! Async, Net, Clock {
-    let app = SimDemoHandler { hits: 0 }
+    let app = SimDemoHandler {  }
     let mut cfg = default_server_config()
     cfg.accept_poll_ms = 5
     let srv = server(cfg)

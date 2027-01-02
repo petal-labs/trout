@@ -248,7 +248,7 @@ impl VisitMut for Inline<'_> {
                     });
                 }
             }
-            ExprKind::Closure { params, body } => self.scoped(|this| {
+            ExprKind::Closure { params, body, .. } => self.scoped(|this| {
                 this.locals.extend(params.iter().cloned());
                 this.expr(body);
             }),

@@ -247,6 +247,22 @@ fn steps(n: i64) -> i64
 
 A `dec` in a `spec` applies to every implementation, and takes the place of one on the implementation. A function with `dec` but no `ens` must still show that its recursion ends. A recursive function with neither promises nothing, and needs no `dec`.
 
+### 1.14 `mut` parameters of callbacks, and read-only `self`
+
+A callback type can take a parameter as `mut`, as in `fn(mut T) -> U`. The callback then works on the caller's own variable. `mut` has to appear in all three places: in the type, in the closure (`|mut x| ...`), and at the call (`f(mut value)`). A named function can be passed if its parameters have the same modes. A callback can't capture the variable it is given as `mut`.
+
+A type parameter that appears only in a callback's result is inferred from the callback's body. A body that uses `return` or `?` needs the type argument written out.
+
+`return` and `?` in a closure leave the closure, not the function that calls it.
+
+A method that takes `self` can't assign to a field of `self` or call a `mut self` method on one (`E0328`). Elements behind a slice are shared memory and can still be changed. An implementation can't take `mut self` if its `spec` declares `self`.
+
+### 1.15 Shared state
+
+`std::state::State[T]` refers to one value in a pool, and copies of it refer to the same value. `with(f)` passes the value to `f: fn(mut T) -> R ! E` with `[!E: Sync]`, so `f` can't suspend (`E0313`) and no other task sees a half-finished change. Using the same state inside `f` traps.
+
+A value kept in a state must live at least as long as the state's pool (`E0323`). A task group accepts a state in its context if the state's pool outlives the group. Groups on a persistent `Executor` and OS threads don't accept it (`E0321`).
+
 ---
 
 ## 2. Cross-OS Standalone Binary Linking (`trout build --bin --target`)

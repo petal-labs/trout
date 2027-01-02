@@ -137,7 +137,7 @@ fn callback(args: &[CallArg]) -> bool {
     if map.mode != ParamMode::In || reader.mode != ParamMode::In {
         return false;
     }
-    let ExprKind::Closure { params, body } = &reader.expr.kind else {
+    let ExprKind::Closure { params, body, .. } = &reader.expr.kind else {
         return false;
     };
     let [param] = params.as_slice() else {

@@ -21,7 +21,7 @@ struct TlsBenchConcurrentHandler {
 }
 
 impl http::Handler for TlsBenchConcurrentHandler {
-    pub fn handle(mut self, mut p: @stack, _request_msg: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
+    pub fn handle(self, mut p: @stack, _request_msg: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
         http::response_text(mut p, http::status_ok(), "trout-tls-bench-ok\n")
     }
 }

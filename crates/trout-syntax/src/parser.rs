@@ -970,7 +970,9 @@ impl<I: Iterator<Item = Token>> Parser<I> {
         if self.eat_kw(Keyword::Fn) {
             self.expect(&TokenKind::LParen, "`(`")?;
             let mut params = Vec::new();
+            let mut modes = Vec::new();
             while !self.at(&TokenKind::RParen) && !self.at(&TokenKind::Eof) {
+                modes.push(self.callback_mode());
                 params.push(self.parse_type()?);
                 if !self.eat(&TokenKind::Comma) {
                     break;
@@ -996,6 +998,7 @@ impl<I: Iterator<Item = Token>> Parser<I> {
             return Ok(TypeExpr {
                 kind: TypeKind::Fn {
                     params,
+                    modes,
                     ret,
                     effects,
                 },
@@ -1031,6 +1034,15 @@ impl<I: Iterator<Item = Token>> Parser<I> {
             },
             span: start.merge(end),
         })
+    }
+
+    /// Only `mut` needs a marker: a callback otherwise reads its argument.
+    fn callback_mode(&mut self) -> ParamMode {
+        if self.eat_kw(Keyword::Mut) {
+            ParamMode::Mut
+        } else {
+            ParamMode::In
+        }
     }
 
     fn parse_type_args(&mut self, start: Span) -> Result<(Vec<TypeArg>, Span), ParseError> {
@@ -1517,8 +1529,10 @@ impl<I: Iterator<Item = Token>> Parser<I> {
             TokenKind::Pipe | TokenKind::OrOr => {
                 let empty = self.bump().kind == TokenKind::OrOr;
                 let mut params = Vec::new();
+                let mut modes = Vec::new();
                 if !empty {
                     while !self.at(&TokenKind::Pipe) && !self.at(&TokenKind::Eof) {
+                        modes.push(self.callback_mode());
                         params.push(self.expect_ident()?.0);
                         if !self.eat(&TokenKind::Comma) {
                             break;
@@ -1531,6 +1545,7 @@ impl<I: Iterator<Item = Token>> Parser<I> {
                 Ok(Expr {
                     kind: ExprKind::Closure {
                         params,
+                        modes,
                         body: Box::new(body),
                     },
                     span,

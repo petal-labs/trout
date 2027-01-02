@@ -55,7 +55,10 @@ impl CallChecker<'_> {
                     );
                 }
             }
-            ExprKind::Closure { params, body } => {
+            ExprKind::Closure { modes, .. } if modes.contains(&ParamMode::Mut) => {
+                return Err("thread worker parameters cannot be `mut`".into());
+            }
+            ExprKind::Closure { params, body, .. } => {
                 // Closure parameters acquire their concrete types from the matching
                 // worker input. Resolve method effects again with these bindings.
                 let mut diagnostics = Vec::new();
@@ -78,6 +81,8 @@ impl CallChecker<'_> {
                     resolved_calls: &mut calls,
                     diagnostics: &mut diagnostics,
                     scope_var: None,
+                    callback_modes: Default::default(),
+                    closure_params: Default::default(),
                 };
                 visit::VisitMut::expr(&mut checker, &mut typed);
                 if let Some(error) = diagnostics.into_iter().next() {

@@ -136,7 +136,7 @@ struct App {
 }
 
 impl http::Handler for App {
-    pub fn handle(mut self, mut p: @stack, request_msg: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
+    pub fn handle(self, mut p: @stack, request_msg: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
         let mut hits = self.hits
         let _ = core::set(mut hits, 0, 1)
         http::response_text(mut p, http::status_ok(), "ok\n")
