@@ -6,22 +6,42 @@
   "license": "Unicode-3.0",
   "license_file": "data/i18n/LICENSE.txt",
   "currencies": {
-    "USD": { "fraction_digits": 2 },
-    "EUR": { "fraction_digits": 2 },
-    "TRY": { "fraction_digits": 2 },
-    "EGP": { "fraction_digits": 2 },
-    "PLN": { "fraction_digits": 2 },
-    "JPY": { "fraction_digits": 0 },
-    "GBP": { "fraction_digits": 2 },
-    "CAD": { "fraction_digits": 2 },
-    "BHD": { "fraction_digits": 3 }
+    "USD": {
+      "fraction_digits": 2
+    },
+    "EUR": {
+      "fraction_digits": 2
+    },
+    "TRY": {
+      "fraction_digits": 2
+    },
+    "EGP": {
+      "fraction_digits": 2
+    },
+    "PLN": {
+      "fraction_digits": 2
+    },
+    "JPY": {
+      "fraction_digits": 0
+    },
+    "GBP": {
+      "fraction_digits": 2
+    },
+    "CAD": {
+      "fraction_digits": 2
+    },
+    "BHD": {
+      "fraction_digits": 3
+    }
   },
   "locales": {
     "en-US": {
       "parent": "",
       "direction": "ltr",
       "default_calendar": "gregory",
-      "supported_calendars": ["gregory"],
+      "supported_calendars": [
+        "gregory"
+      ],
       "numbering_system": "latn",
       "digits": "0123456789",
       "decimal_sep": ".",
@@ -48,17 +68,96 @@
       },
       "hour_cycle": "h12",
       "case_profile": "default",
-      "collation_profile": "root"
+      "collation_profile": "root",
+      "date_time": {
+        "weekdays_wide": [
+          "Monday",
+          "Tuesday",
+          "Wednesday",
+          "Thursday",
+          "Friday",
+          "Saturday",
+          "Sunday"
+        ],
+        "months_wide": [
+          "January",
+          "February",
+          "March",
+          "April",
+          "May",
+          "June",
+          "July",
+          "August",
+          "September",
+          "October",
+          "November",
+          "December"
+        ],
+        "months_abbr": [
+          "Jan",
+          "Feb",
+          "Mar",
+          "Apr",
+          "May",
+          "Jun",
+          "Jul",
+          "Aug",
+          "Sep",
+          "Oct",
+          "Nov",
+          "Dec"
+        ],
+        "am": "AM",
+        "pm": "PM",
+        "date_patterns": {
+          "full": "{E}, {MMMM} {d}, {y}",
+          "long": "{MMMM} {d}, {y}",
+          "medium": "{MMM} {d}, {y}",
+          "short": "{M}/{d}/{yy}"
+        },
+        "time_patterns": {
+          "h12_short": "{h}:{mm} {a}",
+          "h12_medium": "{h}:{mm}:{ss} {a}",
+          "h23_short": "{hh}:{mm}",
+          "h23_medium": "{hh}:{mm}:{ss}"
+        },
+        "dt_join_medium": ", ",
+        "dt_join_short": ", ",
+        "gmt_prefix": "GMT",
+        "gmt_minus": "-",
+        "zone_names": {
+          "UTC": [
+            "UTC",
+            "UTC",
+            "Coordinated Universal Time",
+            "Coordinated Universal Time"
+          ],
+          "America/New_York": [
+            "EST",
+            "EDT",
+            "Eastern Standard Time",
+            "Eastern Daylight Time"
+          ],
+          "America/Los_Angeles": [
+            "PST",
+            "PDT",
+            "Pacific Standard Time",
+            "Pacific Daylight Time"
+          ]
+        }
+      }
     },
     "fr-FR": {
       "parent": "",
       "direction": "ltr",
       "default_calendar": "gregory",
-      "supported_calendars": ["gregory"],
+      "supported_calendars": [
+        "gregory"
+      ],
       "numbering_system": "latn",
       "digits": "0123456789",
       "decimal_sep": ",",
-      "group_sep": "\u202f",
+      "group_sep": " ",
       "minus_sign": "-",
       "min_grouping_digits": 1,
       "primary_group_size": 3,
@@ -66,7 +165,7 @@
       "plural_rule": "fr",
       "default_currency": "EUR",
       "currency_position": "suffix",
-      "currency_sep": "\u00a0",
+      "currency_sep": " ",
       "currency_bidi_prefix": "",
       "currency_bidi_suffix": "",
       "currency_symbols": {
@@ -81,17 +180,96 @@
       },
       "hour_cycle": "h23",
       "case_profile": "default",
-      "collation_profile": "fr"
+      "collation_profile": "fr",
+      "date_time": {
+        "weekdays_wide": [
+          "lundi",
+          "mardi",
+          "mercredi",
+          "jeudi",
+          "vendredi",
+          "samedi",
+          "dimanche"
+        ],
+        "months_wide": [
+          "janvier",
+          "février",
+          "mars",
+          "avril",
+          "mai",
+          "juin",
+          "juillet",
+          "août",
+          "septembre",
+          "octobre",
+          "novembre",
+          "décembre"
+        ],
+        "months_abbr": [
+          "janv.",
+          "févr.",
+          "mars",
+          "avr.",
+          "mai",
+          "juin",
+          "juil.",
+          "août",
+          "sept.",
+          "oct.",
+          "nov.",
+          "déc."
+        ],
+        "am": "AM",
+        "pm": "PM",
+        "date_patterns": {
+          "full": "{E} {d} {MMMM} {y}",
+          "long": "{d} {MMMM} {y}",
+          "medium": "{d} {MMM} {y}",
+          "short": "{dd}/{MM}/{y}"
+        },
+        "time_patterns": {
+          "h12_short": "{hh}:{mm} {a}",
+          "h12_medium": "{hh}:{mm}:{ss} {a}",
+          "h23_short": "{hh}:{mm}",
+          "h23_medium": "{hh}:{mm}:{ss}"
+        },
+        "dt_join_medium": ", ",
+        "dt_join_short": " ",
+        "gmt_prefix": "UTC",
+        "gmt_minus": "−",
+        "zone_names": {
+          "UTC": [
+            "UTC",
+            "UTC",
+            "temps universel coordonné",
+            "temps universel coordonné"
+          ],
+          "Europe/Paris": [
+            "",
+            "",
+            "heure normale d’Europe centrale",
+            "heure d’été d’Europe centrale"
+          ],
+          "America/New_York": [
+            "",
+            "",
+            "heure normale de l’Est nord-américain",
+            "heure d’été de l’Est nord-américain"
+          ]
+        }
+      }
     },
     "fr-CA": {
       "parent": "fr-FR",
       "direction": "ltr",
       "default_calendar": "gregory",
-      "supported_calendars": ["gregory"],
+      "supported_calendars": [
+        "gregory"
+      ],
       "numbering_system": "latn",
       "digits": "0123456789",
       "decimal_sep": ",",
-      "group_sep": "\u00a0",
+      "group_sep": " ",
       "minus_sign": "-",
       "min_grouping_digits": 1,
       "primary_group_size": 3,
@@ -99,7 +277,7 @@
       "plural_rule": "fr",
       "default_currency": "CAD",
       "currency_position": "suffix",
-      "currency_sep": "\u00a0",
+      "currency_sep": " ",
       "currency_bidi_prefix": "",
       "currency_bidi_suffix": "",
       "currency_symbols": {
@@ -115,7 +293,9 @@
       "parent": "",
       "direction": "ltr",
       "default_calendar": "gregory",
-      "supported_calendars": ["gregory"],
+      "supported_calendars": [
+        "gregory"
+      ],
       "numbering_system": "latn",
       "digits": "0123456789",
       "decimal_sep": ",",
@@ -141,27 +321,100 @@
       },
       "hour_cycle": "h23",
       "case_profile": "turkish",
-      "collation_profile": "tr"
+      "collation_profile": "tr",
+      "date_time": {
+        "weekdays_wide": [
+          "Pazartesi",
+          "Salı",
+          "Çarşamba",
+          "Perşembe",
+          "Cuma",
+          "Cumartesi",
+          "Pazar"
+        ],
+        "months_wide": [
+          "Ocak",
+          "Şubat",
+          "Mart",
+          "Nisan",
+          "Mayıs",
+          "Haziran",
+          "Temmuz",
+          "Ağustos",
+          "Eylül",
+          "Ekim",
+          "Kasım",
+          "Aralık"
+        ],
+        "months_abbr": [
+          "Oca",
+          "Şub",
+          "Mar",
+          "Nis",
+          "May",
+          "Haz",
+          "Tem",
+          "Ağu",
+          "Eyl",
+          "Eki",
+          "Kas",
+          "Ara"
+        ],
+        "am": "ÖÖ",
+        "pm": "ÖS",
+        "date_patterns": {
+          "full": "{d} {MMMM} {y} {E}",
+          "long": "{d} {MMMM} {y}",
+          "medium": "{d} {MMM} {y}",
+          "short": "{d}.{MM}.{y}"
+        },
+        "time_patterns": {
+          "h12_short": "{a} {hh}:{mm}",
+          "h12_medium": "{a} {hh}:{mm}:{ss}",
+          "h23_short": "{hh}:{mm}",
+          "h23_medium": "{hh}:{mm}:{ss}"
+        },
+        "dt_join_medium": " ",
+        "dt_join_short": " ",
+        "gmt_prefix": "GMT",
+        "gmt_minus": "-",
+        "zone_names": {
+          "UTC": [
+            "UTC",
+            "UTC",
+            "Eş Güdümlü Evrensel Zaman",
+            "Eş Güdümlü Evrensel Zaman"
+          ],
+          "Europe/Istanbul": [
+            "",
+            "",
+            "GMT+03:00",
+            "GMT+03:00"
+          ]
+        }
+      }
     },
     "ar-EG": {
       "parent": "",
       "direction": "rtl",
       "default_calendar": "gregory",
-      "supported_calendars": ["gregory"],
+      "supported_calendars": [
+        "gregory"
+      ],
       "numbering_system": "arab",
       "digits": "٠١٢٣٤٥٦٧٨٩",
-      "decimal_sep": "\u066b",
-      "group_sep": "\u066c",
-      "minus_sign": "\u061c-",
+      "decimal_sep": "٫",
+      "group_sep": "٬",
+      "minus_sign": "؜-",
       "min_grouping_digits": 1,
       "primary_group_size": 3,
       "secondary_group_size": 3,
       "plural_rule": "ar",
       "default_currency": "EGP",
       "currency_position": "suffix",
-      "currency_sep": "\u00a0",
-      "currency_bidi_prefix": "\u200f",
-      "currency_bidi_suffix": "\u200f",
+      "currency_sep": " ",
+      "currency_bidi_prefix": "‏",
+      "currency_bidi_suffix": "‏",
       "currency_symbols": {
         "EGP": "ج.م.",
         "USD": "US$",
@@ -173,17 +426,90 @@
       },
       "hour_cycle": "h12",
       "case_profile": "default",
-      "collation_profile": "ar"
+      "collation_profile": "ar",
+      "date_time": {
+        "weekdays_wide": [
+          "الاثنين",
+          "الثلاثاء",
+          "الأربعاء",
+          "الخميس",
+          "الجمعة",
+          "السبت",
+          "الأحد"
+        ],
+        "months_wide": [
+          "يناير",
+          "فبراير",
+          "مارس",
+          "أبريل",
+          "مايو",
+          "يونيو",
+          "يوليو",
+          "أغسطس",
+          "سبتمبر",
+          "أكتوبر",
+          "نوفمبر",
+          "ديسمبر"
+        ],
+        "months_abbr": [
+          "٠١",
+          "٠٢",
+          "٠٣",
+          "٠٤",
+          "٠٥",
+          "٠٦",
+          "٠٧",
+          "٠٨",
+          "٠٩",
+          "١٠",
+          "١١",
+          "١٢"
+        ],
+        "am": "ص",
+        "pm": "م",
+        "date_patterns": {
+          "full": "{E}، {d} {MMMM} {y}",
+          "long": "{d} {MMMM} {y}",
+          "medium": "{dd}‏/{MM}‏/{y}",
+          "short": "{d}‏/{M}‏/{y}"
+        },
+        "time_patterns": {
+          "h12_short": "{h}:{mm} {a}",
+          "h12_medium": "{h}:{mm}:{ss} {a}",
+          "h23_short": "{hh}:{mm}",
+          "h23_medium": "{hh}:{mm}:{ss}"
+        },
+        "dt_join_medium": "، ",
+        "dt_join_short": "، ",
+        "gmt_prefix": "غرينتش",
+        "gmt_minus": "-",
+        "zone_names": {
+          "UTC": [
+            "UTC",
+            "UTC",
+            "التوقيت العالمي المنسق",
+            "التوقيت العالمي المنسق"
+          ],
+          "Africa/Cairo": [
+            "",
+            "",
+            "توقيت شرق أوروبا الرسمي",
+            "توقيت شرق أوروبا الصيفي"
+          ]
+        }
+      }
     },
     "pl-PL": {
       "parent": "",
       "direction": "ltr",
       "default_calendar": "gregory",
-      "supported_calendars": ["gregory"],
+      "supported_calendars": [
+        "gregory"
+      ],
       "numbering_system": "latn",
       "digits": "0123456789",
       "decimal_sep": ",",
-      "group_sep": "\u00a0",
+      "group_sep": " ",
       "minus_sign": "-",
       "min_grouping_digits": 2,
       "primary_group_size": 3,
@@ -191,7 +517,7 @@
       "plural_rule": "pl",
       "default_currency": "PLN",
       "currency_position": "suffix",
-      "currency_sep": "\u00a0",
+      "currency_sep": " ",
       "currency_bidi_prefix": "",
       "currency_bidi_suffix": "",
       "currency_symbols": {
@@ -205,13 +531,86 @@
       },
       "hour_cycle": "h23",
       "case_profile": "default",
-      "collation_profile": "pl"
+      "collation_profile": "pl",
+      "date_time": {
+        "weekdays_wide": [
+          "poniedziałek",
+          "wtorek",
+          "środa",
+          "czwartek",
+          "piątek",
+          "sobota",
+          "niedziela"
+        ],
+        "months_wide": [
+          "stycznia",
+          "lutego",
+          "marca",
+          "kwietnia",
+          "maja",
+          "czerwca",
+          "lipca",
+          "sierpnia",
+          "września",
+          "października",
+          "listopada",
+          "grudnia"
+        ],
+        "months_abbr": [
+          "sty",
+          "lut",
+          "mar",
+          "kwi",
+          "maj",
+          "cze",
+          "lip",
+          "sie",
+          "wrz",
+          "paź",
+          "lis",
+          "gru"
+        ],
+        "am": "AM",
+        "pm": "PM",
+        "date_patterns": {
+          "full": "{E}, {d} {MMMM} {y}",
+          "long": "{d} {MMMM} {y}",
+          "medium": "{d} {MMM} {y}",
+          "short": "{d}.{MM}.{y}"
+        },
+        "time_patterns": {
+          "h12_short": "{hh}:{mm} {a}",
+          "h12_medium": "{hh}:{mm}:{ss} {a}",
+          "h23_short": "{hh}:{mm}",
+          "h23_medium": "{hh}:{mm}:{ss}"
+        },
+        "dt_join_medium": ", ",
+        "dt_join_short": ", ",
+        "gmt_prefix": "GMT",
+        "gmt_minus": "-",
+        "zone_names": {
+          "UTC": [
+            "UTC",
+            "UTC",
+            "uniwersalny czas koordynowany",
+            "uniwersalny czas koordynowany"
+          ],
+          "Europe/Warsaw": [
+            "CET",
+            "CEST",
+            "czas środkowoeuropejski standardowy",
+            "czas środkowoeuropejski letni"
+          ]
+        }
+      }
     },
     "ja-JP": {
       "parent": "",
       "direction": "ltr",
       "default_calendar": "gregory",
-      "supported_calendars": ["gregory"],
+      "supported_calendars": [
+        "gregory"
+      ],
       "numbering_system": "latn",
       "digits": "0123456789",
       "decimal_sep": ".",
@@ -237,7 +636,78 @@
       },
       "hour_cycle": "h23",
       "case_profile": "default",
-      "collation_profile": "ja"
+      "collation_profile": "ja",
+      "date_time": {
+        "weekdays_wide": [
+          "月曜日",
+          "火曜日",
+          "水曜日",
+          "木曜日",
+          "金曜日",
+          "土曜日",
+          "日曜日"
+        ],
+        "months_wide": [
+          "1月",
+          "2月",
+          "3月",
+          "4月",
+          "5月",
+          "6月",
+          "7月",
+          "8月",
+          "9月",
+          "10月",
+          "11月",
+          "12月"
+        ],
+        "months_abbr": [
+          "1月",
+          "2月",
+          "3月",
+          "4月",
+          "5月",
+          "6月",
+          "7月",
+          "8月",
+          "9月",
+          "10月",
+          "11月",
+          "12月"
+        ],
+        "am": "午前",
+        "pm": "午後",
+        "date_patterns": {
+          "full": "{y}年{M}月{d}日{E}",
+          "long": "{y}年{M}月{d}日",
+          "medium": "{y}/{MM}/{dd}",
+          "short": "{y}/{MM}/{dd}"
+        },
+        "time_patterns": {
+          "h12_short": "{a}{h}:{mm}",
+          "h12_medium": "{a}{h}:{mm}:{ss}",
+          "h23_short": "{h}:{mm}",
+          "h23_medium": "{h}:{mm}:{ss}"
+        },
+        "dt_join_medium": " ",
+        "dt_join_short": " ",
+        "gmt_prefix": "GMT",
+        "gmt_minus": "-",
+        "zone_names": {
+          "UTC": [
+            "UTC",
+            "UTC",
+            "協定世界時",
+            "協定世界時"
+          ],
+          "Asia/Tokyo": [
+            "JST",
+            "JST",
+            "日本標準時",
+            "日本標準時"
+          ]
+        }
+      }
     }
   }
 }

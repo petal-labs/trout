@@ -6,7 +6,7 @@
   "license": "Unicode-3.0",
   "license_file": "data/i18n/LICENSE.txt",
   "source_file": "data/i18n/cldr-48-subset.json",
-  "source_sha256": "768c00586e44e50f04b3e76dda6995c0dd1918b91430141c3a3d254aaaa19202",
+  "source_sha256": "e637466df7073996d65f935ff2f59dc4c3976243c49dce7300511a1a736d9c3b",
   "regeneration_command": "python3 ci/generate-cldr-data.py",
   "check_command": "python3 ci/generate-cldr-data.py --check",
   "default_profile": {
@@ -20,13 +20,14 @@
     ],
     "features": [
       "currency",
+      "dates",
       "decimals",
       "plurals"
     ],
-    "feature_flags": 14,
-    "bundle_bytes": 1569,
-    "bundle_sha256": "63776170f23166c20843a83825bb4d29030accdadaf10dea55e30a585846ffcb",
-    "body_fnv1a64": "b600148f9f4d00d3",
+    "feature_flags": 30,
+    "bundle_bytes": 7612,
+    "bundle_sha256": "c129e9fa2b1bae253ed6cfd34f26a9acc4c6b4528c122a530f20af57ad8ef79b",
+    "body_fnv1a64": "54a6f65c3436b7d1",
     "generated_module": "std/i18n/native_data.tr"
   }
 }

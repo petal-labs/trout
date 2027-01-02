@@ -40,7 +40,7 @@ FEATURE_BITS = {
     "collation": 64,    # CAP_COLLATION
     "casing": 128,      # CAP_CASE_MAPPING
 }
-DEFAULT_FEATURES = ("plurals", "decimals", "currency")
+DEFAULT_FEATURES = ("plurals", "decimals", "currency", "dates")
 
 
 def fnv1a64(data: bytes) -> str:
@@ -55,6 +55,10 @@ def fnv1a64(data: bytes) -> str:
 
 def utf8_hex(s: str) -> str:
     return s.encode("utf-8").hex()
+
+
+def hex_list(items: list[str]) -> str:
+    return ",".join(utf8_hex(x) for x in items)
 
 
 def resolve_locale_closure(source: dict, requested: list[str]) -> list[str]:
@@ -91,6 +95,7 @@ def build_trld1_bundle(source: dict, locales: list[str], features: list[str]) ->
     selected_locales = resolve_locale_closure(source, locales)
     flags = compute_feature_flags(features)
     include_currency = (flags & FEATURE_BITS["currency"]) != 0
+    include_dates = (flags & FEATURE_BITS["dates"]) != 0
 
     body_lines: list[str] = []
 
@@ -134,6 +139,52 @@ def build_trld1_bundle(source: dict, locales: list[str], features: list[str]) ->
             syms = source["locales"][tag].get("currency_symbols", {})
             for code in sorted(syms.keys()):
                 body_lines.append(f"S|{tag}|{code}|{utf8_hex(syms[code])}")
+
+    if include_dates:
+        for tag in selected_locales:
+            dt_obj = source["locales"][tag].get("date_time")
+            if dt_obj is None:
+                continue
+            dp = dt_obj["date_patterns"]
+            tp = dt_obj["time_patterns"]
+            d_fields = [
+                "D",
+                tag,
+                hex_list(dt_obj["weekdays_wide"]),
+                hex_list(dt_obj["months_wide"]),
+                hex_list(dt_obj["months_abbr"]),
+                utf8_hex(dt_obj["am"]),
+                utf8_hex(dt_obj["pm"]),
+                utf8_hex(dp["full"]),
+                utf8_hex(dp["long"]),
+                utf8_hex(dp["medium"]),
+                utf8_hex(dp["short"]),
+                utf8_hex(tp["h12_short"]),
+                utf8_hex(tp["h12_medium"]),
+                utf8_hex(tp["h23_short"]),
+                utf8_hex(tp["h23_medium"]),
+                utf8_hex(dt_obj["dt_join_medium"]),
+                utf8_hex(dt_obj["dt_join_short"]),
+                utf8_hex(dt_obj["gmt_prefix"]),
+                utf8_hex(dt_obj["gmt_minus"]),
+            ]
+            body_lines.append("|".join(d_fields))
+            znames = dt_obj.get("zone_names", {})
+            for z_id in sorted(znames.keys()):
+                vals = znames[z_id]
+                body_lines.append(
+                    "|".join(
+                        [
+                            "Z",
+                            tag,
+                            z_id,
+                            utf8_hex(vals[0]),
+                            utf8_hex(vals[1]),
+                            utf8_hex(vals[2]),
+                            utf8_hex(vals[3]),
+                        ]
+                    )
+                )
 
     body = "\n".join(body_lines) + "\n"
     body_bytes = body.encode("utf-8")
