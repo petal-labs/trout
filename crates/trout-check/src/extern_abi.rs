@@ -6,7 +6,8 @@
 
 use crate::checker::CheckDiagnostic;
 use crate::target::TargetProfile;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use trout_syntax::visit;
 use trout_syntax::{ast::*, span::Span};
 
 /// The only foreign ABI Trout binds.
@@ -249,4 +250,77 @@ fn same_c_signature(a: &FnSig, b: &FnSig) -> bool {
             .collect()
     };
     shape(a) == shape(b)
+}
+
+/// Checks the `req`/`ens` guards of a `trusted extern`. They are compiled to runtime checks
+/// around the foreign call, so each must be a boolean expression over the parameters, the
+/// result (`ret`, `ens` only) and constants, using only forms the MIR lowering evaluates:
+/// `old(..)` and quantifiers are not among them.
+pub(crate) fn check_contracts(
+    sig: &FnSig,
+    consts: &BTreeSet<String>,
+    ghosts: &BTreeSet<String>,
+    out: &mut Vec<CheckDiagnostic>,
+) {
+    let params: BTreeSet<&str> = sig
+        .params
+        .iter()
+        .filter_map(|p| match p {
+            Param::Named { name, .. } => Some(name.as_str()),
+            Param::Receiver { .. } => None,
+        })
+        .collect();
+    let returns_value = sig.ret_type.is_some();
+    for clause in &sig.contracts {
+        let is_ens = clause.kind == ContractKind::Ens;
+        if !matches!(clause.kind, ContractKind::Req | ContractKind::Ens) {
+            out.push(diag(
+                sig,
+                clause.span,
+                format!(
+                    "`trusted extern` function `{}` accepts only `req` and `ens` clauses",
+                    sig.name
+                ),
+            ));
+            continue;
+        }
+        let mut callees = BTreeSet::new();
+        visit::expr(&clause.expr, &mut |e| {
+            if let ExprKind::Call { callee, .. } = &e.kind {
+                callees.insert((callee.span.start, callee.span.end));
+            }
+        });
+        let mut bad = Vec::new();
+        visit::expr(&clause.expr, &mut |e| match &e.kind {
+            ExprKind::Old(_) => bad.push((
+                "V0302",
+                e.span,
+                "`old(..)` is not supported in a runtime-checked extern guard".to_string(),
+            )),
+            ExprKind::Quant { .. } => bad.push((
+                "V0302",
+                e.span,
+                "quantifiers are not supported in a runtime-checked extern guard".to_string(),
+            )),
+            ExprKind::Ident(n) if !callees.contains(&(e.span.start, e.span.end)) => {
+                let known = params.contains(n.as_str())
+                    || consts.contains(n)
+                    || (n == "ret" && is_ens && returns_value);
+                if !known && !ghosts.contains(n) {
+                    bad.push((
+                        "E0327",
+                        e.span,
+                        format!("unknown name `{n}` in extern guard"),
+                    ));
+                }
+            }
+            _ => {}
+        });
+        for (code, span, message) in bad {
+            out.push(CheckDiagnostic {
+                code,
+                ..diag(sig, span, format!("`{}`: {message}", sig.name))
+            });
+        }
+    }
 }

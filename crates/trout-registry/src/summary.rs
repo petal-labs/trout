@@ -275,7 +275,7 @@ fn trust_summary(entries: &[TrustAuditEntry], own: &str) -> Result<TrustSummary,
         let symbol = entry.symbol.as_str();
         let known = matches!(
             entry.kind.as_str(),
-            "ffi_lib" | "trusted_ffi" | "unverified" | "transitively_tainted"
+            "ffi_lib" | "trusted_ffi" | "unverified" | "transitively_tainted" | "reverse_caller"
         );
         if !known {
             return Err(format!(

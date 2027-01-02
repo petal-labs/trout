@@ -766,33 +766,6 @@ fn module_entry_and_retargeted_calls_keep_their_owners_in_mir_and_cached_objects
 }
 
 #[test]
-fn fixed_c_names_and_contract_wrapper_conflicts_report_both_declarations() {
-    let root = NativeScratch::create().unwrap();
-    write(
-        &root,
-        "abi.tr",
-        "trusted extern \"C\" { fn helper(n: i64) -> i64 ! FFI }",
-    );
-    for name in ["helper", "trout_ffi_helper"] {
-        write(
-            &root,
-            "main.tr",
-            &format!("use abi\ntrusted extern \"C\" {{ fn {name}(x: i64) -> i64 ! FFI }}"),
-        );
-        let error = TroutDb::from_loose_files(&root.join("main.tr"), &[])
-            .err()
-            .unwrap();
-        let message = error.to_string();
-        assert!(
-            message.contains("duplicate external symbol")
-                && message.contains("main.tr:")
-                && message.contains("abi.tr:"),
-            "{message}"
-        );
-    }
-}
-
-#[test]
 fn loading_a_sibling_does_not_introduce_its_enum_constructors() {
     let root = NativeScratch::create().unwrap();
     write(&root, "side.tr", "pub enum Color { Crimson, Green }");

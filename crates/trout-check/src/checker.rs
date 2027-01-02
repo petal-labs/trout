@@ -152,6 +152,14 @@ file: None,
 
     // Pass 1: Collect ghost functions, unverified functions, structs, and spec signatures
     let mut ghost_names: BTreeSet<String> = BTreeSet::new();
+    let const_names: BTreeSet<String> = files
+        .iter()
+        .flat_map(|f| &f.items)
+        .filter_map(|i| match &i.kind {
+            TopItemKind::Const(c) => Some(c.name.clone()),
+            _ => None,
+        })
+        .collect();
     let mut unverified_fns: BTreeSet<String> = BTreeSet::new();
     let mut approved_unverified_fns: BTreeSet<String> = BTreeSet::new();
     let mut fn_sigs = CallableSigs::default();
@@ -331,7 +339,25 @@ file: None,
                 }
                 TopItemKind::ExternBlock(ex) => {
                     crate::extern_abi::check_block(ex, &mut diagnostics);
+                    for sig in &ex.fns {
+                        crate::extern_abi::check_contracts(
+                            sig,
+                            &const_names,
+                            &ghost_names,
+                            &mut diagnostics,
+                        );
+                    }
                     for (sig, c_symbol) in ex.bindings() {
+                        // A trusted extern is trusted, not proven: it taints `@verified`
+                        // callers like an `@unverified` function and carries its own effects.
+                        unverified_fns.insert(sig.name.clone());
+                        if is_dep && dep_pol.is_some_and(|d| d.trusted_ffi) {
+                            approved_unverified_fns.insert(sig.name.clone());
+                        }
+                        fn_sigs
+                            .callables
+                            .entry(sig.name.clone())
+                            .or_insert_with(|| sig.clone());
                         let audit_sym = if is_dep {
                             display_pkg_symbol(&sig.name, pkg_name)
                         } else {
@@ -608,6 +634,52 @@ file: None,
         );
         for entry in &mut trust_audit[audit_start..] {
             entry.package = owner.clone();
+        }
+    }
+
+    // Reverse-call graph: every function that reaches a trusted or `@unverified` symbol.
+    let mut callers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut caller_owner: BTreeMap<&str, String> = BTreeMap::new();
+    for (qname, _, pkg_name, f, file_idx) in &all_impl_fns {
+        if let Some(p) =
+            pkg_name.filter(|p| pkg_policy.packages.get(*p).is_some_and(|d| d.is_dependency))
+        {
+            caller_owner.insert(qname, p.to_string());
+        }
+        visit::block(&f.body, &mut |e| {
+            if let ExprKind::Call { callee, .. } = &e.kind {
+                let key = resolved_calls
+                    .get(&(*file_idx, e.span))
+                    .and_then(|r| r.method.as_ref()?.key.clone())
+                    .or_else(|| {
+                        crate::layout::callee_path(callee).and_then(|p| fn_sigs.names.key(&p))
+                    });
+                if let Some(key) = key.filter(|k| k != qname) {
+                    callers.entry(key).or_default().insert(qname.clone());
+                }
+            }
+        });
+    }
+    for root in &unverified_fns {
+        let mut seen: BTreeSet<&String> = BTreeSet::new();
+        let mut queue: Vec<&String> = vec![root];
+        while let Some(callee) = queue.pop() {
+            for caller in callers.get(callee).into_iter().flatten() {
+                if caller != root && seen.insert(caller) {
+                    queue.push(caller);
+                }
+            }
+        }
+        for caller in seen {
+            trust_audit.push(TrustAuditEntry {
+                package: caller_owner.get(caller.as_str()).cloned(),
+                symbol: display_pkg_symbol(caller, None),
+                kind: "reverse_caller".to_string(),
+                detail: format!(
+                    "transitively calls trusted or @unverified `{}`",
+                    display_pkg_symbol(root, None)
+                ),
+            });
         }
     }
 

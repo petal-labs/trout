@@ -2,6 +2,10 @@
 
 ## Unreleased (v0.3.0-dev)
 
+### FFI trust boundary (F03)
+
+- Callers of `trusted extern` functions must be `@unverified`; `trout query trust-audit` now reports `reverse_caller` chains, extern blocks are hashed into the spec lock, extern effects propagate, `FFI` is rejected in const/contract expressions, and extern guards with `old(..)`, quantifiers or unknown names are rejected at check time.
+
 ### What to try first
 
 - **Explore file modules.** Check a package from its entry file, then query a module’s public declarations and references. [Book example](docs/book/src/packages-and-workspaces.md#file-modules-and-imports) · [CLI commands](docs/cli.md#querying-resolved-namespaces)

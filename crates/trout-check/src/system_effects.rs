@@ -267,7 +267,7 @@ pub(super) fn check(
                     .or_else(|| sigs.callee(callee)),
                 _ => sigs.value(e),
             };
-            for effect in ["Process", "Thread"] {
+            for effect in ["Process", "Thread", "FFI"] {
                 let intrinsic = matches!(&e.kind, ExprKind::Path(p) if host_effects(&p.display_str()).contains(&effect));
                 if intrinsic || call.is_some_and(|s| s.effects.iter().any(|eff| eff.name == effect))
                 {

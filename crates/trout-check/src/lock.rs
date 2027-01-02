@@ -194,6 +194,8 @@ fn standard_closures(files: &[SourceFile], policy: &str) -> BTreeMap<String, Str
     hashes
 }
 
+const EXTERN_LOCK_PREFIX: &str = "extern:";
+
 /// Computes the deterministic transitive Merkle lock manifest over a set of parsed Trout files.
 pub fn compute_spec_lock(
     files: &[SourceFile],
@@ -328,6 +330,22 @@ pub fn compute_spec_lock(
         spec_closures.insert(spec_name.clone(), format!("sha256:{}", h.finalize_hex()));
     }
 
+    // A trusted extern block is pinned whole (ABI, signatures, link names and its `req`/`ens`
+    // guards). Workspaces without one add no entry, so their manifest hash is unchanged.
+    for f in files {
+        for item in &f.items {
+            if let TopItemKind::ExternBlock(block) = &item.kind
+                && let Some(first) = block.fns.first()
+            {
+                let text = canonical_top_item(item);
+                spec_closures.insert(
+                    format!("{EXTERN_LOCK_PREFIX}{}", first.name),
+                    trout_core::sha256_prefixed(text.as_bytes()),
+                );
+            }
+        }
+    }
+
     // Pin each reachable spec's own hash once. A diamond or a cycle has the
     // same closure in either traversal order.
     let mut transitive = BTreeMap::new();
@@ -429,6 +447,18 @@ pub fn verify_against_baseline(
                 ),
             }),
             Some(_) => {}
+        }
+    }
+
+    for name in computed.spec_closures.keys() {
+        if name.starts_with(EXTERN_LOCK_PREFIX) && !ci_baseline.spec_closures.contains_key(name) {
+            violations.push(LockViolation {
+                code: "L0101",
+                message: format!(
+                    "trusted extern block `{}` is not in the CI baseline",
+                    &name[EXTERN_LOCK_PREFIX.len()..]
+                ),
+            });
         }
     }
 

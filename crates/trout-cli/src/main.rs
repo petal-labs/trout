@@ -1224,7 +1224,16 @@ fn cmd_verify(args: &[String]) -> ExitCode {
     let summary = VerificationSummary::from_reports(&reports);
     // `@unverified` functions and trusted FFI have no report: they count as exempt, under
     // the package of their own file, as each report's `package` is.
-    let package_counts = package_proof_counts(&reports, &trust_exempt_symbols(&files));
+    // A `@verified` function that calls one is just as exempt: its verdict rests on trust.
+    let mut exempt = trust_exempt_symbols(&files);
+    exempt.extend(
+        checked
+            .trust_audit
+            .iter()
+            .filter(|e| e.kind == "transitively_tainted")
+            .map(|e| (e.package.clone().unwrap_or_default(), e.symbol.clone())),
+    );
+    let package_counts = package_proof_counts(&reports, &exempt);
 
     if json {
         let mut root = BTreeMap::new();

@@ -176,17 +176,17 @@ trusted extern "C" {
     fn c_get_calls() -> i64 ! FFI
 }
 
-pub fn call_ok() -> i64 ! FFI {
+@unverified pub fn call_ok() -> i64 ! FFI {
     let sum = c_checked_add(10, 32)
     let calls = c_get_calls()
     sum * 100 + calls
 }
 
-pub fn call_bad_req() -> i64 ! FFI {
+@unverified pub fn call_bad_req() -> i64 ! FFI {
     c_checked_add(-5, 10)
 }
 
-pub fn call_bad_ens() -> i64 ! FFI {
+@unverified pub fn call_bad_ens() -> i64 ! FFI {
     c_buggy_neg(7)
 }
 "#;

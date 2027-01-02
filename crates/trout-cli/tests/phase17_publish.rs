@@ -509,7 +509,7 @@ fn own_extern_with_package_like_name_is_counted() {
     let dir = package_with(
         "package-like-extern",
         "\n[trust]\npackages = [\"trust-demo\"]\n",
-        "trusted extern \"C\" {\n    fn pkg__x__y() -> i64 ! FFI\n}\n\npub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n",
+        "trusted extern \"C\" {\n    @link_name(\"real_c\")\n    fn pkg__x__y() -> i64 ! FFI\n}\n\npub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n",
     );
     let out = publish(&dir, &["--dry-run", "--json"]);
     let report = json_of(&out);

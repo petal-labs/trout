@@ -7,7 +7,6 @@ mod crypto;
 pub mod decimal_f32;
 mod environment;
 pub mod executor;
-pub mod ffi;
 mod network;
 #[cfg(not(target_family = "wasm"))]
 pub mod os_runtime;
@@ -54,7 +53,6 @@ pub use executor::{
     EXECUTOR_WORKER_STACK_BYTES, ExecutorConfig, ExecutorStats, MAX_EXECUTOR_QUEUE,
     MAX_EXECUTOR_WORKERS, PersistentExecutor,
 };
-pub use ffi::{FfiBoundaryViolation, call_quarantined_ffi};
 #[cfg(not(target_family = "wasm"))]
 pub use os_runtime::{OsRuntime, OsTrace};
 pub use pools::{
@@ -202,45 +200,6 @@ mod tests {
         assert_eq!(trace.retried_count, 1);
         assert_eq!(trace.leaked_handles, 0);
         assert!(trace.reclaim_after_ack);
-    }
-
-    #[test]
-    fn ffi_boundary_guard_enforces_executable_pre_and_postconditions() {
-        let bad_req = call_quarantined_ffi(
-            "c_read_buf",
-            0usize,
-            |len| {
-                if *len > 0 {
-                    Ok(())
-                } else {
-                    Err("len must be > 0".into())
-                }
-            },
-            |_, _| Ok(()),
-            |len| *len,
-        );
-        assert_eq!(bad_req.unwrap_err().clause, "req");
-
-        let bad_ens = call_quarantined_ffi(
-            "c_read_buf",
-            16usize,
-            |len| {
-                if *len > 0 {
-                    Ok(())
-                } else {
-                    Err("len must be > 0".into())
-                }
-            },
-            |len, ret| {
-                if *ret <= *len {
-                    Ok(())
-                } else {
-                    Err("returned byte count exceeded buffer len".into())
-                }
-            },
-            |len| len + 5,
-        );
-        assert_eq!(bad_ens.unwrap_err().clause, "ens");
     }
 
     #[cfg(not(target_family = "wasm"))]

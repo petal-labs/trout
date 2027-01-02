@@ -31,7 +31,7 @@ fn assert_refused(src: &str, code: &str, needle: &str) {
 fn a_valid_signature_and_call_pass() {
     let diags = codes(
         "trusted extern \"C\" {\n    fn add(a: i32, b: i32) -> i32 ! FFI\n}\n\
-         pub fn go() -> i32 ! FFI { add(1, 2) }\n",
+         @unverified pub fn go() -> i32 ! FFI { add(1, 2) }\n",
     );
     assert!(diags.is_empty(), "{diags:?}");
 }
@@ -90,7 +90,7 @@ fn a_wrapper_named_like_a_trout_function_is_not_a_collision() {
     let diags = codes(
         "trusted extern \"C\" {\n    fn foo() -> i64 ! FFI\n}\n\
          pub fn ffi_foo() -> i64 { 1 }\n\
-         pub fn go() -> i64 ! FFI { foo() + ffi_foo() }\n",
+         @unverified pub fn go() -> i64 ! FFI { foo() + ffi_foo() }\n",
     );
     assert!(diags.is_empty(), "{diags:?}");
 }
@@ -151,7 +151,7 @@ fn link_name_binds_a_c_symbol_under_another_trout_name() {
     let diags = codes(
         "trusted extern \"C\" {\n    @link_name(\"zlibVersion\")\n    fn zlib_version() -> i64 ! FFI\n\n    \
          @link_name(\"trout_clash\")\n    fn clash() ! FFI\n}\n\
-         pub fn go() -> i64 ! FFI { zlib_version() }\n",
+         @unverified pub fn go() -> i64 ! FFI { zlib_version() }\n",
     );
     // The reserved prefix is judged on the C symbol, not on the Trout name.
     assert_eq!(diags.len(), 1, "{diags:?}");
@@ -203,4 +203,53 @@ fn malformed_link_names_are_parse_errors_and_round_trip_through_the_formatter() 
     let src = "trusted extern \"C\" {\n    @link_name(\"zlibVersion\")\n    fn zlib_version() -> i64 ! FFI\n}\n";
     let formatted = trout_syntax::format_file(&parse_source(src).unwrap());
     assert_eq!(formatted, src);
+}
+
+#[test]
+fn guards_outside_the_runtime_subset_are_refused() {
+    let decl = |g: &str| {
+        format!("trusted extern \"C\" {{\n    fn f(x: i64) -> i64 ! FFI\n      {g}\n}}\n")
+    };
+    assert_refused(&decl("req nope > 0"), "E0327", "unknown name `nope`");
+    assert_refused(&decl("ens ret == old(x)"), "V0302", "old");
+    assert_refused(
+        &decl("ens forall i in 0..3 => ret > i"),
+        "V0302",
+        "quantifiers",
+    );
+    assert!(codes(&decl("req x > 0\n      ens ret > x")).is_empty());
+}
+
+#[test]
+fn extern_effects_and_verified_callers_are_checked() {
+    assert_refused(
+        "trusted extern \"C\" {\n    fn c_net() ! FFI, Net\n}\n@unverified pub fn go() ! FFI { c_net() }\n",
+        "E0316",
+        "Net",
+    );
+    assert_refused(
+        "trusted extern \"C\" {\n    fn c() ! FFI\n}\npub fn go() ! FFI { c() }\n",
+        "V0301",
+        "c",
+    );
+}
+
+#[test]
+fn reverse_call_chain_is_audited() {
+    let file = parse_source(
+        "trusted extern \"C\" {\n    fn c_sum(a: i64) -> i64 ! FFI\n}\n\
+         @unverified pub fn wrap() -> i64 ! FFI { c_sum(1) }\n\
+         @unverified pub fn main() ! FFI { let _ = wrap() }\n",
+    )
+    .unwrap();
+    let r = check_workspace(&[file], TRUSTED, CheckOptions::default());
+    for who in ["wrap", "main"] {
+        assert!(
+            r.trust_audit
+                .iter()
+                .any(|e| e.kind == "reverse_caller" && e.symbol.ends_with(who)),
+            "{who}: {:?}",
+            r.trust_audit
+        );
+    }
 }
