@@ -1170,7 +1170,8 @@ fn fmt_sig_one_line(sig: &FnSig) -> String {
         let es: Vec<&str> = sig.effects.iter().map(|e| e.name.as_str()).collect();
         format!(" ! {}", es.join(", "))
     };
-    format!("fn {}({}){ret}{eff}", sig.name, params.join(", "))
+    let text = format!("fn {}({}){ret}{eff}", sig.name, params.join(", "));
+    trout_check::without_shadow_marks(&text)
 }
 
 pub(crate) fn fmt_type(ty: &TypeExpr) -> String {
@@ -1178,7 +1179,7 @@ pub(crate) fn fmt_type(ty: &TypeExpr) -> String {
         TypeKind::Named {
             path, args, region, ..
         } => {
-            let mut s = path.display_str();
+            let mut s = trout_check::without_shadow_marks(&path.display_str());
             if !args.is_empty() {
                 let a: Vec<String> = args
                     .iter()

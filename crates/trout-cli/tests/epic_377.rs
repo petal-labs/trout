@@ -671,6 +671,11 @@ fn main() -> i64 {
     );
 }
 
+fn passes_check(source: &str) {
+    let out = trout(&scratch(source), &["check", "main.tr"]);
+    assert!(out.status.success(), "{source}: {out:?}");
+}
+
 fn check_errors(source: &str) -> String {
     let dir = scratch(source);
     let out = trout(&dir, &["check", "main.tr"]);
@@ -1060,5 +1065,506 @@ fn main() -> i64 {
         assert!(!out.status.success(), "{args:?}: {err}");
         assert!(err.contains("`Some(words[1])`"), "{args:?}: {err}");
         assert!(err.contains("main.tr:4:5"), "{args:?}: {err}");
+    }
+}
+
+/// #429: a type parameter hides a type with the same name, in `std` and in the same file.
+#[test]
+fn a_type_parameter_hides_a_type_with_its_name() {
+    passes_check(
+        r#"use std::http
+
+struct H {
+    n: i64,
+}
+
+impl http::Handler for H {
+    pub fn handle(self, mut p: @stack, r: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
+        http::response_text(mut p, http::status_ok(), "ok")
+    }
+}
+
+fn main() -> i64 {
+    0
+}
+"#,
+    );
+    prints(
+        r#"struct T {
+    n: i64,
+}
+
+impl T {
+    fn go(self) -> i64 ! IO {
+        println("user")
+        1
+    }
+}
+
+spec Go {
+    fn go(self) -> i64
+    fn make() -> i64
+}
+
+struct Q {
+    n: i64,
+}
+
+impl Go for Q {
+    fn go(self) -> i64 {
+        5
+    }
+
+    fn make() -> i64 {
+        6
+    }
+}
+
+struct Pair[T] {
+    a: T,
+}
+
+impl[T: Go] Pair[T] {
+    fn both(self) -> i64 {
+        self.a.go() + T::make()
+    }
+}
+
+fn run[T: Go](t: T) -> i64 {
+    t.go() + T::make()
+}
+
+fn id[T](t: T) -> T {
+    let u: T = t
+    u
+}
+
+fn main() -> i64 ! IO {
+    println(run(Q { n: 1 }))
+    println(Pair { a: Q { n: 1 } }.both())
+    println(id(4))
+    println(id(T { n: 9 }).n)
+    0
+}
+"#,
+        "11\n11\n4\n9\n",
+    );
+    prints(
+        r#"struct T {
+    n: i64,
+}
+
+impl T {
+    pub fn size() -> i64
+      ens ret == 1
+    {
+        1
+    }
+}
+
+spec Sized2 {
+    fn size() -> i64
+}
+
+struct Q {
+    n: i64,
+}
+
+impl Sized2 for Q {
+    fn size() -> i64 {
+        5
+    }
+}
+
+enum E {
+    One,
+    Two,
+}
+
+fn sz[T: Sized2](t: T) -> i64
+{
+    T::size()
+}
+
+fn arr[T](t: T) -> i64 {
+    sz2[T](t)
+}
+
+fn sz2[T](t: T) -> i64 {
+    7
+}
+
+fn effectful[E](e: E) -> E {
+    e
+}
+
+fn cast[T](T: i64, o: T) -> i64 {
+    T + 1
+}
+
+fn opt[T](o: Option[T]) -> bool {
+    match o {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+spec Keep {
+    fn keep(self, t: i64) -> i64
+}
+
+impl Keep for Q {
+    fn keep(self, t: i64) -> i64 {
+        t + self.n
+    }
+}
+
+fn use_keep[T](k: T, t: T) -> T {
+    k
+}
+
+enum Tree[T] {
+    Leaf(T),
+    Empty,
+}
+
+fn leaf[T](t: T) -> Tree[T] {
+    Tree::Leaf(t)
+}
+
+fn main() -> i64 ! IO {
+    println(sz(Q { n: 1 }))
+    println(arr(3))
+    println(effectful(6))
+    println(cast(3, 4))
+    println(opt(Some(T { n: 3 })))
+    println(use_keep(42, 40))
+    println(match leaf(T { n: 3 }) {
+        Tree::Leaf(t) => t.n,
+        Tree::Empty => 0,
+    })
+    0
+}
+"#,
+        "5\n7\n6\n4\n1\n42\n3\n",
+    );
+}
+
+/// #428: a call through a callback has nothing to do with a function of the same name.
+#[test]
+fn a_callback_hides_a_function_with_its_name() {
+    passes_check(
+        "use std::clock
+
+fn f() -> i64 ! Async, Clock {
+    let _ = clock::sleep_ms(1).await
+    1
+}
+
+fn main() -> i64 {
+    0
+}
+",
+    );
+    prints(
+        "use std::clock
+
+fn wait() -> i64 ! Async, Clock {
+    let _ = clock::sleep_ms(1).await
+    1
+}
+
+fn quiet(wait: fn() -> i64) -> i64 {
+    wait()
+}
+
+fn effects[!E](wait: fn() -> i64 ! E) -> i64 ! E {
+    wait()
+}
+
+fn closure() -> i64 {
+    let wait = || 3
+    wait()
+}
+
+fn hidden(quiet: fn() -> i64 ! IO) -> i64 {
+    quiet()
+}
+
+fn main() -> i64 ! IO {
+    println(quiet(|| 2))
+    println(effects(|| 4))
+    println(closure())
+    println(hidden(|| 9))
+    0
+}
+",
+        "2\n4\n3\n9\n",
+    );
+    prints(
+        "spec Runner {
+    fn go(self, step: fn(i64) -> i64, n: i64) -> i64
+}
+
+struct R {
+    k: i64,
+}
+
+fn step(n: i64) -> i64
+  ens ret == 1
+{
+    1
+}
+
+fn pick(n: i64) -> i64 {
+    n * 10
+}
+
+impl Runner for R {
+    fn go(self, step: fn(i64) -> i64, n: i64) -> i64 {
+        step(n) + self.k
+    }
+}
+
+fn nested(step: fn(i64) -> i64) -> i64 {
+    let twice = |x| step(step(x))
+    twice(2)
+}
+
+
+
+fn forward(step: fn(i64) -> i64) -> i64 {
+    nested(step)
+}
+
+fn generic[R](r: R, step: fn(R) -> i64) -> i64 {
+    step(r)
+}
+
+fn named(step: i64) -> i64
+  ens ret == step
+{
+    step
+}
+
+fn main() -> i64 ! IO {
+    println(R { k: 5 }.go(|x| x + 1, 1))
+    println(nested(|x| x * 3))
+    println(forward(|x| x * 3))
+    println(generic(4, |x| x + 2))
+    println(named(8))
+    println(step(8))
+    println(generic[i64](4, |x| x + 2))
+    0
+}
+",
+        "7\n18\n18\n6\n8\n1\n6\n",
+    );
+}
+
+/// The effects of a callback still reach the function that passes it.
+#[test]
+fn a_hidden_function_keeps_its_effects() {
+    let source = |body: &str| {
+        format!(
+            "fn noisy() -> i64 ! IO {{
+    println(1)
+    1
+}}
+
+fn call[!E](noisy: fn() -> i64 ! E) -> i64 ! E {{
+    noisy()
+}}
+
+fn quiet() -> i64 {{
+    {body}
+}}
+
+fn main() -> i64 {{
+    quiet()
+}}
+"
+        )
+    };
+    passes_check(&source("call(|| 0)"));
+    for body in ["call(noisy)", "noisy()"] {
+        let errors = check_errors(&source(body));
+        assert!(errors.contains("[E0316] quiet"), "{errors}");
+    }
+}
+
+/// A local that isn't a function can't stand in for one that has its name.
+#[test]
+fn a_local_value_is_not_a_function_with_its_name() {
+    let source = |body: &str| {
+        format!(
+            "fn step(n: i64) -> i64 {{
+    n
+}}
+
+fn apply(g: fn(i64) -> i64) -> i64 {{
+    g(1)
+}}
+
+fn wrong(step: i64) -> i64 {{
+    {body}
+}}
+
+fn main() -> i64 {{
+    wrong(1)
+}}
+"
+        )
+    };
+    passes_check(&source("step"));
+    for body in ["step(3)", "apply(step)"] {
+        let errors = check_errors(&source(body));
+        assert!(errors.contains("[E0325] wrong"), "{errors}");
+        assert!(!errors.contains('\u{e000}'), "{errors}");
+    }
+    let errors = check_errors(
+        "const n: u64 = 64
+
+fn pool_of(n: u64) -> i64 {
+    pool p = StackPool::fixed(n)
+    0
+}
+
+fn main() -> i64 {
+    pool_of(8)
+}
+",
+    );
+    assert!(errors.contains("capacity"), "{errors}");
+}
+
+/// Messages show the names in the source.
+#[test]
+fn messages_show_hidden_names_as_written() {
+    let source = "struct T {
+    n: i64,
+}
+
+fn step() -> i64 {
+    1
+}
+
+fn first[T](t: T, step: fn(T) -> T) -> i64 {
+    step(t)
+}
+
+fn main() -> i64 {
+    first(T { n: 1 }, |x| x)
+}
+";
+    let dir = scratch(source);
+    let mut seen = String::new();
+    for args in [
+        &["check", "main.tr"][..],
+        &["check", "--json", "main.tr"],
+        &["verify", "--json", "main.tr"],
+        &["build", "--bin", "-o", "app", "main.tr"],
+        &["query", "surface", "--json", "main.tr"],
+        &["spec", "lock", "main.tr"],
+    ] {
+        let out = trout(&dir, args);
+        seen += &String::from_utf8_lossy(&out.stdout);
+        seen += &String::from_utf8_lossy(&out.stderr);
+    }
+    assert!(seen.contains("`T`"), "{seen}");
+    assert!(!seen.contains('\u{e000}'), "{seen}");
+}
+
+/// #425: a clause that means nothing where it stands is an error.
+#[test]
+fn a_contract_clause_must_fit_its_place() {
+    for (source, hint) in [
+        (
+            "fn f(n: i64) -> i64\n  inv n > 0\n{\n    n\n}\n",
+            "main.tr:2:3",
+        ),
+        (
+            "spec S {\n    fn f(self) -> i64\n      inv ret > 0\n}\n",
+            "main.tr:3:7",
+        ),
+        (
+            "fn f(n: i64) {\n    while n < 0\n      req n > 0\n    {}\n}\n",
+            "main.tr:3:7",
+        ),
+        (
+            "fn f(n: i64) {\n    for i in 0..n\n      ens i > 0\n    {}\n}\n",
+            "main.tr:3:7",
+        ),
+    ] {
+        let errors = check_errors(source);
+        assert!(errors.contains(hint), "{source}: {errors}");
+        assert!(errors.contains("`req`"), "{source}: {errors}");
+        assert!(errors.contains("`inv`"), "{source}: {errors}");
+    }
+}
+
+/// A contract says something only about the function or type that declares it.
+#[test]
+fn a_hidden_contract_proves_nothing() {
+    let dir = scratch(
+        "struct T {
+    n: i64,
+}
+
+impl T {
+    fn make() -> i64
+      ens ret == 1
+    {
+        1
+    }
+}
+
+spec Maker {
+    fn make() -> i64
+}
+
+fn one(n: i64) -> i64
+  ens ret == 1
+{
+    1
+}
+
+fn callback(one: fn(i64) -> i64) -> i64
+  ens ret == 1
+{
+    one(0)
+}
+
+fn closure(n: i64) -> i64
+  ens ret == 1
+{
+    let one = |x| x + n
+    one(0)
+}
+
+fn parameter[T: Maker](t: T) -> i64
+  ens ret == 1
+{
+    T::make()
+}
+
+fn visible() -> i64
+  ens ret == 2
+{
+    one(0) + T::make()
+}
+
+fn main() -> i64 {
+    0
+}
+",
+    );
+    let out = trout(&dir, &["verify", "main.tr"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    for name in ["callback", "closure", "parameter"] {
+        assert!(text.contains(&format!("{name} -> unknown")), "{text}");
+    }
+    for name in ["one", "visible"] {
+        assert!(text.contains(&format!("{name} -> proven")), "{text}");
     }
 }

@@ -105,7 +105,8 @@ Param          := [ "mut" | "move" ] Ident ":" ( Type | "@stack" ) ;
 EffectClause   := "!" Effect { "," Effect } ;
 Effect         := TypeIdent [ "(" Ident ")" ] ;
 
-ContractClause := ( "req" | "ens" | "inv" | "dec" ) Expr ;
+ContractClause := ( "req" | "ens" | "dec" ) Expr ;            (* functions and spec members *)
+LoopClause     := ( "inv" | "dec" ) Expr ;                    (* for and while *)
 
 StructDecl     := "struct" TypeIdent [ GenericParams ] [ "@" Ident ]
                   "{" { FieldDecl } { "inv" Expr } "}" ;
@@ -138,8 +139,8 @@ Expr           := Literal | Ident | "self" | Block | IfExpr | MatchExpr
                 | Expr "." "await" | Expr "?" | Expr "as" Type
                 | BinaryExpr | UnaryExpr | QuantExpr ;
 
-ForExpr        := "for" Ident "in" Expr { "inv" Expr | "dec" Expr } Block ;
-WhileExpr      := "while" Expr { "inv" Expr | "dec" Expr } Block ;
+ForExpr        := "for" Ident "in" Expr { LoopClause } Block ;
+WhileExpr      := "while" Expr { LoopClause } Block ;
 AsyncScopeExpr := "async" "scope" "(" Expr ")" "|" Ident "|" Block ;
 ClosureExpr    := "|" [ [ "mut" ] Ident { "," [ "mut" ] Ident } ] "|" ( Expr | Block ) ;
 QuantExpr      := ( "forall" | "exists" ) Ident "in" Expr "=>" Expr ;
@@ -223,7 +224,7 @@ Nominal type tags alone (`type TaskTag`) are **unsound** for cross-instance memo
 ## 5. Formal Contracts, Proof Kernel & Anti-LLM-Cheating
 
 ### 5.1 Contract Clauses & Ghost Code
-- `req <expr>` (precondition), `ens <expr>` (postcondition with `ret` and `old(x)`), `inv <expr>` (loop and `struct` invariants), `dec <expr>` (strictly decreasing well-founded non-negative termination metric; auto-inferred for `for i in lo..hi`). A function can have one `dec` clause, for recursion. See [spec v0.3, section 1.13](spec-v0.3.md#113-recursion-in-verified-functions).
+- `req <expr>` (precondition), `ens <expr>` (postcondition with `ret` and `old(x)`), `inv <expr>` (loop and `struct` invariants), `dec <expr>` (strictly decreasing well-founded non-negative termination metric; auto-inferred for `for i in lo..hi`). `req` and `ens` go on functions and `spec` members, `inv` goes on loops and structs, and `dec` goes on functions and loops. A clause in any other place is a parse error. A function can have one `dec` clause, for recursion. See [spec v0.3, section 1.13](spec-v0.3.md#113-recursion-in-verified-functions).
 - `ghost fn` / `ghost let`: Pure mathematical specification helpers (may use unbounded `int`/`real` and quantifiers); erased before Cranelift/LLVM codegen.
 - **Executable Contract Subset (for `@unverified` & FFI Runtime Checks):**
   - Runtime assertions at `@unverified` or `extern "C"` boundaries may **only** use executable expressions: concrete machine types, pure non-ghost functions, and finite bounded quantifiers (`forall i in lo..hi` with concrete bounds).

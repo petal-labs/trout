@@ -225,3 +225,16 @@ pub fn walk_expr_mut(e: &mut Expr, v: &mut impl VisitMut) {
         _ => {}
     }
 }
+
+/// Visits `b` and every block nested in it, including those in closures.
+pub fn blocks(b: &Block, f: &mut impl FnMut(&Block)) {
+    f(b);
+    block(b, &mut |e| match &e.kind {
+        ExprKind::Block(b)
+        | ExprKind::If { then_branch: b, .. }
+        | ExprKind::For { body: b, .. }
+        | ExprKind::While { body: b, .. }
+        | ExprKind::AsyncScope { body: b, .. } => f(b),
+        _ => {}
+    });
+}

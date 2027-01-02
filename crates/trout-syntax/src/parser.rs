@@ -728,7 +728,7 @@ impl<I: Iterator<Item = Token>> Parser<I> {
             Vec::new()
         };
 
-        let contracts = self.parse_contracts()?;
+        let contracts = self.parse_contracts(false)?;
         if let Some(last) = contracts.last() {
             end = last.span;
         }
@@ -782,7 +782,9 @@ impl<I: Iterator<Item = Token>> Parser<I> {
         Ok(effects)
     }
 
-    fn parse_contracts(&mut self) -> Result<Vec<ContractClause>, ParseError> {
+    /// Reads the clauses after a signature or a loop header. A clause that means nothing there
+    /// is an error, since it would look like a proven claim.
+    fn parse_contracts(&mut self, on_loop: bool) -> Result<Vec<ContractClause>, ParseError> {
         let mut clauses = Vec::new();
         loop {
             let kind = if self.at_kw(Keyword::Req) {
@@ -797,6 +799,22 @@ impl<I: Iterator<Item = Token>> Parser<I> {
                 break;
             };
             let start = self.bump().span;
+            let misplaced = match (on_loop, kind) {
+                (false, ContractKind::Inv) => {
+                    Some("`inv` belongs on a loop or in a struct; on a function use `req` or `ens`")
+                }
+                (true, ContractKind::Req | ContractKind::Ens) => {
+                    Some("`req` and `ens` belong on a function; on a loop use `inv`")
+                }
+                _ => None,
+            };
+            if let Some(message) = misplaced {
+                return Err(ParseError {
+                    code: "E0101",
+                    message: message.into(),
+                    span: start,
+                });
+            }
             let expr = self.parse_expr(false)?;
             let span = start.merge(expr.span);
             clauses.push(ContractClause { kind, expr, span });
@@ -1917,7 +1935,7 @@ impl<I: Iterator<Item = Token>> Parser<I> {
         let (var, _) = self.expect_ident()?;
         self.expect_kw(Keyword::In)?;
         let iter = self.parse_expr(false)?;
-        let contracts = self.parse_contracts()?;
+        let contracts = self.parse_contracts(true)?;
         let body = self.parse_block()?;
         let span = start.merge(body.span);
         Ok(Expr {
@@ -1934,7 +1952,7 @@ impl<I: Iterator<Item = Token>> Parser<I> {
     fn parse_while_expr(&mut self) -> Result<Expr, ParseError> {
         let start = self.expect_kw(Keyword::While)?.span;
         let cond = self.parse_expr(false)?;
-        let contracts = self.parse_contracts()?;
+        let contracts = self.parse_contracts(true)?;
         let body = self.parse_block()?;
         let span = start.merge(body.span);
         Ok(Expr {

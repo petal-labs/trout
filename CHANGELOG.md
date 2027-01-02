@@ -28,6 +28,8 @@
 - **Shared state for HTTP handlers and tasks.** `std::state::State` holds one value that every connection or task can read and change, including handlers that wait between two accesses. It works with `serve_tcp` and `serve_tcp_concurrent`. [How to use it](docs/book/src/async-and-dst.md#sharing-state-between-tasks-and-requests) (#367)
 - **`http::Handler::handle` takes `self`.** Change `mut self` to `self` in your handlers, and move data that requests share into a `State`. Changes to plain fields used to be lost when the connection closed. (#367)
 - **Lost changes are errors.** A method that takes `self` can't change its own fields, and an implementation can't take `mut self` where its `spec` declares `self` (`E0328`). Such changes compiled before and had no effect. (#367)
+- **Names no longer get mixed up.** A callback, closure or type parameter now hides a function or type with the same name, in your files and in the standard library. Before, a correct program could fail to check because one of its names matched one inside `std`. (#428, #429)
+- **Misplaced contract clauses are errors.** `inv` on a function, and `req` or `ens` on a loop, used to be accepted and ignored. (#425)
 - Callbacks can take `mut` parameters: `fn(mut T) -> U`, `|mut x| ...` and `f(mut value)`. A type parameter that appears only in a callback's result no longer has to be written out. (#367, part of #192)
 - **`return` and `?` in a closure now leave only the closure.** They used to end the function that called it, which skipped the rest of that function. (#367)
 - A call through a callback must match the callback's declared types. (#367)

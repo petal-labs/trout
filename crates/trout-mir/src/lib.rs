@@ -627,10 +627,11 @@ impl LowerError {
             at,
         } = *self.0;
         let (file, span) = at.unzip();
-        let message = message
-            .strip_prefix(&format!("{}: ", symbol))
-            .unwrap_or(&message)
-            .to_string();
+        let message = trout_check::without_shadow_marks(
+            message
+                .strip_prefix(&format!("{}: ", symbol))
+                .unwrap_or(&message),
+        );
         CheckDiagnostic {
             file,
             code,
@@ -665,7 +666,11 @@ pub fn check_lowering(files: &[SourceFile]) -> Vec<CheckDiagnostic> {
 
 impl std::fmt::Display for LowerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "MIR lowering error: {}", self.message)
+        write!(
+            f,
+            "MIR lowering error: {}",
+            trout_check::without_shadow_marks(&self.message)
+        )
     }
 }
 

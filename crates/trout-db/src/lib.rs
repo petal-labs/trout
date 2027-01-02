@@ -773,7 +773,7 @@ impl TroutDb {
         // v15 binds unqualified values within their lexical module or impl.
         // v17 covers method contracts and skipped code, which change the obligations of a body.
         // v18 covers `dec` on functions.
-        h.update(b"trout-sym-proof-v18\0");
+        h.update(b"trout-sym-proof-v19\0");
         for trusted in &self.trust_modules {
             h.update(trusted.as_bytes());
             h.update(b"\0");
@@ -1269,7 +1269,7 @@ mod tests {
     #[test]
     fn symbol_disk_key_binds_v15_and_trust_modules() {
         let mut h = Sha256::new();
-        h.update(b"trout-sym-proof-v18\0trusted\0\0");
+        h.update(b"trout-sym-proof-v19\0trusted\0\0");
         h.update(KERNEL_VERSION.as_bytes());
         let mut db = TroutDb::new();
         db.trust_modules = vec!["trusted".into()];
