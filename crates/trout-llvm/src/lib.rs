@@ -25,8 +25,8 @@ use std::fmt::Write as _;
 use std::time::Duration;
 use trout_check::TargetProfile;
 use trout_mir::{
-    MirBinOp, MirBitUnOp, MirCmp, MirFn, MirModule, MirOperand, MirStmt, MirTerminator, MirType,
-    NoAliasJustification,
+    CAbiSig, CAbiTy, MirBinOp, MirBitUnOp, MirCmp, MirFn, MirModule, MirOperand, MirStmt,
+    MirTerminator, MirType, NoAliasJustification,
 };
 use trout_runtime::standard_io::{Op, Subsystem};
 
@@ -140,6 +140,22 @@ pub fn emit_llvm_ir_for_target(mir: &MirModule, target: TargetProfile) -> String
         }
     }
     for ext in &mir.extern_fns {
+        if let Some(abi) = &ext.c_abi {
+            let ps: Vec<String> = abi
+                .params
+                .iter()
+                .map(|t| format!("{}{}", c_llvm_ty(*t), c_llvm_ext(*t)))
+                .collect();
+            let _ = writeln!(
+                out,
+                "declare{} {} @{}({})",
+                c_llvm_ext(abi.ret),
+                c_llvm_ty(abi.ret),
+                ext.name,
+                ps.join(", ")
+            );
+            continue;
+        }
         let ps: Vec<&str> = ext.params.iter().map(|t| mir_ty_to_llvm(*t)).collect();
         let rt = mir_ty_to_llvm(ext.ret_ty);
         let _ = writeln!(out, "declare {rt} @{}({})", ext.name, ps.join(", "));
@@ -244,8 +260,12 @@ pub fn emit_llvm_ir_for_target(mir: &MirModule, target: TargetProfile) -> String
     for mfn in &mir.functions {
         fn_ret_tys.insert(mfn.export_name.clone(), mfn.ret_ty);
     }
+    let mut c_abis: BTreeMap<String, CAbiSig> = BTreeMap::new();
     for ext in &mir.extern_fns {
         fn_ret_tys.insert(ext.name.clone(), ext.ret_ty);
+        if let Some(abi) = &ext.c_abi {
+            c_abis.insert(ext.name.clone(), abi.clone());
+        }
     }
 
     for mfn in &mir.functions {
@@ -254,6 +274,7 @@ pub fn emit_llvm_ir_for_target(mir: &MirModule, target: TargetProfile) -> String
             mfn,
             mir.pool_slice_overhead,
             &fn_ret_tys,
+            &c_abis,
             &str_globals,
             target,
         );
@@ -324,6 +345,7 @@ fn emit_fn(
     mfn: &MirFn,
     pool_overhead: u64,
     fn_ret_tys: &BTreeMap<String, MirType>,
+    c_abis: &BTreeMap<String, CAbiSig>,
     str_globals: &BTreeMap<String, (String, usize)>,
     target: TargetProfile,
 ) {
@@ -845,6 +867,18 @@ fn emit_fn(
                         }
                         continue;
                     }
+                    if let Some(abi) = c_abis.get(callee) {
+                        emit_c_call(
+                            out,
+                            dst.as_deref(),
+                            callee,
+                            abi,
+                            args,
+                            &mfn.locals,
+                            &mut next_tmp,
+                        );
+                        continue;
+                    }
                     let mut rendered_args = Vec::with_capacity(args.len());
                     for (op, ty) in args {
                         let lty = mir_ty_to_llvm(*ty);
@@ -1242,6 +1276,93 @@ fn load_operand(
     next_tmp: &mut impl FnMut() -> String,
 ) -> String {
     load_typed_operand(out, op, "i64", locals, next_tmp)
+}
+
+/// The LLVM type of a C scalar exactly as its declaration spells it.
+fn c_llvm_ty(ty: CAbiTy) -> &'static str {
+    match ty {
+        CAbiTy::Void => "void",
+        CAbiTy::Bool => "i1",
+        CAbiTy::I8 | CAbiTy::U8 => "i8",
+        CAbiTy::I16 | CAbiTy::U16 => "i16",
+        CAbiTy::I32 | CAbiTy::U32 => "i32",
+        CAbiTy::I64 | CAbiTy::U64 => "i64",
+        CAbiTy::F32 => "float",
+        CAbiTy::F64 => "double",
+    }
+}
+
+/// The extension attribute (with its leading space) the C ABI requires on a narrow integer
+/// argument or return. 32-bit and wider values, floats and `void` carry none.
+fn c_llvm_ext(ty: CAbiTy) -> &'static str {
+    match ty {
+        CAbiTy::I8 | CAbiTy::I16 | CAbiTy::I32 => " signext",
+        CAbiTy::Bool | CAbiTy::U8 | CAbiTy::U16 | CAbiTy::U32 => " zeroext",
+        _ => "",
+    }
+}
+
+/// Calls a `trusted extern` C function with its exact declared types: Trout's 64-bit
+/// integers are narrowed going out, and the result is sign-extended, zero-extended or
+/// (for `_Bool`) tested against zero coming back, so contracts see a canonical value.
+fn emit_c_call(
+    out: &mut String,
+    dst: Option<&str>,
+    callee: &str,
+    abi: &CAbiSig,
+    args: &[(MirOperand, MirType)],
+    locals: &BTreeMap<String, MirType>,
+    next_tmp: &mut impl FnMut() -> String,
+) {
+    let mut rendered = Vec::with_capacity(args.len());
+    for ((op, _), &cty) in args.iter().zip(&abi.params) {
+        let lty = c_llvm_ty(cty);
+        let wide = if matches!(cty, CAbiTy::F32 | CAbiTy::F64) {
+            lty
+        } else {
+            "i64"
+        };
+        let v = load_typed_operand(out, op, wide, locals, next_tmp);
+        let v = match cty {
+            CAbiTy::Bool => {
+                let t = next_tmp();
+                let _ = writeln!(out, "  {t} = icmp ne i64 {v}, 0");
+                t
+            }
+            _ if lty != wide => {
+                let t = next_tmp();
+                let _ = writeln!(out, "  {t} = trunc i64 {v} to {lty}");
+                t
+            }
+            _ => v,
+        };
+        rendered.push(format!("{lty}{} {v}", c_llvm_ext(cty)));
+    }
+    let ret = abi.ret;
+    let rty = c_llvm_ty(ret);
+    let args = rendered.join(", ");
+    if ret == CAbiTy::Void {
+        let _ = writeln!(out, "  call void @{callee}({args})");
+        return;
+    }
+    let raw = next_tmp();
+    let _ = writeln!(
+        out,
+        "  {raw} = call{} {rty} @{callee}({args})",
+        c_llvm_ext(ret)
+    );
+    let Some(dst) = dst else { return };
+    let (val, slot_ty) = match ret {
+        CAbiTy::F32 | CAbiTy::F64 => (raw, rty),
+        CAbiTy::I64 | CAbiTy::U64 => (raw, "i64"),
+        _ => {
+            let t = next_tmp();
+            let op = if ret.is_signed() { "sext" } else { "zext" };
+            let _ = writeln!(out, "  {t} = {op} {rty} {raw} to i64");
+            (t, "i64")
+        }
+    };
+    let _ = writeln!(out, "  store {slot_ty} {val}, ptr %{dst}.slot, align 8");
 }
 
 fn load_typed_operand(

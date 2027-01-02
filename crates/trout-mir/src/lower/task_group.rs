@@ -746,6 +746,7 @@ impl FnLowerer<'_> {
                     name: "trout_rt_executor_submit".into(),
                     params: vec![MirType::I64, MirType::I64, MirType::PtrI64, MirType::PtrI64],
                     ret_ty: MirType::I64,
+                    c_abi: None,
                 });
         }
 
@@ -1512,6 +1513,7 @@ impl FnLowerer<'_> {
                     MirType::PtrI64,
                 ],
                 ret_ty: MirType::I64,
+                c_abi: None,
             });
         let mut locals = BTreeMap::new();
         locals.insert("slot_id".into(), MirType::I64);
@@ -1648,6 +1650,7 @@ impl FnLowerer<'_> {
                         MirType::PtrI64,
                     ],
                     ret_ty: MirType::I64,
+                    c_abi: None,
                 });
             let mut locals = BTreeMap::new();
             locals.insert("rc".into(), MirType::I64);

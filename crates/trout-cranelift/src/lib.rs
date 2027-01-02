@@ -17,7 +17,8 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use trout_check::TargetProfile;
 use trout_mir::{
-    MirBinOp, MirBitUnOp, MirCmp, MirFn, MirModule, MirOperand, MirStmt, MirTerminator, MirType,
+    CAbiSig, CAbiTy, MirBinOp, MirBitUnOp, MirCmp, MirFn, MirModule, MirOperand, MirStmt,
+    MirTerminator, MirType,
 };
 
 #[derive(Debug)]
@@ -39,6 +40,24 @@ impl std::fmt::Display for CraneliftError {
 }
 
 impl std::error::Error for CraneliftError {}
+
+/// The Cranelift type and extension of a C scalar as its declaration spells it. Narrow
+/// integers carry the extension the C ABI requires of the caller.
+fn c_abi_param(ty: CAbiTy) -> AbiParam {
+    let param = AbiParam::new(match ty {
+        CAbiTy::Bool | CAbiTy::I8 | CAbiTy::U8 => types::I8,
+        CAbiTy::I16 | CAbiTy::U16 => types::I16,
+        CAbiTy::I32 | CAbiTy::U32 => types::I32,
+        CAbiTy::I64 | CAbiTy::U64 | CAbiTy::Void => types::I64,
+        CAbiTy::F32 => types::F32,
+        CAbiTy::F64 => types::F64,
+    });
+    match ty {
+        CAbiTy::I8 | CAbiTy::I16 | CAbiTy::I32 => param.sext(),
+        CAbiTy::Bool | CAbiTy::U8 | CAbiTy::U16 | CAbiTy::U32 => param.uext(),
+        _ => param,
+    }
+}
 
 fn mir_ty_to_clif(ty: MirType, ptr_ty: types::Type) -> types::Type {
     match ty {
@@ -142,14 +161,24 @@ pub fn compile_mir_to_object_for_target(
     }
 
     // Declare quarantined external C ABI functions (`trusted extern "C"`) as `Linkage::Import`.
+    let mut c_abis: BTreeMap<String, CAbiSig> = BTreeMap::new();
     for ext in &mir.extern_fns {
         let mut sig = module.make_signature();
-        for &pty in &ext.params {
-            sig.params.push(AbiParam::new(mir_ty_to_clif(pty, ptr_ty)));
-        }
-        if ext.ret_ty != MirType::Unit {
-            sig.returns
-                .push(AbiParam::new(mir_ty_to_clif(ext.ret_ty, ptr_ty)));
+        if let Some(abi) = &ext.c_abi {
+            sig.params
+                .extend(abi.params.iter().map(|&t| c_abi_param(t)));
+            if abi.ret != CAbiTy::Void {
+                sig.returns.push(c_abi_param(abi.ret));
+            }
+            c_abis.insert(ext.name.clone(), abi.clone());
+        } else {
+            for &pty in &ext.params {
+                sig.params.push(AbiParam::new(mir_ty_to_clif(pty, ptr_ty)));
+            }
+            if ext.ret_ty != MirType::Unit {
+                sig.returns
+                    .push(AbiParam::new(mir_ty_to_clif(ext.ret_ty, ptr_ty)));
+            }
         }
         let id = module
             .declare_function(&ext.name, Linkage::Import, &sig)
@@ -261,6 +290,7 @@ pub fn compile_mir_to_object_for_target(
             mir.pool_slice_overhead,
             target_cfg,
             &func_ids,
+            &c_abis,
             &helpers,
             &mut module,
             &mut ctx,
@@ -298,6 +328,7 @@ fn lower_fn_to_clif(
     pool_overhead: u64,
     target_cfg: cranelift_codegen::isa::TargetFrontendConfig,
     func_ids: &BTreeMap<String, FuncId>,
+    c_abis: &BTreeMap<String, CAbiSig>,
     helpers: &RuntimeHelpers,
     module: &mut ObjectModule,
     ctx: &mut cranelift_codegen::Context,
@@ -615,8 +646,26 @@ fn lower_fn_to_clif(
                         .get(callee)
                         .ok_or_else(|| err(format!("unknown callee `{callee}`")))?;
                     let fref = module.declare_func_in_func(callee_id, builder.func);
+                    let c_abi = c_abis.get(callee);
                     let mut val_args = Vec::with_capacity(args.len());
-                    for (op, ty) in args {
+                    for (i, (op, ty)) in args.iter().enumerate() {
+                        if let Some(cty) = c_abi.and_then(|abi| abi.params.get(i)) {
+                            let v = eval_operand(op, &vars, &mut builder)?;
+                            val_args.push(match cty.int_bits() {
+                                Some(64) | None => v,
+                                Some(bits) => {
+                                    let narrow =
+                                        types::Type::int(bits as u16).expect("C int width");
+                                    if *cty == CAbiTy::Bool {
+                                        // `icmp` already yields an `i8` of 0 or 1.
+                                        builder.ins().icmp_imm_s(IntCC::NotEqual, v, 0)
+                                    } else {
+                                        builder.ins().ireduce(narrow, v)
+                                    }
+                                }
+                            });
+                            continue;
+                        }
                         let v = match ty {
                             MirType::PtrI64
                             | MirType::PtrF64
@@ -630,7 +679,20 @@ fn lower_fn_to_clif(
                     }
                     let inst = builder.ins().call(fref, &val_args);
                     if let Some(d) = dst {
-                        let res = builder.inst_results(inst)[0];
+                        let mut res = builder.inst_results(inst)[0];
+                        if let Some(ret) = c_abi.map(|abi| abi.ret)
+                            && let Some(bits) = ret.int_bits()
+                            && bits < 64
+                        {
+                            res = if ret == CAbiTy::Bool {
+                                let b = builder.ins().icmp_imm_s(IntCC::NotEqual, res, 0);
+                                builder.ins().uextend(types::I64, b)
+                            } else if ret.is_signed() {
+                                builder.ins().sextend(types::I64, res)
+                            } else {
+                                builder.ins().uextend(types::I64, res)
+                            };
+                        }
                         builder.def_var(vars[d], res);
                     }
                 }

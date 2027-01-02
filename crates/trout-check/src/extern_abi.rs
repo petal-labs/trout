@@ -15,8 +15,8 @@ pub(crate) const SUPPORTED_ABI: &str = "C";
 /// Prefixes owned by Trout's own exported and runtime symbols.
 const RESERVED_PREFIXES: [&str; 2] = ["trout_", "pkg__"];
 
-const C_SCALARS: [&str; 12] = [
-    "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "f32", "f64",
+const C_SCALARS: [&str; 13] = [
+    "bool", "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize", "f32", "f64",
 ];
 
 /// Whether `name` is a scalar type that crosses the C ABI by value.

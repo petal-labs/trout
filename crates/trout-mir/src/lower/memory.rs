@@ -14,6 +14,7 @@ impl FnLowerer<'_> {
                 name: name.into(),
                 params: args.iter().map(|(_, ty)| *ty).collect(),
                 ret_ty,
+                c_abi: None,
             });
         let dst = (ret_ty != MirType::Unit).then(|| self.fresh_local("runtime", ret_ty));
         self.emit(MirStmt::Call {
@@ -169,6 +170,7 @@ impl FnLowerer<'_> {
                 name: "trout_rt_vm_drop".into(),
                 params: vec![MirType::PtrI64],
                 ret_ty: MirType::Unit,
+                c_abi: None,
             },
         );
         *self

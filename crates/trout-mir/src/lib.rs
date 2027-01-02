@@ -440,6 +440,51 @@ pub struct MirExternFn {
     pub name: String,
     pub params: Vec<MirType>,
     pub ret_ty: MirType,
+    /// The exact C declaration of a `trusted extern` import. Trout keeps every integer in a
+    /// 64-bit register, so `params`/`ret_ty` describe that internal form and backends use
+    /// this to narrow arguments and normalize the result at the foreign call. `None` for
+    /// Trout runtime imports, which use the internal representation directly.
+    pub c_abi: Option<CAbiSig>,
+}
+
+/// A scalar as C declares it, with the width, signedness and extension the ABI gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CAbiTy {
+    Void,
+    Bool,
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+    F32,
+    F64,
+}
+
+impl CAbiTy {
+    /// Bit width of an integer type, or `None` for `void` and floats.
+    pub fn int_bits(self) -> Option<u32> {
+        match self {
+            Self::Bool | Self::I8 | Self::U8 => Some(8),
+            Self::I16 | Self::U16 => Some(16),
+            Self::I32 | Self::U32 => Some(32),
+            Self::I64 | Self::U64 => Some(64),
+            Self::Void | Self::F32 | Self::F64 => None,
+        }
+    }
+
+    pub fn is_signed(self) -> bool {
+        matches!(self, Self::I8 | Self::I16 | Self::I32 | Self::I64)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CAbiSig {
+    pub params: Vec<CAbiTy>,
+    pub ret: CAbiTy,
 }
 
 /// Fully resolved physical instance. The same key addresses the declaration in

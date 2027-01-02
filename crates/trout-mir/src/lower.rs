@@ -28,7 +28,7 @@ mod standard_io;
 pub use pools::PoolKind;
 use regions::Regions;
 
-use crate::Tests;
+use crate::{CAbiSig, CAbiTy, Tests};
 use crate::{
     LowerError, MirBinOp, MirBitUnOp, MirBlock, MirCmp, MirExternFn, MirFn, MirOperand, MirParam,
     MirStmt, MirTerminator, MirType, NoAliasJustification,
@@ -6825,6 +6825,28 @@ fn is_c_abi_ty(ty: &ResolvedTy, allow_unit: bool) -> bool {
     }
 }
 
+/// The exact C type a scalar has at the foreign boundary. Every scalar Trout accepts in a
+/// `trusted extern` maps here; anything else is a lowering error rather than a silent widening.
+fn c_abi_ty(ty: &ResolvedTy) -> Result<CAbiTy, LowerError> {
+    Ok(match ty {
+        ResolvedTy::Unit => CAbiTy::Void,
+        ResolvedTy::F32 => CAbiTy::F32,
+        ResolvedTy::F64 => CAbiTy::F64,
+        ResolvedTy::Int(kind) => match kind {
+            IntKind::Bool => CAbiTy::Bool,
+            IntKind::I8 => CAbiTy::I8,
+            IntKind::I16 => CAbiTy::I16,
+            IntKind::I32 => CAbiTy::I32,
+            IntKind::I64 | IntKind::Isize => CAbiTy::I64,
+            IntKind::U8 => CAbiTy::U8,
+            IntKind::U16 => CAbiTy::U16,
+            IntKind::U32 => CAbiTy::U32,
+            IntKind::U64 | IntKind::Usize => CAbiTy::U64,
+        },
+        _ => return Err(err("type has no C ABI scalar representation")),
+    })
+}
+
 /// Synthesizes a `MirExternFn` C import and a contract-guarded `trout_ffi_{name}` wrapper
 /// that enforces executable `req` clauses (trap `101`) before calling C and `ens` clauses
 /// (trap `102`) on the returned value after C completes.
@@ -6849,6 +6871,7 @@ fn synthesize_ffi_wrapper(
 
     let mut params = Vec::new();
     let mut ext_param_tys = Vec::new();
+    let mut c_params = Vec::new();
     let mut vars = BTreeMap::new();
     let mut locals = BTreeMap::new();
     let mut entry_stmts = Vec::new();
@@ -6869,6 +6892,7 @@ fn synthesize_ffi_wrapper(
         }
         let mty = pty.scalar_mir_type();
         ext_param_tys.push(mty);
+        c_params.push(c_abi_ty(&pty)?);
         params.push(MirParam {
             name: name.clone(),
             ty: mty,
@@ -6978,6 +7002,10 @@ fn synthesize_ffi_wrapper(
         name: c_symbol.to_owned(),
         params: ext_param_tys,
         ret_ty: mir_ret_ty,
+        c_abi: Some(CAbiSig {
+            params: c_params,
+            ret: c_abi_ty(&ret_ty)?,
+        }),
     };
     let wrapper = MirFn {
         name: format!("ffi::{}", sig.name),

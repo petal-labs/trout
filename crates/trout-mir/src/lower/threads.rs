@@ -136,6 +136,7 @@ impl FnLowerer<'_> {
                 name: "trout_rt_thread_pair".into(),
                 params: vec![MirType::PtrI64; 4],
                 ret_ty: MirType::I64,
+                c_abi: None,
             });
         let dst = self.fresh_local("thread_status", MirType::I64);
         self.emit(MirStmt::ThreadPair {
