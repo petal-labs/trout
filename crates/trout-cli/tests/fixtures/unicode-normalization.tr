@@ -1,0 +1,252 @@
+// Official Unicode 17.0.0 NormalizationTest.txt conformance runner.
+// Reads the checked-in offline fixture file line-by-line and validates all 20
+// UAX #15 assertions plus is_normalized and quick_check soundness on every row.
+use std::fs
+
+use std::text
+
+use std::unicode
+
+use std::unicode::norm
+
+fn hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 {
+        c - 48
+    } else if c >= 65 && c <= 70 {
+        10 + (c - 65)
+    } else if c >= 97 && c <= 102 {
+        10 + (c - 97)
+    } else {
+        -1
+    }
+}
+
+fn slice_str(s: Str, lo: i64, hi: i64) -> Str {
+    match core::view(s, lo, hi) {
+        Some(v) => v,
+        None => "",
+    }
+}
+
+fn decode_hex_seq(mut p: @stack, field: Str) -> Result[Str, i64] @p ! Alloc(p) {
+    // Upper bound: each hex token encodes at most 4 UTF-8 bytes.
+    let cap = (field.len + 1) * 2
+    let mut buf = match Bytes::try_alloc(mut p, cap, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(1),
+    }
+    let mut out_pos = 0
+    let mut pos = 0
+    while pos < field.len {
+        while pos < field.len && core::octet(field, pos) == 32 {
+            pos += 1
+        }
+        if pos >= field.len {
+            break
+        }
+        let mut cp = 0
+        while pos < field.len && core::octet(field, pos) != 32 {
+            let d = hex_val(core::octet(field, pos))
+            if d < 0 {
+                return Err(2)
+            }
+            cp = cp * 16 + d
+            pos += 1
+        }
+        let ch = match text::char_from_u32(cp as u32) {
+            Some(c) => c,
+            None => return Err(3),
+        }
+        let wrote = match text::encode_utf8(ch, mut buf, out_pos) {
+            Some(n) => n,
+            None => return Err(4),
+        }
+        out_pos += wrote
+    }
+    match Bytes::into_str_prefix(move buf, out_pos) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(5),
+    }
+}
+
+fn resolve_col(mut p: @stack, field: Str, c1: Str, c2: Str, c3: Str, c4: Str) -> Result[Str, i64] @p ! Alloc(p) {
+    if field.len == 2 && core::octet(field, 0) == 61 {
+        let idx = core::octet(field, 1) - 48
+        if idx == 0 {
+            return Ok(c1)
+        } else if idx == 1 {
+            return Ok(c2)
+        } else if idx == 2 {
+            return Ok(c3)
+        } else if idx == 3 {
+            return Ok(c4)
+        }
+        return Err(6)
+    }
+    decode_hex_seq(mut p, field)
+}
+
+fn find_semi(s: Str, from: i64) -> i64 {
+    let mut i = from
+    while i < s.len && core::octet(s, i) != 59 {
+        i += 1
+    }
+    i
+}
+
+fn check_norm_eq(mut out: @stack, mut scratch: @stack, form: unicode::NormForm, input: Str, want: Str) -> bool ! Alloc(out), Alloc(scratch) {
+    let got = match unicode::normalize(mut out, mut scratch, form, input) {
+        Ok(s) => s,
+        Err(_) => return false,
+    }
+    if !got.eq(want) {
+        return false
+    }
+    let qc = unicode::quick_check(form, input)
+    let is_same = input.eq(want)
+    match qc {
+        norm::QcYes => is_same,
+        norm::QcNo => !is_same,
+        norm::QcMaybe => true,
+    }
+}
+
+fn verify_row(line: Str) -> i64 {
+    let s1 = find_semi(line, 0)
+    let s2 = find_semi(line, s1 + 1)
+    let s3 = find_semi(line, s2 + 1)
+    let s4 = find_semi(line, s3 + 1)
+    if s4 >= line.len {
+        return 10
+    }
+    let f1 = slice_str(line, 0, s1)
+    let f2 = slice_str(line, s1 + 1, s2)
+    let f3 = slice_str(line, s2 + 1, s3)
+    let f4 = slice_str(line, s3 + 1, s4)
+    let f5 = slice_str(line, s4 + 1, line.len)
+    pool cols = StackPool::fixed(4096)
+    let c1 = match decode_hex_seq(mut cols, f1) {
+        Ok(s) => s,
+        Err(_) => return 11,
+    }
+    let c2 = match resolve_col(mut cols, f2, c1, "", "", "") {
+        Ok(s) => s,
+        Err(_) => return 12,
+    }
+    let c3 = match resolve_col(mut cols, f3, c1, c2, "", "") {
+        Ok(s) => s,
+        Err(_) => return 13,
+    }
+    let c4 = match resolve_col(mut cols, f4, c1, c2, c3, "") {
+        Ok(s) => s,
+        Err(_) => return 14,
+    }
+    let c5 = match resolve_col(mut cols, f5, c1, c2, c3, c4) {
+        Ok(s) => s,
+        Err(_) => return 15,
+    }
+    pool out = StackPool::fixed(8192)
+    pool scratch = StackPool::fixed(8192)
+    // Official UAX #15 NFC invariants
+    if !check_norm_eq(mut out, mut scratch, norm::Nfc, c1, c2) {
+        return 21
+    }
+    if !check_norm_eq(mut out, mut scratch, norm::Nfc, c2, c2) {
+        return 22
+    }
+    if !check_norm_eq(mut out, mut scratch, norm::Nfc, c3, c2) {
+        return 23
+    }
+    if !check_norm_eq(mut out, mut scratch, norm::Nfc, c4, c4) {
+        return 24
+    }
+    if !check_norm_eq(mut out, mut scratch, norm::Nfc, c5, c4) {
+        return 25
+    }
+    // Official UAX #15 NFD invariants
+    if !check_norm_eq(mut out, mut scratch, norm::Nfd, c1, c3) {
+        return 31
+    }
+    if !check_norm_eq(mut out, mut scratch, norm::Nfd, c2, c3) {
+        return 32
+    }
+    if !check_norm_eq(mut out, mut scratch, norm::Nfd, c3, c3) {
+        return 33
+    }
+    if !check_norm_eq(mut out, mut scratch, norm::Nfd, c4, c5) {
+        return 34
+    }
+    if !check_norm_eq(mut out, mut scratch, norm::Nfd, c5, c5) {
+        return 35
+    }
+    // Official UAX #15 NFKC invariants
+    if !check_norm_eq(mut out, mut scratch, norm::Nfkc, c1, c4) {
+        return 41
+    }
+    if !check_norm_eq(mut out, mut scratch, norm::Nfkc, c2, c4) {
+        return 42
+    }
+    if !check_norm_eq(mut out, mut scratch, norm::Nfkc, c3, c4) {
+        return 43
+    }
+    if !check_norm_eq(mut out, mut scratch, norm::Nfkc, c4, c4) {
+        return 44
+    }
+    if !check_norm_eq(mut out, mut scratch, norm::Nfkc, c5, c4) {
+        return 45
+    }
+    // Official UAX #15 NFKD invariants
+    if !check_norm_eq(mut out, mut scratch, norm::Nfkd, c1, c5) {
+        return 51
+    }
+    if !check_norm_eq(mut out, mut scratch, norm::Nfkd, c2, c5) {
+        return 52
+    }
+    if !check_norm_eq(mut out, mut scratch, norm::Nfkd, c3, c5) {
+        return 53
+    }
+    if !check_norm_eq(mut out, mut scratch, norm::Nfkd, c4, c5) {
+        return 54
+    }
+    if !check_norm_eq(mut out, mut scratch, norm::Nfkd, c5, c5) {
+        return 55
+    }
+    // Normalized-state predicates
+    if !unicode::is_nfc(c2) || !unicode::is_nfc(c4) || !unicode::is_nfd(c3) || !unicode::is_nfd(c5) || !unicode::is_nfkc(c4) || !unicode::is_nfkd(c5) {
+        return 60
+    }
+    0
+}
+
+fn main() -> i64 ! IO, FS {
+    pool file_pool = StackPool::fixed(2097152)
+    let data = match fs::read_to_str(mut file_pool, fixture_path()) {
+        Ok(s) => s,
+        Err(_) => return 1,
+    }
+    let mut rows = 0
+    let mut pos = 0
+    while pos < data.len {
+        let mut end = pos
+        while end < data.len && core::octet(data, end) != 10 {
+            end += 1
+        }
+        let mut line_end = end
+        if line_end > pos && core::octet(data, line_end - 1) == 13 {
+            line_end -= 1
+        }
+        if line_end > pos {
+            let line = slice_str(data, pos, line_end)
+            let rc = verify_row(line)
+            if rc != 0 {
+                println(rows)
+                println(rc)
+                return rc
+            }
+            rows += 1
+        }
+        pos = end + 1
+    }
+    println(rows)
+    0
+}

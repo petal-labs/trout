@@ -9,6 +9,7 @@ mod describe_types;
 mod doc_cmd;
 mod grants;
 mod guide_cmd;
+mod i18n_cmd;
 mod native;
 mod pkg_cmd;
 mod publish_cmd;
@@ -77,6 +78,7 @@ fn main() -> ExitCode {
         "sim" => cmd_sim(&args[1..]),
         "bench" => cmd_bench(&args[1..]),
         "doc" => cmd_doc_dispatch(&args[1..]),
+        "i18n" => i18n_cmd::cmd_i18n(&args[1..]),
         "doctor" => setup_cmd::cmd_doctor(&args[1..]),
         "setup" => setup_cmd::cmd_setup(&args[1..]),
         "guide" => guide_cmd::cmd_guide(&args[1..]),
@@ -131,6 +133,8 @@ fn print_usage() {
          \x20 trout sim [--seed U64] [--json]\n\
          \x20 trout bench [--iters N] [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout doc [--format html|markdown] [-o DIR] [--no-verify] [--json] [--manifest trout.toml | <files...>]\n\
+         \x20 trout i18n check <manifest.json> [--locales L1,L2,...] [--json]\n\
+         \x20 trout i18n compile <manifest.json> --out <output.tr> [--locales L1,L2,...] [--no-bindings] [--check] [--json]\n\
          \x20 trout doctor [--json]\n\
          \x20 trout setup sysroot <TRIPLE> [--bundle DIR | [--sysroot DIR] --runtime-archive PATH] [--link-libs FLAGS] [--dir DIR] [--force] [--json]\n\
          \x20 trout guide [topic] [--json]\n\

@@ -1,0 +1,762 @@
+// Pool-bounded runtime for compiled typed message catalogs (`std::i18n::catalog`).
+//
+// Design invariants:
+// - Strictly opt-in: never imported by `std::i18n` default facade or unrelated builds.
+// - Immutable `.rodata` tables (`CompiledCatalog` holds only immutable `Str` tables):
+//   zero mutable global state, safe to share across concurrent locales and tasks.
+// - Zero runtime expression evaluation: compiled patterns consist solely of flat
+//   literal and typed-placeholder segments; user placeholder text stays plain data
+//   and is never re-parsed for placeholders or HTML-escaped inside catalog rendering.
+// - Preserves exact decimal digits and visible fraction information (`PluralOperands`)
+//   for the `LocaleProvider`, and enforces explicit missing-key, fallback-chain,
+//   and exact-capacity buffer / pool bounds (`MissingData`, `BufferTooSmall`, `PoolExhausted`).
+use std::i18n::lookup
+
+use std::i18n::provider
+
+use std::i18n::tag
+
+/// Current compiled catalog binary/table schema version.
+pub const CATALOG_SCHEMA_VERSION: u16 = 1
+
+/// Sentinel value (`0xffffff`) representing an absent index in packed 6-hex-digit fields.
+const HEX_NONE: i64 = 16777215
+
+/// Byte width of one packed record in `CompiledCatalog.locale_table` (5 × 6 hex chars).
+const LOCALE_REC_WIDTH: i64 = 30
+
+/// Byte width of one packed record in `CompiledCatalog.message_table` (8 × 6 hex chars).
+const MESSAGE_REC_WIDTH: i64 = 48
+
+/// Byte width of one packed record in `CompiledCatalog.branch_table` (3 × 6 hex chars).
+const BRANCH_REC_WIDTH: i64 = 18
+
+/// Byte width of one packed record in `CompiledCatalog.segment_table` (5 × 6 hex chars).
+const SEGMENT_REC_WIDTH: i64 = 30
+
+/// Typed placeholder kinds validated by the catalog compiler and enforced at runtime.
+pub enum PlaceholderKind {
+    KindText,
+    KindInt,
+    KindDecimal,
+    KindPlural,
+    KindCurrency,
+    KindZonedDate,
+}
+
+/// Behavior when a requested message ID is not found in the locale or its fallback chain.
+pub enum MissingKeyPolicy {
+    /// Fail closed with `Err(provider::MissingData)` (default).
+    MissingKeyError,
+    /// Render the literal message ID string as a fallback placeholder.
+    MissingKeyFallbackId,
+}
+
+/// Runtime options controlling fallback-chain resolution, missing keys, and output bounds.
+pub struct RenderOptions {
+    pub missing_key: MissingKeyPolicy,
+    /// When true, falls back to `catalog.source_locale` after walking explicit
+    /// locale fallbacks and CLDR `catalog_parent` chains.
+    pub allow_source_fallback: bool,
+    /// Optional explicit upper bound on output UTF-8 bytes (`0` = unbounded other than pool size).
+    pub max_output_bytes: i64,
+    pub aliases: lookup::AliasPolicy,
+    pub limits: tag::ParseLimits,
+}
+
+/// Returns strict default catalog rendering options (`MissingKeyError`, source fallback enabled,
+/// no artificial byte cap beyond caller pool / destination buffer).
+pub fn default_render_options() -> RenderOptions {
+    RenderOptions { missing_key: MissingKeyError, allow_source_fallback: true, max_output_bytes: 0, aliases: lookup::AliasesApplyRegistry, limits: tag::default_parse_limits() }
+}
+
+/// Immutable compiled message catalog backed entirely by read-only `Str` tables.
+///
+/// Safe to pass by value and share concurrently across tasks and locales with zero
+/// mutable global state and zero initialization allocation.
+pub struct CompiledCatalog {
+    pub schema_version: u16,
+    pub catalog_id: Str,
+    pub source_locale: Str,
+    pub source_locale_index: i64,
+    pub locale_count: i64,
+    pub locale_table: Str,
+    pub message_table: Str,
+    pub branch_table: Str,
+    pub segment_table: Str,
+    pub string_pool: Str,
+}
+
+/// Rendered plain-text message and provenance metadata returned by `render_message`.
+///
+/// `text` is pure plain UTF-8 data — never HTML-escaped. Apply `escape_html_boundary`
+/// (or a dedicated template escaper) strictly at the HTML rendering boundary.
+pub struct RenderedMessage {
+    pub text: Str,
+    pub resolved_locale: Str,
+    pub plural_category: provider::PluralCategory,
+    pub fallback_hops: i64,
+    pub used_missing_key_fallback: bool,
+}
+
+/// Metadata returned when rendering into a caller-owned `Bytes` buffer.
+pub struct RenderedInto {
+    pub bytes_written: i64,
+    pub resolved_locale: Str,
+    pub plural_category: provider::PluralCategory,
+    pub fallback_hops: i64,
+    pub used_missing_key_fallback: bool,
+}
+
+struct LocaleRecord {
+    tag_off: i64,
+    tag_len: i64,
+    fallback_idx: i64,
+    msg_start: i64,
+    msg_len: i64,
+}
+
+struct MessageRecord {
+    id_off: i64,
+    id_len: i64,
+    is_plural: bool,
+    sel_arg_idx: i64,
+    sel_name_off: i64,
+    sel_name_len: i64,
+    branch_start: i64,
+    branch_len: i64,
+}
+
+struct BranchRecord {
+    cat_code: i64,
+    seg_start: i64,
+    seg_len: i64,
+}
+
+struct SegmentRecord {
+    is_placeholder: bool,
+    arg_idx: i64,
+    ptype_or_len: i64,
+    str_off: i64,
+    name_len: i64,
+}
+
+struct LookupHit {
+    found: bool,
+    resolved_locale: Str,
+    fallback_hops: i64,
+    msg: MessageRecord,
+}
+
+fn slice_str(s: Str, lo: i64, hi: i64) -> Str {
+    if lo < 0 || hi < lo || hi > s.len {
+        return ""
+    }
+    match core::view(s, lo, hi) {
+        Some(v) => v,
+        None => "",
+    }
+}
+
+fn pool_slice(cat: CompiledCatalog, off: i64, len: i64) -> Str {
+    slice_str(cat.string_pool, off, off + len)
+}
+
+fn hex_nibble(b: i64) -> i64 {
+    if b >= 48 && b <= 57 {
+        b - 48
+    } else if b >= 97 && b <= 102 {
+        b - 87
+    } else if b >= 65 && b <= 70 {
+        b - 55
+    } else {
+        -1
+    }
+}
+
+fn read_hex6(table: Str, start: i64) -> i64 {
+    if start < 0 || start + 6 > table.len {
+        return -1
+    }
+    let mut acc = 0
+    for i in 0..6 {
+        let d = hex_nibble(core::octet(table, start + i))
+        if d < 0 {
+            return -1
+        }
+        acc = acc * 16 + d
+    }
+    if acc == HEX_NONE {
+        -1
+    } else {
+        acc
+    }
+}
+
+fn read_locale_record(cat: CompiledCatalog, idx: i64) -> LocaleRecord {
+    let base = idx * LOCALE_REC_WIDTH
+    LocaleRecord { tag_off: read_hex6(cat.locale_table, base), tag_len: read_hex6(cat.locale_table, base + 6), fallback_idx: read_hex6(cat.locale_table, base + 12), msg_start: read_hex6(cat.locale_table, base + 18), msg_len: read_hex6(cat.locale_table, base + 24) }
+}
+
+fn read_message_record(cat: CompiledCatalog, idx: i64) -> MessageRecord {
+    let base = idx * MESSAGE_REC_WIDTH
+    MessageRecord { id_off: read_hex6(cat.message_table, base), id_len: read_hex6(cat.message_table, base + 6), is_plural: read_hex6(cat.message_table, base + 12) == 1, sel_arg_idx: read_hex6(cat.message_table, base + 18), sel_name_off: read_hex6(cat.message_table, base + 24), sel_name_len: read_hex6(cat.message_table, base + 30), branch_start: read_hex6(cat.message_table, base + 36), branch_len: read_hex6(cat.message_table, base + 42) }
+}
+
+fn read_branch_record(cat: CompiledCatalog, idx: i64) -> BranchRecord {
+    let base = idx * BRANCH_REC_WIDTH
+    BranchRecord { cat_code: read_hex6(cat.branch_table, base), seg_start: read_hex6(cat.branch_table, base + 6), seg_len: read_hex6(cat.branch_table, base + 12) }
+}
+
+fn read_segment_record(cat: CompiledCatalog, idx: i64) -> SegmentRecord {
+    let base = idx * SEGMENT_REC_WIDTH
+    SegmentRecord { is_placeholder: read_hex6(cat.segment_table, base) == 1, arg_idx: read_hex6(cat.segment_table, base + 6), ptype_or_len: read_hex6(cat.segment_table, base + 12), str_off: read_hex6(cat.segment_table, base + 18), name_len: read_hex6(cat.segment_table, base + 24) }
+}
+
+fn empty_message_record() -> MessageRecord {
+    MessageRecord { id_off: 0, id_len: 0, is_plural: false, sel_arg_idx: -1, sel_name_off: 0, sel_name_len: 0, branch_start: 0, branch_len: 0 }
+}
+
+fn category_code(cat: provider::PluralCategory) -> i64 {
+    match cat {
+        provider::PluralZero => 0,
+        provider::PluralOne => 1,
+        provider::PluralTwo => 2,
+        provider::PluralFew => 3,
+        provider::PluralMany => 4,
+        provider::PluralOther => 5,
+    }
+}
+
+fn cmp_str_bytes(a: Str, b: Str) -> i64 {
+    let min_len = if a.len < b.len {
+        a.len
+    } else {
+        b.len
+    }
+    for i in 0..min_len {
+        let ca = core::octet(a, i)
+        let cb = core::octet(b, i)
+        if ca < cb {
+            return -1
+        }
+        if ca > cb {
+            return 1
+        }
+    }
+    if a.len < b.len {
+        -1
+    } else if a.len > b.len {
+        1
+    } else {
+        0
+    }
+}
+
+fn put_byte(mut buf: Bytes, idx: i64, val: u8) {
+    if idx >= 0 && idx < buf.len {
+        buf[idx] = val
+    }
+}
+
+fn write_str_checked(mut buf: Bytes, start: i64, s: Str) -> Result[i64, provider::I18nError] {
+    if start < 0 || start + s.len > buf.len {
+        return Err(provider::BufferTooSmall)
+    }
+    let mut pos = start
+    for i in 0..s.len {
+        put_byte(mut buf, pos, core::octet(s, i) as u8)
+        pos += 1
+    }
+    Ok(pos)
+}
+
+fn copy_str_to_pool(mut p: @stack, s: Str) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
+    if s.len == 0 {
+        return Ok("")
+    }
+    let mut out = match Bytes::try_alloc(mut p, s.len, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(provider::PoolExhausted),
+    }
+    for i in 0..s.len {
+        put_byte(mut out, i, core::octet(s, i) as u8)
+    }
+    match Bytes::into_str_prefix(move out, s.len) {
+        Ok(res) => Ok(res),
+        Err(_) => Err(provider::PoolExhausted),
+    }
+}
+
+/// Returns the locale tag at `index` in `cat`, or `None` if out of range.
+pub fn locale_tag_at(cat: CompiledCatalog, index: i64) -> Option[Str] {
+    if index < 0 || index >= cat.locale_count {
+        return None
+    }
+    let rec = read_locale_record(cat, index)
+    if rec.tag_off < 0 || rec.tag_len < 0 {
+        return None
+    }
+    Some(pool_slice(cat, rec.tag_off, rec.tag_len))
+}
+
+fn find_locale_exact(cat: CompiledCatalog, tag_str: Str) -> i64 {
+    for i in 0..cat.locale_count {
+        let rec = read_locale_record(cat, i)
+        if rec.tag_off >= 0 && rec.tag_len >= 0 {
+            let entry = pool_slice(cat, rec.tag_off, rec.tag_len)
+            if tag::eq_ignore_ascii_case(tag_str, entry) {
+                return i
+            }
+        }
+    }
+    -1
+}
+
+/// Finds the best compiled locale index for `requested` using RFC 4647 §3.4
+/// right-to-left lookup (with pinned IANA alias resolution when enabled).
+fn resolve_initial_locale_index(cat: CompiledCatalog, requested: Str, options: RenderOptions) -> Result[i64, provider::I18nError] {
+    match tag::parse_with_limits(requested, options.limits) {
+        Ok(_) => {
+        },
+        Err(e) => return Err(provider::MalformedTag(e)),
+    }
+    // Fast path: direct case-insensitive match without canonicalization scratch.
+    let direct = find_locale_exact(cat, requested)
+    if direct >= 0 {
+        return Ok(direct)
+    }
+    pool scratch = StackPool::fixed(1024)
+    let canon = match tag::canonicalize_with_limits(mut scratch, requested, options.limits) {
+        Ok(c) => c,
+        Err(tag::TagPoolFull) => return Err(provider::PoolExhausted),
+        Err(e) => return Err(provider::MalformedTag(e)),
+    }
+    let mut cur = match options.aliases {
+        lookup::AliasesApplyRegistry => canon.canonical,
+        lookup::AliasesSyntacticOnly => canon.syntactic,
+    }
+    let mut searching = true
+    while searching {
+        let idx = find_locale_exact(cat, cur)
+        if idx >= 0 {
+            return Ok(idx)
+        }
+        match lookup::truncate_tag_once(cur) {
+            Some(shorter) => {
+                cur = shorter
+            },
+            None => {
+                searching = false
+            },
+        }
+    }
+    Ok(-1)
+}
+
+/// Binary searches for `message_id` inside a single compiled locale's sorted message range.
+fn find_message_in_locale(cat: CompiledCatalog, locale_idx: i64, message_id: Str) -> Option[MessageRecord] {
+    if locale_idx < 0 || locale_idx >= cat.locale_count {
+        return None
+    }
+    let lrec = read_locale_record(cat, locale_idx)
+    if lrec.msg_start < 0 || lrec.msg_len <= 0 {
+        return None
+    }
+    let mut lo = 0
+    let mut hi = lrec.msg_len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let mrec = read_message_record(cat, lrec.msg_start + mid)
+        let mid_id = pool_slice(cat, mrec.id_off, mrec.id_len)
+        let ord = cmp_str_bytes(mid_id, message_id)
+        if ord == 0 {
+            return Some(mrec)
+        }
+        if ord < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    None
+}
+
+/// Resolves `message_id` for `requested_locale` walking:
+/// 1. Matched locale in `cat`,
+/// 2. Explicit compiled fallback chain (`fallback_idx`, cycle-bounded by `locale_count`),
+/// 3. CLDR-style `lookup::catalog_parent` (stopping at script boundaries like `zh-Hant` / `sr-Latn`),
+/// 4. `cat.source_locale_index` when `options.allow_source_fallback` is true.
+fn resolve_message_entry(cat: CompiledCatalog, requested_locale: Str, message_id: Str, options: RenderOptions) -> Result[LookupHit, provider::I18nError] {
+    if cat.schema_version != CATALOG_SCHEMA_VERSION {
+        return Err(provider::IncompatibleContractVersion)
+    }
+    let start_idx = resolve_initial_locale_index(cat, requested_locale, options)?
+    let mut cur_idx = start_idx
+    let mut hops = 0
+    let max_hops = if cat.locale_count > 0 {
+        cat.locale_count
+    } else {
+        1
+    }
+    while cur_idx >= 0 && cur_idx < cat.locale_count && hops <= max_hops {
+        let lrec = read_locale_record(cat, cur_idx)
+        let cur_tag = pool_slice(cat, lrec.tag_off, lrec.tag_len)
+        match find_message_in_locale(cat, cur_idx, message_id) {
+            Some(mrec) => {
+                return Ok(LookupHit { found: true, resolved_locale: cur_tag, fallback_hops: hops, msg: mrec })
+            },
+            None => {
+            },
+        }
+        if lrec.fallback_idx >= 0 && lrec.fallback_idx < cat.locale_count && lrec.fallback_idx != cur_idx {
+            cur_idx = lrec.fallback_idx
+            hops += 1
+        } else {
+            let cp = lookup::catalog_parent(cur_tag)
+            let parent_idx = match cp.reason {
+                lookup::InheritanceHasParent => find_locale_exact(cat, cp.parent),
+                _ => -1,
+            }
+            if parent_idx >= 0 && parent_idx != cur_idx {
+                cur_idx = parent_idx
+                hops += 1
+            } else {
+                cur_idx = -1
+            }
+        }
+    }
+    // Optional final fallback to source locale (distinct from script-boundary parent walk).
+    if options.allow_source_fallback && cat.source_locale_index >= 0 && cat.source_locale_index < cat.locale_count {
+        let src_rec = read_locale_record(cat, cat.source_locale_index)
+        let src_tag = pool_slice(cat, src_rec.tag_off, src_rec.tag_len)
+        match find_message_in_locale(cat, cat.source_locale_index, message_id) {
+            Some(mrec) => {
+                let final_hops = if start_idx < 0 {
+                    1
+                } else {
+                    hops + 1
+                }
+                return Ok(LookupHit { found: true, resolved_locale: src_tag, fallback_hops: final_hops, msg: mrec })
+            },
+            None => {
+            },
+        }
+    }
+    Ok(LookupHit { found: false, resolved_locale: cat.source_locale, fallback_hops: hops, msg: empty_message_record() })
+}
+
+/// Returns true if `message_id` is available for `locale` (including via configured fallbacks).
+pub fn has_message(cat: CompiledCatalog, locale: Str, message_id: Str, options: RenderOptions) -> Result[bool, provider::I18nError] {
+    let hit = resolve_message_entry(cat, locale, message_id, options)?
+    Ok(hit.found)
+}
+
+fn find_arg(args: Slice[provider::MessageArg], expected_idx: i64, expected_name: Str) -> Option[provider::MessageArg] {
+    if expected_idx >= 0 && expected_idx < args.len {
+        match core::get(args, expected_idx) {
+            Some(a) => {
+                if a.name == expected_name {
+                    return Some(a)
+                }
+            },
+            None => {
+            },
+        }
+    }
+    for i in 0..args.len {
+        match core::get(args, i) {
+            Some(a) => {
+                if a.name == expected_name {
+                    return Some(a)
+                }
+            },
+            None => {
+            },
+        }
+    }
+    None
+}
+
+fn extract_plural_operands(val: provider::MessageValue) -> Result[provider::PluralOperands, provider::I18nError] {
+    match val {
+        provider::MsgDecimal(d) => Ok(provider::plural_operands_from_decimal(d)),
+        provider::MsgInt(n) => Ok(provider::plural_operands_from_i64(n)),
+        provider::MsgCurrency(c) => Ok(provider::plural_operands_from_decimal(c.amount)),
+        _ => Err(provider::InvalidInput),
+    }
+}
+
+fn select_branch_for_category(cat: CompiledCatalog, msg: MessageRecord, wanted: provider::PluralCategory) -> Result[BranchRecord, provider::I18nError] {
+    let target_code = category_code(wanted)
+    let mut other_idx = -1
+    for i in 0..msg.branch_len {
+        let b = read_branch_record(cat, msg.branch_start + i)
+        if b.cat_code == target_code {
+            return Ok(b)
+        }
+        if b.cat_code == 5 {
+            other_idx = msg.branch_start + i
+        }
+    }
+    if other_idx >= 0 {
+        return Ok(read_branch_record(cat, other_idx))
+    }
+    Err(provider::MissingData)
+}
+
+fn decimal_options_preserving_visible_fraction(d: provider::DecimalAmount) -> provider::DecimalFormatOptions {
+    let mut opts = provider::default_decimal_options()
+    let flen = if d.fraction_digits.len > 255 {
+        255
+    } else if d.fraction_digits.len < 0 {
+        0
+    } else {
+        d.fraction_digits.len
+    }
+    opts.min_fraction_digits = flen as u8
+    opts.max_fraction_digits = flen as u8
+    opts
+}
+
+fn format_placeholder_value[P: provider::LocaleProvider](mut p: @stack, prov: P, locale: Str, expected_kind: i64, val: provider::MessageValue) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
+    // Placeholder kind codes: 0=text, 1=int, 2=decimal, 3=plural, 4=currency, 5=date.
+    match val {
+        provider::MsgText(s) => {
+            if expected_kind != 0 {
+                return Err(provider::InvalidInput)
+            }
+            copy_str_to_pool(mut p, s)
+        },
+        provider::MsgInt(n) => {
+            if expected_kind != 1 && expected_kind != 3 {
+                return Err(provider::InvalidInput)
+            }
+            let d = provider::decimal_from_i64(mut p, n)?
+            let mut opts = provider::default_decimal_options()
+            opts.min_fraction_digits = 0
+            opts.max_fraction_digits = 0
+            prov.format_decimal(mut p, locale, d, opts)
+        },
+        provider::MsgDecimal(d) => {
+            if expected_kind != 2 && expected_kind != 3 {
+                return Err(provider::InvalidInput)
+            }
+            let opts = decimal_options_preserving_visible_fraction(d)
+            prov.format_decimal(mut p, locale, d, opts)
+        },
+        provider::MsgCurrency(c) => {
+            if expected_kind != 4 {
+                return Err(provider::InvalidInput)
+            }
+            prov.format_currency(mut p, locale, c, provider::default_currency_options())
+        },
+        provider::MsgZonedDate(z) => {
+            if expected_kind != 5 {
+                return Err(provider::InvalidInput)
+            }
+            prov.format_date(mut p, locale, z, provider::default_date_options())
+        },
+    }
+}
+
+fn measure_branch_bytes[P: provider::LocaleProvider](cat: CompiledCatalog, prov: P, resolved_locale: Str, branch: BranchRecord, args: Slice[provider::MessageArg]) -> Result[i64, provider::I18nError] {
+    let mut total = 0
+    for i in 0..branch.seg_len {
+        let seg = read_segment_record(cat, branch.seg_start + i)
+        if !seg.is_placeholder {
+            total += seg.ptype_or_len
+        } else {
+            let arg_name = pool_slice(cat, seg.str_off, seg.name_len)
+            let arg = match find_arg(args, seg.arg_idx, arg_name) {
+                Some(a) => a,
+                None => return Err(provider::InvalidInput),
+            }
+            match arg.value {
+                provider::MsgText(s) => {
+                    if seg.ptype_or_len != 0 {
+                        return Err(provider::InvalidInput)
+                    }
+                    total += s.len
+                },
+                _ => {
+                    pool scratch = StackPool::fixed(4096)
+                    let formatted = format_placeholder_value(mut scratch, prov, resolved_locale, seg.ptype_or_len, arg.value)?
+                    total += formatted.len
+                },
+            }
+        }
+    }
+    Ok(total)
+}
+
+fn write_branch_into[P: provider::LocaleProvider](cat: CompiledCatalog, prov: P, resolved_locale: Str, branch: BranchRecord, args: Slice[provider::MessageArg], mut dst: Bytes) -> Result[i64, provider::I18nError] {
+    let mut pos = 0
+    for i in 0..branch.seg_len {
+        let seg = read_segment_record(cat, branch.seg_start + i)
+        if !seg.is_placeholder {
+            let lit = pool_slice(cat, seg.str_off, seg.ptype_or_len)
+            pos = write_str_checked(mut dst, pos, lit)?
+        } else {
+            let arg_name = pool_slice(cat, seg.str_off, seg.name_len)
+            let arg = match find_arg(args, seg.arg_idx, arg_name) {
+                Some(a) => a,
+                None => return Err(provider::InvalidInput),
+            }
+            match arg.value {
+                provider::MsgText(s) => {
+                    if seg.ptype_or_len != 0 {
+                        return Err(provider::InvalidInput)
+                    }
+                    // User placeholder text stays plain data: never re-scanned or HTML-escaped.
+                    pos = write_str_checked(mut dst, pos, s)?
+                },
+                _ => {
+                    pool scratch = StackPool::fixed(4096)
+                    let formatted = format_placeholder_value(mut scratch, prov, resolved_locale, seg.ptype_or_len, arg.value)?
+                    pos = write_str_checked(mut dst, pos, formatted)?
+                },
+            }
+        }
+    }
+    Ok(pos)
+}
+
+fn resolve_plural_category[P: provider::LocaleProvider](cat: CompiledCatalog, prov: P, resolved_locale: Str, msg: MessageRecord, args: Slice[provider::MessageArg]) -> Result[provider::PluralCategory, provider::I18nError] {
+    if !msg.is_plural {
+        return Ok(provider::PluralOther)
+    }
+    let sel_name = pool_slice(cat, msg.sel_name_off, msg.sel_name_len)
+    let sel_arg = match find_arg(args, msg.sel_arg_idx, sel_name) {
+        Some(a) => a,
+        None => return Err(provider::InvalidInput),
+    }
+    let operands = extract_plural_operands(sel_arg.value)?
+    prov.select_plural(resolved_locale, provider::Cardinal, operands)
+}
+
+/// Renders a compiled catalog message into caller-owned `StackPool` `p`.
+///
+/// Enforces:
+/// - Exact placeholder types against compiled schema (`InvalidInput` on mismatch).
+/// - Exact `PluralOperands` preservation (digits + visible fractions) for `prov.select_plural`.
+/// - Explicit `MissingKeyPolicy` (`MissingData` vs literal ID fallback).
+/// - Explicit `options.max_output_bytes` (`BufferTooSmall`) and exact 1× pool allocation (`PoolExhausted`).
+/// - Pure plain-text output separated from HTML escaping.
+pub fn render_message[P: provider::LocaleProvider](mut p: @stack, cat: CompiledCatalog, prov: P, locale: Str, message_id: Str, args: Slice[provider::MessageArg], options: RenderOptions) -> Result[RenderedMessage, provider::I18nError] @p ! Alloc(p) {
+    let hit = resolve_message_entry(cat, locale, message_id, options)?
+    if !hit.found {
+        return match options.missing_key {
+            MissingKeyError => Err(provider::MissingData),
+            MissingKeyFallbackId => {
+                if options.max_output_bytes > 0 && message_id.len > options.max_output_bytes {
+                    return Err(provider::BufferTooSmall)
+                }
+                let text = copy_str_to_pool(mut p, message_id)?
+                Ok(RenderedMessage { text: text, resolved_locale: hit.resolved_locale, plural_category: provider::PluralOther, fallback_hops: hit.fallback_hops, used_missing_key_fallback: true })
+            },
+        }
+    }
+    let chosen_cat = resolve_plural_category(cat, prov, hit.resolved_locale, hit.msg, args)?
+    let branch = select_branch_for_category(cat, hit.msg, chosen_cat)?
+    let needed = measure_branch_bytes(cat, prov, hit.resolved_locale, branch, args)?
+    if options.max_output_bytes > 0 && needed > options.max_output_bytes {
+        return Err(provider::BufferTooSmall)
+    }
+    if needed == 0 {
+        return Ok(RenderedMessage { text: "", resolved_locale: hit.resolved_locale, plural_category: chosen_cat, fallback_hops: hit.fallback_hops, used_missing_key_fallback: false })
+    }
+    let mut out = match Bytes::try_alloc(mut p, needed, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(provider::PoolExhausted),
+    }
+    let written = write_branch_into(cat, prov, hit.resolved_locale, branch, args, mut out)?
+    let frozen = match Bytes::into_str_prefix(move out, written) {
+        Ok(s) => s,
+        Err(_) => return Err(provider::PoolExhausted),
+    }
+    Ok(RenderedMessage { text: frozen, resolved_locale: hit.resolved_locale, plural_category: chosen_cat, fallback_hops: hit.fallback_hops, used_missing_key_fallback: false })
+}
+
+/// Renders a compiled catalog message directly into a fixed-capacity caller `Bytes`
+/// buffer `dst` without allocating the final output string in a pool.
+///
+/// Succeeds when `exact_bytes <= dst.len` (including exact-capacity fit `exact_bytes == dst.len`),
+/// and fails closed with `Err(provider::BufferTooSmall)` when `exact_bytes > dst.len`.
+pub fn render_message_into[P: provider::LocaleProvider](cat: CompiledCatalog, prov: P, locale: Str, message_id: Str, args: Slice[provider::MessageArg], options: RenderOptions, mut dst: Bytes) -> Result[RenderedInto, provider::I18nError] {
+    let hit = resolve_message_entry(cat, locale, message_id, options)?
+    if !hit.found {
+        return match options.missing_key {
+            MissingKeyError => Err(provider::MissingData),
+            MissingKeyFallbackId => {
+                if options.max_output_bytes > 0 && message_id.len > options.max_output_bytes {
+                    return Err(provider::BufferTooSmall)
+                }
+                let written = write_str_checked(mut dst, 0, message_id)?
+                Ok(RenderedInto { bytes_written: written, resolved_locale: hit.resolved_locale, plural_category: provider::PluralOther, fallback_hops: hit.fallback_hops, used_missing_key_fallback: true })
+            },
+        }
+    }
+    let chosen_cat = resolve_plural_category(cat, prov, hit.resolved_locale, hit.msg, args)?
+    let branch = select_branch_for_category(cat, hit.msg, chosen_cat)?
+    let needed = measure_branch_bytes(cat, prov, hit.resolved_locale, branch, args)?
+    if options.max_output_bytes > 0 && needed > options.max_output_bytes {
+        return Err(provider::BufferTooSmall)
+    }
+    if needed > dst.len {
+        return Err(provider::BufferTooSmall)
+    }
+    let written = write_branch_into(cat, prov, hit.resolved_locale, branch, args, mut dst)?
+    Ok(RenderedInto { bytes_written: written, resolved_locale: hit.resolved_locale, plural_category: chosen_cat, fallback_hops: hit.fallback_hops, used_missing_key_fallback: false })
+}
+
+/// Explicit HTML-escaping helper applied strictly at the HTML rendering boundary,
+/// kept completely separate from message catalog rendering.
+///
+/// Escapes `&`, `<`, `>`, `"`, and `'` into standard HTML entities in caller pool `p`.
+pub fn escape_html_boundary(mut p: @stack, plain_text: Str) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
+    let mut total = 0
+    for i in 0..plain_text.len {
+        let b = core::octet(plain_text, i)
+        if b == 38 {
+            total += 5
+        } else if b == 60 || b == 62 {
+            total += 4
+        } else if b == 34 {
+            total += 6
+        } else if b == 39 {
+            total += 5
+        } else {
+            total += 1
+        }
+    }
+    if total == 0 {
+        return Ok("")
+    }
+    let mut out = match Bytes::try_alloc(mut p, total, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(provider::PoolExhausted),
+    }
+    let mut pos = 0
+    for i in 0..plain_text.len {
+        let b = core::octet(plain_text, i)
+        if b == 38 {
+            pos = write_str_checked(mut out, pos, "&amp;")?
+        } else if b == 60 {
+            pos = write_str_checked(mut out, pos, "&lt;")?
+        } else if b == 62 {
+            pos = write_str_checked(mut out, pos, "&gt;")?
+        } else if b == 34 {
+            pos = write_str_checked(mut out, pos, "&quot;")?
+        } else if b == 39 {
+            pos = write_str_checked(mut out, pos, "&#39;")?
+        } else {
+            put_byte(mut out, pos, b as u8)
+            pos += 1
+        }
+    }
+    match Bytes::into_str_prefix(move out, pos) {
+        Ok(res) => Ok(res),
+        Err(_) => Err(provider::PoolExhausted),
+    }
+}

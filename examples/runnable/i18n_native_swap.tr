@@ -1,0 +1,161 @@
+// Stub-to-native LocaleProvider swap example (#301 / #294).
+//
+// Demonstrates that an application consumer generic over `[P: i18n::LocaleProvider]`
+// runs unchanged across `StubProvider`, `DisabledProvider`, and the opt-in
+// CLDR 48.0 `NativeProvider` with zero signature changes, zero ambient OS
+// locale lookups, and zero runtime network access.
+use std::i18n
+
+use std::i18n::native
+
+use std::i18n::native_data
+
+use std::i18n::provider
+
+/// Generic application consumer whose signature is completely independent of
+/// which `LocaleProvider` implementation is supplied.
+fn format_price_summary[P: i18n::LocaleProvider](prov: P, mut p: @stack, locale: Str, count_text: Str, price_text: Str, currency: Str) -> Result[(Str, Str), i18n::I18nError] @p ! Alloc(p) {
+    let ops = i18n::parse_plural_operands(count_text)?
+    let cat = prov.select_plural(locale, provider::Cardinal, ops)?
+    let amt = i18n::parse_decimal(price_text)?
+    let money = i18n::currency_amount(amt, currency)?
+    let formatted = prov.format_currency(mut p, locale, money, i18n::default_currency_options())?
+    Ok((i18n::plural_category_name(cat), formatted))
+}
+
+@test
+fn stub_disabled_and_native_providers_swap_with_unchanged_consumer() {
+    pool p = StackPool::fixed(16384)
+    let stub = i18n::stub_provider()
+    let disabled = i18n::disabled_provider()
+    let bundle = match native::load_bundle(native_data::default_bundle_raw(), i18n::current_contract_version()) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let nat = match native::native_provider(bundle) {
+        Ok(n) => n,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    // 1. Same generic consumer with StubProvider.
+    let (stub_cat, stub_price) = match format_price_summary[i18n::StubProvider](stub, mut p, "fr-FR", "2", "1234.50", "EUR") {
+        Ok(pair) => pair,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(stub_cat, "other")
+    assert_eq(stub_price, "1 234,50 EUR")
+    // 2. Same generic consumer with DisabledProvider -> explicit UnsupportedFeature.
+    assert(match format_price_summary[i18n::DisabledProvider](disabled, mut p, "fr-FR", "2", "1234.50", "EUR") {
+        Err(provider::UnsupportedFeature) => true,
+        _ => false,
+    })
+    // 3. Same generic consumer with NativeProvider (CLDR 48.0 data-driven formatting!).
+    let (fr_cat, fr_price) = match format_price_summary[native::NativeProvider](nat, mut p, "fr-FR", "2", "1234.50", "EUR") {
+        Ok(pair) => pair,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(fr_cat, "other")
+    assert_eq(fr_price, "1\u{202f}234,50\u{00a0}€")
+    // Verify all 6 initial locales through the exact same consumer signature.
+    let (en_cat, en_price) = match format_price_summary[native::NativeProvider](nat, mut p, "en-US", "1", "1234.50", "USD") {
+        Ok(pair) => pair,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(en_cat, "one")
+    assert_eq(en_price, "$1,234.50")
+    let (tr_cat, tr_price) = match format_price_summary[native::NativeProvider](nat, mut p, "tr-TR", "1", "1234.50", "TRY") {
+        Ok(pair) => pair,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(tr_cat, "one")
+    assert_eq(tr_price, "₺1.234,50")
+    let (ar_cat, ar_price) = match format_price_summary[native::NativeProvider](nat, mut p, "ar-EG", "5", "1234.50", "EGP") {
+        Ok(pair) => pair,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(ar_cat, "few")
+    assert_eq(ar_price, "\u{200f}١٬٢٣٤٫٥٠\u{00a0}ج.م.\u{200f}")
+    let (pl_cat, pl_price) = match format_price_summary[native::NativeProvider](nat, mut p, "pl-PL", "2", "1234.50", "PLN") {
+        Ok(pair) => pair,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(pl_cat, "few")
+    assert_eq(pl_price, "1234,50\u{00a0}zł")
+    let (ja_cat, ja_price) = match format_price_summary[native::NativeProvider](nat, mut p, "ja-JP", "3", "1234.50", "JPY") {
+        Ok(pair) => pair,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(ja_cat, "other")
+    // `default_currency_options()` uses `RoundHalfEven` (ties to even): 1234.50 -> ￥1,234.
+    assert_eq(ja_price, "￥1,234")
+    // With explicit `RoundHalfExpand` (ECMA-402 / CLDR default): 1234.50 -> ￥1,235.
+    let mut jpy_expand_opts = i18n::default_currency_options()
+    jpy_expand_opts.decimal.rounding = provider::RoundHalfExpand
+    let jpy_amt = match i18n::parse_decimal("1234.50") {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let jpy_money = match i18n::currency_amount(jpy_amt, "JPY") {
+        Ok(m) => m,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let ja_expand = match nat.format_currency(mut p, "ja-JP", jpy_money, jpy_expand_opts) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(ja_expand, "￥1,235")
+}
+
+fn main() -> i64 ! IO {
+    pool p = StackPool::fixed(8192)
+    let bundle = match native::load_bundle(native_data::default_bundle_raw(), i18n::current_contract_version()) {
+        Ok(b) => b,
+        Err(_) => return 1,
+    }
+    let nat = match native::native_provider(bundle) {
+        Ok(n) => n,
+        Err(_) => return 2,
+    }
+    let (cat, price) = match format_price_summary[native::NativeProvider](nat, mut p, "fr-FR", "2", "1234.50", "EUR") {
+        Ok(pair) => pair,
+        Err(_) => return 3,
+    }
+    println(cat)
+    println(price)
+    0
+}

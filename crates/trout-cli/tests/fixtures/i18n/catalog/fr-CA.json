@@ -1,0 +1,20 @@
+{
+  "locale": "fr-CA",
+  "messages": {
+    "greeting.simple": {
+      "text": "Allo {{literal}}"
+    },
+    "welcome.title": {
+      "text": "Bienvenue au Canada, {name} !"
+    },
+    "cart.items": {
+      "plural": {
+        "selector": "count",
+        "cases": {
+          "one": "{count} article CA ({total})",
+          "other": "{count} articles CA ({total})"
+        }
+      }
+    }
+  }
+}

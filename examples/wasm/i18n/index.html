@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en-US" dir="ltr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Trout i18n static browser hydration example</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      font-family: system-ui, -apple-system, sans-serif;
+      line-height: 1.5;
+    }
+    body {
+      max-width: 48rem;
+      margin: 2rem auto;
+      padding: 0 1rem;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem 1rem;
+      align-items: center;
+      margin-bottom: 1.5rem;
+      padding: 1rem;
+      border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
+      border-radius: 0.5rem;
+    }
+    .card {
+      padding: 1.25rem;
+      border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+      border-radius: 0.5rem;
+    }
+    pre {
+      overflow-x: auto;
+      padding: 0.75rem;
+      border-radius: 0.5rem;
+      background: color-mix(in srgb, currentColor 6%, transparent);
+      font-size: 0.875rem;
+    }
+  </style>
+</head>
+<body>
+  <h1>Trout i18n: static SSR + browser hydration</h1>
+  <p>Runs purely in the browser over static files (zero native service required) using ECMA-402 <code>Intl</code> and optional freestanding <code>page_i18n.wasm</code>.</p>
+
+  <form class="controls" aria-label="Locale and hydration controls">
+    <label for="locale-select">Locale
+      <select id="locale-select">
+        <option value="en-US">en-US (USD, America/New_York, LTR)</option>
+        <option value="fr-FR">fr-FR (EUR, Europe/Paris, LTR)</option>
+        <option value="ja-JP">ja-JP (JPY, Asia/Tokyo, LTR)</option>
+        <option value="ar-EG">ar-EG (EGP, Africa/Cairo, RTL)</option>
+        <option value="pl-PL">pl-PL (PLN, Europe/Warsaw, LTR)</option>
+      </select>
+    </label>
+    <label>
+      <input id="simulate-drift" type="checkbox">
+      Simulate host-data mismatch (preserve SSR text)
+    </label>
+    <label for="wasm-file">Optional <code>page_i18n.wasm</code>
+      <input id="wasm-file" type="file" accept=".wasm">
+    </label>
+  </form>
+
+  <section id="rendered-root" class="card" lang="en-US" dir="ltr" aria-live="polite">
+    <h2 data-i18n-slot="title">Loading…</h2>
+    <p data-i18n-slot="plural"></p>
+    <p data-i18n-slot="currency"></p>
+    <time data-i18n-slot="date"></time>
+    <p data-i18n-slot="reference"></p>
+  </section>
+
+  <h3>Hydration diagnostics &amp; bounded cache stats</h3>
+  <pre id="diagnostics"></pre>
+
+  <script type="module">
+    import {
+      HYDRATION_SCRIPT_ID,
+      createCatalogRuntime,
+      createHostIntlAdapter,
+      createWasmI18nBridge,
+      hydratePage,
+      renderServerPage,
+    } from "../../../web/trout-i18n-intl.mjs";
+
+    const CATALOG_BASE = "../../../crates/trout-cli/tests/fixtures/i18n/page";
+    const PRESETS = {
+      "en-US": {
+        locale: "en-US", timeZone: "America/New_York", calendar: "gregory",
+        numberingSystem: "latn", currency: "USD", amountDecimal: "1234.50",
+        count: "1", orderId: "9007199254740993", utcInstant: "2026-03-08T07:30:00Z",
+        customerName: "Ada & <Grace>",
+      },
+      "fr-FR": {
+        locale: "fr-FR", timeZone: "Europe/Paris", calendar: "gregory",
+        numberingSystem: "latn", currency: "EUR", amountDecimal: "1234.50",
+        count: "2", orderId: "9007199254740995", utcInstant: "2026-03-29T01:30:00Z",
+        customerName: "Camille",
+      },
+      "ja-JP": {
+        locale: "ja-JP", timeZone: "Asia/Tokyo", calendar: "gregory",
+        numberingSystem: "latn", currency: "JPY", amountDecimal: "12345",
+        count: "3", orderId: "9007199254740993", utcInstant: "2026-07-15T00:00:00Z",
+        customerName: "佐藤",
+      },
+      "ar-EG": {
+        locale: "ar-EG", timeZone: "Africa/Cairo", calendar: "gregory",
+        numberingSystem: "arab", currency: "EGP", amountDecimal: "1234.50",
+        count: "5", orderId: "9007199254740993", utcInstant: "2026-06-15T10:00:00Z",
+        customerName: "ليلى",
+      },
+      "pl-PL": {
+        locale: "pl-PL", timeZone: "Europe/Warsaw", calendar: "gregory",
+        numberingSystem: "latn", currency: "PLN", amountDecimal: "1234.50",
+        count: "2", orderId: "9007199254740995", utcInstant: "2026-10-25T00:30:00Z",
+        customerName: "Marek",
+      },
+    };
+
+    const localeSelect = document.getElementById("locale-select");
+    const driftCheckbox = document.getElementById("simulate-drift");
+    const wasmFileInput = document.getElementById("wasm-file");
+    const renderedRoot = document.getElementById("rendered-root");
+    const diagnosticsEl = document.getElementById("diagnostics");
+
+    const serverAdapter = createHostIntlAdapter({ maxCacheEntries: 32, dataVersion: "static-server-v1" });
+    const clientAdapterMatched = createHostIntlAdapter({ maxCacheEntries: 32, dataVersion: "static-server-v1" });
+    const clientAdapterDrifted = createHostIntlAdapter({ maxCacheEntries: 32, dataVersion: "browser-icu-drifted" });
+
+    let catalogPromise = null;
+    let wasmBridge = null;
+
+    async function loadCatalog() {
+      if (!catalogPromise) {
+        catalogPromise = (async () => {
+          const manifest = await (await fetch(`${CATALOG_BASE}/catalogs.json`)).json();
+          const bundles = {};
+          for (const [loc, file] of Object.entries(manifest.files)) {
+            bundles[loc] = await (await fetch(`${CATALOG_BASE}/${file}`)).json();
+          }
+          return createCatalogRuntime(manifest, bundles);
+        })();
+      }
+      return catalogPromise;
+    }
+
+    async function runDemo() {
+      try {
+        const catalog = await loadCatalog();
+        const preset = PRESETS[localeSelect.value];
+        const ctx = serverAdapter.createRequestContext(preset);
+        const ssr = renderServerPage({
+          adapter: serverAdapter,
+          catalog,
+          requestContext: ctx,
+          pageModel: preset,
+          wasmBridge,
+        });
+
+        // Apply server-rendered lang, dir, slots, and hydration script into the live DOM.
+        renderedRoot.lang = ssr.state.locale;
+        renderedRoot.dir = ssr.state.dir;
+        for (const [slot, text] of Object.entries(ssr.slots)) {
+          const el = renderedRoot.querySelector(`[data-i18n-slot="${slot}"]`);
+          if (el) el.textContent = text;
+        }
+        let script = document.getElementById(HYDRATION_SCRIPT_ID);
+        if (!script) {
+          script = document.createElement("script");
+          script.id = HYDRATION_SCRIPT_ID;
+          script.type = "application/json";
+          document.body.appendChild(script);
+        }
+        script.textContent = JSON.stringify(ssr.state);
+
+        // Hydrate against either a matched host or an intentionally drifted host.
+        const activeClient = driftCheckbox.checked ? clientAdapterDrifted : clientAdapterMatched;
+        const result = hydratePage({
+          document: {
+            documentElement: renderedRoot,
+            getElementById: (id) => document.getElementById(id),
+            querySelectorAll: (sel) => renderedRoot.querySelectorAll(sel),
+            querySelector: (sel) => renderedRoot.querySelector(sel),
+          },
+          adapter: activeClient,
+          catalog,
+          wasmBridge,
+        });
+
+        diagnosticsEl.textContent = JSON.stringify(
+          {
+            wasmAttached: Boolean(wasmBridge),
+            status: result.status,
+            reason: result.reason,
+            lang: result.lang,
+            dir: result.dir,
+            mismatches: result.mismatches,
+            cacheStats: result.cacheStats,
+          },
+          null,
+          2
+        );
+      } catch (err) {
+        diagnosticsEl.textContent = `Error: ${err.message}`;
+      }
+    }
+
+    wasmFileInput.addEventListener("change", async () => {
+      const [file] = wasmFileInput.files;
+      if (!file) {
+        wasmBridge = null;
+      } else {
+        const { instance } = await WebAssembly.instantiate(await file.arrayBuffer(), {
+          trout: { print_i64() {}, print_f64() {}, print_str() {}, print_bytes() {} },
+        });
+        wasmBridge = createWasmI18nBridge(instance);
+      }
+      await runDemo();
+    });
+
+    localeSelect.addEventListener("change", runDemo);
+    driftCheckbox.addEventListener("change", runDemo);
+    runDemo();
+  </script>
+</body>
+</html>

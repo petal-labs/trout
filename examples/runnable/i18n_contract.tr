@@ -1,0 +1,97 @@
+// Typed example exercising the portable Trout i18n v1 contract offline on both
+// native backends (Cranelift / LLVM) and WebAssembly (`wasm32-wasip1`,
+// `wasm32-unknown-unknown`) without locale databases or ambient host state.
+use std::i18n
+
+use std::i18n::lookup
+
+use std::i18n::provider
+
+use std::slice
+
+use std::time
+
+fn summarize_order[P: i18n::LocaleProvider](provider_impl: P, mut p: @stack, ctx: i18n::LocaleContext, item_count: Str, total_amount: Str, currency_code: Str, when: i18n::ZonedDateInput) -> Result[Str, i18n::I18nError] @p ! Alloc(p) {
+    let ops = i18n::parse_plural_operands(item_count)?
+    let plural = provider_impl.select_plural(ctx.resolved, provider::Cardinal, ops)?
+    let parsed_total = i18n::parse_decimal(total_amount)?
+    let money = i18n::currency_amount(parsed_total, currency_code)?
+    let formatted_price = provider_impl.format_currency(mut p, ctx.resolved, money, i18n::default_currency_options())?
+    let formatted_when = provider_impl.format_date(mut p, ctx.resolved, when, i18n::default_date_options())?
+    let msg_req = i18n::message_request_plural("checkout", "summary", ctx.resolved, plural)
+    let args: Slice[i18n::MessageArg] = [i18n::MessageArg { name: "price", value: provider::MsgText(formatted_price) }, i18n::MessageArg { name: "when", value: provider::MsgText(formatted_when) }]
+    provider_impl.select_message(mut p, msg_req, args)
+}
+
+fn dir_label(d: i18n::TextDirection) -> Str {
+    match d {
+        lookup::DirLtr => "ltr",
+        lookup::DirRtl => "rtl",
+    }
+}
+
+fn main() -> i64 ! IO {
+    pool p = StackPool::fixed(8192)
+    let supported: Slice[Str] = ["en-US", "fr-FR", "ar-EG", "pl-PL", "zh-Hant", "sr-Latn", "ja-JP"]
+    let stub = i18n::stub_provider()
+    let disabled = i18n::disabled_provider()
+    let cfg = i18n::default_lookup_config("en-US")
+    // 1. zh-Hant-TW falls back to zh-Hant via RFC 4647 truncation, while
+    //    catalog inheritance stops at the zh-Hant script boundary.
+    let zh_ctx = match i18n::resolve_with_provider[i18n::StubProvider](mut p, stub, "zh-hant-tw", "Asia/Taipei", supported, cfg) {
+        Ok(c) => c,
+        Err(_) => return 1,
+    }
+    let zh_parent = i18n::catalog_parent(zh_ctx.resolved)
+    println(zh_ctx.resolved)
+    println(dir_label(zh_ctx.direction))
+    println(zh_ctx.time_zone)
+    println(zh_parent.parent.len)
+    // 2. Request-scoped Arabic (RTL) and French (LTR) contexts with exact decimals > 2^53.
+    let ar_ctx = match i18n::resolve_with_provider[i18n::StubProvider](mut p, stub, "ar-eg", "Africa/Cairo", supported, cfg) {
+        Ok(c) => c,
+        Err(_) => return 2,
+    }
+    let fr_ctx = match i18n::resolve_with_provider[i18n::StubProvider](mut p, stub, "fr-fr", "Europe/Paris", supported, cfg) {
+        Ok(c) => c,
+        Err(_) => return 3,
+    }
+    println(dir_label(ar_ctx.direction))
+    println(ar_ctx.time_zone)
+    println(dir_label(fr_ctx.direction))
+    println(fr_ctx.time_zone)
+    let when_fr = match i18n::zoned_date(time::Date { year: 2027, month: 1, day: 2 }, time::TimeOfDay { hour: 9, minute: 30, second: 0, nanos: 0 }, fr_ctx.time_zone, "gregory") {
+        Ok(z) => z,
+        Err(_) => return 4,
+    }
+    let summary = match summarize_order[i18n::StubProvider](stub, mut p, fr_ctx, "2", "1234.50", "EUR", when_fr) {
+        Ok(s) => s,
+        Err(_) => return 5,
+    }
+    println(summary)
+    // 3. Exact integer above 2^53 preserved through decimal formatting.
+    let big = match i18n::decimal_from_i64(mut p, 9007199254740993) {
+        Ok(d) => d,
+        Err(_) => return 6,
+    }
+    let big_str = match stub.format_decimal(mut p, "en-US", big, i18n::default_decimal_options()) {
+        Ok(s) => s,
+        Err(_) => return 7,
+    }
+    println(big_str)
+    // 4. Same consumer signature with DisabledProvider reports UnsupportedFeature.
+    let disabled_ok = match summarize_order[i18n::DisabledProvider](disabled, mut p, fr_ctx, "2", "1234.50", "EUR", when_fr) {
+        Err(provider::UnsupportedFeature) => 1,
+        _ => 0,
+    }
+    println(disabled_ok)
+    // 5. Numeric collation through the provider contract.
+    let mut col = i18n::default_collation_options()
+    col.numeric = true
+    let ordered = match stub.compare_strings("en-US", "item2", "item10", col) {
+        Ok(slice::Less) => 1,
+        _ => 0,
+    }
+    println(ordered)
+    0
+}

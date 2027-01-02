@@ -207,6 +207,7 @@ See the [manifest example](book/src/packages-and-workspaces.md) and [registry pr
 ## Inspect a project
 
 - `trout doc --format html -o target/doc` generates API documentation. Use `--format markdown` for Markdown.
+- `trout i18n check <manifest.json> [--locales L1,L2,...] [--json]` validates `trout.i18n.catalog.v1` message catalogs (placeholder drift, invalid CLDR plural categories, missing `other`, duplicate IDs, missing mandatory translations, and fallback cycles) with stable `I18N001`–`I18N012` diagnostics (`file`, `message_id`, `line`, `column`). `trout i18n compile <manifest.json> --out <output.tr> [--locales L1,L2,...] [--no-bindings] [--check] [--json]` compiles selected target locales into deterministic `.rodata` tables and callable typed bindings for `std::i18n::catalog` ([catalog spec](design/i18n-catalog-v1.md)).
 - `trout query surface --json` lists public signatures and contracts. The default documentation view also shows the public API. Use `trout doc --include-private` to include module-private and package-only declarations and fields. Layout queries and the `trout_layout` MCP tool use owner-qualified keys for sibling module types, so records with the same source name have distinct entries. Other queries include `proof`, `effects`, `layout` and `trust-audit`.
 - `trout lsp` and `trout mcp` start the [editor and coding agent servers](book/src/editor-and-agents.md) over standard input and output.
 

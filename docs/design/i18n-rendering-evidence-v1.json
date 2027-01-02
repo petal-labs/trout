@@ -1,0 +1,407 @@
+{
+  "schema": "trout.i18n.rendering.evidence.v1",
+  "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+  "hardwareWebGpuAvailable": false,
+  "uiBranchReferenceCommit": "4f40dcab15db84b72ede536fe46ec602658c2986",
+  "pinnedFonts": {
+    "latin": "DejaVu Sans",
+    "emoji": "Noto Color Emoji, DejaVu Sans",
+    "indic": "FreeSans, FreeSerif",
+    "arabic": "DejaVu Sans, FreeSerif",
+    "japanese": "Noto Sans CJK JP, IPAGothic"
+  },
+  "cases": [
+    {
+      "id": "precomposed_accents",
+      "category": "precomposed_accents",
+      "locale": "fr-FR",
+      "dir": "ltr",
+      "fontCss": "24px DejaVu Sans",
+      "graphemeCount": 17,
+      "expectedGraphemes": 17,
+      "codepointCount": 17,
+      "utf16Length": 17,
+      "browserDom": {
+        "pass": true,
+        "computedDir": "ltr",
+        "visualLines": 1,
+        "caretForwardOk": true,
+        "caretBackwardOk": true,
+        "midClusterSnappedOk": true,
+        "compositionOk": true
+      },
+      "canvas2dAdapterFixed": {
+        "pass": true,
+        "nonZeroPixels": 1543,
+        "inkWidthPx": 224,
+        "measureWidthPx": 225.46,
+        "wrappedLines": 1,
+        "maxLineWidthPx": 225.46,
+        "equivalentDiffRatio": null
+      },
+      "uiBranchCanvas2d4f40dcab": {
+        "wrappedLines": 1,
+        "maxLineWidthPx": 225.46,
+        "overflowPx": 0,
+        "missingExplicitDirection": false,
+        "rtlPixelDiffRatioWhenDefaultLtr": 0,
+        "utf16OverlaySplitsCluster": false,
+        "pass": true
+      },
+      "uiBranchWebgpu4f40dcab": {
+        "atlasLookups": 15,
+        "inkWidthPx": 225,
+        "inkWidthRatioVsShaped": 1.004,
+        "pixelDiffRatioVsShaped": 0.3678,
+        "pixelDiffCount": 658,
+        "unionPixels": 1789,
+        "wrappedLines": 1,
+        "overflowPx": 0,
+        "pass": false
+      }
+    },
+    {
+      "id": "decomposed_accents",
+      "category": "decomposed_accents",
+      "locale": "fr-FR",
+      "dir": "ltr",
+      "fontCss": "24px DejaVu Sans",
+      "graphemeCount": 17,
+      "expectedGraphemes": 17,
+      "codepointCount": 21,
+      "utf16Length": 21,
+      "browserDom": {
+        "pass": true,
+        "computedDir": "ltr",
+        "visualLines": 1,
+        "caretForwardOk": true,
+        "caretBackwardOk": true,
+        "midClusterSnappedOk": true,
+        "compositionOk": true
+      },
+      "canvas2dAdapterFixed": {
+        "pass": true,
+        "nonZeroPixels": 1543,
+        "inkWidthPx": 224,
+        "measureWidthPx": 225.46,
+        "wrappedLines": 1,
+        "maxLineWidthPx": 225.46,
+        "equivalentDiffRatio": 0
+      },
+      "uiBranchCanvas2d4f40dcab": {
+        "wrappedLines": 1,
+        "maxLineWidthPx": 225.46,
+        "overflowPx": 0,
+        "missingExplicitDirection": false,
+        "rtlPixelDiffRatioWhenDefaultLtr": 0,
+        "utf16OverlaySplitsCluster": true,
+        "pass": false
+      },
+      "uiBranchWebgpu4f40dcab": {
+        "atlasLookups": 19,
+        "inkWidthPx": 225,
+        "inkWidthRatioVsShaped": 1.004,
+        "pixelDiffRatioVsShaped": 0.3956,
+        "pixelDiffCount": 722,
+        "unionPixels": 1825,
+        "wrappedLines": 1,
+        "overflowPx": 0,
+        "pass": false
+      }
+    },
+    {
+      "id": "flag_emoji",
+      "category": "flags",
+      "locale": "ja-JP",
+      "dir": "ltr",
+      "fontCss": "24px Noto Color Emoji, DejaVu Sans",
+      "graphemeCount": 1,
+      "expectedGraphemes": 1,
+      "codepointCount": 2,
+      "utf16Length": 4,
+      "browserDom": {
+        "pass": true,
+        "computedDir": "ltr",
+        "visualLines": 1,
+        "caretForwardOk": true,
+        "caretBackwardOk": true,
+        "midClusterSnappedOk": true,
+        "compositionOk": true
+      },
+      "canvas2dAdapterFixed": {
+        "pass": true,
+        "nonZeroPixels": 571,
+        "inkWidthPx": 28,
+        "measureWidthPx": 30,
+        "wrappedLines": 1,
+        "maxLineWidthPx": 30,
+        "equivalentDiffRatio": null
+      },
+      "uiBranchCanvas2d4f40dcab": {
+        "wrappedLines": 1,
+        "maxLineWidthPx": 30,
+        "overflowPx": 0,
+        "missingExplicitDirection": false,
+        "rtlPixelDiffRatioWhenDefaultLtr": 0,
+        "utf16OverlaySplitsCluster": true,
+        "pass": false
+      },
+      "uiBranchWebgpu4f40dcab": {
+        "atlasLookups": 2,
+        "inkWidthPx": 52,
+        "inkWidthRatioVsShaped": 1.857,
+        "pixelDiffRatioVsShaped": 1,
+        "pixelDiffCount": 960,
+        "unionPixels": 960,
+        "wrappedLines": 1,
+        "overflowPx": 0,
+        "pass": false
+      }
+    },
+    {
+      "id": "family_zwj_emoji",
+      "category": "family_zwj_emoji",
+      "locale": "en-US",
+      "dir": "ltr",
+      "fontCss": "24px Noto Color Emoji, DejaVu Sans",
+      "graphemeCount": 1,
+      "expectedGraphemes": 1,
+      "codepointCount": 7,
+      "utf16Length": 11,
+      "browserDom": {
+        "pass": true,
+        "computedDir": "ltr",
+        "visualLines": 1,
+        "caretForwardOk": true,
+        "caretBackwardOk": true,
+        "midClusterSnappedOk": true,
+        "compositionOk": true
+      },
+      "canvas2dAdapterFixed": {
+        "pass": true,
+        "nonZeroPixels": 778,
+        "inkWidthPx": 28,
+        "measureWidthPx": 30,
+        "wrappedLines": 1,
+        "maxLineWidthPx": 30,
+        "equivalentDiffRatio": null
+      },
+      "uiBranchCanvas2d4f40dcab": {
+        "wrappedLines": 1,
+        "maxLineWidthPx": 30,
+        "overflowPx": 0,
+        "missingExplicitDirection": false,
+        "rtlPixelDiffRatioWhenDefaultLtr": 0,
+        "utf16OverlaySplitsCluster": true,
+        "pass": false
+      },
+      "uiBranchWebgpu4f40dcab": {
+        "atlasLookups": 7,
+        "inkWidthPx": 115,
+        "inkWidthRatioVsShaped": 4.107,
+        "pixelDiffRatioVsShaped": 0.998,
+        "pixelDiffCount": 2545,
+        "unionPixels": 2550,
+        "wrappedLines": 1,
+        "overflowPx": 0,
+        "pass": false
+      }
+    },
+    {
+      "id": "indic_devanagari_clusters",
+      "category": "indic_clusters",
+      "locale": "hi-IN",
+      "dir": "ltr",
+      "fontCss": "24px FreeSans, FreeSerif",
+      "graphemeCount": 7,
+      "expectedGraphemes": 7,
+      "codepointCount": 13,
+      "utf16Length": 13,
+      "browserDom": {
+        "pass": true,
+        "computedDir": "ltr",
+        "visualLines": 1,
+        "caretForwardOk": true,
+        "caretBackwardOk": true,
+        "midClusterSnappedOk": true,
+        "compositionOk": true
+      },
+      "canvas2dAdapterFixed": {
+        "pass": true,
+        "nonZeroPixels": 813,
+        "inkWidthPx": 102,
+        "measureWidthPx": 101.23,
+        "wrappedLines": 1,
+        "maxLineWidthPx": 101.23,
+        "equivalentDiffRatio": null
+      },
+      "uiBranchCanvas2d4f40dcab": {
+        "wrappedLines": 1,
+        "maxLineWidthPx": 101.23,
+        "overflowPx": 0,
+        "missingExplicitDirection": false,
+        "rtlPixelDiffRatioWhenDefaultLtr": 0,
+        "utf16OverlaySplitsCluster": true,
+        "pass": false
+      },
+      "uiBranchWebgpu4f40dcab": {
+        "atlasLookups": 11,
+        "inkWidthPx": 198,
+        "inkWidthRatioVsShaped": 1.941,
+        "pixelDiffRatioVsShaped": 0.8173,
+        "pixelDiffCount": 1619,
+        "unionPixels": 1981,
+        "wrappedLines": 1,
+        "overflowPx": 0,
+        "pass": false
+      }
+    },
+    {
+      "id": "arabic_joining",
+      "category": "arabic_joining",
+      "locale": "ar-EG",
+      "dir": "rtl",
+      "fontCss": "24px DejaVu Sans, FreeSerif",
+      "graphemeCount": 13,
+      "expectedGraphemes": 13,
+      "codepointCount": 13,
+      "utf16Length": 13,
+      "browserDom": {
+        "pass": true,
+        "computedDir": "rtl",
+        "visualLines": 1,
+        "caretForwardOk": true,
+        "caretBackwardOk": true,
+        "midClusterSnappedOk": true,
+        "compositionOk": true
+      },
+      "canvas2dAdapterFixed": {
+        "pass": true,
+        "nonZeroPixels": 741,
+        "inkWidthPx": 124,
+        "measureWidthPx": 126.6,
+        "wrappedLines": 1,
+        "maxLineWidthPx": 126.6,
+        "equivalentDiffRatio": null
+      },
+      "uiBranchCanvas2d4f40dcab": {
+        "wrappedLines": 1,
+        "maxLineWidthPx": 126.6,
+        "overflowPx": 0,
+        "missingExplicitDirection": true,
+        "rtlPixelDiffRatioWhenDefaultLtr": 0.508,
+        "utf16OverlaySplitsCluster": false,
+        "pass": false
+      },
+      "uiBranchWebgpu4f40dcab": {
+        "atlasLookups": 12,
+        "inkWidthPx": 177,
+        "inkWidthRatioVsShaped": 1.427,
+        "pixelDiffRatioVsShaped": 0.8582,
+        "pixelDiffCount": 1180,
+        "unionPixels": 1375,
+        "wrappedLines": 1,
+        "overflowPx": 0,
+        "pass": false
+      }
+    },
+    {
+      "id": "mixed_rtl_ltr_bidi",
+      "category": "mixed_rtl_ltr",
+      "locale": "ar-EG",
+      "dir": "rtl",
+      "fontCss": "24px DejaVu Sans, FreeSerif",
+      "graphemeCount": 17,
+      "expectedGraphemes": 17,
+      "codepointCount": 17,
+      "utf16Length": 17,
+      "browserDom": {
+        "pass": true,
+        "computedDir": "rtl",
+        "visualLines": 1,
+        "caretForwardOk": true,
+        "caretBackwardOk": true,
+        "midClusterSnappedOk": true,
+        "compositionOk": true
+      },
+      "canvas2dAdapterFixed": {
+        "pass": true,
+        "nonZeroPixels": 1193,
+        "inkWidthPx": 197,
+        "measureWidthPx": 201.22,
+        "wrappedLines": 1,
+        "maxLineWidthPx": 201.22,
+        "equivalentDiffRatio": null
+      },
+      "uiBranchCanvas2d4f40dcab": {
+        "wrappedLines": 1,
+        "maxLineWidthPx": 201.22,
+        "overflowPx": 0,
+        "missingExplicitDirection": true,
+        "rtlPixelDiffRatioWhenDefaultLtr": 0.8545,
+        "utf16OverlaySplitsCluster": false,
+        "pass": false
+      },
+      "uiBranchWebgpu4f40dcab": {
+        "atlasLookups": 15,
+        "inkWidthPx": 217,
+        "inkWidthRatioVsShaped": 1.102,
+        "pixelDiffRatioVsShaped": 0.8498,
+        "pixelDiffCount": 1947,
+        "unionPixels": 2291,
+        "wrappedLines": 1,
+        "overflowPx": 0,
+        "pass": false
+      }
+    },
+    {
+      "id": "unspaced_japanese_wrap",
+      "category": "unspaced_japanese",
+      "locale": "ja-JP",
+      "dir": "ltr",
+      "fontCss": "24px Noto Sans CJK JP, IPAGothic",
+      "graphemeCount": 24,
+      "expectedGraphemes": 24,
+      "codepointCount": 24,
+      "utf16Length": 24,
+      "browserDom": {
+        "pass": true,
+        "computedDir": "ltr",
+        "visualLines": 4,
+        "caretForwardOk": true,
+        "caretBackwardOk": true,
+        "midClusterSnappedOk": true,
+        "compositionOk": true
+      },
+      "canvas2dAdapterFixed": {
+        "pass": true,
+        "nonZeroPixels": 3903,
+        "inkWidthPx": 498,
+        "measureWidthPx": 571.2,
+        "wrappedLines": 4,
+        "maxLineWidthPx": 168,
+        "equivalentDiffRatio": null
+      },
+      "uiBranchCanvas2d4f40dcab": {
+        "wrappedLines": 1,
+        "maxLineWidthPx": 571.2,
+        "overflowPx": 391.2,
+        "missingExplicitDirection": false,
+        "rtlPixelDiffRatioWhenDefaultLtr": 0,
+        "utf16OverlaySplitsCluster": false,
+        "pass": false
+      },
+      "uiBranchWebgpu4f40dcab": {
+        "atlasLookups": 24,
+        "inkWidthPx": 499,
+        "inkWidthRatioVsShaped": 1.002,
+        "pixelDiffRatioVsShaped": 0.4407,
+        "pixelDiffCount": 2127,
+        "unionPixels": 4826,
+        "wrappedLines": 1,
+        "overflowPx": 391.2,
+        "pass": false
+      }
+    }
+  ]
+}

@@ -1,0 +1,31 @@
+{
+  "locale": "pl-PL",
+  "messages": {
+    "label.region": {
+      "text": "Polska"
+    },
+    "label.zone_dst": {
+      "text": "Czas warszawski"
+    },
+    "page.title": {
+      "text": "Zamówienie dla {customer} ({region_label})"
+    },
+    "order.summary": {
+      "plural": {
+        "selector": "count",
+        "cases": {
+          "one": "{count} produkt — Razem: {total}",
+          "few": "{count} produkty — Razem: {total}",
+          "many": "{count} produktów — Razem: {total}",
+          "other": "{count} produktu — Razem: {total}"
+        }
+      }
+    },
+    "order.delivery": {
+      "text": "Planowana dostawa ({zone_label}): {ship_at}"
+    },
+    "order.reference": {
+      "text": "Numer zamówienia #{order_id}"
+    }
+  }
+}

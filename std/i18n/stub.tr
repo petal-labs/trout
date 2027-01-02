@@ -1,0 +1,983 @@
+// Deterministic offline `StubProvider` and `DisabledProvider` implementing
+// `std::i18n::provider::LocaleProvider` without host calls, native FFI, or
+// external locale databases.
+//
+// Intended for offline contract verification, unit/integration fixtures across
+// native (Cranelift/LLVM) and WebAssembly (`wasm32-wasip1`, `wasm32-unknown-unknown`),
+// and consumer signature testing before swapping in host (#299) or native (#301)
+// providers.
+use std::i18n::lookup
+
+use std::i18n::provider
+
+use std::i18n::tag
+
+use std::slice
+
+use std::time
+
+/// Deterministic offline provider implementing the versioned `LocaleProvider`
+/// contract without host calls or external locale databases.
+pub struct StubProvider {
+    flags: u32,
+    restrict_locales: bool,
+    supported: Slice[Str],
+    data_version: Str,
+    contract: provider::ContractVersion,
+}
+
+/// Provider with every capability disabled (`CAP_NONE`), returning
+/// `Err(provider::UnsupportedFeature)` deterministically on every call.
+pub struct DisabledProvider {
+    data_version: Str,
+}
+
+/// Constructs a default `StubProvider` with `CAP_STUB_DEFAULT` enabled for any
+/// syntactically valid BCP 47 locale.
+pub fn stub_provider() -> StubProvider {
+    let empty: Slice[Str] = []
+    StubProvider { flags: provider::CAP_STUB_DEFAULT, restrict_locales: false, supported: empty, data_version: "stub-1.0", contract: provider::current_contract_version() }
+}
+
+/// Constructs a `StubProvider` with a custom capability bitmask (useful for
+/// exercising disabled-feature behavior).
+pub fn stub_provider_with_flags(flags: u32) -> StubProvider {
+    let empty: Slice[Str] = []
+    StubProvider { flags: flags, restrict_locales: false, supported: empty, data_version: "stub-1.0", contract: provider::current_contract_version() }
+}
+
+/// Constructs a `StubProvider` restricted to an explicit `supported` locale list
+/// and custom capability flags.
+pub fn stub_provider_for_locales(supported: Slice[Str], flags: u32, data_version: Str) -> StubProvider {
+    StubProvider { flags: flags, restrict_locales: true, supported: supported, data_version: data_version, contract: provider::current_contract_version() }
+}
+
+/// Constructs a `StubProvider` advertising an explicit contract version (useful
+/// for verifying version mismatch rejection).
+pub fn stub_provider_with_contract(contract: provider::ContractVersion, flags: u32, data_version: Str) -> StubProvider {
+    let empty: Slice[Str] = []
+    StubProvider { flags: flags, restrict_locales: false, supported: empty, data_version: data_version, contract: contract }
+}
+
+/// Constructs a `DisabledProvider` with zero enabled capabilities.
+pub fn disabled_provider() -> DisabledProvider {
+    DisabledProvider { data_version: "disabled" }
+}
+
+fn check_feature(self_flags: u32, required_flag: u32) -> Result[bool, provider::I18nError] {
+    if (self_flags & required_flag) != required_flag {
+        return Err(provider::UnsupportedFeature)
+    }
+    Ok(true)
+}
+
+fn check_version(actual: provider::ContractVersion, required: provider::ContractVersion) -> Result[bool, provider::I18nError] {
+    if !provider::is_contract_compatible(required, actual) {
+        return Err(provider::IncompatibleContractVersion)
+    }
+    Ok(true)
+}
+
+fn check_locale(p: StubProvider, locale: Str) -> Result[tag::LocaleTag, provider::I18nError] {
+    let parsed = match tag::parse(locale) {
+        Ok(t) => t,
+        Err(e) => return Err(provider::MalformedTag(e)),
+    }
+    if !p.restrict_locales {
+        return Ok(parsed)
+    }
+    let mut cur = locale
+    let mut searching = true
+    while searching {
+        for i in 0..p.supported.len {
+            let entry = match core::get(p.supported, i) {
+                Some(s) => s,
+                None => "",
+            }
+            if tag::eq_ignore_ascii_case(cur, entry) {
+                return Ok(parsed)
+            }
+        }
+        match lookup::truncate_tag_once(cur) {
+            Some(shorter) => {
+                cur = shorter
+            },
+            None => {
+                searching = false
+            },
+        }
+    }
+    Err(provider::UnsupportedLocale)
+}
+
+fn is_zero_decimal(d: provider::DecimalAmount) -> bool {
+    for i in 0..d.integer_digits.len {
+        if core::octet(d.integer_digits, i) != 48 {
+            return false
+        }
+    }
+    for i in 0..d.fraction_digits.len {
+        if core::octet(d.fraction_digits, i) != 48 {
+            return false
+        }
+    }
+    true
+}
+
+fn is_valid_digits(s: Str, allow_empty: bool) -> bool {
+    if s.len == 0 {
+        return allow_empty
+    }
+    for i in 0..s.len {
+        let c = core::octet(s, i)
+        if c < 48 || c > 57 {
+            return false
+        }
+    }
+    true
+}
+
+fn uses_comma_decimal(lang: Str) -> bool {
+    tag::eq_ignore_ascii_case(lang, "fr") || tag::eq_ignore_ascii_case(lang, "pl") || tag::eq_ignore_ascii_case(lang, "de") || tag::eq_ignore_ascii_case(lang, "es") || tag::eq_ignore_ascii_case(lang, "pt") || tag::eq_ignore_ascii_case(lang, "it") || tag::eq_ignore_ascii_case(lang, "sr")
+}
+
+fn group_sep_for(lang: Str) -> u8 {
+    if tag::eq_ignore_ascii_case(lang, "fr") || tag::eq_ignore_ascii_case(lang, "pl") {
+        32 as u8
+    } else if tag::eq_ignore_ascii_case(lang, "de") || tag::eq_ignore_ascii_case(lang, "es") || tag::eq_ignore_ascii_case(lang, "pt") || tag::eq_ignore_ascii_case(lang, "it") || tag::eq_ignore_ascii_case(lang, "sr") {
+        46 as u8
+    } else {
+        44 as u8
+    }
+}
+
+fn dec_sep_for(lang: Str) -> u8 {
+    if uses_comma_decimal(lang) {
+        44 as u8
+    } else {
+        46 as u8
+    }
+}
+
+fn suffix_currency_for(lang: Str) -> bool {
+    tag::eq_ignore_ascii_case(lang, "fr") || tag::eq_ignore_ascii_case(lang, "pl") || tag::eq_ignore_ascii_case(lang, "de")
+}
+
+fn write_str_into(mut buf: Bytes, pos: i64, s: Str) -> i64 {
+    let mut cur = pos
+    for i in 0..s.len {
+        buf[cur] = core::octet(s, i) as u8
+        cur += 1
+    }
+    cur
+}
+
+fn write_padded_u64(mut buf: Bytes, pos: i64, value: i64, width: i64) -> i64 {
+    let mut v = if value < 0 {
+        -value
+    } else {
+        value
+    }
+    let mut at = pos + width
+    for _ in 0..width {
+        at -= 1
+        buf[at] = (48 + (v % 10)) as u8
+        v = v / 10
+    }
+    pos + width
+}
+
+fn decimal_sign_byte(d: provider::DecimalAmount, display: provider::SignDisplay) -> i64 {
+    let zero = is_zero_decimal(d)
+    match display {
+        provider::SignNever => 0,
+        provider::SignAlways => if d.negative {
+            45
+        } else {
+            43
+        },
+        provider::SignExceptZero => if zero {
+            0
+        } else if d.negative {
+            45
+        } else {
+            43
+        },
+        provider::SignAuto => if d.negative {
+            45
+        } else {
+            0
+        },
+    }
+}
+
+fn should_group(int_len: i64, strat: provider::GroupingStrategy) -> bool {
+    match strat {
+        provider::GroupingNever => false,
+        provider::GroupingAlways => int_len > 3,
+        provider::GroupingAuto => int_len > 3,
+        provider::GroupingMin2 => int_len >= 5,
+    }
+}
+
+fn format_decimal_core(mut p: @stack, lang: Str, amount: provider::DecimalAmount, options: provider::DecimalFormatOptions) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
+    if !is_valid_digits(amount.integer_digits, false) || !is_valid_digits(amount.fraction_digits, true) {
+        return Err(provider::InvalidDecimal)
+    }
+    if options.min_fraction_digits > options.max_fraction_digits {
+        return Err(provider::InvalidInput)
+    }
+    let sign = decimal_sign_byte(amount, options.sign_display)
+    let min_int = if options.min_integer_digits == 0 {
+        1
+    } else {
+        options.min_integer_digits as i64
+    }
+    let int_len = if amount.integer_digits.len > min_int {
+        amount.integer_digits.len
+    } else {
+        min_int
+    }
+    let pad_zeros = int_len - amount.integer_digits.len
+    let use_group = should_group(int_len, options.grouping)
+    let group_seps = if use_group {
+        (int_len - 1) / 3
+    } else {
+        0
+    }
+    let min_frac = options.min_fraction_digits as i64
+    let max_frac = options.max_fraction_digits as i64
+    let src_frac = amount.fraction_digits.len
+    let frac_len = if src_frac < min_frac {
+        min_frac
+    } else if src_frac > max_frac {
+        max_frac
+    } else {
+        src_frac
+    }
+    let total = (if sign != 0 {
+        1
+    } else {
+        0
+    }) + int_len + group_seps + (if frac_len > 0 {
+        1 + frac_len
+    } else {
+        0
+    })
+    let mut buf = match Bytes::try_alloc(mut p, total, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(provider::PoolExhausted),
+    }
+    let mut pos = 0
+    if sign != 0 {
+        buf[pos] = sign as u8
+        pos += 1
+    }
+    let gsep = group_sep_for(lang)
+    for i in 0..int_len {
+        let digit = if i < pad_zeros {
+            48 as u8
+        } else {
+            core::octet(amount.integer_digits, i - pad_zeros) as u8
+        }
+        buf[pos] = digit
+        pos += 1
+        let rem = int_len - i - 1
+        if use_group && rem > 0 && (rem % 3) == 0 {
+            buf[pos] = gsep
+            pos += 1
+        }
+    }
+    if frac_len > 0 {
+        buf[pos] = dec_sep_for(lang)
+        pos += 1
+        for i in 0..frac_len {
+            let digit = if i < src_frac {
+                core::octet(amount.fraction_digits, i) as u8
+            } else {
+                48 as u8
+            }
+            buf[pos] = digit
+            pos += 1
+        }
+    }
+    match Bytes::into_str_prefix(move buf, pos) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(provider::PoolExhausted),
+    }
+}
+
+fn currency_label(code: Str, display: provider::CurrencyDisplay) -> Str {
+    match display {
+        provider::CurrencyCode => code,
+        provider::CurrencyName => code,
+        provider::CurrencySymbol => if code == "USD" {
+            "$"
+        } else if code == "EUR" {
+            "EUR"
+        } else if code == "GBP" {
+            "GBP"
+        } else if code == "JPY" {
+            "JPY"
+        } else {
+            code
+        },
+        provider::CurrencyNarrowSymbol => if code == "USD" {
+            "$"
+        } else {
+            code
+        },
+    }
+}
+
+fn to_lower_ascii(c: i64) -> i64 {
+    if c >= 65 && c <= 90 {
+        c + 32
+    } else {
+        c
+    }
+}
+
+fn is_ascii_digit(c: i64) -> bool {
+    c >= 48 && c <= 57
+}
+
+fn is_ascii_punct_or_space(c: i64) -> bool {
+    c == 32 || (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126)
+}
+
+fn compare_numeric_runs(a: Str, a_lo: i64, a_hi: i64, b: Str, b_lo: i64, b_hi: i64) -> i64 {
+    let mut ai = a_lo
+    while ai + 1 < a_hi && core::octet(a, ai) == 48 {
+        ai += 1
+    }
+    let mut bi = b_lo
+    while bi + 1 < b_hi && core::octet(b, bi) == 48 {
+        bi += 1
+    }
+    let alen = a_hi - ai
+    let blen = b_hi - bi
+    if alen < blen {
+        return -1
+    }
+    if alen > blen {
+        return 1
+    }
+    for k in 0..alen {
+        let ca = core::octet(a, ai + k)
+        let cb = core::octet(b, bi + k)
+        if ca < cb {
+            return -1
+        }
+        if ca > cb {
+            return 1
+        }
+    }
+    0
+}
+
+fn compare_stub_primary(left: Str, right: Str, options: provider::CollationOptions) -> i64 {
+    let mut i = 0
+    let mut j = 0
+    while i < left.len || j < right.len {
+        if options.ignore_punctuation {
+            while i < left.len && is_ascii_punct_or_space(core::octet(left, i)) {
+                i += 1
+            }
+            while j < right.len && is_ascii_punct_or_space(core::octet(right, j)) {
+                j += 1
+            }
+        }
+        if i >= left.len && j >= right.len {
+            return 0
+        }
+        if i >= left.len {
+            return -1
+        }
+        if j >= right.len {
+            return 1
+        }
+        let ca = core::octet(left, i)
+        let cb = core::octet(right, j)
+        if options.numeric && is_ascii_digit(ca) && is_ascii_digit(cb) {
+            let a_start = i
+            while i < left.len && is_ascii_digit(core::octet(left, i)) {
+                i += 1
+            }
+            let b_start = j
+            while j < right.len && is_ascii_digit(core::octet(right, j)) {
+                j += 1
+            }
+            let num_cmp = compare_numeric_runs(left, a_start, i, right, b_start, j)
+            if num_cmp != 0 {
+                return num_cmp
+            }
+        } else {
+            let la = to_lower_ascii(ca)
+            let lb = to_lower_ascii(cb)
+            if la < lb {
+                return -1
+            }
+            if la > lb {
+                return 1
+            }
+            i += 1
+            j += 1
+        }
+    }
+    0
+}
+
+fn compare_case_tiebreak(left: Str, right: Str, case_first: provider::CaseFirst) -> i64 {
+    let upper_first = match case_first {
+        provider::CaseFirstUpper => true,
+        _ => false,
+    }
+    let min_len = if left.len < right.len {
+        left.len
+    } else {
+        right.len
+    }
+    for i in 0..min_len {
+        let ca = core::octet(left, i)
+        let cb = core::octet(right, i)
+        if ca != cb {
+            let a_upper = ca >= 65 && ca <= 90
+            let b_upper = cb >= 65 && cb <= 90
+            if a_upper != b_upper {
+                if upper_first {
+                    return if a_upper {
+                        -1
+                    } else {
+                        1
+                    }
+                } else {
+                    return if a_upper {
+                        1
+                    } else {
+                        -1
+                    }
+                }
+            }
+            return if ca < cb {
+                -1
+            } else {
+                1
+            }
+        }
+    }
+    if left.len < right.len {
+        -1
+    } else if left.len > right.len {
+        1
+    } else {
+        0
+    }
+}
+
+fn i64_str_len(v: i64) -> i64 {
+    let mut len = if v < 0 {
+        1
+    } else {
+        0
+    }
+    let mut mag: u64 = if v >= 0 {
+        v as u64
+    } else if v == i64::MIN {
+        (9223372036854775807 as u64) + 1
+    } else {
+        (-v) as u64
+    }
+    len += 1
+    while mag >= 10 {
+        mag = mag / 10
+        len += 1
+    }
+    len
+}
+
+fn write_i64_into(mut buf: Bytes, pos: i64, v: i64) -> i64 {
+    let mut cur = pos
+    if v < 0 {
+        buf[cur] = 45 as u8
+        cur += 1
+    }
+    let mut mag: u64 = if v >= 0 {
+        v as u64
+    } else if v == i64::MIN {
+        (9223372036854775807 as u64) + 1
+    } else {
+        (-v) as u64
+    }
+    let mut digits = 1
+    let mut tmp = mag
+    while tmp >= 10 {
+        tmp = tmp / 10
+        digits += 1
+    }
+    let mut at = cur + digits
+    for _ in 0..digits {
+        at -= 1
+        buf[at] = (48 + (mag % 10)) as u8
+        mag = mag / 10
+    }
+    cur + digits
+}
+
+fn message_value_len(val: provider::MessageValue) -> i64 {
+    match val {
+        provider::MsgText(s) => s.len,
+        provider::MsgInt(n) => i64_str_len(n),
+        provider::MsgDecimal(d) => (if d.negative {
+            1
+        } else {
+            0
+        }) + d.integer_digits.len + (if d.fraction_digits.len > 0 {
+            1 + d.fraction_digits.len
+        } else {
+            0
+        }),
+        provider::MsgCurrency(c) => c.currency_code.len + 1 + (if c.amount.negative {
+            1
+        } else {
+            0
+        }) + c.amount.integer_digits.len + (if c.amount.fraction_digits.len > 0 {
+            1 + c.amount.fraction_digits.len
+        } else {
+            0
+        }),
+        provider::MsgZonedDate(z) => 16 + 1 + z.time_zone.len,
+    }
+}
+
+fn write_message_value(mut buf: Bytes, pos: i64, val: provider::MessageValue) -> i64 {
+    let mut cur = pos
+    match val {
+        provider::MsgText(s) => {
+            cur = write_str_into(mut buf, cur, s)
+        },
+        provider::MsgInt(n) => {
+            cur = write_i64_into(mut buf, cur, n)
+        },
+        provider::MsgDecimal(d) => {
+            if d.negative {
+                buf[cur] = 45 as u8
+                cur += 1
+            }
+            cur = write_str_into(mut buf, cur, d.integer_digits)
+            if d.fraction_digits.len > 0 {
+                buf[cur] = 46 as u8
+                cur += 1
+                cur = write_str_into(mut buf, cur, d.fraction_digits)
+            }
+        },
+        provider::MsgCurrency(c) => {
+            cur = write_str_into(mut buf, cur, c.currency_code)
+            buf[cur] = 32 as u8
+            cur += 1
+            if c.amount.negative {
+                buf[cur] = 45 as u8
+                cur += 1
+            }
+            cur = write_str_into(mut buf, cur, c.amount.integer_digits)
+            if c.amount.fraction_digits.len > 0 {
+                buf[cur] = 46 as u8
+                cur += 1
+                cur = write_str_into(mut buf, cur, c.amount.fraction_digits)
+            }
+        },
+        provider::MsgZonedDate(z) => {
+            cur = write_padded_u64(mut buf, cur, z.date.year as i64, 4)
+            buf[cur] = 45 as u8
+            cur += 1
+            cur = write_padded_u64(mut buf, cur, z.date.month as i64, 2)
+            buf[cur] = 45 as u8
+            cur += 1
+            cur = write_padded_u64(mut buf, cur, z.date.day as i64, 2)
+            buf[cur] = 84 as u8
+            cur += 1
+            cur = write_padded_u64(mut buf, cur, z.time.hour as i64, 2)
+            buf[cur] = 58 as u8
+            cur += 1
+            cur = write_padded_u64(mut buf, cur, z.time.minute as i64, 2)
+            buf[cur] = 32 as u8
+            cur += 1
+            cur = write_str_into(mut buf, cur, z.time_zone)
+        },
+    }
+    cur
+}
+
+fn put_byte(mut buf: Bytes, pos: i64, b: u8) -> i64 {
+    if pos >= 0 && pos < buf.len {
+        buf[pos] = b
+    }
+    pos + 1
+}
+
+fn measure_message_args(args: Slice[provider::MessageArg]) -> i64 {
+    if args.len == 0 {
+        return 0
+    }
+    let mut total = 2
+    for i in 0..args.len {
+        let arg = match core::get(args, i) {
+            Some(a) => a,
+            None => provider::MessageArg { name: "", value: provider::MsgText("") },
+        }
+        if i > 0 {
+            total += 1
+        }
+        total += arg.name.len + 1 + message_value_len(arg.value)
+    }
+    total
+}
+
+fn write_message_args(mut buf: Bytes, start_pos: i64, args: Slice[provider::MessageArg]) -> i64 {
+    if args.len == 0 {
+        return start_pos
+    }
+    let mut pos = put_byte(mut buf, start_pos, 40 as u8)
+    for i in 0..args.len {
+        let arg = match core::get(args, i) {
+            Some(a) => a,
+            None => provider::MessageArg { name: "", value: provider::MsgText("") },
+        }
+        if i > 0 {
+            pos = put_byte(mut buf, pos, 44 as u8)
+        }
+        pos = write_str_into(mut buf, pos, arg.name)
+        pos = put_byte(mut buf, pos, 61 as u8)
+        pos = write_message_value(mut buf, pos, arg.value)
+    }
+    put_byte(mut buf, pos, 41 as u8)
+}
+
+impl provider::LocaleProvider for StubProvider {
+    pub fn contract_version(self) -> provider::ContractVersion {
+        self.contract
+    }
+
+    pub fn capabilities(self) -> provider::ProviderCapabilities {
+        provider::ProviderCapabilities { contract: self.contract, kind: provider::StubProviderKind, flags: self.flags, data_version: self.data_version }
+    }
+
+    pub fn select_plural(self, locale: Str, rule: provider::PluralRuleType, operands: provider::PluralOperands) -> Result[provider::PluralCategory, provider::I18nError] {
+        let _ = check_feature(self.flags, provider::CAP_PLURALS)?
+        let _ = check_version(self.contract, operands.contract)?
+        let parsed = check_locale(self, locale)?
+        let lang = parsed.language
+        let m100 = operands.i_mod_100 as i64
+        let m10 = m100 % 10
+        match rule {
+            provider::Ordinal => {
+                if tag::eq_ignore_ascii_case(lang, "en") {
+                    if m10 == 1 && m100 != 11 {
+                        return Ok(provider::PluralOne)
+                    }
+                    if m10 == 2 && m100 != 12 {
+                        return Ok(provider::PluralTwo)
+                    }
+                    if m10 == 3 && m100 != 13 {
+                        return Ok(provider::PluralFew)
+                    }
+                    return Ok(provider::PluralOther)
+                }
+                if tag::eq_ignore_ascii_case(lang, "fr") {
+                    if !operands.i_overflows_u64 && operands.i_val == 1 && operands.v == 0 {
+                        return Ok(provider::PluralOne)
+                    }
+                    return Ok(provider::PluralOther)
+                }
+                Ok(provider::PluralOther)
+            },
+            provider::Cardinal => {
+                if tag::eq_ignore_ascii_case(lang, "ja") || tag::eq_ignore_ascii_case(lang, "zh") {
+                    return Ok(provider::PluralOther)
+                }
+                if tag::eq_ignore_ascii_case(lang, "fr") {
+                    if !operands.i_overflows_u64 && (operands.i_val == 0 || operands.i_val == 1) {
+                        return Ok(provider::PluralOne)
+                    }
+                    return Ok(provider::PluralOther)
+                }
+                if tag::eq_ignore_ascii_case(lang, "ar") {
+                    if !operands.i_overflows_u64 && operands.i_val == 0 && operands.w == 0 {
+                        return Ok(provider::PluralZero)
+                    }
+                    if !operands.i_overflows_u64 && operands.i_val == 1 && operands.w == 0 {
+                        return Ok(provider::PluralOne)
+                    }
+                    if !operands.i_overflows_u64 && operands.i_val == 2 && operands.w == 0 {
+                        return Ok(provider::PluralTwo)
+                    }
+                    if operands.w == 0 && m100 >= 3 && m100 <= 10 {
+                        return Ok(provider::PluralFew)
+                    }
+                    if operands.w == 0 && m100 >= 11 && m100 <= 99 {
+                        return Ok(provider::PluralMany)
+                    }
+                    return Ok(provider::PluralOther)
+                }
+                if tag::eq_ignore_ascii_case(lang, "pl") {
+                    if operands.v == 0 && !operands.i_overflows_u64 && operands.i_val == 1 {
+                        return Ok(provider::PluralOne)
+                    }
+                    if operands.v == 0 && m10 >= 2 && m10 <= 4 && !(m100 >= 12 && m100 <= 14) {
+                        return Ok(provider::PluralFew)
+                    }
+                    if operands.v == 0 && ((!(operands.i_val == 1 && !operands.i_overflows_u64) && (m10 == 0 || m10 == 1)) || (m10 >= 5 && m10 <= 9) || (m100 >= 12 && m100 <= 14)) {
+                        return Ok(provider::PluralMany)
+                    }
+                    return Ok(provider::PluralOther)
+                }
+                // Default English-like cardinal rule: i = 1 and v = 0.
+                if !operands.i_overflows_u64 && operands.i_val == 1 && operands.v == 0 {
+                    Ok(provider::PluralOne)
+                } else {
+                    Ok(provider::PluralOther)
+                }
+            },
+        }
+    }
+
+    pub fn format_decimal(self, mut p: @stack, locale: Str, amount: provider::DecimalAmount, options: provider::DecimalFormatOptions) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
+        let _ = check_feature(self.flags, provider::CAP_DECIMALS)?
+        let _ = check_version(self.contract, options.contract)?
+        let parsed = check_locale(self, locale)?
+        format_decimal_core(mut p, parsed.language, amount, options)
+    }
+
+    pub fn format_currency(self, mut p: @stack, locale: Str, amount: provider::CurrencyAmount, options: provider::CurrencyFormatOptions) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
+        let _ = check_feature(self.flags, provider::CAP_CURRENCY)?
+        let _ = check_version(self.contract, options.decimal.contract)?
+        if !provider::is_valid_currency_code(amount.currency_code) {
+            return Err(provider::InvalidCurrencyCode)
+        }
+        let parsed = check_locale(self, locale)?
+        let label = currency_label(amount.currency_code, options.display)
+        let suffix = suffix_currency_for(parsed.language)
+        let mut num_opts = options.decimal
+        let num_str = format_decimal_core(mut p, parsed.language, amount.amount, num_opts)?
+        let sep_len = if !suffix && label == "$" {
+            0
+        } else {
+            1
+        }
+        let total = label.len + sep_len + num_str.len
+        let mut buf = match Bytes::try_alloc(mut p, total, 0) {
+            Ok(b) => b,
+            Err(_) => return Err(provider::PoolExhausted),
+        }
+        let mut pos = 0
+        if suffix {
+            pos = write_str_into(mut buf, pos, num_str)
+            buf[pos] = 32 as u8
+            pos += 1
+            pos = write_str_into(mut buf, pos, label)
+        } else {
+            pos = write_str_into(mut buf, pos, label)
+            if sep_len == 1 {
+                buf[pos] = 32 as u8
+                pos += 1
+            }
+            pos = write_str_into(mut buf, pos, num_str)
+        }
+        match Bytes::into_str_prefix(move buf, pos) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(provider::PoolExhausted),
+        }
+    }
+
+    pub fn format_date(self, mut p: @stack, locale: Str, input: provider::ZonedDateInput, options: provider::DateFormatOptions) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
+        let _ = check_feature(self.flags, provider::CAP_DATES)?
+        let _ = check_version(self.contract, input.contract)?
+        let _ = check_version(self.contract, options.contract)?
+        let _ = check_locale(self, locale)?
+        let max_day = time::days_in_month(input.date.year, input.date.month)
+        if max_day == 0 || input.date.day == 0 || input.date.day > max_day || input.time.hour > 23 || input.time.minute > 59 || input.time.second > 59 {
+            return Err(provider::InvalidDate)
+        }
+        let _ = provider::validate_time_zone(input.time_zone)?
+        let show_date = match options.date_style {
+            provider::DateStyleNone => false,
+            _ => true,
+        }
+        let show_time = match options.time_style {
+            provider::TimeStyleNone => false,
+            _ => true,
+        }
+        let show_seconds = match options.time_style {
+            provider::TimeStyleMedium => true,
+            provider::TimeStyleLong => true,
+            provider::TimeStyleFull => true,
+            _ => false,
+        }
+        let show_tz = match options.time_zone_name {
+            provider::TzNameNone => false,
+            _ => true,
+        }
+        if show_tz {
+            let _ = check_feature(self.flags, provider::CAP_TIME_ZONES)?
+        }
+        let cal = if options.calendar.len > 0 {
+            options.calendar
+        } else {
+            input.calendar
+        }
+        let mut total = 0
+        if show_date {
+            total += 10
+        }
+        if show_time {
+            if show_date {
+                total += 1
+            }
+            total += if show_seconds {
+                8
+            } else {
+                5
+            }
+        }
+        if show_tz {
+            if total > 0 {
+                total += 1
+            }
+            total += input.time_zone.len
+        }
+        if cal.len > 0 {
+            total += 7 + cal.len
+        }
+        let mut buf = match Bytes::try_alloc(mut p, total, 0) {
+            Ok(b) => b,
+            Err(_) => return Err(provider::PoolExhausted),
+        }
+        let mut pos = 0
+        if show_date {
+            pos = write_padded_u64(mut buf, pos, input.date.year as i64, 4)
+            buf[pos] = 45 as u8
+            pos += 1
+            pos = write_padded_u64(mut buf, pos, input.date.month as i64, 2)
+            buf[pos] = 45 as u8
+            pos += 1
+            pos = write_padded_u64(mut buf, pos, input.date.day as i64, 2)
+        }
+        if show_time {
+            if show_date {
+                buf[pos] = 32 as u8
+                pos += 1
+            }
+            pos = write_padded_u64(mut buf, pos, input.time.hour as i64, 2)
+            buf[pos] = 58 as u8
+            pos += 1
+            pos = write_padded_u64(mut buf, pos, input.time.minute as i64, 2)
+            if show_seconds {
+                buf[pos] = 58 as u8
+                pos += 1
+                pos = write_padded_u64(mut buf, pos, input.time.second as i64, 2)
+            }
+        }
+        if show_tz {
+            if pos > 0 {
+                buf[pos] = 32 as u8
+                pos += 1
+            }
+            pos = write_str_into(mut buf, pos, input.time_zone)
+        }
+        if cal.len > 0 {
+            pos = write_str_into(mut buf, pos, "[u-ca=")
+            pos = write_str_into(mut buf, pos, cal)
+            buf[pos] = 93 as u8
+            pos += 1
+        }
+        match Bytes::into_str_prefix(move buf, pos) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(provider::PoolExhausted),
+        }
+    }
+
+    pub fn compare_strings(self, locale: Str, left: Str, right: Str, options: provider::CollationOptions) -> Result[slice::Ordering, provider::I18nError] {
+        let _ = check_feature(self.flags, provider::CAP_COLLATION)?
+        let _ = check_version(self.contract, options.contract)?
+        let _ = check_locale(self, locale)?
+        let primary = compare_stub_primary(left, right, options)
+        if primary != 0 {
+            return Ok(slice::ordering_from_i64(primary))
+        }
+        let check_case = match options.strength {
+            provider::StrengthPrimary => false,
+            provider::StrengthSecondary => false,
+            _ => true,
+        }
+        if check_case {
+            return Ok(slice::ordering_from_i64(compare_case_tiebreak(left, right, options.case_first)))
+        }
+        Ok(slice::Equal)
+    }
+
+    pub fn select_message(self, mut p: @stack, request: provider::MessageRequest, args: Slice[provider::MessageArg]) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
+        let _ = check_feature(self.flags, provider::CAP_MESSAGES)?
+        let _ = check_version(self.contract, request.contract)?
+        let _ = check_locale(self, request.locale)?
+        if request.catalog_id.len == 0 || request.message_id.len == 0 || request.message_id == "__missing__" {
+            return Err(provider::MissingData)
+        }
+        let cat_name = provider::plural_category_name(request.plural_category)
+        let mut total = request.catalog_id.len + 1 + request.message_id.len + measure_message_args(args)
+        if request.has_plural {
+            total += 2 + cat_name.len
+        }
+        let mut buf = match Bytes::try_alloc(mut p, total, 0) {
+            Ok(b) => b,
+            Err(_) => return Err(provider::PoolExhausted),
+        }
+        let mut pos = 0
+        pos = write_str_into(mut buf, pos, request.catalog_id)
+        pos = put_byte(mut buf, pos, 58 as u8)
+        pos = write_str_into(mut buf, pos, request.message_id)
+        if request.has_plural {
+            pos = put_byte(mut buf, pos, 91 as u8)
+            pos = write_str_into(mut buf, pos, cat_name)
+            pos = put_byte(mut buf, pos, 93 as u8)
+        }
+        pos = write_message_args(mut buf, pos, args)
+        match Bytes::into_str_prefix(move buf, pos) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(provider::PoolExhausted),
+        }
+    }
+}
+
+impl provider::LocaleProvider for DisabledProvider {
+    pub fn contract_version(self) -> provider::ContractVersion {
+        provider::current_contract_version()
+    }
+
+    pub fn capabilities(self) -> provider::ProviderCapabilities {
+        provider::ProviderCapabilities { contract: provider::current_contract_version(), kind: provider::NoProvider, flags: provider::CAP_NONE, data_version: self.data_version }
+    }
+
+    pub fn select_plural(self, locale: Str, rule: provider::PluralRuleType, operands: provider::PluralOperands) -> Result[provider::PluralCategory, provider::I18nError] {
+        Err(provider::UnsupportedFeature)
+    }
+
+    pub fn format_decimal(self, mut p: @stack, locale: Str, amount: provider::DecimalAmount, options: provider::DecimalFormatOptions) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
+        Err(provider::UnsupportedFeature)
+    }
+
+    pub fn format_currency(self, mut p: @stack, locale: Str, amount: provider::CurrencyAmount, options: provider::CurrencyFormatOptions) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
+        Err(provider::UnsupportedFeature)
+    }
+
+    pub fn format_date(self, mut p: @stack, locale: Str, input: provider::ZonedDateInput, options: provider::DateFormatOptions) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
+        Err(provider::UnsupportedFeature)
+    }
+
+    pub fn compare_strings(self, locale: Str, left: Str, right: Str, options: provider::CollationOptions) -> Result[slice::Ordering, provider::I18nError] {
+        Err(provider::UnsupportedFeature)
+    }
+
+    pub fn select_message(self, mut p: @stack, request: provider::MessageRequest, args: Slice[provider::MessageArg]) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
+        Err(provider::UnsupportedFeature)
+    }
+}
