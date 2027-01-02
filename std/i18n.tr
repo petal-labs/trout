@@ -1,0 +1,711 @@
+// Portable internationalization foundation (`std::i18n`, contract v1.0).
+//
+// Exports:
+// - Bounded BCP 47 (RFC 5646) parsing, syntactic canonicalization, and pinned
+//   IANA Language Subtag Registry alias resolution (`std::i18n::tag`).
+// - RFC 4647 §3.4 locale lookup, explicit unsupported-locale and extension
+//   policies, writing direction, explicit time zones, catalog inheritance
+//   separation, and `LocaleContext` (`std::i18n::lookup`).
+// - Versioned typed inputs and the shared `LocaleProvider` contract for
+//   portable (#292) and opt-in native (#294) implementations (`std::i18n::provider`).
+// - Deterministic offline `StubProvider` and `DisabledProvider` (`std::i18n::stub`).
+pub use std::i18n::tag::{
+    AliasStatus,
+    CanonicalTag,
+    ExtensionView,
+    LocaleTag,
+    MAX_EXTENSIONS,
+    MAX_EXTENSION_KEYS,
+    MAX_EXTLANGS,
+    MAX_PRIVATE_USE,
+    MAX_SUBTAGS,
+    MAX_TAG_BYTES,
+    MAX_VARIANTS,
+    ParseLimits,
+    TagError,
+    TagForm,
+    bcp47_rfc,
+    canonicalize,
+    canonicalize_with_limits,
+    cmp_ignore_ascii_case,
+    default_parse_limits,
+    eq_ignore_ascii_case,
+    format_syntactic,
+    iana_registry_date,
+    parse as parse_tag,
+    parse_with_limits as parse_tag_with_limits,
+}
+
+pub use std::i18n::provider::{
+    AlternateHandling,
+    CAP_CASE_MAPPING,
+    CAP_COLLATION,
+    CAP_CURRENCY,
+    CAP_DATES,
+    CAP_DECIMALS,
+    CAP_MESSAGES,
+    CAP_NONE,
+    CAP_NORMALIZATION,
+    CAP_PLURALS,
+    CAP_STUB_DEFAULT,
+    CAP_TIME_ZONES,
+    CONTRACT_MAJOR,
+    CONTRACT_MINOR,
+    CaseFirst,
+    CollationOptions,
+    CollationStrength,
+    ContractVersion,
+    CurrencyAmount,
+    CurrencyDisplay,
+    CurrencyFormatOptions,
+    DateFormatOptions,
+    DateStyle,
+    DecimalAmount,
+    DecimalFormatOptions,
+    GroupingStrategy,
+    HourCycle,
+    I18nError,
+    LocaleProvider,
+    MAX_DECIMAL_DIGITS,
+    MAX_TIME_ZONE_BYTES,
+    MessageArg,
+    MessageRequest,
+    MessageValue,
+    PluralCategory,
+    PluralOperands,
+    PluralRuleType,
+    ProviderCapabilities,
+    ProviderKind,
+    RoundingMode,
+    SignDisplay,
+    TimeStyle,
+    TimeZoneNameStyle,
+    ZonedDateInput,
+    contract_schema_id,
+    currency_amount,
+    current_contract_version,
+    decimal_from_i64,
+    decimal_from_scaled_i64,
+    default_collation_options,
+    default_currency_options,
+    default_date_options,
+    default_decimal_options,
+    is_contract_compatible,
+    is_valid_currency_code,
+    message_request,
+    message_request_plural,
+    no_provider_capabilities,
+    parse_decimal,
+    parse_plural_operands,
+    plural_category_name,
+    plural_operands_from_decimal,
+    plural_operands_from_i64,
+    validate_time_zone,
+    zoned_date,
+    zoned_date_with_offset,
+}
+
+pub use std::i18n::lookup::{
+    AliasPolicy,
+    CatalogParent,
+    ExtensionOutcome,
+    ExtensionPolicy,
+    FallbackReason,
+    InheritanceStopReason,
+    LocaleContext,
+    LookupConfig,
+    TextDirection,
+    UnsupportedLocalePolicy,
+    catalog_parent,
+    default_lookup_config,
+    has_dangling_singleton,
+    infer_direction,
+    lookup_locale,
+    lookup_locale_with_zone,
+    resolve_with_provider,
+    strip_extensions_view,
+    truncate_tag_once,
+}
+
+pub use std::i18n::stub::{
+    DisabledProvider,
+    StubProvider,
+    disabled_provider,
+    stub_provider,
+    stub_provider_for_locales,
+    stub_provider_with_contract,
+    stub_provider_with_flags,
+}
+
+use std::slice
+
+use std::time
+
+fn expect_tag_err(res: Result[LocaleTag, TagError], want_code: i64) -> bool {
+    match res {
+        Ok(_) => false,
+        Err(e) => {
+            let code = match e {
+                std::i18n::tag::EmptyTag => 1,
+                std::i18n::tag::InvalidCharacter => 2,
+                std::i18n::tag::InvalidSubtag => 3,
+                std::i18n::tag::DanglingSingleton => 4,
+                std::i18n::tag::DuplicateVariant => 5,
+                std::i18n::tag::DuplicateSingleton => 6,
+                std::i18n::tag::DuplicateExtensionKey => 7,
+                std::i18n::tag::CapacityExceeded => 8,
+                std::i18n::tag::TagPoolFull => 9,
+            }
+            code == want_code
+        },
+    }
+}
+
+fn expect_i18n_err(res: Result[LocaleContext, I18nError], want_code: i64) -> bool {
+    match res {
+        Ok(_) => false,
+        Err(e) => {
+            let code = match e {
+                std::i18n::provider::MalformedTag(_) => 1,
+                std::i18n::provider::InvalidTimeZone => 2,
+                std::i18n::provider::InvalidDecimal => 3,
+                std::i18n::provider::InvalidCurrencyCode => 4,
+                std::i18n::provider::InvalidDate => 5,
+                std::i18n::provider::InvalidInput => 6,
+                std::i18n::provider::UnsupportedLocale => 7,
+                std::i18n::provider::UnsupportedExtension => 8,
+                std::i18n::provider::UnsupportedFeature => 9,
+                std::i18n::provider::MissingData => 10,
+                std::i18n::provider::IncompatibleContractVersion => 11,
+                std::i18n::provider::PoolExhausted => 12,
+                std::i18n::provider::BufferTooSmall => 13,
+            }
+            code == want_code
+        },
+    }
+}
+
+fn render_consumer_card[P: LocaleProvider](provider_impl: P, mut p: @stack, ctx: LocaleContext, count_text: Str, price_text: Str, currency: Str, when: ZonedDateInput) -> Result[Str, I18nError] @p ! Alloc(p) {
+    let ops = parse_plural_operands(count_text)?
+    let cat = provider_impl.select_plural(ctx.resolved, std::i18n::provider::Cardinal, ops)?
+    let dec_amt = parse_decimal(price_text)?
+    let money = currency_amount(dec_amt, currency)?
+    let _formatted_money = provider_impl.format_currency(mut p, ctx.resolved, money, default_currency_options())?
+    let _formatted_date = provider_impl.format_date(mut p, ctx.resolved, when, default_date_options())?
+    let msg_req = message_request_plural("shop", "cart_summary", ctx.resolved, cat)
+    let args: Slice[MessageArg] = [MessageArg { name: "price", value: std::i18n::provider::MsgCurrency(money) }, MessageArg { name: "date", value: std::i18n::provider::MsgZonedDate(when) }]
+    provider_impl.select_message(mut p, msg_req, args)
+}
+
+@test
+fn bcp47_parse_canonicalize_and_aliases() {
+    pool p = StackPool::fixed(8192)
+    // Core valid tags: script, region, variant, Unicode/transformed extensions, private use.
+    let cases: Slice[(Str, Str, Str)] = [
+        ("zh-hant-tw", "zh-Hant-TW", "zh-Hant-TW"),
+        ("sr-latn", "sr-Latn", "sr-Latn"),
+        ("sr-latn-rs", "sr-Latn-RS", "sr-Latn-RS"),
+        ("EN-us-U-nu-LATN", "en-US-u-nu-latn", "en-US-u-nu-latn"),
+        ("en-US-u-nu-latn-ca-gregory", "en-US-u-ca-gregory-nu-latn", "en-US-u-ca-gregory-nu-latn"),
+        ("en-US-u-battr-aattr-nu-latn", "en-US-u-aattr-battr-nu-latn", "en-US-u-aattr-battr-nu-latn"),
+        ("en-US-z-zz-a-aa", "en-US-a-aa-z-zz", "en-US-a-aa-z-zz"),
+        ("en-t-en-m0-ungegn-d0-ascii", "en-t-en-d0-ascii-m0-ungegn", "en-t-en-d0-ascii-m0-ungegn"),
+        ("de-ch-1901", "de-CH-1901", "de-CH-1901"),
+        ("x-CUSTOM-1-a", "x-custom-1-a", "x-custom-1-a"),
+        ("en-US-x-Twain-1", "en-US-x-twain-1", "en-US-x-twain-1"),
+        ("es-419", "es-419", "es-419"),
+        // Pinned IANA aliases distinguish syntactic form from canonical replacement.
+        ("iw-il", "iw-IL", "he-IL"),
+        ("in-id", "in-ID", "id-ID"),
+        ("de-dd", "de-DD", "de-DE"),
+        ("zh-cmn-hans-cn", "zh-cmn-Hans-CN", "cmn-Hans-CN"),
+        ("en-gb-oed", "en-GB-oed", "en-GB-oxendict"),
+        ("I-KLINGON", "i-klingon", "tlh"),
+        ("no-bok", "no-bok", "nb"),
+        ("zh-guoyu", "zh-guoyu", "cmn"),
+        ("zh-min-nan", "zh-min-nan", "nan"),
+        ("sgn-be-fr", "sgn-BE-FR", "sfb"),
+        ("ja-latn-heploc", "ja-Latn-heploc", "ja-Latn-alalc97"),
+        // Non-replaced grandfathered tags preserve syntactic spelling.
+        ("i-default", "i-default", "i-default"),
+        ("i-enochian", "i-enochian", "i-enochian"),
+        ("zh-min", "zh-min", "zh-min"),
+    ]
+    for i in 0..cases.len {
+        let (input, want_syn, want_canon) = match core::get(cases, i) {
+            Some(r) => r,
+            None => ("", "", ""),
+        }
+        let c = match canonicalize(mut p, input) {
+            Ok(v) => v,
+            Err(_) => {
+                assert(false)
+                return
+            },
+        }
+        assert_eq(c.syntactic, want_syn)
+        assert_eq(c.canonical, want_canon)
+    }
+    // Inspect parsed subtags and Unicode extension keywords.
+    let u_tag = match parse_tag("en-US-u-ca-islamic-civil-nu-latn-kn-x-app-1") {
+        Ok(t) => t,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(u_tag.language, "en")
+    assert_eq(u_tag.region, "US")
+    assert(u_tag.has_extensions())
+    assert(u_tag.has_private_use())
+    assert_eq(match u_tag.unicode_keyword("nu") {
+        Some(v) => v,
+        None => "",
+    }, "latn")
+    assert_eq(match u_tag.unicode_keyword("ca") {
+        Some(v) => v,
+        None => "",
+    }, "islamic-civil")
+    assert(match u_tag.unicode_keyword("kn") {
+        Some(v) => v == "",
+        None => false,
+    })
+    assert_eq(match u_tag.private_use_at(0) {
+        Some(v) => v,
+        None => "",
+    }, "app")
+    assert_eq(match u_tag.private_use_at(1) {
+        Some(v) => v,
+        None => "",
+    }, "1")
+}
+
+@test
+fn bcp47_invalid_subtags_duplicates_and_exact_capacity_boundaries() {
+    // Empty and invalid characters.
+    assert(expect_tag_err(parse_tag(""), 1))
+    assert(expect_tag_err(parse_tag("en_US"), 2))
+    assert(expect_tag_err(parse_tag("en US"), 2))
+    assert(expect_tag_err(parse_tag("en-US!"), 2))
+    // Invalid subtags.
+    assert(expect_tag_err(parse_tag("-en"), 3))
+    assert(expect_tag_err(parse_tag("en-"), 3))
+    assert(expect_tag_err(parse_tag("en--US"), 3))
+    assert(expect_tag_err(parse_tag("e"), 3))
+    assert(expect_tag_err(parse_tag("123"), 3))
+    assert(expect_tag_err(parse_tag("en-123456789"), 3))
+    assert(expect_tag_err(parse_tag("en-Latn-Cyrl"), 3))
+    assert(expect_tag_err(parse_tag("en-u-00-latn"), 3))
+    assert(expect_tag_err(parse_tag("en-t-m0"), 3))
+    // Dangling singletons.
+    assert(expect_tag_err(parse_tag("x"), 4))
+    assert(expect_tag_err(parse_tag("en-x"), 4))
+    assert(expect_tag_err(parse_tag("en-u"), 4))
+    assert(expect_tag_err(parse_tag("en-u-a-bb"), 4))
+    assert(expect_tag_err(parse_tag("en-US-u-nu-1"), 4))
+    // Duplicate variants, singletons, and extension keys.
+    assert(expect_tag_err(parse_tag("en-US-nedis-nedis"), 5))
+    assert(expect_tag_err(parse_tag("en-US-nedis-NEDIS"), 5))
+    assert(expect_tag_err(parse_tag("en-US-a-bb-A-cc"), 6))
+    assert(expect_tag_err(parse_tag("en-US-u-nu-latn-u-ca-gregory"), 6))
+    assert(expect_tag_err(parse_tag("en-US-u-nu-latn-nu-arab"), 7))
+    assert(expect_tag_err(parse_tag("en-US-u-nu-latn-NU-latn"), 7))
+    assert(expect_tag_err(parse_tag("en-US-u-attr-ATTR-nu-latn"), 7))
+    assert(expect_tag_err(parse_tag("en-t-m0-ungegn-M0-bgn"), 7))
+    // Exact byte capacity boundary: 128 bytes accepted, 129 bytes rejected.
+    // "en" (2) + 14 * "-abcdefg" (112) + "-abcdefgh" (9) + "-abcd" (5) = 128 bytes.
+    let exact_128 = "en-x-1234567-1234567-1234567-1234567-1234567-1234567-1234567-1234567-1234567-1234567-1234567-1234567-1234567-1234567-12345678-12"
+    let over_129 = "en-x-1234567-1234567-1234567-1234567-1234567-1234567-1234567-1234567-1234567-1234567-1234567-1234567-1234567-1234567-12345678-123"
+    assert_eq(exact_128.len, MAX_TAG_BYTES)
+    assert_eq(over_129.len, MAX_TAG_BYTES + 1)
+    assert(match parse_tag(exact_128) {
+        Ok(_) => true,
+        Err(_) => false,
+    })
+    assert(expect_tag_err(parse_tag(over_129), 8))
+    // Exact custom subtag, variant, extension, and private-use capacity boundaries.
+    let mut lim = default_parse_limits()
+    lim.max_variants = 2
+    lim.max_extensions = 2
+    lim.max_extension_keys = 2
+    lim.max_private_use = 2
+    assert(match parse_tag_with_limits("en-US-1901-1996", lim) {
+        Ok(_) => true,
+        Err(_) => false,
+    })
+    assert(expect_tag_err(parse_tag_with_limits("en-US-1901-1996-nedis", lim), 8))
+    assert(match parse_tag_with_limits("en-a-aa-b-bb", lim) {
+        Ok(_) => true,
+        Err(_) => false,
+    })
+    assert(expect_tag_err(parse_tag_with_limits("en-a-aa-b-bb-c-cc", lim), 8))
+    assert(match parse_tag_with_limits("en-u-ca-gregory-nu-latn", lim) {
+        Ok(_) => true,
+        Err(_) => false,
+    })
+    assert(expect_tag_err(parse_tag_with_limits("en-u-ca-gregory-nu-latn-hc-h23", lim), 8))
+    assert(match parse_tag_with_limits("x-one-two", lim) {
+        Ok(_) => true,
+        Err(_) => false,
+    })
+    assert(expect_tag_err(parse_tag_with_limits("x-one-two-three", lim), 8))
+    // Pool exhaustion boundary: tiny pool returns TagPoolFull.
+    pool tiny = StackPool::fixed(4)
+    assert(match canonicalize(mut tiny, "en-US-u-nu-latn") {
+        Err(std::i18n::tag::TagPoolFull) => true,
+        _ => false,
+    })
+}
+
+@test
+fn rfc4647_lookup_truncation_no_dangling_singleton_and_policies() {
+    // Verify step-by-step RFC 4647 truncation never emits a dangling singleton.
+    let chains: Slice[Str] = ["zh-Hant-TW", "sr-Latn-RS", "en-US-u-nu-latn", "en-US-x-private", "x-private-1", "en-a-b1-c-d1"]
+    for i in 0..chains.len {
+        let mut cur = match core::get(chains, i) {
+            Some(s) => s,
+            None => "",
+        }
+        let mut steps = 0
+        while steps < 16 {
+            match truncate_tag_once(cur) {
+                Some(next) => {
+                    assert(!has_dangling_singleton(next))
+                    cur = next
+                    steps += 1
+                },
+                None => {
+                    steps = 16
+                },
+            }
+        }
+    }
+    assert_eq(match truncate_tag_once("en-US-u-nu-latn") {
+        Some(v) => v,
+        None => "",
+    }, "en-US-u-nu")
+    assert_eq(match truncate_tag_once("en-US-u-nu") {
+        Some(v) => v,
+        None => "",
+    }, "en-US")
+    assert_eq(match truncate_tag_once("en-US-x-private") {
+        Some(v) => v,
+        None => "",
+    }, "en-US")
+    assert_eq(match truncate_tag_once("x-private-1") {
+        Some(v) => v,
+        None => "",
+    }, "x-private")
+    assert(match truncate_tag_once("x-private") {
+        None => true,
+        Some(_) => false,
+    })
+    // Tag truncation vs CLDR catalog inheritance separation.
+    let p_zh_tw = catalog_parent("zh-Hant-TW")
+    assert_eq(p_zh_tw.parent, "zh-Hant")
+    let p_zh_hant = catalog_parent("zh-Hant")
+    assert_eq(p_zh_hant.parent, "")
+    assert(match p_zh_hant.reason {
+        std::i18n::lookup::InheritanceScriptBoundary => true,
+        _ => false,
+    })
+    let p_sr_latn = catalog_parent("sr-Latn")
+    assert_eq(p_sr_latn.parent, "")
+    assert(match p_sr_latn.reason {
+        std::i18n::lookup::InheritanceScriptBoundary => true,
+        _ => false,
+    })
+    // Lookup table tests.
+    pool p = StackPool::fixed(8192)
+    let supported: Slice[Str] = ["en-US", "zh-Hant", "sr-Latn", "he-IL", "ar-EG", "ja-JP"]
+    let cfg = default_lookup_config("en-US")
+    // zh-Hant-TW falls back to zh-Hant in 1 truncation step.
+    let ctx_zh = match lookup_locale(mut p, "zh-Hant-TW", supported, cfg) {
+        Ok(c) => c,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(ctx_zh.requested, "zh-Hant-TW")
+    assert_eq(ctx_zh.resolved, "zh-Hant")
+    assert_eq(ctx_zh.truncation_steps, 1)
+    assert(match ctx_zh.fallback_reason {
+        std::i18n::lookup::FallbackTagTruncation => true,
+        _ => false,
+    })
+    // sr-Latn exact match.
+    let ctx_sr = match lookup_locale(mut p, "sr-latn", supported, cfg) {
+        Ok(c) => c,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(ctx_sr.resolved, "sr-Latn")
+    assert(match ctx_sr.fallback_reason {
+        std::i18n::lookup::FallbackExactMatch => true,
+        _ => false,
+    })
+    // iw-IL matches he-IL via IANA alias and infers RTL direction.
+    let ctx_he = match lookup_locale(mut p, "iw-IL", supported, cfg) {
+        Ok(c) => c,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(ctx_he.resolved, "he-IL")
+    assert(match ctx_he.fallback_reason {
+        std::i18n::lookup::FallbackAliasMatch => true,
+        _ => false,
+    })
+    assert(match ctx_he.direction {
+        std::i18n::lookup::DirRtl => true,
+        _ => false,
+    })
+    // Extension policies on en-US-u-nu-latn.
+    let ctx_strip = match lookup_locale(mut p, "en-US-u-nu-latn", supported, cfg) {
+        Ok(c) => c,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(ctx_strip.resolved, "en-US")
+    assert(match ctx_strip.extension_outcome {
+        std::i18n::lookup::ExtStripped => true,
+        _ => false,
+    })
+    assert_eq(ctx_strip.numbering_system, "")
+    let mut cfg_preserve = default_lookup_config("en-US")
+    cfg_preserve.extensions = std::i18n::lookup::ExtensionsPreserveRequested
+    let ctx_pres = match lookup_locale(mut p, "en-US-u-nu-latn", supported, cfg_preserve) {
+        Ok(c) => c,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match ctx_pres.extension_outcome {
+        std::i18n::lookup::ExtPreservedUnverified => true,
+        _ => false,
+    })
+    assert_eq(ctx_pres.numbering_system, "latn")
+    let mut cfg_reject_ext = default_lookup_config("en-US")
+    cfg_reject_ext.extensions = std::i18n::lookup::ExtensionsRejectUnsupported
+    assert(expect_i18n_err(lookup_locale(mut p, "en-US-u-nu-latn", supported, cfg_reject_ext), 8))
+    // Unsupported locale policies: UseDefault vs Reject.
+    let ctx_def = match lookup_locale(mut p, "xx-Zzzz-ZZ", supported, cfg) {
+        Ok(c) => c,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(ctx_def.resolved, "en-US")
+    assert(match ctx_def.fallback_reason {
+        std::i18n::lookup::FallbackDefault => true,
+        _ => false,
+    })
+    let mut cfg_reject_loc = default_lookup_config("en-US")
+    cfg_reject_loc.unsupported_locale = std::i18n::lookup::LocaleReject
+    assert(expect_i18n_err(lookup_locale(mut p, "xx-Zzzz-ZZ", supported, cfg_reject_loc), 7))
+    assert(expect_i18n_err(lookup_locale_with_zone(mut p, "en-US", "../etc/passwd", supported, cfg), 2))
+}
+
+@test
+fn stub_and_disabled_providers_exercise_full_contract() {
+    pool p = StackPool::fixed(8192)
+    let stub = stub_provider()
+    let disabled = disabled_provider()
+    let supported: Slice[Str] = ["en-US", "fr-FR", "ar-EG", "pl-PL", "ja-JP"]
+    let cfg = default_lookup_config("en-US")
+    // Plural operands preserve exact integers > 2^53 and visible trailing zeros.
+    let big_ops = match parse_plural_operands("9007199254740993") {
+        Ok(o) => o,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(big_ops.i_val as i64, 9007199254740993)
+    assert_eq(big_ops.i_mod_100 as i64, 93)
+    let frac_ops = match parse_plural_operands("1.20") {
+        Ok(o) => o,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(frac_ops.v as i64, 2)
+    assert_eq(frac_ops.w as i64, 1)
+    assert_eq(frac_ops.f as i64, 20)
+    assert_eq(frac_ops.t as i64, 2)
+    // Arabic 6-category cardinal rules and Polish cardinal + visible fraction.
+    assert(match stub.select_plural("ar-EG", std::i18n::provider::Cardinal, plural_operands_from_i64(0)) {
+        Ok(std::i18n::provider::PluralZero) => true,
+        _ => false,
+    })
+    assert(match stub.select_plural("ar-EG", std::i18n::provider::Cardinal, plural_operands_from_i64(2)) {
+        Ok(std::i18n::provider::PluralTwo) => true,
+        _ => false,
+    })
+    assert(match stub.select_plural("ar-EG", std::i18n::provider::Cardinal, plural_operands_from_i64(5)) {
+        Ok(std::i18n::provider::PluralFew) => true,
+        _ => false,
+    })
+    assert(match stub.select_plural("ar-EG", std::i18n::provider::Cardinal, plural_operands_from_i64(15)) {
+        Ok(std::i18n::provider::PluralMany) => true,
+        _ => false,
+    })
+    assert(match stub.select_plural("pl-PL", std::i18n::provider::Cardinal, plural_operands_from_i64(2)) {
+        Ok(std::i18n::provider::PluralFew) => true,
+        _ => false,
+    })
+    assert(match stub.select_plural("pl-PL", std::i18n::provider::Cardinal, plural_operands_from_i64(5)) {
+        Ok(std::i18n::provider::PluralMany) => true,
+        _ => false,
+    })
+    let one_point_zero = match parse_plural_operands("1.0") {
+        Ok(o) => o,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match stub.select_plural("en-US", std::i18n::provider::Cardinal, one_point_zero) {
+        Ok(std::i18n::provider::PluralOther) => true,
+        _ => false,
+    })
+    assert(match stub.select_plural("pl-PL", std::i18n::provider::Cardinal, one_point_zero) {
+        Ok(std::i18n::provider::PluralOther) => true,
+        _ => false,
+    })
+    // Decimal, currency, zoned date, collation, and message selection.
+    let big_dec = match decimal_from_i64(mut p, 9007199254740993) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(match stub.format_decimal(mut p, "en-US", big_dec, default_decimal_options()) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "9,007,199,254,740,993")
+    let fr_amt = match decimal_from_scaled_i64(mut p, 123450, 2) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let fr_cur = match currency_amount(fr_amt, "EUR") {
+        Ok(c) => c,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(match stub.format_currency(mut p, "fr-FR", fr_cur, default_currency_options()) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "1 234,50 EUR")
+    let mut num_col = default_collation_options()
+    num_col.numeric = true
+    assert(match stub.compare_strings("en-US", "file2", "file10", num_col) {
+        Ok(slice::Less) => true,
+        _ => false,
+    })
+    // Generic consumer works unchanged across StubProvider and DisabledProvider.
+    let ctx_en = match resolve_with_provider[StubProvider](mut p, stub, "en-US", "America/New_York", supported, cfg) {
+        Ok(c) => c,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let d = time::Date { year: 2027, month: 1, day: 2 }
+    let tod = time::TimeOfDay { hour: 15, minute: 4, second: 5, nanos: 0 }
+    let zd = match zoned_date(d, tod, ctx_en.time_zone, "gregory") {
+        Ok(z) => z,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let card = match render_consumer_card[StubProvider](stub, mut p, ctx_en, "1", "19.95", "USD", zd) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(card, "shop:cart_summary[one](price=USD 19.95,date=2027-01-02T15:04 America/New_York)")
+    assert(match render_consumer_card[DisabledProvider](disabled, mut p, ctx_en, "1", "19.95", "USD", zd) {
+        Err(std::i18n::provider::UnsupportedFeature) => true,
+        _ => false,
+    })
+    // Missing-data and incompatible-version checks.
+    let missing_req = message_request("shop", "__missing__", "en-US")
+    let no_args: Slice[MessageArg] = []
+    assert(match stub.select_message(mut p, missing_req, no_args) {
+        Err(std::i18n::provider::MissingData) => true,
+        _ => false,
+    })
+    let future_stub = stub_provider_with_contract(ContractVersion { major: 2, minor: 0 }, CAP_STUB_DEFAULT, "stub-2.0")
+    assert(match resolve_with_provider[StubProvider](mut p, future_stub, "en-US", "UTC", supported, cfg) {
+        Err(std::i18n::provider::IncompatibleContractVersion) => true,
+        _ => false,
+    })
+}
+
+fn resolve_request_code(req_locale: Str, req_tz: Str, count: i64) -> Result[i64, i64] ! Async {
+    pool local_pool = StackPool::fixed(4096)
+    let supported: Slice[Str] = ["en-US", "ar-EG", "ja-JP"]
+    let stub = stub_provider()
+    let cfg = default_lookup_config("en-US")
+    let ctx = match resolve_with_provider[StubProvider](mut local_pool, stub, req_locale, req_tz, supported, cfg) {
+        Ok(c) => c,
+        Err(_) => return Err(-1),
+    }
+    let dir_code = match ctx.direction {
+        std::i18n::lookup::DirRtl => 100,
+        std::i18n::lookup::DirLtr => 200,
+    }
+    let tz_code = if ctx.time_zone == "Africa/Cairo" {
+        10
+    } else if ctx.time_zone == "Asia/Tokyo" {
+        20
+    } else {
+        0
+    }
+    let plural_code = match stub.select_plural(ctx.resolved, std::i18n::provider::Cardinal, plural_operands_from_i64(count)) {
+        Ok(std::i18n::provider::PluralTwo) => 2,
+        Ok(std::i18n::provider::PluralOther) => 6,
+        _ => 0,
+    }
+    Ok(dir_code + tz_code + plural_code)
+}
+
+@sim_test
+fn concurrent_requests_choose_distinct_locales_and_zones() ! Async {
+    let mut tasks = TaskPool::fixed(4)
+    let res = async scope(mut tasks) |s| {
+        let left = s.spawn(resolve_request_code("ar-EG", "Africa/Cairo", 2))
+        let right = s.spawn(resolve_request_code("ja-JP", "Asia/Tokyo", 2))
+        s.try_join(left, right).await
+    }
+    let (ar_code, ja_code) = match res {
+        Ok(pair) => pair,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    // Arabic request: DirRtl (100) + Africa/Cairo (10) + PluralTwo (2) = 112.
+    assert_eq(ar_code, 112)
+    // Japanese request: DirLtr (200) + Asia/Tokyo (20) + PluralOther (6) = 226.
+    assert_eq(ja_code, 226)
+}

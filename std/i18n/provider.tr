@@ -1,0 +1,792 @@
+// Versioned shared internationalization provider contract for #292 and #294.
+//
+// Design invariants:
+// - Pure typed inputs with explicit contract versioning (`ContractVersion`).
+// - Exact decimal digits and visible fraction counts preserved for plurals and
+//   currency formatting (including integers > 2^53 across Wasm boundaries).
+// - Caller-owned pool lifetimes (`@p ! Alloc(p)`) on every allocating method;
+//   zero ambient effects or hidden global state.
+// - Explicit capability flags and deterministic `UnsupportedFeature` /
+//   `MissingData` / `UnsupportedLocale` / `PoolExhausted` error reporting.
+use std::i18n::tag
+
+use std::slice
+
+use std::time
+
+/// Current major version of the shared Trout i18n provider contract.
+pub const CONTRACT_MAJOR: u16 = 1
+
+/// Current minor version of the shared Trout i18n provider contract.
+pub const CONTRACT_MINOR: u16 = 0
+
+/// Maximum significant decimal digits accepted by `parse_decimal`.
+pub const MAX_DECIMAL_DIGITS: i64 = 64
+
+/// Maximum length in ASCII bytes of an explicit IANA time zone identifier.
+pub const MAX_TIME_ZONE_BYTES: i64 = 64
+
+/// Capability flag: no provider services enabled.
+pub const CAP_NONE: u32 = 0
+
+/// Capability flag: message selection (`select_message`).
+pub const CAP_MESSAGES: u32 = 1
+
+/// Capability flag: plural category selection (`select_plural`).
+pub const CAP_PLURALS: u32 = 2
+
+/// Capability flag: decimal number formatting (`format_decimal`).
+pub const CAP_DECIMALS: u32 = 4
+
+/// Capability flag: currency formatting (`format_currency`).
+pub const CAP_CURRENCY: u32 = 8
+
+/// Capability flag: localized date/time formatting (`format_date`).
+pub const CAP_DATES: u32 = 16
+
+/// Capability flag: explicit time zone support.
+pub const CAP_TIME_ZONES: u32 = 32
+
+/// Capability flag: locale-sensitive string collation (`compare_strings`).
+pub const CAP_COLLATION: u32 = 64
+
+/// Capability flag: locale-sensitive case mapping.
+pub const CAP_CASE_MAPPING: u32 = 128
+
+/// Capability flag: explicit Unicode normalization.
+pub const CAP_NORMALIZATION: u32 = 256
+
+/// Default capability bitmask implemented by the offline `StubProvider`.
+pub const CAP_STUB_DEFAULT: u32 = 127
+
+/// Stable schema identifier for the versioned i18n provider contract.
+pub fn contract_schema_id() -> Str {
+    "trout.i18n.contract.v1"
+}
+
+/// Semantic contract version shared between callers, host adapters (#299),
+/// catalog runtimes (#298), and opt-in native providers (#294 / #301).
+pub struct ContractVersion {
+    pub major: u16,
+    pub minor: u16,
+}
+
+/// Returns the contract version implemented by this toolchain.
+pub fn current_contract_version() -> ContractVersion {
+    ContractVersion { major: CONTRACT_MAJOR, minor: CONTRACT_MINOR }
+}
+
+/// Returns true when `actual` satisfies `required` (matching major version and
+/// `actual.minor >= required.minor`).
+pub fn is_contract_compatible(required: ContractVersion, actual: ContractVersion) -> bool {
+    required.major == actual.major && actual.minor >= required.minor
+}
+
+/// Origin of a provider implementation.
+pub enum ProviderKind {
+    NoProvider,
+    StubProviderKind,
+    HostIntlProvider,
+    NativeProvider,
+}
+
+/// Explicit capability and data-provenance descriptor exposed by every provider
+/// and attached to every resolved `LocaleContext`.
+pub struct ProviderCapabilities {
+    pub contract: ContractVersion,
+    pub kind: ProviderKind,
+    pub flags: u32,
+    pub data_version: Str,
+}
+
+/// Capabilities descriptor used when running parser/lookup without a provider.
+pub fn no_provider_capabilities() -> ProviderCapabilities {
+    ProviderCapabilities { contract: current_contract_version(), kind: NoProvider, flags: CAP_NONE, data_version: "none" }
+}
+
+impl ProviderCapabilities {
+    pub fn has(self, flag: u32) -> bool {
+        (self.flags & flag) == flag
+    }
+
+    pub fn is_compatible(self, required: ContractVersion) -> bool {
+        is_contract_compatible(required, self.contract)
+    }
+}
+
+/// Typed errors covering malformed inputs, policy rejections, disabled features,
+/// missing locale data, version mismatches, and pool exhaustion.
+pub enum I18nError {
+    MalformedTag(tag::TagError),
+    InvalidTimeZone,
+    InvalidDecimal,
+    InvalidCurrencyCode,
+    InvalidDate,
+    InvalidInput,
+    UnsupportedLocale,
+    UnsupportedExtension,
+    UnsupportedFeature,
+    MissingData,
+    IncompatibleContractVersion,
+    PoolExhausted,
+    BufferTooSmall,
+}
+
+// --- Exact decimal and currency inputs ---
+/// Exact base-10 decimal value preserving sign, integer digits, visible
+/// fractional digits (including trailing zeros), and decimal exponent.
+///
+/// Using digit strings avoids IEEE-754 binary rounding drift and preserves
+/// integers above 2^53 across native and WebAssembly boundaries.
+pub struct DecimalAmount {
+    pub negative: bool,
+    pub integer_digits: Str,
+    pub fraction_digits: Str,
+    pub exponent: i32,
+}
+
+fn slice_str(s: Str, lo: i64, hi: i64) -> Str {
+    match core::view(s, lo, hi) {
+        Some(v) => v,
+        None => "",
+    }
+}
+
+fn is_digit(c: i64) -> bool {
+    c >= 48 && c <= 57
+}
+
+fn is_upper_alpha(c: i64) -> bool {
+    c >= 65 && c <= 90
+}
+
+fn is_lower_alpha(c: i64) -> bool {
+    c >= 97 && c <= 122
+}
+
+fn is_alpha(c: i64) -> bool {
+    is_upper_alpha(c) || is_lower_alpha(c)
+}
+
+fn is_alnum(c: i64) -> bool {
+    is_alpha(c) || is_digit(c)
+}
+
+/// Parses an exact decimal string (e.g. `"-1234.50"`, `"9007199254740993"`,
+/// `"1.20e3"`) without allocating. Leading zeros in the integer part are
+/// normalized to a single `"0"`, while visible trailing zeros in the fraction
+/// part are preserved verbatim for plural and formatting fidelity.
+pub fn parse_decimal(input: Str) -> Result[DecimalAmount, I18nError] {
+    if input.len == 0 {
+        return Err(InvalidDecimal)
+    }
+    let mut pos = 0
+    let mut negative = false
+    let first = core::octet(input, 0)
+    if first == 45 {
+        negative = true
+        pos = 1
+    } else if first == 43 {
+        pos = 1
+    }
+    let int_start = pos
+    while pos < input.len && is_digit(core::octet(input, pos)) {
+        pos += 1
+    }
+    let int_end = pos
+    if int_end == int_start {
+        return Err(InvalidDecimal)
+    }
+    // Strip redundant leading zeros while keeping at least one digit.
+    let mut trimmed_int_start = int_start
+    while trimmed_int_start + 1 < int_end && core::octet(input, trimmed_int_start) == 48 {
+        trimmed_int_start += 1
+    }
+    let mut frac_start = pos
+    let mut frac_end = pos
+    if pos < input.len && core::octet(input, pos) == 46 {
+        pos += 1
+        frac_start = pos
+        while pos < input.len && is_digit(core::octet(input, pos)) {
+            pos += 1
+        }
+        frac_end = pos
+        if frac_end == frac_start {
+            return Err(InvalidDecimal)
+        }
+    }
+    let mut exp: i64 = 0
+    if pos < input.len && (core::octet(input, pos) == 101 || core::octet(input, pos) == 69) {
+        pos += 1
+        let mut exp_neg = false
+        if pos < input.len && core::octet(input, pos) == 45 {
+            exp_neg = true
+            pos += 1
+        } else if pos < input.len && core::octet(input, pos) == 43 {
+            pos += 1
+        }
+        let exp_start = pos
+        while pos < input.len && is_digit(core::octet(input, pos)) {
+            let d = core::octet(input, pos) - 48
+            if exp < 100000 {
+                exp = exp * 10 + d
+            }
+            pos += 1
+        }
+        if pos == exp_start || exp > 9999 {
+            return Err(InvalidDecimal)
+        }
+        if exp_neg {
+            exp = -exp
+        }
+    }
+    if pos != input.len {
+        return Err(InvalidDecimal)
+    }
+    let int_len = int_end - trimmed_int_start
+    let frac_len = frac_end - frac_start
+    if int_len + frac_len > MAX_DECIMAL_DIGITS {
+        return Err(InvalidDecimal)
+    }
+    Ok(DecimalAmount { negative: negative, integer_digits: slice_str(input, trimmed_int_start, int_end), fraction_digits: slice_str(input, frac_start, frac_end), exponent: exp as i32 })
+}
+
+fn abs_i64_to_u64(v: i64) -> u64 {
+    if v >= 0 {
+        v as u64
+    } else if v == i64::MIN {
+        (9223372036854775807 as u64) + 1
+    } else {
+        (-v) as u64
+    }
+}
+
+fn count_u64_digits(n: u64) -> i64 {
+    let mut rest = n
+    let mut digits = 1
+    while rest >= 10 {
+        rest = rest / 10
+        digits += 1
+    }
+    digits
+}
+
+fn write_u64_digits(mut buf: Bytes, end_pos: i64, n: u64, count: i64) {
+    let mut rest = n
+    let mut pos = end_pos
+    for _ in 0..count {
+        pos -= 1
+        buf[pos] = (48 + (rest % 10)) as u8
+        rest = rest / 10
+    }
+}
+
+/// Constructs an exact `DecimalAmount` from a signed 64-bit integer in pool `p`
+/// without precision loss for values above 2^53 or `i64::MIN`.
+pub fn decimal_from_i64(mut p: @stack, value: i64) -> Result[DecimalAmount, I18nError] @p ! Alloc(p) {
+    let neg = value < 0
+    let mag = abs_i64_to_u64(value)
+    let len = count_u64_digits(mag)
+    let mut buf = match Bytes::try_alloc(mut p, len, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(PoolExhausted),
+    }
+    write_u64_digits(mut buf, len, mag, len)
+    let digits = match Bytes::into_str_prefix(move buf, len) {
+        Ok(s) => s,
+        Err(_) => return Err(PoolExhausted),
+    }
+    Ok(DecimalAmount { negative: neg, integer_digits: digits, fraction_digits: "", exponent: 0 })
+}
+
+/// Constructs an exact `DecimalAmount` from an unscaled `i64` and base-10
+/// `scale` (e.g. `(-12345, 2)` -> `-123.45`, `(5, 2)` -> `0.05`).
+pub fn decimal_from_scaled_i64(mut p: @stack, unscaled: i64, scale: u8) -> Result[DecimalAmount, I18nError] @p ! Alloc(p) {
+    let sc = scale as i64
+    if sc == 0 {
+        return decimal_from_i64(mut p, unscaled)
+    }
+    if sc > 18 {
+        return Err(InvalidDecimal)
+    }
+    let neg = unscaled < 0
+    let mag = abs_i64_to_u64(unscaled)
+    let raw_len = count_u64_digits(mag)
+    let total_digits = if raw_len > sc {
+        raw_len
+    } else {
+        sc + 1
+    }
+    let int_len = total_digits - sc
+    let mut buf = match Bytes::try_alloc(mut p, total_digits, 48) {
+        Ok(b) => b,
+        Err(_) => return Err(PoolExhausted),
+    }
+    write_u64_digits(mut buf, total_digits, mag, raw_len)
+    let all = match Bytes::into_str_prefix(move buf, total_digits) {
+        Ok(s) => s,
+        Err(_) => return Err(PoolExhausted),
+    }
+    Ok(DecimalAmount { negative: neg, integer_digits: slice_str(all, 0, int_len), fraction_digits: slice_str(all, int_len, total_digits), exponent: 0 })
+}
+
+/// Grouping separator strategy for decimal formatting.
+pub enum GroupingStrategy {
+    GroupingAuto,
+    GroupingAlways,
+    GroupingNever,
+    GroupingMin2,
+}
+
+/// Sign display strategy for decimal and currency formatting.
+pub enum SignDisplay {
+    SignAuto,
+    SignAlways,
+    SignNever,
+    SignExceptZero,
+}
+
+/// Decimal rounding strategy.
+pub enum RoundingMode {
+    RoundHalfEven,
+    RoundHalfExpand,
+    RoundFloor,
+    RoundCeil,
+    RoundTrunc,
+}
+
+/// Versioned options controlling decimal formatting.
+pub struct DecimalFormatOptions {
+    pub contract: ContractVersion,
+    pub min_integer_digits: u8,
+    pub min_fraction_digits: u8,
+    pub max_fraction_digits: u8,
+    pub grouping: GroupingStrategy,
+    pub sign_display: SignDisplay,
+    pub rounding: RoundingMode,
+    pub numbering_system: Str,
+}
+
+/// Returns default decimal formatting options (up to 3 fractional digits, auto grouping).
+pub fn default_decimal_options() -> DecimalFormatOptions {
+    DecimalFormatOptions { contract: current_contract_version(), min_integer_digits: 1, min_fraction_digits: 0, max_fraction_digits: 3, grouping: GroupingAuto, sign_display: SignAuto, rounding: RoundHalfEven, numbering_system: "" }
+}
+
+/// Currency display style.
+pub enum CurrencyDisplay {
+    CurrencySymbol,
+    CurrencyNarrowSymbol,
+    CurrencyCode,
+    CurrencyName,
+}
+
+/// Exact monetary amount paired with a validated 3-letter ISO 4217 code.
+pub struct CurrencyAmount {
+    pub amount: DecimalAmount,
+    pub currency_code: Str,
+}
+
+/// Validates a 3-letter uppercase ASCII ISO 4217 currency code.
+pub fn is_valid_currency_code(code: Str) -> bool {
+    code.len == 3 && is_upper_alpha(core::octet(code, 0)) && is_upper_alpha(core::octet(code, 1)) && is_upper_alpha(core::octet(code, 2))
+}
+
+/// Constructs a validated `CurrencyAmount`.
+pub fn currency_amount(amount: DecimalAmount, code: Str) -> Result[CurrencyAmount, I18nError] {
+    if !is_valid_currency_code(code) {
+        return Err(InvalidCurrencyCode)
+    }
+    Ok(CurrencyAmount { amount: amount, currency_code: code })
+}
+
+/// Versioned options controlling currency formatting.
+pub struct CurrencyFormatOptions {
+    pub decimal: DecimalFormatOptions,
+    pub display: CurrencyDisplay,
+}
+
+/// Returns default currency formatting options (2 fractional digits, symbol display).
+pub fn default_currency_options() -> CurrencyFormatOptions {
+    let mut decimal_opts = default_decimal_options()
+    decimal_opts.min_fraction_digits = 2
+    decimal_opts.max_fraction_digits = 2
+    CurrencyFormatOptions { decimal: decimal_opts, display: CurrencySymbol }
+}
+
+// --- CLDR plural operands (UTS #35 Part 3 §5.1.1) ---
+/// Cardinal vs ordinal plural rule selection.
+pub enum PluralRuleType {
+    Cardinal,
+    Ordinal,
+}
+
+/// CLDR plural categories. Every catalog must supply an explicit `PluralOther` branch.
+pub enum PluralCategory {
+    PluralZero,
+    PluralOne,
+    PluralTwo,
+    PluralFew,
+    PluralMany,
+    PluralOther,
+}
+
+/// Returns the canonical lowercase CLDR keyword name for a plural category.
+pub fn plural_category_name(cat: PluralCategory) -> Str {
+    match cat {
+        PluralZero => "zero",
+        PluralOne => "one",
+        PluralTwo => "two",
+        PluralFew => "few",
+        PluralMany => "many",
+        PluralOther => "other",
+    }
+}
+
+/// Exact CLDR LDML plural operands (UTS #35 Part 3 §5.1.1) preserving integer
+/// magnitude, `i % 100`, visible fraction digit count (`v`), significant
+/// fraction digit count (`w`), visible fraction value (`f`), stripped fraction
+/// value (`t`), compact exponent (`c`), and original digit strings.
+pub struct PluralOperands {
+    pub contract: ContractVersion,
+    pub negative: bool,
+    pub i_val: u64,
+    pub i_mod_100: u8,
+    pub i_overflows_u64: bool,
+    pub v: u16,
+    pub w: u16,
+    pub f: u64,
+    pub t: u64,
+    pub c: i32,
+    pub integer_digits: Str,
+    pub fraction_digits: Str,
+}
+
+/// Builds exact `PluralOperands` from a signed 64-bit integer without allocation.
+pub fn plural_operands_from_i64(value: i64) -> PluralOperands {
+    let mag = abs_i64_to_u64(value)
+    PluralOperands { contract: current_contract_version(), negative: value < 0, i_val: mag, i_mod_100: (mag % 100) as u8, i_overflows_u64: false, v: 0, w: 0, f: 0, t: 0, c: 0, integer_digits: "", fraction_digits: "" }
+}
+
+/// Builds exact `PluralOperands` from a `DecimalAmount`, preserving visible
+/// fraction digits (`v`, `f`) and trailing-zero-stripped fraction digits (`w`, `t`).
+pub fn plural_operands_from_decimal(amount: DecimalAmount) -> PluralOperands {
+    let mut i_val: u64 = 0
+    let mut i_overflow = false
+    let mut mod100: i64 = 0
+    let max_div10: u64 = 1844674407370955161
+    for k in 0..amount.integer_digits.len {
+        let d = (core::octet(amount.integer_digits, k) - 48) as u64
+        mod100 = (mod100 * 10 + (d as i64)) % 100
+        if !i_overflow {
+            if i_val > max_div10 || (i_val == max_div10 && d > 5) {
+                i_overflow = true
+            } else {
+                i_val = i_val * 10 + d
+            }
+        }
+    }
+    let v = amount.fraction_digits.len
+    let mut w = v
+    while w > 0 && core::octet(amount.fraction_digits, w - 1) == 48 {
+        w -= 1
+    }
+    let mut f: u64 = 0
+    for k in 0..v {
+        let d = (core::octet(amount.fraction_digits, k) - 48) as u64
+        if f <= max_div10 {
+            f = f * 10 + d
+        }
+    }
+    let mut t: u64 = 0
+    for k in 0..w {
+        let d = (core::octet(amount.fraction_digits, k) - 48) as u64
+        if t <= max_div10 {
+            t = t * 10 + d
+        }
+    }
+    PluralOperands { contract: current_contract_version(), negative: amount.negative, i_val: i_val, i_mod_100: mod100 as u8, i_overflows_u64: i_overflow, v: v as u16, w: w as u16, f: f, t: t, c: amount.exponent, integer_digits: amount.integer_digits, fraction_digits: amount.fraction_digits }
+}
+
+/// Parses an exact decimal string directly into `PluralOperands` without allocation.
+pub fn parse_plural_operands(input: Str) -> Result[PluralOperands, I18nError] {
+    let parsed = parse_decimal(input)?
+    Ok(plural_operands_from_decimal(parsed))
+}
+
+// --- Explicit time zone and zoned date inputs ---
+fn is_tz_char(c: i64) -> bool {
+    is_alnum(c) || c == 95 || c == 45 || c == 43
+}
+
+/// Validates an explicit IANA time zone identifier offline without host calls
+/// (e.g. `"UTC"`, `"Etc/UTC"`, `"America/Los_Angeles"`, `"Etc/GMT+5"`).
+/// Rejects empty strings, overlong names, path traversal (`..`), and control bytes.
+pub fn validate_time_zone(tz: Str) -> Result[Str, I18nError] {
+    if tz.len == 0 || tz.len > MAX_TIME_ZONE_BYTES {
+        return Err(InvalidTimeZone)
+    }
+    let mut segments = 0
+    let mut pos = 0
+    while pos <= tz.len {
+        let mut slash = pos
+        while slash < tz.len && core::octet(tz, slash) != 47 {
+            slash += 1
+        }
+        let seg_len = slash - pos
+        if seg_len == 0 || seg_len > 32 {
+            return Err(InvalidTimeZone)
+        }
+        let first = core::octet(tz, pos)
+        if !is_alpha(first) {
+            return Err(InvalidTimeZone)
+        }
+        for i in pos..slash {
+            if !is_tz_char(core::octet(tz, i)) {
+                return Err(InvalidTimeZone)
+            }
+        }
+        segments += 1
+        if segments > 3 {
+            return Err(InvalidTimeZone)
+        }
+        if slash == tz.len {
+            return Ok(tz)
+        }
+        pos = slash + 1
+    }
+    Err(InvalidTimeZone)
+}
+
+fn is_valid_calendar_id(cal: Str) -> bool {
+    if cal.len == 0 {
+        return true
+    }
+    if cal.len > 32 {
+        return false
+    }
+    let mut pos = 0
+    while pos <= cal.len {
+        let mut dash = pos
+        while dash < cal.len && core::octet(cal, dash) != 45 {
+            dash += 1
+        }
+        let sub_len = dash - pos
+        if sub_len < 3 || sub_len > 8 {
+            return false
+        }
+        for i in pos..dash {
+            if !is_alnum(core::octet(cal, i)) {
+                return false
+            }
+        }
+        if dash == cal.len {
+            return true
+        }
+        pos = dash + 1
+    }
+    false
+}
+
+/// Date presentation style.
+pub enum DateStyle {
+    DateStyleNone,
+    DateStyleFull,
+    DateStyleLong,
+    DateStyleMedium,
+    DateStyleShort,
+}
+
+/// Time-of-day presentation style.
+pub enum TimeStyle {
+    TimeStyleNone,
+    TimeStyleFull,
+    TimeStyleLong,
+    TimeStyleMedium,
+    TimeStyleShort,
+}
+
+/// Hour-cycle override for time formatting.
+pub enum HourCycle {
+    HourCycleDefault,
+    HourCycleH11,
+    HourCycleH12,
+    HourCycleH23,
+    HourCycleH24,
+}
+
+/// Time zone name presentation style.
+pub enum TimeZoneNameStyle {
+    TzNameNone,
+    TzNameShort,
+    TzNameLong,
+    TzNameShortOffset,
+    TzNameLongOffset,
+}
+
+/// Versioned explicit zoned date/time input extending `std::time` with an
+/// explicit IANA time zone and optional BCP 47 calendar identifier.
+pub struct ZonedDateInput {
+    pub contract: ContractVersion,
+    pub date: time::Date,
+    pub time: time::TimeOfDay,
+    pub has_offset: bool,
+    pub offset_secs: i32,
+    pub time_zone: Str,
+    pub calendar: Str,
+}
+
+fn is_valid_date_and_time(d: time::Date, tod: time::TimeOfDay) -> bool {
+    let max_day = time::days_in_month(d.year, d.month)
+    if max_day == 0 || d.day == 0 || d.day > max_day {
+        return false
+    }
+    tod.hour <= 23 && tod.minute <= 59 && tod.second <= 59 && tod.nanos < 1000000000
+}
+
+/// Constructs a validated `ZonedDateInput` without an explicit UTC offset.
+pub fn zoned_date(d: time::Date, tod: time::TimeOfDay, time_zone: Str, calendar: Str) -> Result[ZonedDateInput, I18nError] {
+    if !is_valid_date_and_time(d, tod) {
+        return Err(InvalidDate)
+    }
+    let tz = validate_time_zone(time_zone)?
+    if !is_valid_calendar_id(calendar) {
+        return Err(InvalidInput)
+    }
+    Ok(ZonedDateInput { contract: current_contract_version(), date: d, time: tod, has_offset: false, offset_secs: 0, time_zone: tz, calendar: calendar })
+}
+
+/// Constructs a validated `ZonedDateInput` from a `std::time::DateTime` with
+/// explicit UTC offset and IANA time zone.
+pub fn zoned_date_with_offset(dt: time::DateTime, time_zone: Str, calendar: Str) -> Result[ZonedDateInput, I18nError] {
+    if !is_valid_date_and_time(dt.date, dt.time) {
+        return Err(InvalidDate)
+    }
+    if dt.offset_secs < -86399 || dt.offset_secs > 86399 {
+        return Err(InvalidDate)
+    }
+    let tz = validate_time_zone(time_zone)?
+    if !is_valid_calendar_id(calendar) {
+        return Err(InvalidInput)
+    }
+    Ok(ZonedDateInput { contract: current_contract_version(), date: dt.date, time: dt.time, has_offset: true, offset_secs: dt.offset_secs, time_zone: tz, calendar: calendar })
+}
+
+/// Versioned options controlling localized date/time formatting.
+pub struct DateFormatOptions {
+    pub contract: ContractVersion,
+    pub date_style: DateStyle,
+    pub time_style: TimeStyle,
+    pub hour_cycle: HourCycle,
+    pub time_zone_name: TimeZoneNameStyle,
+    pub calendar: Str,
+    pub numbering_system: Str,
+}
+
+/// Returns default date formatting options (medium date, short time, short zone).
+pub fn default_date_options() -> DateFormatOptions {
+    DateFormatOptions { contract: current_contract_version(), date_style: DateStyleMedium, time_style: TimeStyleShort, hour_cycle: HourCycleDefault, time_zone_name: TzNameShort, calendar: "", numbering_system: "" }
+}
+
+// --- Collation inputs ---
+/// Unicode Collation Algorithm comparison strength level.
+pub enum CollationStrength {
+    StrengthPrimary,
+    StrengthSecondary,
+    StrengthTertiary,
+    StrengthQuaternary,
+    StrengthIdentical,
+}
+
+/// Case-first ordering preference (`-u-kf-`).
+pub enum CaseFirst {
+    CaseFirstDefault,
+    CaseFirstUpper,
+    CaseFirstLower,
+    CaseFirstOff,
+}
+
+/// Alternate handling for variable punctuation/whitespace elements.
+pub enum AlternateHandling {
+    AlternateNonIgnorable,
+    AlternateShifted,
+}
+
+/// Versioned options controlling locale-sensitive string collation.
+pub struct CollationOptions {
+    pub contract: ContractVersion,
+    pub strength: CollationStrength,
+    pub numeric: bool,
+    pub case_first: CaseFirst,
+    pub alternate: AlternateHandling,
+    pub ignore_punctuation: bool,
+    pub collation_type: Str,
+}
+
+/// Returns default collation options (tertiary strength, non-numeric, locale defaults).
+pub fn default_collation_options() -> CollationOptions {
+    CollationOptions { contract: current_contract_version(), strength: StrengthTertiary, numeric: false, case_first: CaseFirstDefault, alternate: AlternateNonIgnorable, ignore_punctuation: false, collation_type: "" }
+}
+
+// --- Typed message selection inputs ---
+/// Typed placeholder value supplied to `select_message`. User strings stay
+/// plain data and are never re-parsed as markup or message instructions.
+pub enum MessageValue {
+    MsgText(Str),
+    MsgInt(i64),
+    MsgDecimal(DecimalAmount),
+    MsgCurrency(CurrencyAmount),
+    MsgZonedDate(ZonedDateInput),
+}
+
+/// Named placeholder argument for message selection.
+pub struct MessageArg {
+    pub name: Str,
+    pub value: MessageValue,
+}
+
+/// Versioned message selection request shared by typed catalogs (#298),
+/// host adapters (#299), and native providers (#294).
+pub struct MessageRequest {
+    pub contract: ContractVersion,
+    pub catalog_id: Str,
+    pub message_id: Str,
+    pub locale: Str,
+    pub has_plural: bool,
+    pub plural_category: PluralCategory,
+}
+
+/// Builds a versioned message selection request without a plural selector.
+pub fn message_request(catalog_id: Str, message_id: Str, locale: Str) -> MessageRequest {
+    MessageRequest { contract: current_contract_version(), catalog_id: catalog_id, message_id: message_id, locale: locale, has_plural: false, plural_category: PluralOther }
+}
+
+/// Builds a versioned message selection request with an explicit plural category.
+pub fn message_request_plural(catalog_id: Str, message_id: Str, locale: Str, category: PluralCategory) -> MessageRequest {
+    MessageRequest { contract: current_contract_version(), catalog_id: catalog_id, message_id: message_id, locale: locale, has_plural: true, plural_category: category }
+}
+
+// --- Shared provider contract ---
+/// Shared provider contract implemented by the offline `StubProvider`,
+/// optional JS/ECMA-402 host adapters (#299), and opt-in native CLDR/ICU4X
+/// providers (#294 / #301).
+///
+/// All methods take an immutable `self` so concurrent requests can share one
+/// provider without mutable global state. Formatting methods allocate solely
+/// from the caller-supplied `StackPool` (`@p ! Alloc(p)`).
+pub spec LocaleProvider {
+    pub fn contract_version(self) -> ContractVersion
+
+    pub fn capabilities(self) -> ProviderCapabilities
+
+    pub fn select_plural(self, locale: Str, rule: PluralRuleType, operands: PluralOperands) -> Result[PluralCategory, I18nError]
+
+    pub fn format_decimal(self, mut p: @stack, locale: Str, amount: DecimalAmount, options: DecimalFormatOptions) -> Result[Str, I18nError] @p ! Alloc(p)
+
+    pub fn format_currency(self, mut p: @stack, locale: Str, amount: CurrencyAmount, options: CurrencyFormatOptions) -> Result[Str, I18nError] @p ! Alloc(p)
+
+    pub fn format_date(self, mut p: @stack, locale: Str, input: ZonedDateInput, options: DateFormatOptions) -> Result[Str, I18nError] @p ! Alloc(p)
+
+    pub fn compare_strings(self, locale: Str, left: Str, right: Str, options: CollationOptions) -> Result[slice::Ordering, I18nError]
+
+    pub fn select_message(self, mut p: @stack, request: MessageRequest, args: Slice[MessageArg]) -> Result[Str, I18nError] @p ! Alloc(p)
+}

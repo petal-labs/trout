@@ -1,0 +1,1930 @@
+// Bounded BCP 47 (RFC 5646) language tag parser, syntactic canonicalizer, and
+// pinned IANA Language Subtag Registry alias resolver.
+//
+// Design invariants:
+// - Pure, deterministic, offline: zero host calls, zero ambient locale state,
+//   and zero dependency on std::unicode or locale databases.
+// - Explicit capacity bounds enforced on every input before allocation.
+// - Syntactic validity, pinned IANA registry aliases, and runtime locale
+//   support are kept strictly distinct.
+/// Default maximum BCP 47 language tag length in ASCII bytes.
+pub const MAX_TAG_BYTES: i64 = 128
+
+/// Default maximum total hyphen-separated subtags in a single language tag.
+pub const MAX_SUBTAGS: i64 = 32
+
+/// Maximum extended language subtags permitted by RFC 5646 §2.1.
+pub const MAX_EXTLANGS: i64 = 3
+
+/// Default maximum variant subtags in a single language tag.
+pub const MAX_VARIANTS: i64 = 8
+
+/// Default maximum singleton extension sequences in a single language tag.
+pub const MAX_EXTENSIONS: i64 = 8
+
+/// Default maximum attributes/keys inside Unicode (-u-) or transformed (-t-) extensions.
+pub const MAX_EXTENSION_KEYS: i64 = 16
+
+/// Default maximum private-use subtags after the -x- singleton.
+pub const MAX_PRIVATE_USE: i64 = 16
+
+/// Pinned IANA Language Subtag Registry release date for the built-in alias table.
+pub fn iana_registry_date() -> Str {
+    "2025-08-25"
+}
+
+/// Specification identifier implemented by this module.
+pub fn bcp47_rfc() -> Str {
+    "RFC 5646"
+}
+
+/// Explicit capacity limits enforced during BCP 47 tag parsing.
+pub struct ParseLimits {
+    pub max_bytes: i64,
+    pub max_subtags: i64,
+    pub max_variants: i64,
+    pub max_extensions: i64,
+    pub max_extension_keys: i64,
+    pub max_private_use: i64,
+}
+
+/// Returns the default RFC 5646 bounded parsing limits.
+pub fn default_parse_limits() -> ParseLimits {
+    ParseLimits { max_bytes: MAX_TAG_BYTES, max_subtags: MAX_SUBTAGS, max_variants: MAX_VARIANTS, max_extensions: MAX_EXTENSIONS, max_extension_keys: MAX_EXTENSION_KEYS, max_private_use: MAX_PRIVATE_USE }
+}
+
+/// Errors produced by BCP 47 parsing and canonicalization.
+pub enum TagError {
+    EmptyTag,
+    InvalidCharacter,
+    InvalidSubtag,
+    DanglingSingleton,
+    DuplicateVariant,
+    DuplicateSingleton,
+    DuplicateExtensionKey,
+    CapacityExceeded,
+    TagPoolFull,
+}
+
+/// Syntactic production matched under RFC 5646 §2.1.
+pub enum TagForm {
+    Normal,
+    PrivateUse,
+    GrandfatheredIrregular,
+    GrandfatheredRegular,
+}
+
+/// Relationship between a syntactically valid tag and the pinned IANA
+/// Language Subtag Registry alias table.
+pub enum AliasStatus {
+    Canonical,
+    Aliased,
+    DeprecatedNoReplacement,
+    PrivateUseOnly,
+}
+
+/// Borrowed view of a single RFC 5646 extension sequence (e.g. `u` -> `nu-latn`).
+pub struct ExtensionView {
+    pub singleton: u8,
+    pub body: Str,
+}
+
+/// Zero-allocation parsed view of a syntactically valid BCP 47 language tag.
+/// All `Str` fields borrow spans from `raw`.
+pub struct LocaleTag {
+    pub raw: Str,
+    pub form: TagForm,
+    pub language: Str,
+    pub extlangs: Str,
+    pub extlang_count: u8,
+    pub script: Str,
+    pub region: Str,
+    pub variants: Str,
+    pub variant_count: u8,
+    pub extensions: Str,
+    pub extension_count: u8,
+    pub unicode_ext: Str,
+    pub transformed_ext: Str,
+    pub private_use: Str,
+    pub private_use_count: u8,
+}
+
+/// Canonicalized BCP 47 tag allocated in a caller-owned pool.
+///
+/// `syntactic` holds the RFC 5646 §2.1.1/§4.5 case- and order-normalized form
+/// preserving the original subtags. `canonical` applies the pinned IANA
+/// Language Subtag Registry preferred-value replacements when present.
+pub struct CanonicalTag {
+    pub syntactic: Str,
+    pub canonical: Str,
+    pub alias_status: AliasStatus,
+    pub form: TagForm,
+    pub tag: LocaleTag,
+}
+
+fn slice_str(s: Str, lo: i64, hi: i64) -> Str {
+    match core::view(s, lo, hi) {
+        Some(v) => v,
+        None => "",
+    }
+}
+
+fn is_ascii_alpha(c: i64) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn is_ascii_digit(c: i64) -> bool {
+    c >= 48 && c <= 57
+}
+
+fn is_ascii_alnum(c: i64) -> bool {
+    is_ascii_alpha(c) || is_ascii_digit(c)
+}
+
+fn to_lower_ascii(c: i64) -> i64 {
+    if c >= 65 && c <= 90 {
+        c + 32
+    } else {
+        c
+    }
+}
+
+fn to_upper_ascii(c: i64) -> i64 {
+    if c >= 97 && c <= 122 {
+        c - 32
+    } else {
+        c
+    }
+}
+
+/// ASCII case-insensitive equality for BCP 47 subtags and tags.
+pub fn eq_ignore_ascii_case(a: Str, b: Str) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if to_lower_ascii(core::octet(a, i)) != to_lower_ascii(core::octet(b, i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// ASCII case-insensitive lexicographic comparison (returns -1, 0, or 1).
+pub fn cmp_ignore_ascii_case(a: Str, b: Str) -> i64 {
+    let min_len = if a.len < b.len {
+        a.len
+    } else {
+        b.len
+    }
+    for i in 0..min_len {
+        let ca = to_lower_ascii(core::octet(a, i))
+        let cb = to_lower_ascii(core::octet(b, i))
+        if ca < cb {
+            return -1
+        }
+        if ca > cb {
+            return 1
+        }
+    }
+    if a.len < b.len {
+        -1
+    } else if a.len > b.len {
+        1
+    } else {
+        0
+    }
+}
+
+fn all_alpha(s: Str) -> bool {
+    if s.len == 0 {
+        return false
+    }
+    for i in 0..s.len {
+        if !is_ascii_alpha(core::octet(s, i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn all_digit(s: Str) -> bool {
+    if s.len == 0 {
+        return false
+    }
+    for i in 0..s.len {
+        if !is_ascii_digit(core::octet(s, i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn all_alnum(s: Str) -> bool {
+    if s.len == 0 {
+        return false
+    }
+    for i in 0..s.len {
+        if !is_ascii_alnum(core::octet(s, i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn next_dash(s: Str, from: i64) -> i64 {
+    let mut i = from
+    while i < s.len && core::octet(s, i) != 45 {
+        i += 1
+    }
+    i
+}
+
+fn is_language_subtag(sub: Str) -> bool {
+    sub.len >= 2 && sub.len <= 8 && all_alpha(sub)
+}
+
+fn is_extlang_subtag(sub: Str) -> bool {
+    sub.len == 3 && all_alpha(sub)
+}
+
+fn is_script_subtag(sub: Str) -> bool {
+    sub.len == 4 && all_alpha(sub)
+}
+
+fn is_region_subtag(sub: Str) -> bool {
+    (sub.len == 2 && all_alpha(sub)) || (sub.len == 3 && all_digit(sub))
+}
+
+fn is_variant_subtag(sub: Str) -> bool {
+    if !all_alnum(sub) {
+        return false
+    }
+    if sub.len >= 5 && sub.len <= 8 {
+        return true
+    }
+    sub.len == 4 && is_ascii_digit(core::octet(sub, 0))
+}
+
+fn is_singleton(sub: Str) -> bool {
+    if sub.len != 1 {
+        return false
+    }
+    let c = to_lower_ascii(core::octet(sub, 0))
+    is_ascii_alnum(c) && c != 120
+}
+
+fn is_private_use_singleton(sub: Str) -> bool {
+    sub.len == 1 && to_lower_ascii(core::octet(sub, 0)) == 120
+}
+
+fn is_u_key(sub: Str) -> bool {
+    sub.len == 2 && is_ascii_alnum(core::octet(sub, 0)) && is_ascii_alpha(core::octet(sub, 1))
+}
+
+fn is_u_attr_or_type(sub: Str) -> bool {
+    sub.len >= 3 && sub.len <= 8 && all_alnum(sub)
+}
+
+fn is_t_key(sub: Str) -> bool {
+    sub.len == 2 && is_ascii_alpha(core::octet(sub, 0)) && is_ascii_digit(core::octet(sub, 1))
+}
+
+fn is_t_value(sub: Str) -> bool {
+    sub.len >= 3 && sub.len <= 8 && all_alnum(sub)
+}
+
+fn is_irregular_grandfathered(s: Str) -> bool {
+    eq_ignore_ascii_case(s, "en-GB-oed") || eq_ignore_ascii_case(s, "i-ami") || eq_ignore_ascii_case(s, "i-bnn") || eq_ignore_ascii_case(s, "i-default") || eq_ignore_ascii_case(s, "i-enochian") || eq_ignore_ascii_case(s, "i-hak") || eq_ignore_ascii_case(s, "i-klingon") || eq_ignore_ascii_case(s, "i-lux") || eq_ignore_ascii_case(s, "i-mingo") || eq_ignore_ascii_case(s, "i-navajo") || eq_ignore_ascii_case(s, "i-pwn") || eq_ignore_ascii_case(s, "i-tao") || eq_ignore_ascii_case(s, "i-tay") || eq_ignore_ascii_case(s, "i-tsu") || eq_ignore_ascii_case(s, "sgn-BE-FR") || eq_ignore_ascii_case(s, "sgn-BE-NL") || eq_ignore_ascii_case(s, "sgn-CH-DE")
+}
+
+fn is_regular_grandfathered(s: Str) -> bool {
+    eq_ignore_ascii_case(s, "art-lojban") || eq_ignore_ascii_case(s, "cel-gaulish") || eq_ignore_ascii_case(s, "no-bok") || eq_ignore_ascii_case(s, "no-nyn") || eq_ignore_ascii_case(s, "zh-guoyu") || eq_ignore_ascii_case(s, "zh-hakka") || eq_ignore_ascii_case(s, "zh-min") || eq_ignore_ascii_case(s, "zh-min-nan") || eq_ignore_ascii_case(s, "zh-xiang")
+}
+
+fn canonical_grandfathered_spelling(s: Str) -> Str {
+    if eq_ignore_ascii_case(s, "en-GB-oed") {
+        "en-GB-oed"
+    } else if eq_ignore_ascii_case(s, "i-ami") {
+        "i-ami"
+    } else if eq_ignore_ascii_case(s, "i-bnn") {
+        "i-bnn"
+    } else if eq_ignore_ascii_case(s, "i-default") {
+        "i-default"
+    } else if eq_ignore_ascii_case(s, "i-enochian") {
+        "i-enochian"
+    } else if eq_ignore_ascii_case(s, "i-hak") {
+        "i-hak"
+    } else if eq_ignore_ascii_case(s, "i-klingon") {
+        "i-klingon"
+    } else if eq_ignore_ascii_case(s, "i-lux") {
+        "i-lux"
+    } else if eq_ignore_ascii_case(s, "i-mingo") {
+        "i-mingo"
+    } else if eq_ignore_ascii_case(s, "i-navajo") {
+        "i-navajo"
+    } else if eq_ignore_ascii_case(s, "i-pwn") {
+        "i-pwn"
+    } else if eq_ignore_ascii_case(s, "i-tao") {
+        "i-tao"
+    } else if eq_ignore_ascii_case(s, "i-tay") {
+        "i-tay"
+    } else if eq_ignore_ascii_case(s, "i-tsu") {
+        "i-tsu"
+    } else if eq_ignore_ascii_case(s, "sgn-BE-FR") {
+        "sgn-BE-FR"
+    } else if eq_ignore_ascii_case(s, "sgn-BE-NL") {
+        "sgn-BE-NL"
+    } else if eq_ignore_ascii_case(s, "sgn-CH-DE") {
+        "sgn-CH-DE"
+    } else if eq_ignore_ascii_case(s, "art-lojban") {
+        "art-lojban"
+    } else if eq_ignore_ascii_case(s, "cel-gaulish") {
+        "cel-gaulish"
+    } else if eq_ignore_ascii_case(s, "no-bok") {
+        "no-bok"
+    } else if eq_ignore_ascii_case(s, "no-nyn") {
+        "no-nyn"
+    } else if eq_ignore_ascii_case(s, "zh-guoyu") {
+        "zh-guoyu"
+    } else if eq_ignore_ascii_case(s, "zh-hakka") {
+        "zh-hakka"
+    } else if eq_ignore_ascii_case(s, "zh-min") {
+        "zh-min"
+    } else if eq_ignore_ascii_case(s, "zh-min-nan") {
+        "zh-min-nan"
+    } else if eq_ignore_ascii_case(s, "zh-xiang") {
+        "zh-xiang"
+    } else {
+        s
+    }
+}
+
+fn grandfathered_preferred(s: Str) -> Str {
+    if eq_ignore_ascii_case(s, "en-GB-oed") {
+        "en-GB-oxendict"
+    } else if eq_ignore_ascii_case(s, "i-ami") {
+        "ami"
+    } else if eq_ignore_ascii_case(s, "i-bnn") {
+        "bnn"
+    } else if eq_ignore_ascii_case(s, "i-hak") {
+        "hak"
+    } else if eq_ignore_ascii_case(s, "i-klingon") {
+        "tlh"
+    } else if eq_ignore_ascii_case(s, "i-lux") {
+        "lb"
+    } else if eq_ignore_ascii_case(s, "i-navajo") {
+        "nv"
+    } else if eq_ignore_ascii_case(s, "i-pwn") {
+        "pwn"
+    } else if eq_ignore_ascii_case(s, "i-tao") {
+        "tao"
+    } else if eq_ignore_ascii_case(s, "i-tay") {
+        "tay"
+    } else if eq_ignore_ascii_case(s, "i-tsu") {
+        "tsu"
+    } else if eq_ignore_ascii_case(s, "sgn-BE-FR") {
+        "sfb"
+    } else if eq_ignore_ascii_case(s, "sgn-BE-NL") {
+        "vgt"
+    } else if eq_ignore_ascii_case(s, "sgn-CH-DE") {
+        "sgg"
+    } else if eq_ignore_ascii_case(s, "art-lojban") {
+        "jbo"
+    } else if eq_ignore_ascii_case(s, "no-bok") {
+        "nb"
+    } else if eq_ignore_ascii_case(s, "no-nyn") {
+        "nn"
+    } else if eq_ignore_ascii_case(s, "zh-guoyu") {
+        "cmn"
+    } else if eq_ignore_ascii_case(s, "zh-hakka") {
+        "hak"
+    } else if eq_ignore_ascii_case(s, "zh-min-nan") {
+        "nan"
+    } else if eq_ignore_ascii_case(s, "zh-xiang") {
+        "hsn"
+    } else {
+        ""
+    }
+}
+
+fn is_deprecated_no_replacement_grandfathered(s: Str) -> bool {
+    eq_ignore_ascii_case(s, "i-enochian") || eq_ignore_ascii_case(s, "zh-min")
+}
+
+// Pinned IANA Language Subtag Registry (2025-08-25) language preferred values.
+fn language_preferred(lang: Str) -> Str {
+    if eq_ignore_ascii_case(lang, "iw") {
+        "he"
+    } else if eq_ignore_ascii_case(lang, "in") {
+        "id"
+    } else if eq_ignore_ascii_case(lang, "ji") {
+        "yi"
+    } else if eq_ignore_ascii_case(lang, "jw") {
+        "jv"
+    } else if eq_ignore_ascii_case(lang, "mo") {
+        "ro"
+    } else if eq_ignore_ascii_case(lang, "bh") {
+        "bho"
+    } else if eq_ignore_ascii_case(lang, "scc") {
+        "sr"
+    } else if eq_ignore_ascii_case(lang, "scr") {
+        "hr"
+    } else {
+        ""
+    }
+}
+
+fn is_deprecated_no_replacement_language(lang: Str) -> bool {
+    eq_ignore_ascii_case(lang, "sh")
+}
+
+// Pinned IANA Language Subtag Registry (2025-08-25) extlang preferred values
+// for major macrolanguages (`zh`, `ar`, `ms`, `sw`, `uz`, `sgn`).
+fn extlang_preferred(lang: Str, ext: Str) -> Str {
+    if eq_ignore_ascii_case(lang, "zh") {
+        if eq_ignore_ascii_case(ext, "cmn") {
+            return "cmn"
+        } else if eq_ignore_ascii_case(ext, "yue") {
+            return "yue"
+        } else if eq_ignore_ascii_case(ext, "wuu") {
+            return "wuu"
+        } else if eq_ignore_ascii_case(ext, "gan") {
+            return "gan"
+        } else if eq_ignore_ascii_case(ext, "hak") {
+            return "hak"
+        } else if eq_ignore_ascii_case(ext, "hsn") {
+            return "hsn"
+        } else if eq_ignore_ascii_case(ext, "nan") {
+            return "nan"
+        } else if eq_ignore_ascii_case(ext, "cdo") {
+            return "cdo"
+        }
+    } else if eq_ignore_ascii_case(lang, "ar") {
+        if eq_ignore_ascii_case(ext, "afb") {
+            return "afb"
+        } else if eq_ignore_ascii_case(ext, "apc") {
+            return "apc"
+        } else if eq_ignore_ascii_case(ext, "arb") {
+            return "arb"
+        } else if eq_ignore_ascii_case(ext, "arz") {
+            return "arz"
+        }
+    } else if eq_ignore_ascii_case(lang, "ms") {
+        if eq_ignore_ascii_case(ext, "zsm") {
+            return "zsm"
+        } else if eq_ignore_ascii_case(ext, "zlm") {
+            return "zlm"
+        }
+    } else if eq_ignore_ascii_case(lang, "sgn") {
+        if eq_ignore_ascii_case(ext, "ase") {
+            return "ase"
+        } else if eq_ignore_ascii_case(ext, "bfi") {
+            return "bfi"
+        } else if eq_ignore_ascii_case(ext, "fsl") {
+            return "fsl"
+        } else if eq_ignore_ascii_case(ext, "gsg") {
+            return "gsg"
+        } else if eq_ignore_ascii_case(ext, "jsl") {
+            return "jsl"
+        }
+    }
+    ""
+}
+
+// Pinned IANA Language Subtag Registry (2025-08-25) region preferred values.
+fn region_preferred(region: Str) -> Str {
+    if eq_ignore_ascii_case(region, "BU") {
+        "MM"
+    } else if eq_ignore_ascii_case(region, "DD") {
+        "DE"
+    } else if eq_ignore_ascii_case(region, "FX") {
+        "FR"
+    } else if eq_ignore_ascii_case(region, "TP") {
+        "TL"
+    } else if eq_ignore_ascii_case(region, "YD") {
+        "YE"
+    } else if eq_ignore_ascii_case(region, "ZR") {
+        "CD"
+    } else {
+        ""
+    }
+}
+
+fn is_deprecated_no_replacement_region(region: Str) -> bool {
+    eq_ignore_ascii_case(region, "AN") || eq_ignore_ascii_case(region, "CS") || eq_ignore_ascii_case(region, "NT") || eq_ignore_ascii_case(region, "SU") || eq_ignore_ascii_case(region, "YU")
+}
+
+// Pinned IANA Language Subtag Registry (2025-08-25) variant preferred values.
+fn variant_preferred(variant: Str) -> Str {
+    if eq_ignore_ascii_case(variant, "heploc") {
+        "alalc97"
+    } else {
+        ""
+    }
+}
+
+fn has_duplicate_hyphen_item(list: Str, end_pos: i64, candidate: Str) -> bool {
+    let mut pos = 0
+    while pos < end_pos {
+        let dash = next_dash(list, pos)
+        let stop = if dash < end_pos {
+            dash
+        } else {
+            end_pos
+        }
+        if eq_ignore_ascii_case(slice_str(list, pos, stop), candidate) {
+            return true
+        }
+        pos = stop + 1
+    }
+    false
+}
+
+fn validate_unicode_ext(body: Str, max_keys: i64) -> Result[bool, TagError] {
+    if body.len == 0 {
+        return Err(DanglingSingleton)
+    }
+    let mut pos = 0
+    let mut in_keywords = false
+    let mut key_count = 0
+    let mut attr_end = 0
+    let mut keys_start = body.len
+    while pos < body.len {
+        let dash = next_dash(body, pos)
+        let sub = slice_str(body, pos, dash)
+        if sub.len == 2 {
+            if !is_u_key(sub) {
+                return Err(InvalidSubtag)
+            }
+            if !in_keywords {
+                in_keywords = true
+                keys_start = pos
+            } else {
+                // Check for duplicate key in [keys_start..pos).
+                let mut scan = keys_start
+                while scan < pos {
+                    let sd = next_dash(body, scan)
+                    let prev = slice_str(body, scan, sd)
+                    if prev.len == 2 && eq_ignore_ascii_case(prev, sub) {
+                        return Err(DuplicateExtensionKey)
+                    }
+                    scan = sd + 1
+                }
+            }
+            key_count += 1
+            if key_count > max_keys {
+                return Err(CapacityExceeded)
+            }
+        } else if is_u_attr_or_type(sub) {
+            if !in_keywords {
+                if has_duplicate_hyphen_item(body, attr_end, sub) {
+                    return Err(DuplicateExtensionKey)
+                }
+                attr_end = dash
+                key_count += 1
+                if key_count > max_keys {
+                    return Err(CapacityExceeded)
+                }
+            }
+        } else {
+            return Err(InvalidSubtag)
+        }
+        pos = dash + 1
+    }
+    Ok(true)
+}
+
+fn validate_transformed_ext(body: Str, max_keys: i64) -> Result[bool, TagError] {
+    if body.len == 0 {
+        return Err(DanglingSingleton)
+    }
+    let mut pos = 0
+    let mut first_tkey = body.len
+    let mut scan = 0
+    while scan < body.len {
+        let dash = next_dash(body, scan)
+        let sub = slice_str(body, scan, dash)
+        if is_t_key(sub) {
+            first_tkey = scan
+            break
+        }
+        scan = dash + 1
+    }
+    // Validate optional tlang prefix before first tfield.
+    if first_tkey > 0 {
+        let tlang_end = if first_tkey < body.len {
+            first_tkey - 1
+        } else {
+            body.len
+        }
+        let tlang = slice_str(body, 0, tlang_end)
+        if tlang.len == 0 {
+            return Err(InvalidSubtag)
+        }
+        let mut p = 0
+        let d0 = next_dash(tlang, p)
+        let lang = slice_str(tlang, p, d0)
+        if !is_language_subtag(lang) {
+            return Err(InvalidSubtag)
+        }
+        p = d0 + 1
+        // Optional script.
+        if p < tlang.len {
+            let d1 = next_dash(tlang, p)
+            let s1 = slice_str(tlang, p, d1)
+            if is_script_subtag(s1) {
+                p = d1 + 1
+            }
+        }
+        // Optional region.
+        if p < tlang.len {
+            let d2 = next_dash(tlang, p)
+            let s2 = slice_str(tlang, p, d2)
+            if is_region_subtag(s2) {
+                p = d2 + 1
+            }
+        }
+        // Optional unique variants.
+        let v_start = p
+        while p < tlang.len {
+            let dv = next_dash(tlang, p)
+            let sv = slice_str(tlang, p, dv)
+            if !is_variant_subtag(sv) {
+                return Err(InvalidSubtag)
+            }
+            if has_duplicate_hyphen_item(slice_str(tlang, v_start, p), p - v_start, sv) {
+                return Err(DuplicateVariant)
+            }
+            p = dv + 1
+        }
+    }
+    // Validate tfields: each tkey followed by 1+ tvalues, with unique tkeys.
+    pos = first_tkey
+    let mut key_count = 0
+    while pos < body.len {
+        let kd = next_dash(body, pos)
+        let key = slice_str(body, pos, kd)
+        if !is_t_key(key) {
+            return Err(InvalidSubtag)
+        }
+        // Check duplicate tkey.
+        let mut prev_pos = first_tkey
+        while prev_pos < pos {
+            let pd = next_dash(body, prev_pos)
+            let prev = slice_str(body, prev_pos, pd)
+            if is_t_key(prev) && eq_ignore_ascii_case(prev, key) {
+                return Err(DuplicateExtensionKey)
+            }
+            prev_pos = pd + 1
+        }
+        key_count += 1
+        if key_count > max_keys {
+            return Err(CapacityExceeded)
+        }
+        pos = kd + 1
+        let mut val_count = 0
+        while pos < body.len {
+            let vd = next_dash(body, pos)
+            let val = slice_str(body, pos, vd)
+            if is_t_key(val) {
+                break
+            }
+            if !is_t_value(val) {
+                return Err(InvalidSubtag)
+            }
+            val_count += 1
+            pos = vd + 1
+        }
+        if val_count == 0 {
+            return Err(InvalidSubtag)
+        }
+    }
+    Ok(true)
+}
+
+fn validate_limits(limits: ParseLimits) -> bool {
+    limits.max_bytes >= 1 && limits.max_subtags >= 1 && limits.max_variants >= 0 && limits.max_extensions >= 0 && limits.max_extension_keys >= 0 && limits.max_private_use >= 0
+}
+
+fn scan_basic_structure(input: Str, limits: ParseLimits) -> Result[i64, TagError] {
+    if !validate_limits(limits) {
+        return Err(CapacityExceeded)
+    }
+    if input.len == 0 {
+        return Err(EmptyTag)
+    }
+    if input.len > limits.max_bytes {
+        return Err(CapacityExceeded)
+    }
+    let mut subtags = 0
+    let mut pos = 0
+    while pos <= input.len {
+        let dash = next_dash(input, pos)
+        let sub_len = dash - pos
+        if sub_len == 0 || sub_len > 8 {
+            return Err(InvalidSubtag)
+        }
+        for i in pos..dash {
+            if !is_ascii_alnum(core::octet(input, i)) {
+                return Err(InvalidCharacter)
+            }
+        }
+        subtags += 1
+        if subtags > limits.max_subtags {
+            return Err(CapacityExceeded)
+        }
+        if dash == input.len {
+            return Ok(subtags)
+        }
+        pos = dash + 1
+    }
+    Err(InvalidSubtag)
+}
+
+fn empty_tag(raw: Str, form: TagForm) -> LocaleTag {
+    LocaleTag { raw: raw, form: form, language: "", extlangs: "", extlang_count: 0, script: "", region: "", variants: "", variant_count: 0, extensions: "", extension_count: 0, unicode_ext: "", transformed_ext: "", private_use: "", private_use_count: 0 }
+}
+
+/// Parses and validates a BCP 47 language tag using default capacity bounds.
+pub fn parse(input: Str) -> Result[LocaleTag, TagError] {
+    parse_with_limits(input, default_parse_limits())
+}
+
+/// Parses and validates a BCP 47 language tag under explicit capacity bounds.
+/// Performs zero pool allocation; all returned subtag slices borrow `input`.
+pub fn parse_with_limits(input: Str, limits: ParseLimits) -> Result[LocaleTag, TagError] {
+    let _ = scan_basic_structure(input, limits)?
+    // 1. Irregular grandfathered tags (RFC 5646 §2.1).
+    if is_irregular_grandfathered(input) {
+        let mut tag = empty_tag(input, GrandfatheredIrregular)
+        tag.language = input
+        return Ok(tag)
+    }
+    // 2. Standalone private-use tags (`x-...`).
+    let first_dash = next_dash(input, 0)
+    let first = slice_str(input, 0, first_dash)
+    if is_private_use_singleton(first) {
+        if first_dash == input.len {
+            return Err(DanglingSingleton)
+        }
+        let body = slice_str(input, first_dash + 1, input.len)
+        let mut p_count = 0
+        let mut pos = 0
+        while pos < body.len {
+            let d = next_dash(body, pos)
+            p_count += 1
+            if p_count > limits.max_private_use {
+                return Err(CapacityExceeded)
+            }
+            pos = d + 1
+        }
+        let mut tag = empty_tag(input, PrivateUse)
+        tag.private_use = body
+        tag.private_use_count = p_count as u8
+        return Ok(tag)
+    }
+    // 3. Regular grandfathered tags: check before langtag so `zh-min-nan` and
+    //    siblings keep their RFC 5646 classification.
+    if is_regular_grandfathered(input) {
+        let mut tag = empty_tag(input, GrandfatheredRegular)
+        tag.language = first
+        return Ok(tag)
+    }
+    // 4. Normal RFC 5646 `langtag`.
+    if !is_language_subtag(first) {
+        return Err(InvalidSubtag)
+    }
+    let mut tag = empty_tag(input, Normal)
+    tag.language = first
+    let mut pos = if first_dash < input.len {
+        first_dash + 1
+    } else {
+        input.len
+    }
+    // Optional extlangs (1..=3 of 3ALPHA), only allowed after 2*3ALPHA primary language.
+    if first.len <= 3 {
+        let ext_start = pos
+        let mut ext_end = pos
+        let mut ext_count = 0
+        while pos < input.len {
+            let d = next_dash(input, pos)
+            let sub = slice_str(input, pos, d)
+            if is_extlang_subtag(sub) {
+                ext_count += 1
+                if ext_count > MAX_EXTLANGS {
+                    return Err(InvalidSubtag)
+                }
+                ext_end = d
+                pos = if d < input.len {
+                    d + 1
+                } else {
+                    input.len
+                }
+            } else {
+                break
+            }
+        }
+        if ext_count > 0 {
+            tag.extlangs = slice_str(input, ext_start, ext_end)
+            tag.extlang_count = ext_count as u8
+        }
+    }
+    // Optional script (`4ALPHA`).
+    if pos < input.len {
+        let d = next_dash(input, pos)
+        let sub = slice_str(input, pos, d)
+        if is_script_subtag(sub) {
+            tag.script = sub
+            pos = if d < input.len {
+                d + 1
+            } else {
+                input.len
+            }
+        }
+    }
+    // Optional region (`2ALPHA` / `3DIGIT`).
+    if pos < input.len {
+        let d = next_dash(input, pos)
+        let sub = slice_str(input, pos, d)
+        if is_region_subtag(sub) {
+            tag.region = sub
+            pos = if d < input.len {
+                d + 1
+            } else {
+                input.len
+            }
+        }
+    }
+    // Zero or more unique variants (`5*8alphanum` or `DIGIT 3alphanum`).
+    let var_start = pos
+    let mut var_end = pos
+    let mut var_count = 0
+    while pos < input.len {
+        let d = next_dash(input, pos)
+        let sub = slice_str(input, pos, d)
+        if !is_variant_subtag(sub) {
+            break
+        }
+        if var_count > 0 && has_duplicate_hyphen_item(slice_str(input, var_start, var_end), var_end - var_start, sub) {
+            return Err(DuplicateVariant)
+        }
+        var_count += 1
+        if var_count > limits.max_variants {
+            return Err(CapacityExceeded)
+        }
+        var_end = d
+        pos = if d < input.len {
+            d + 1
+        } else {
+            input.len
+        }
+    }
+    if var_count > 0 {
+        tag.variants = slice_str(input, var_start, var_end)
+        tag.variant_count = var_count as u8
+    }
+    // Zero or more unique singleton extensions (`singleton 1*("-" 2*8alphanum)`).
+    let ext_seq_start = pos
+    let mut ext_seq_end = pos
+    let mut ext_seq_count = 0
+    let mut seen_singletons: u64 = 0
+    while pos < input.len {
+        let sd = next_dash(input, pos)
+        let ssub = slice_str(input, pos, sd)
+        if !is_singleton(ssub) {
+            break
+        }
+        let sc = to_lower_ascii(core::octet(ssub, 0))
+        let bit_idx = if sc >= 48 && sc <= 57 {
+            sc - 48
+        } else {
+            10 + (sc - 97)
+        }
+        let mask: u64 = (1 as u64) << (bit_idx as u64)
+        if (seen_singletons & mask) != 0 {
+            return Err(DuplicateSingleton)
+        }
+        seen_singletons = seen_singletons | mask
+        ext_seq_count += 1
+        if ext_seq_count > limits.max_extensions {
+            return Err(CapacityExceeded)
+        }
+        if sd == input.len {
+            return Err(DanglingSingleton)
+        }
+        let body_start = sd + 1
+        let mut body_end = body_start
+        let mut body_parts = 0
+        pos = body_start
+        while pos < input.len {
+            let pd = next_dash(input, pos)
+            let part = slice_str(input, pos, pd)
+            if part.len == 1 {
+                break
+            }
+            body_parts += 1
+            body_end = pd
+            pos = if pd < input.len {
+                pd + 1
+            } else {
+                input.len
+            }
+        }
+        if body_parts == 0 {
+            return Err(DanglingSingleton)
+        }
+        let body = slice_str(input, body_start, body_end)
+        if sc == 117 {
+            let _ = validate_unicode_ext(body, limits.max_extension_keys)?
+            tag.unicode_ext = body
+        } else if sc == 116 {
+            let _ = validate_transformed_ext(body, limits.max_extension_keys)?
+            tag.transformed_ext = body
+        } else if body_parts > limits.max_extension_keys {
+            return Err(CapacityExceeded)
+        }
+        ext_seq_end = body_end
+    }
+    if ext_seq_count > 0 {
+        tag.extensions = slice_str(input, ext_seq_start, ext_seq_end)
+        tag.extension_count = ext_seq_count as u8
+    }
+    // Optional trailing private-use sequence (`-x-1*("-" 1*8alphanum)`).
+    if pos < input.len {
+        let xd = next_dash(input, pos)
+        let xsub = slice_str(input, pos, xd)
+        if !is_private_use_singleton(xsub) {
+            return Err(InvalidSubtag)
+        }
+        if xd == input.len {
+            return Err(DanglingSingleton)
+        }
+        let body = slice_str(input, xd + 1, input.len)
+        let mut p_count = 0
+        let mut p_pos = 0
+        while p_pos < body.len {
+            let d = next_dash(body, p_pos)
+            p_count += 1
+            if p_count > limits.max_private_use {
+                return Err(CapacityExceeded)
+            }
+            p_pos = d + 1
+        }
+        tag.private_use = body
+        tag.private_use_count = p_count as u8
+        pos = input.len
+    }
+    if pos != input.len {
+        return Err(InvalidSubtag)
+    }
+    Ok(tag)
+}
+
+fn nth_hyphen_item(list: Str, index: i64) -> Option[Str] {
+    if list.len == 0 || index < 0 {
+        return None
+    }
+    let mut pos = 0
+    let mut cur = 0
+    while pos < list.len {
+        let d = next_dash(list, pos)
+        if cur == index {
+            return Some(slice_str(list, pos, d))
+        }
+        cur += 1
+        pos = d + 1
+    }
+    None
+}
+
+impl LocaleTag {
+    pub fn has_extensions(self) -> bool {
+        self.extension_count > 0
+    }
+
+    pub fn has_private_use(self) -> bool {
+        self.private_use_count > 0
+    }
+
+    pub fn is_grandfathered(self) -> bool {
+        match self.form {
+            GrandfatheredIrregular => true,
+            GrandfatheredRegular => true,
+            Normal => false,
+            PrivateUse => false,
+        }
+    }
+
+    pub fn variant_at(self, index: i64) -> Option[Str] {
+        nth_hyphen_item(self.variants, index)
+    }
+
+    pub fn private_use_at(self, index: i64) -> Option[Str] {
+        nth_hyphen_item(self.private_use, index)
+    }
+
+    pub fn extension_at(self, index: i64) -> Option[ExtensionView] {
+        if index < 0 || index >= (self.extension_count as i64) {
+            return None
+        }
+        let exts = self.extensions
+        let mut pos = 0
+        let mut cur = 0
+        while pos < exts.len {
+            let sd = next_dash(exts, pos)
+            let sc = to_lower_ascii(core::octet(exts, pos)) as u8
+            let body_start = sd + 1
+            let mut body_end = body_start
+            pos = body_start
+            while pos < exts.len {
+                let pd = next_dash(exts, pos)
+                if pd - pos == 1 {
+                    break
+                }
+                body_end = pd
+                pos = if pd < exts.len {
+                    pd + 1
+                } else {
+                    exts.len
+                }
+            }
+            if cur == index {
+                return Some(ExtensionView { singleton: sc, body: slice_str(exts, body_start, body_end) })
+            }
+            cur += 1
+        }
+        None
+    }
+
+    pub fn extension_body(self, singleton: u8) -> Option[Str] {
+        let want = to_lower_ascii(singleton as i64) as u8
+        let count = self.extension_count as i64
+        for i in 0..count {
+            match self.extension_at(i) {
+                Some(ev) => {
+                    if ev.singleton == want {
+                        return Some(ev.body)
+                    }
+                },
+                None => {
+                },
+            }
+        }
+        None
+    }
+
+    /// Looks up a Unicode locale extension (`-u-`) keyword by its two-character
+    /// key (case-insensitive), returning `Some(value)` (empty `""` for a bare
+    /// boolean keyword like `-u-kn`) or `None` if absent.
+    pub fn unicode_keyword(self, key: Str) -> Option[Str] {
+        if self.unicode_ext.len == 0 || key.len != 2 {
+            return None
+        }
+        let body = self.unicode_ext
+        let mut pos = 0
+        while pos < body.len {
+            let d = next_dash(body, pos)
+            let sub = slice_str(body, pos, d)
+            if sub.len == 2 {
+                let val_start = if d < body.len {
+                    d + 1
+                } else {
+                    body.len
+                }
+                let mut val_end = val_start
+                let mut next_pos = val_start
+                while next_pos < body.len {
+                    let vd = next_dash(body, next_pos)
+                    if vd - next_pos == 2 {
+                        break
+                    }
+                    val_end = vd
+                    next_pos = if vd < body.len {
+                        vd + 1
+                    } else {
+                        body.len
+                    }
+                }
+                if eq_ignore_ascii_case(sub, key) {
+                    if val_start >= val_end {
+                        return Some("")
+                    }
+                    return Some(slice_str(body, val_start, val_end))
+                }
+                pos = next_pos
+            } else {
+                pos = d + 1
+            }
+        }
+        None
+    }
+}
+
+// --- Allocation-bounded canonical emission helpers ---
+fn write_byte(mut buf: Bytes, pos: i64, b: i64) -> i64 {
+    buf[pos] = b as u8
+    pos + 1
+}
+
+fn write_lower(mut buf: Bytes, pos: i64, s: Str) -> i64 {
+    let mut cur = pos
+    for i in 0..s.len {
+        buf[cur] = to_lower_ascii(core::octet(s, i)) as u8
+        cur += 1
+    }
+    cur
+}
+
+fn write_upper(mut buf: Bytes, pos: i64, s: Str) -> i64 {
+    let mut cur = pos
+    for i in 0..s.len {
+        buf[cur] = to_upper_ascii(core::octet(s, i)) as u8
+        cur += 1
+    }
+    cur
+}
+
+fn write_title(mut buf: Bytes, pos: i64, s: Str) -> i64 {
+    let mut cur = pos
+    for i in 0..s.len {
+        let c = core::octet(s, i)
+        buf[cur] = (if i == 0 {
+            to_upper_ascii(c)
+        } else {
+            to_lower_ascii(c)
+        }) as u8
+        cur += 1
+    }
+    cur
+}
+
+fn write_exact(mut buf: Bytes, pos: i64, s: Str) -> i64 {
+    let mut cur = pos
+    for i in 0..s.len {
+        buf[cur] = core::octet(s, i) as u8
+        cur += 1
+    }
+    cur
+}
+
+fn write_sorted_u_ext(mut buf: Bytes, start_pos: i64, body: Str) -> i64 {
+    let mut cur = start_pos
+    // 1. Find boundary between attributes (3..=8 before first 2-char key) and keywords.
+    let mut keys_start = body.len
+    let mut scan = 0
+    while scan < body.len {
+        let d = next_dash(body, scan)
+        if d - scan == 2 {
+            keys_start = scan
+            break
+        }
+        scan = d + 1
+    }
+    // Emit attributes in ascending lowercase ASCII order.
+    let mut attr_count = 0
+    let mut a_pos = 0
+    while a_pos < keys_start {
+        let d = next_dash(body, a_pos)
+        attr_count += 1
+        a_pos = d + 1
+    }
+    let mut prev_attr = ""
+    let mut has_prev_attr = false
+    for _ in 0..attr_count {
+        let mut best = ""
+        let mut has_best = false
+        let mut p = 0
+        while p < keys_start {
+            let d = next_dash(body, p)
+            let item = slice_str(body, p, d)
+            let after_prev = !has_prev_attr || cmp_ignore_ascii_case(item, prev_attr) > 0
+            if after_prev && (!has_best || cmp_ignore_ascii_case(item, best) < 0) {
+                best = item
+                has_best = true
+            }
+            p = d + 1
+        }
+        if has_best {
+            cur = write_byte(mut buf, cur, 45)
+            cur = write_lower(mut buf, cur, best)
+            prev_attr = best
+            has_prev_attr = true
+        }
+    }
+    // Emit keywords in ascending lowercase key order.
+    let mut kw_count = 0
+    let mut k_pos = keys_start
+    while k_pos < body.len {
+        let d = next_dash(body, k_pos)
+        if d - k_pos == 2 {
+            kw_count += 1
+        }
+        k_pos = d + 1
+    }
+    let mut prev_key = ""
+    let mut has_prev_key = false
+    for _ in 0..kw_count {
+        let mut best_key = ""
+        let mut best_val = ""
+        let mut has_best = false
+        let mut p = keys_start
+        while p < body.len {
+            let kd = next_dash(body, p)
+            let key = slice_str(body, p, kd)
+            let mut vp = if kd < body.len {
+                kd + 1
+            } else {
+                body.len
+            }
+            let val_start = vp
+            let mut val_end = vp
+            while vp < body.len {
+                let vd = next_dash(body, vp)
+                if vd - vp == 2 {
+                    break
+                }
+                val_end = vd
+                vp = if vd < body.len {
+                    vd + 1
+                } else {
+                    body.len
+                }
+            }
+            let after_prev = !has_prev_key || cmp_ignore_ascii_case(key, prev_key) > 0
+            if after_prev && (!has_best || cmp_ignore_ascii_case(key, best_key) < 0) {
+                best_key = key
+                best_val = if val_start < val_end {
+                    slice_str(body, val_start, val_end)
+                } else {
+                    ""
+                }
+                has_best = true
+            }
+            p = vp
+        }
+        if has_best {
+            cur = write_byte(mut buf, cur, 45)
+            cur = write_lower(mut buf, cur, best_key)
+            if best_val.len > 0 {
+                cur = write_byte(mut buf, cur, 45)
+                cur = write_lower(mut buf, cur, best_val)
+            }
+            prev_key = best_key
+            has_prev_key = true
+        }
+    }
+    cur
+}
+
+fn write_sorted_t_ext(mut buf: Bytes, start_pos: i64, body: Str) -> i64 {
+    let mut cur = start_pos
+    let mut first_tkey = body.len
+    let mut scan = 0
+    while scan < body.len {
+        let d = next_dash(body, scan)
+        if is_t_key(slice_str(body, scan, d)) {
+            first_tkey = scan
+            break
+        }
+        scan = d + 1
+    }
+    if first_tkey > 0 {
+        let tlang_end = if first_tkey < body.len {
+            first_tkey - 1
+        } else {
+            body.len
+        }
+        cur = write_byte(mut buf, cur, 45)
+        cur = write_lower(mut buf, cur, slice_str(body, 0, tlang_end))
+    }
+    let mut tf_count = 0
+    let mut p = first_tkey
+    while p < body.len {
+        let d = next_dash(body, p)
+        if is_t_key(slice_str(body, p, d)) {
+            tf_count += 1
+        }
+        p = d + 1
+    }
+    let mut prev_key = ""
+    let mut has_prev = false
+    for _ in 0..tf_count {
+        let mut best_key = ""
+        let mut best_val = ""
+        let mut has_best = false
+        let mut kp = first_tkey
+        while kp < body.len {
+            let kd = next_dash(body, kp)
+            let key = slice_str(body, kp, kd)
+            let mut vp = if kd < body.len {
+                kd + 1
+            } else {
+                body.len
+            }
+            let val_start = vp
+            let mut val_end = vp
+            while vp < body.len {
+                let vd = next_dash(body, vp)
+                if is_t_key(slice_str(body, vp, vd)) {
+                    break
+                }
+                val_end = vd
+                vp = if vd < body.len {
+                    vd + 1
+                } else {
+                    body.len
+                }
+            }
+            let after_prev = !has_prev || cmp_ignore_ascii_case(key, prev_key) > 0
+            if after_prev && (!has_best || cmp_ignore_ascii_case(key, best_key) < 0) {
+                best_key = key
+                best_val = slice_str(body, val_start, val_end)
+                has_best = true
+            }
+            kp = vp
+        }
+        if has_best {
+            cur = write_byte(mut buf, cur, 45)
+            cur = write_lower(mut buf, cur, best_key)
+            cur = write_byte(mut buf, cur, 45)
+            cur = write_lower(mut buf, cur, best_val)
+            prev_key = best_key
+            has_prev = true
+        }
+    }
+    cur
+}
+
+fn write_sorted_extensions(mut buf: Bytes, start_pos: i64, tag: LocaleTag) -> i64 {
+    let mut cur = start_pos
+    let count = tag.extension_count as i64
+    let mut prev_s: i64 = -1
+    for _ in 0..count {
+        let mut best_s: i64 = 256
+        let mut best_body = ""
+        for i in 0..count {
+            match tag.extension_at(i) {
+                Some(ev) => {
+                    let s = ev.singleton as i64
+                    if s > prev_s && s < best_s {
+                        best_s = s
+                        best_body = ev.body
+                    }
+                },
+                None => {
+                },
+            }
+        }
+        if best_s < 256 {
+            cur = write_byte(mut buf, cur, 45)
+            cur = write_byte(mut buf, cur, best_s)
+            if best_s == 117 {
+                cur = write_sorted_u_ext(mut buf, cur, best_body)
+            } else if best_s == 116 {
+                cur = write_sorted_t_ext(mut buf, cur, best_body)
+            } else {
+                cur = write_byte(mut buf, cur, 45)
+                cur = write_lower(mut buf, cur, best_body)
+            }
+            prev_s = best_s
+        }
+    }
+    cur
+}
+
+/// Emits the RFC 5646 §2.1.1 / §4.5 syntactically canonicalized form of `tag`
+/// (canonical casing, ASCII-ordered singleton extensions, sorted `-u-`
+/// attributes/keywords and `-t-` fields) without applying registry aliases.
+pub fn format_syntactic(mut p: @stack, tag: LocaleTag) -> Result[Str, TagError] @p ! Alloc(p) {
+    let mut out = match Bytes::try_alloc(mut p, tag.raw.len, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(TagPoolFull),
+    }
+    let mut pos = 0
+    match tag.form {
+        GrandfatheredIrregular => {
+            pos = write_exact(mut out, pos, canonical_grandfathered_spelling(tag.raw))
+        },
+        GrandfatheredRegular => {
+            pos = write_exact(mut out, pos, canonical_grandfathered_spelling(tag.raw))
+        },
+        PrivateUse => {
+            pos = write_byte(mut out, pos, 120)
+            pos = write_byte(mut out, pos, 45)
+            pos = write_lower(mut out, pos, tag.private_use)
+        },
+        Normal => {
+            pos = write_lower(mut out, pos, tag.language)
+            if tag.extlangs.len > 0 {
+                pos = write_byte(mut out, pos, 45)
+                pos = write_lower(mut out, pos, tag.extlangs)
+            }
+            if tag.script.len > 0 {
+                pos = write_byte(mut out, pos, 45)
+                pos = write_title(mut out, pos, tag.script)
+            }
+            if tag.region.len > 0 {
+                pos = write_byte(mut out, pos, 45)
+                pos = write_upper(mut out, pos, tag.region)
+            }
+            if tag.variants.len > 0 {
+                pos = write_byte(mut out, pos, 45)
+                pos = write_lower(mut out, pos, tag.variants)
+            }
+            if tag.extension_count > 0 {
+                pos = write_sorted_extensions(mut out, pos, tag)
+            }
+            if tag.private_use.len > 0 {
+                pos = write_byte(mut out, pos, 45)
+                pos = write_byte(mut out, pos, 120)
+                pos = write_byte(mut out, pos, 45)
+                pos = write_lower(mut out, pos, tag.private_use)
+            }
+        },
+    }
+    match Bytes::into_str_prefix(move out, pos) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(TagPoolFull),
+    }
+}
+
+fn format_aliased_normal(mut p: @stack, tag: LocaleTag, lang: Str, keep_extlangs: bool, region: Str) -> Result[Str, TagError] @p ! Alloc(p) {
+    // Compute exact required length (variants may expand e.g. heploc -> alalc97).
+    let mut size = lang.len
+    if keep_extlangs && tag.extlangs.len > 0 {
+        size += 1 + tag.extlangs.len
+    }
+    if tag.script.len > 0 {
+        size += 1 + tag.script.len
+    }
+    if region.len > 0 {
+        size += 1 + region.len
+    }
+    let v_count = tag.variant_count as i64
+    for i in 0..v_count {
+        match tag.variant_at(i) {
+            Some(v) => {
+                let rep = variant_preferred(v)
+                size += 1 + (if rep.len > 0 {
+                    rep.len
+                } else {
+                    v.len
+                })
+            },
+            None => {
+            },
+        }
+    }
+    if tag.extension_count > 0 {
+        size += 1 + tag.extensions.len
+    }
+    if tag.private_use.len > 0 {
+        size += 3 + tag.private_use.len
+    }
+    let mut out = match Bytes::try_alloc(mut p, size, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(TagPoolFull),
+    }
+    let mut pos = 0
+    pos = write_lower(mut out, pos, lang)
+    if keep_extlangs && tag.extlangs.len > 0 {
+        pos = write_byte(mut out, pos, 45)
+        pos = write_lower(mut out, pos, tag.extlangs)
+    }
+    if tag.script.len > 0 {
+        pos = write_byte(mut out, pos, 45)
+        pos = write_title(mut out, pos, tag.script)
+    }
+    if region.len > 0 {
+        pos = write_byte(mut out, pos, 45)
+        pos = write_upper(mut out, pos, region)
+    }
+    for i in 0..v_count {
+        match tag.variant_at(i) {
+            Some(v) => {
+                let rep = variant_preferred(v)
+                pos = write_byte(mut out, pos, 45)
+                if rep.len > 0 {
+                    pos = write_lower(mut out, pos, rep)
+                } else {
+                    pos = write_lower(mut out, pos, v)
+                }
+            },
+            None => {
+            },
+        }
+    }
+    if tag.extension_count > 0 {
+        pos = write_sorted_extensions(mut out, pos, tag)
+    }
+    if tag.private_use.len > 0 {
+        pos = write_byte(mut out, pos, 45)
+        pos = write_byte(mut out, pos, 120)
+        pos = write_byte(mut out, pos, 45)
+        pos = write_lower(mut out, pos, tag.private_use)
+    }
+    match Bytes::into_str_prefix(move out, pos) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(TagPoolFull),
+    }
+}
+
+fn copy_str(mut p: @stack, s: Str) -> Result[Str, TagError] @p ! Alloc(p) {
+    let mut out = match Bytes::try_alloc(mut p, s.len, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(TagPoolFull),
+    }
+    let pos = write_exact(mut out, 0, s)
+    match Bytes::into_str_prefix(move out, pos) {
+        Ok(res) => Ok(res),
+        Err(_) => Err(TagPoolFull),
+    }
+}
+
+/// Parses, syntactically normalizes, and resolves pinned IANA registry aliases
+/// for `input` under default capacity bounds.
+pub fn canonicalize(mut p: @stack, input: Str) -> Result[CanonicalTag, TagError] @p ! Alloc(p) {
+    canonicalize_with_limits(mut p, input, default_parse_limits())
+}
+
+/// Parses, syntactically normalizes, and resolves pinned IANA registry aliases
+/// for `input` under explicit `limits`, allocating output strings in `p`.
+pub fn canonicalize_with_limits(mut p: @stack, input: Str, limits: ParseLimits) -> Result[CanonicalTag, TagError] @p ! Alloc(p) {
+    let parsed = parse_with_limits(input, limits)?
+    let syntactic = format_syntactic(mut p, parsed)?
+    match parsed.form {
+        PrivateUse => {
+            let parsed_canon = parse_with_limits(syntactic, limits)?
+            Ok(CanonicalTag { syntactic: syntactic, canonical: syntactic, alias_status: PrivateUseOnly, form: PrivateUse, tag: parsed_canon })
+        },
+        GrandfatheredIrregular => {
+            let pref = grandfathered_preferred(syntactic)
+            if pref.len > 0 {
+                let canon = copy_str(mut p, pref)?
+                let parsed_canon = parse_with_limits(canon, limits)?
+                Ok(CanonicalTag { syntactic: syntactic, canonical: canon, alias_status: Aliased, form: GrandfatheredIrregular, tag: parsed_canon })
+            } else {
+                let status = if is_deprecated_no_replacement_grandfathered(syntactic) {
+                    DeprecatedNoReplacement
+                } else {
+                    Canonical
+                }
+                let parsed_canon = parse_with_limits(syntactic, limits)?
+                Ok(CanonicalTag { syntactic: syntactic, canonical: syntactic, alias_status: status, form: GrandfatheredIrregular, tag: parsed_canon })
+            }
+        },
+        GrandfatheredRegular => {
+            let pref = grandfathered_preferred(syntactic)
+            if pref.len > 0 {
+                let canon = copy_str(mut p, pref)?
+                let parsed_canon = parse_with_limits(canon, limits)?
+                Ok(CanonicalTag { syntactic: syntactic, canonical: canon, alias_status: Aliased, form: GrandfatheredRegular, tag: parsed_canon })
+            } else {
+                let status = if is_deprecated_no_replacement_grandfathered(syntactic) {
+                    DeprecatedNoReplacement
+                } else {
+                    Canonical
+                }
+                let parsed_canon = parse_with_limits(syntactic, limits)?
+                Ok(CanonicalTag { syntactic: syntactic, canonical: syntactic, alias_status: status, form: GrandfatheredRegular, tag: parsed_canon })
+            }
+        },
+        Normal => {
+            let mut aliased = false
+            let mut deprecated_no_rep = false
+            let mut lang = parsed.language
+            let mut keep_extlangs = true
+            // Check single extlang preferred value first (e.g. zh-cmn -> cmn).
+            if parsed.extlang_count == 1 {
+                let ext_pref = extlang_preferred(parsed.language, parsed.extlangs)
+                if ext_pref.len > 0 {
+                    lang = ext_pref
+                    keep_extlangs = false
+                    aliased = true
+                }
+            }
+            if !aliased {
+                let lp = language_preferred(parsed.language)
+                if lp.len > 0 {
+                    lang = lp
+                    aliased = true
+                } else if is_deprecated_no_replacement_language(parsed.language) {
+                    deprecated_no_rep = true
+                }
+            }
+            let mut region = parsed.region
+            if region.len > 0 {
+                let rp = region_preferred(region)
+                if rp.len > 0 {
+                    region = rp
+                    aliased = true
+                } else if is_deprecated_no_replacement_region(region) {
+                    deprecated_no_rep = true
+                }
+            }
+            let v_count = parsed.variant_count as i64
+            for i in 0..v_count {
+                match parsed.variant_at(i) {
+                    Some(v) => {
+                        if variant_preferred(v).len > 0 {
+                            aliased = true
+                        }
+                    },
+                    None => {
+                    },
+                }
+            }
+            if !aliased {
+                let status = if deprecated_no_rep {
+                    DeprecatedNoReplacement
+                } else {
+                    Canonical
+                }
+                let parsed_canon = parse_with_limits(syntactic, limits)?
+                return Ok(CanonicalTag { syntactic: syntactic, canonical: syntactic, alias_status: status, form: Normal, tag: parsed_canon })
+            }
+            let canon = format_aliased_normal(mut p, parsed, lang, keep_extlangs, region)?
+            let parsed_canon = parse_with_limits(canon, limits)?
+            Ok(CanonicalTag { syntactic: syntactic, canonical: canon, alias_status: Aliased, form: Normal, tag: parsed_canon })
+        },
+    }
+}
+
+fn count_hyphen_items(s: Str) -> i64 {
+    if s.len == 0 {
+        return 0
+    }
+    let mut n = 1
+    for i in 0..s.len {
+        if core::octet(s, i) == 45 {
+            n += 1
+        }
+    }
+    n
+}
+
+fn resolve_grandfathered_view(raw: Str, parsed: LocaleTag, apply_aliases: bool, limits: ParseLimits) -> LocaleTag {
+    if !apply_aliases {
+        return parsed
+    }
+    match parsed.form {
+        GrandfatheredIrregular => {
+            let pref = grandfathered_preferred(raw)
+            if pref.len > 0 {
+                match parse_with_limits(pref, limits) {
+                    Ok(t) => t,
+                    Err(_) => parsed,
+                }
+            } else {
+                parsed
+            }
+        },
+        GrandfatheredRegular => {
+            let pref = grandfathered_preferred(raw)
+            if pref.len > 0 {
+                match parse_with_limits(pref, limits) {
+                    Ok(t) => t,
+                    Err(_) => parsed,
+                }
+            } else {
+                parsed
+            }
+        },
+        _ => parsed,
+    }
+}
+
+fn normal_resolved_lang_and_ext(parsed: LocaleTag, apply_aliases: bool) -> (Str, bool) {
+    if !apply_aliases {
+        return (parsed.language, true)
+    }
+    if parsed.extlang_count == 1 {
+        let ext_pref = extlang_preferred(parsed.language, parsed.extlangs)
+        if ext_pref.len > 0 {
+            return (ext_pref, false)
+        }
+    }
+    let lp = language_preferred(parsed.language)
+    if lp.len > 0 {
+        return (lp, true)
+    }
+    (parsed.language, true)
+}
+
+fn subtag_count_parsed(parsed: LocaleTag, apply_aliases: bool) -> i64 {
+    match parsed.form {
+        Normal => {
+            let (_, keep_ext) = normal_resolved_lang_and_ext(parsed, apply_aliases)
+            let mut n = 1
+            if keep_ext {
+                n += parsed.extlang_count as i64
+            }
+            if parsed.script.len > 0 {
+                n += 1
+            }
+            if parsed.region.len > 0 {
+                n += 1
+            }
+            n += parsed.variant_count as i64
+            n += count_hyphen_items(parsed.extensions)
+            if parsed.private_use.len > 0 {
+                n += 1 + (parsed.private_use_count as i64)
+            }
+            n
+        },
+        _ => count_hyphen_items(parsed.raw),
+    }
+}
+
+fn subtag_at_parsed(parsed: LocaleTag, index: i64, apply_aliases: bool) -> Option[Str] {
+    if index < 0 {
+        return None
+    }
+    match parsed.form {
+        Normal => {
+            let (lang, keep_ext) = normal_resolved_lang_and_ext(parsed, apply_aliases)
+            let mut cursor = index
+            if cursor == 0 {
+                return Some(lang)
+            }
+            cursor -= 1
+            if keep_ext {
+                let ec = parsed.extlang_count as i64
+                if cursor < ec {
+                    return nth_hyphen_item(parsed.extlangs, cursor)
+                }
+                cursor -= ec
+            }
+            if parsed.script.len > 0 {
+                if cursor == 0 {
+                    return Some(parsed.script)
+                }
+                cursor -= 1
+            }
+            if parsed.region.len > 0 {
+                if cursor == 0 {
+                    if apply_aliases {
+                        let rp = region_preferred(parsed.region)
+                        if rp.len > 0 {
+                            return Some(rp)
+                        }
+                    }
+                    return Some(parsed.region)
+                }
+                cursor -= 1
+            }
+            let vc = parsed.variant_count as i64
+            if cursor < vc {
+                return match parsed.variant_at(cursor) {
+                    Some(v) => {
+                        if apply_aliases {
+                            let vp = variant_preferred(v)
+                            if vp.len > 0 {
+                                Some(vp)
+                            } else {
+                                Some(v)
+                            }
+                        } else {
+                            Some(v)
+                        }
+                    },
+                    None => None,
+                }
+            }
+            cursor -= vc
+            let ext_items = count_hyphen_items(parsed.extensions)
+            if cursor < ext_items {
+                return nth_hyphen_item(parsed.extensions, cursor)
+            }
+            cursor -= ext_items
+            if parsed.private_use.len > 0 {
+                if cursor == 0 {
+                    return Some("x")
+                }
+                return parsed.private_use_at(cursor - 1)
+            }
+            None
+        },
+        _ => nth_hyphen_item(parsed.raw, index),
+    }
+}
+
+/// Returns true if applying the pinned IANA Language Subtag Registry aliases
+/// rewrites any subtag of `raw` (zero allocation).
+pub fn has_registry_alias(raw: Str, limits: ParseLimits) -> bool {
+    let parsed = match parse_with_limits(raw, limits) {
+        Ok(t) => t,
+        Err(_) => return false,
+    }
+    match parsed.form {
+        PrivateUse => false,
+        GrandfatheredIrregular => grandfathered_preferred(raw).len > 0,
+        GrandfatheredRegular => grandfathered_preferred(raw).len > 0,
+        Normal => {
+            if parsed.extlang_count == 1 && extlang_preferred(parsed.language, parsed.extlangs).len > 0 {
+                return true
+            }
+            if language_preferred(parsed.language).len > 0 {
+                return true
+            }
+            if parsed.region.len > 0 && region_preferred(parsed.region).len > 0 {
+                return true
+            }
+            let vc = parsed.variant_count as i64
+            for i in 0..vc {
+                match parsed.variant_at(i) {
+                    Some(v) => {
+                        if variant_preferred(v).len > 0 {
+                            return true
+                        }
+                    },
+                    None => {
+                    },
+                }
+            }
+            false
+        },
+    }
+}
+
+/// Returns the number of canonical subtags in `raw` after optional IANA alias
+/// resolution, or `0` if `raw` is not a valid BCP 47 tag (zero allocation).
+pub fn canonical_subtag_count(raw: Str, apply_aliases: bool, limits: ParseLimits) -> i64 {
+    let parsed = match parse_with_limits(raw, limits) {
+        Ok(t) => resolve_grandfathered_view(raw, t, apply_aliases, limits),
+        Err(_) => return 0,
+    }
+    subtag_count_parsed(parsed, apply_aliases)
+}
+
+/// Returns true if `a` and `b` represent the same canonical BCP 47 tag after
+/// case-folding and optional pinned IANA alias resolution (zero allocation).
+pub fn tags_match_canonical(a: Str, b: Str, apply_aliases: bool, limits: ParseLimits) -> bool {
+    let pa = match parse_with_limits(a, limits) {
+        Ok(t) => resolve_grandfathered_view(a, t, apply_aliases, limits),
+        Err(_) => return false,
+    }
+    let pb = match parse_with_limits(b, limits) {
+        Ok(t) => resolve_grandfathered_view(b, t, apply_aliases, limits),
+        Err(_) => return false,
+    }
+    let na = subtag_count_parsed(pa, apply_aliases)
+    let nb = subtag_count_parsed(pb, apply_aliases)
+    if na != nb || na <= 0 {
+        return false
+    }
+    for i in 0..na {
+        let sa = match subtag_at_parsed(pa, i, apply_aliases) {
+            Some(s) => s,
+            None => return false,
+        }
+        let sb = match subtag_at_parsed(pb, i, apply_aliases) {
+            Some(s) => s,
+            None => return false,
+        }
+        if !eq_ignore_ascii_case(sa, sb) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true if `prefix` is an RFC 4647 §3.3.1 basic language-range prefix
+/// of `target` (exact match or subtag-boundary prefix) after case-folding and
+/// optional pinned IANA alias resolution (zero allocation).
+pub fn tag_is_prefix_canonical(prefix: Str, target: Str, apply_aliases: bool, limits: ParseLimits) -> bool {
+    let pa = match parse_with_limits(prefix, limits) {
+        Ok(t) => resolve_grandfathered_view(prefix, t, apply_aliases, limits),
+        Err(_) => return false,
+    }
+    let pb = match parse_with_limits(target, limits) {
+        Ok(t) => resolve_grandfathered_view(target, t, apply_aliases, limits),
+        Err(_) => return false,
+    }
+    let na = subtag_count_parsed(pa, apply_aliases)
+    let nb = subtag_count_parsed(pb, apply_aliases)
+    if na <= 0 || na > nb {
+        return false
+    }
+    for i in 0..na {
+        let sa = match subtag_at_parsed(pa, i, apply_aliases) {
+            Some(s) => s,
+            None => return false,
+        }
+        let sb = match subtag_at_parsed(pb, i, apply_aliases) {
+            Some(s) => s,
+            None => return false,
+        }
+        if !eq_ignore_ascii_case(sa, sb) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns the pinned IANA preferred replacement for a grandfathered tag,
+/// or `""` if `raw` is not a grandfathered tag with a replacement.
+pub fn grandfathered_replacement(raw: Str) -> Str {
+    grandfathered_preferred(raw)
+}

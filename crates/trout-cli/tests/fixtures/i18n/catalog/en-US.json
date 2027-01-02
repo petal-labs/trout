@@ -1,0 +1,34 @@
+{
+  "locale": "en-US",
+  "messages": {
+    "greeting.simple": {
+      "required": true,
+      "text": "Hello {{literal}}"
+    },
+    "welcome.title": {
+      "required": true,
+      "placeholders": {
+        "name": "text"
+      },
+      "text": "Welcome, {name}!"
+    },
+    "cart.items": {
+      "required": true,
+      "placeholders": {
+        "count": "plural",
+        "total": "currency"
+      },
+      "plural": {
+        "selector": "count",
+        "cases": {
+          "one": "{count} item ({total})",
+          "other": "{count} items ({total})"
+        }
+      }
+    },
+    "optional.banner": {
+      "required": false,
+      "text": "Free shipping today"
+    }
+  }
+}

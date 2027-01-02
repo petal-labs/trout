@@ -1,0 +1,2390 @@
+// Opt-in pure-Trout native locale provider over reproducible CLDR 48.0 subsets (#301 / #294).
+//
+// Design invariants:
+// - Strictly opt-in: never imported by `std::i18n`, `std::fmt`, `std::http`, or `std::time`.
+// - Immutable `.rodata` / caller-supplied `TRLD1` data bundles are strictly separated from
+//   caller-owned bounded `StackPool` output/scratch storage (`@p ! Alloc(p)`).
+// - Zero external Rust crates, zero `unsafe` code, zero FFI/kernel changes, zero ambient
+//   OS locale calls, and zero runtime network access.
+// - Rejects missing, truncated, corrupted, invalid-version, and unsupported-feature data
+//   deterministically with typed `I18nError` and zero partial state.
+use std::i18n::collation
+
+use std::i18n::provider
+
+use std::i18n::tag
+
+use std::i18n::tz
+
+use std::math
+
+use std::slice
+
+use std::time
+
+/// Supported `TRLD1` native locale data schema major version.
+pub const NATIVE_DATA_SCHEMA_MAJOR: u16 = 1
+
+/// Supported `TRLD1` native locale data schema minor version.
+pub const NATIVE_DATA_SCHEMA_MINOR: u16 = 0
+
+/// Maximum supported fractional digit count for bounded decimal formatting.
+pub const MAX_FRACTION_DIGITS: u8 = 18
+
+/// Maximum supported minimum-integer-digits padding width.
+pub const MAX_INTEGER_PADDING: u8 = 64
+
+/// Maximum absolute decimal exponent accepted for exact scaling without binary floats.
+pub const MAX_DECIMAL_EXPONENT: i32 = 32
+
+/// Maximum entry capacity for a bounded caller-owned `DatePatternCache`.
+pub const MAX_DATE_PATTERN_CACHE_ENTRIES: i64 = 8
+
+/// Explicit policy controlling sign display when a negative value is zero or rounds to zero.
+pub enum NegativeZeroPolicy {
+    /// Preserve the minus sign on negative zero under `SignAuto` (matches CLDR / ECMA-402).
+    NegZeroPreserveSign,
+    /// Normalize negative zero to unsigned zero under `SignAuto`.
+    NegZeroNormalizeToZero,
+}
+
+/// Immutable, validated native locale data bundle loaded from `.rodata` (`std::i18n::native_data`)
+/// or an explicit caller-supplied `TRLD1` string/buffer.
+pub struct NativeBundle {
+    pub schema_major: u16,
+    pub schema_minor: u16,
+    pub feature_flags: u32,
+    pub cldr_version: Str,
+    pub unicode_version: Str,
+    pub locale_count: i64,
+    pub currency_count: i64,
+    pub checksum_hex: Str,
+    pub body: Str,
+}
+
+/// Resolved immutable locale entry unpacked from a validated `NativeBundle`.
+pub struct NativeLocaleRecord {
+    pub locale: Str,
+    pub parent: Str,
+    pub direction: Str,
+    pub calendar: Str,
+    pub numbering_system: Str,
+    pub plural_rule: Str,
+    pub min_grouping_digits: i64,
+    pub primary_group_size: i64,
+    pub secondary_group_size: i64,
+    pub currency_position: Str,
+    pub hour_cycle: Str,
+    pub case_profile: Str,
+    pub collation_profile: Str,
+    pub default_currency: Str,
+    pub digits_hex: Str,
+    pub decimal_sep_hex: Str,
+    pub group_sep_hex: Str,
+    pub minus_hex: Str,
+    pub currency_sep_hex: Str,
+    pub bidi_prefix_hex: Str,
+    pub bidi_suffix_hex: Str,
+}
+
+/// Effective resolved settings surfaced alongside native date/time formatting.
+pub struct ResolvedDateOptions {
+    pub locale: Str,
+    pub calendar: Str,
+    pub numbering_system: Str,
+    pub time_zone: Str,
+    pub canonical_time_zone: Str,
+    pub hour_cycle: Str,
+    pub date_style: provider::DateStyle,
+    pub time_style: provider::TimeStyle,
+    pub time_zone_name: provider::TimeZoneNameStyle,
+    pub offset_secs: i32,
+    pub is_dst: bool,
+    pub zone_abbr: Str,
+}
+
+/// Formatted localized date/time string paired with its exact resolved settings.
+pub struct FormattedDateResult {
+    pub text: Str,
+    pub resolved: ResolvedDateOptions,
+}
+
+/// Immutable native `LocaleProvider` backed by a validated `NativeBundle` and an
+/// optional opt-in N03 `tz::TzProvider` for zoned date/time formatting.
+pub struct NativeProvider {
+    pub bundle: NativeBundle,
+    pub contract: provider::ContractVersion,
+    pub enabled_flags: u32,
+    pub disabled: bool,
+    pub has_tz: bool,
+    pub tz_prov: tz::TzProvider,
+}
+
+fn slice_str(s: Str, lo: i64, hi: i64) -> Str {
+    if lo < 0 || hi < lo || hi > s.len {
+        return ""
+    }
+    match core::view(s, lo, hi) {
+        Some(v) => v,
+        None => "",
+    }
+}
+
+fn find_byte_from(s: Str, start: i64, needle: i64) -> i64 {
+    let mut i = start
+    while i < s.len {
+        if core::octet(s, i) == needle {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+fn parse_u64_strict(s: Str) -> Option[u64] {
+    if s.len == 0 || s.len > 19 {
+        return None
+    }
+    let mut acc: u64 = 0
+    for i in 0..s.len {
+        let b = core::octet(s, i)
+        if b < 48 || b > 57 {
+            return None
+        }
+        acc = acc * 10 + ((b - 48) as u64)
+    }
+    Some(acc)
+}
+
+fn hex_nibble(b: i64) -> i64 {
+    if b >= 48 && b <= 57 {
+        b - 48
+    } else if b >= 97 && b <= 102 {
+        b - 87
+    } else if b >= 65 && b <= 70 {
+        b - 55
+    } else {
+        -1
+    }
+}
+
+fn is_valid_hex_str(s: Str) -> bool {
+    if (s.len % 2) != 0 {
+        return false
+    }
+    for i in 0..s.len {
+        if hex_nibble(core::octet(s, i)) < 0 {
+            return false
+        }
+    }
+    true
+}
+
+fn parse_hex_u64_16(s: Str) -> Option[u64] {
+    if s.len != 16 {
+        return None
+    }
+    let mut acc: u64 = 0
+    for i in 0..16 {
+        let n = hex_nibble(core::octet(s, i))
+        if n < 0 {
+            return None
+        }
+        acc = (acc * 16) + (n as u64)
+    }
+    Some(acc)
+}
+
+fn fnv1a64(data: Str) -> u64 {
+    let mut h: u64 = 14695981039346656037
+    let prime: u64 = 1099511628211
+    for i in 0..data.len {
+        let b = core::octet(data, i) as u64
+        h = (h ^ b) *% prime
+    }
+    h
+}
+
+/// Extracts the `idx`-th `|`-separated field from a line (0-indexed).
+fn field_at(line: Str, idx: i64) -> Option[Str] {
+    let mut cur = 0
+    let mut pos = 0
+    while cur < idx {
+        let bar = find_byte_from(line, pos, 124)
+        if bar < 0 {
+            return None
+        }
+        pos = bar + 1
+        cur += 1
+    }
+    let end = find_byte_from(line, pos, 124)
+    if end < 0 {
+        Some(slice_str(line, pos, line.len))
+    } else {
+        Some(slice_str(line, pos, end))
+    }
+}
+
+fn count_fields(line: Str) -> i64 {
+    if line.len == 0 {
+        return 0
+    }
+    let mut n = 1
+    for i in 0..line.len {
+        if core::octet(line, i) == 124 {
+            n += 1
+        }
+    }
+    n
+}
+
+fn parse_locale_line(line: Str) -> Option[NativeLocaleRecord] {
+    if count_fields(line) != 22 {
+        return None
+    }
+    let kind = field_at(line, 0)?
+    if kind != "L" {
+        return None
+    }
+    let loc = field_at(line, 1)?
+    let parent = field_at(line, 2)?
+    let dir = field_at(line, 3)?
+    let cal = field_at(line, 4)?
+    let nu = field_at(line, 5)?
+    let pr = field_at(line, 6)?
+    let min_grp = parse_u64_strict(field_at(line, 7)?)? as i64
+    let grp1 = parse_u64_strict(field_at(line, 8)?)? as i64
+    let grp2 = parse_u64_strict(field_at(line, 9)?)? as i64
+    let cur_pos = field_at(line, 10)?
+    let hc = field_at(line, 11)?
+    let case_p = field_at(line, 12)?
+    let col_p = field_at(line, 13)?
+    let def_cur = field_at(line, 14)?
+    let digits_h = field_at(line, 15)?
+    let dec_h = field_at(line, 16)?
+    let grp_h = field_at(line, 17)?
+    let minus_h = field_at(line, 18)?
+    let cur_sep_h = field_at(line, 19)?
+    let bidi_pre_h = field_at(line, 20)?
+    let bidi_suf_h = field_at(line, 21)?
+    if loc.len == 0 || grp1 <= 0 || grp2 <= 0 {
+        return None
+    }
+    if !is_valid_hex_str(digits_h) || !is_valid_hex_str(dec_h) || !is_valid_hex_str(grp_h) || !is_valid_hex_str(minus_h) || !is_valid_hex_str(cur_sep_h) || !is_valid_hex_str(bidi_pre_h) || !is_valid_hex_str(bidi_suf_h) {
+        return None
+    }
+    Some(NativeLocaleRecord { locale: loc, parent: parent, direction: dir, calendar: cal, numbering_system: nu, plural_rule: pr, min_grouping_digits: min_grp, primary_group_size: grp1, secondary_group_size: grp2, currency_position: cur_pos, hour_cycle: hc, case_profile: case_p, collation_profile: col_p, default_currency: def_cur, digits_hex: digits_h, decimal_sep_hex: dec_h, group_sep_hex: grp_h, minus_hex: minus_h, currency_sep_hex: cur_sep_h, bidi_prefix_hex: bidi_pre_h, bidi_suffix_hex: bidi_suf_h })
+}
+
+/// Validates and loads an immutable `TRLD1` native locale data bundle without
+/// allocating or leaving partial state on error.
+///
+/// Error classification:
+/// - Empty / truncated input -> `Err(provider::MissingData)`
+/// - Incompatible contract or `TRLD1` schema major version -> `Err(provider::IncompatibleContractVersion)`
+/// - Wrong magic, checksum mismatch, trailing bytes, or malformed records -> `Err(provider::InvalidInput)`
+pub fn load_bundle(raw_bundle: Str, required_contract: provider::ContractVersion) -> Result[NativeBundle, provider::I18nError] {
+    if !provider::is_contract_compatible(required_contract, provider::current_contract_version()) {
+        return Err(provider::IncompatibleContractVersion)
+    }
+    if raw_bundle.len == 0 {
+        return Err(provider::MissingData)
+    }
+    let nl = find_byte_from(raw_bundle, 0, 10)
+    if nl <= 0 {
+        return Err(provider::MissingData)
+    }
+    let header = slice_str(raw_bundle, 0, nl)
+    let body = slice_str(raw_bundle, nl + 1, raw_bundle.len)
+    if count_fields(header) != 10 {
+        return Err(provider::InvalidInput)
+    }
+    let magic = match field_at(header, 0) {
+        Some(v) => v,
+        None => return Err(provider::InvalidInput),
+    }
+    if magic != "TRLD1" {
+        return Err(provider::InvalidInput)
+    }
+    let major = match field_at(header, 1) {
+        Some(s) => match parse_u64_strict(s) {
+            Some(v) => v,
+            None => return Err(provider::InvalidInput),
+        },
+        None => return Err(provider::InvalidInput),
+    }
+    let minor = match field_at(header, 2) {
+        Some(s) => match parse_u64_strict(s) {
+            Some(v) => v,
+            None => return Err(provider::InvalidInput),
+        },
+        None => return Err(provider::InvalidInput),
+    }
+    if major != (NATIVE_DATA_SCHEMA_MAJOR as u64) {
+        return Err(provider::IncompatibleContractVersion)
+    }
+    let flags = match field_at(header, 3) {
+        Some(s) => match parse_u64_strict(s) {
+            Some(v) => v,
+            None => return Err(provider::InvalidInput),
+        },
+        None => return Err(provider::InvalidInput),
+    }
+    let cldr_ver = match field_at(header, 4) {
+        Some(v) => v,
+        None => return Err(provider::InvalidInput),
+    }
+    let unicode_ver = match field_at(header, 5) {
+        Some(v) => v,
+        None => return Err(provider::InvalidInput),
+    }
+    let loc_count = match field_at(header, 6) {
+        Some(s) => match parse_u64_strict(s) {
+            Some(v) => v as i64,
+            None => return Err(provider::InvalidInput),
+        },
+        None => return Err(provider::InvalidInput),
+    }
+    let cur_count = match field_at(header, 7) {
+        Some(s) => match parse_u64_strict(s) {
+            Some(v) => v as i64,
+            None => return Err(provider::InvalidInput),
+        },
+        None => return Err(provider::InvalidInput),
+    }
+    let expected_bytes = match field_at(header, 8) {
+        Some(s) => match parse_u64_strict(s) {
+            Some(v) => v as i64,
+            None => return Err(provider::InvalidInput),
+        },
+        None => return Err(provider::InvalidInput),
+    }
+    let checksum_hex = match field_at(header, 9) {
+        Some(v) => v,
+        None => return Err(provider::InvalidInput),
+    }
+    let want_sum = match parse_hex_u64_16(checksum_hex) {
+        Some(v) => v,
+        None => return Err(provider::InvalidInput),
+    }
+    if body.len < expected_bytes {
+        return Err(provider::MissingData)
+    }
+    if body.len > expected_bytes {
+        return Err(provider::InvalidInput)
+    }
+    if fnv1a64(body) != want_sum {
+        return Err(provider::InvalidInput)
+    }
+    // Validate every body record cleanly before accepting the bundle.
+    let mut seen_locales = 0
+    let mut seen_currencies = 0
+    let mut pos = 0
+    while pos < body.len {
+        let line_end = find_byte_from(body, pos, 10)
+        if line_end < 0 {
+            return Err(provider::MissingData)
+        }
+        let line = slice_str(body, pos, line_end)
+        pos = line_end + 1
+        if line.len == 0 {
+            continue
+        }
+        let tag_byte = core::octet(line, 0)
+        if tag_byte == 76 {
+            // 'L' locale record.
+            match parse_locale_line(line) {
+                Some(_) => {
+                    seen_locales += 1
+                },
+                None => return Err(provider::InvalidInput),
+            }
+        } else if tag_byte == 67 {
+            // 'C' currency fraction-digits record.
+            if count_fields(line) != 3 {
+                return Err(provider::InvalidInput)
+            }
+            let code = match field_at(line, 1) {
+                Some(v) => v,
+                None => return Err(provider::InvalidInput),
+            }
+            let frac = match field_at(line, 2) {
+                Some(s) => match parse_u64_strict(s) {
+                    Some(v) => v,
+                    None => return Err(provider::InvalidInput),
+                },
+                None => return Err(provider::InvalidInput),
+            }
+            if !provider::is_valid_currency_code(code) || frac > 6 {
+                return Err(provider::InvalidInput)
+            }
+            seen_currencies += 1
+        } else if tag_byte == 83 {
+            // 'S' locale-specific currency symbol record.
+            if count_fields(line) != 4 {
+                return Err(provider::InvalidInput)
+            }
+            let code = match field_at(line, 2) {
+                Some(v) => v,
+                None => return Err(provider::InvalidInput),
+            }
+            let sym_hex = match field_at(line, 3) {
+                Some(v) => v,
+                None => return Err(provider::InvalidInput),
+            }
+            if !provider::is_valid_currency_code(code) || !is_valid_hex_str(sym_hex) {
+                return Err(provider::InvalidInput)
+            }
+        } else if tag_byte == 68 {
+            // 'D' locale date/time symbols and patterns record (19 fields).
+            if count_fields(line) != 19 {
+                return Err(provider::InvalidInput)
+            }
+            let wds = match field_at(line, 2) {
+                Some(v) => v,
+                None => return Err(provider::InvalidInput),
+            }
+            let mw = match field_at(line, 3) {
+                Some(v) => v,
+                None => return Err(provider::InvalidInput),
+            }
+            let ma = match field_at(line, 4) {
+                Some(v) => v,
+                None => return Err(provider::InvalidInput),
+            }
+            if !is_valid_hex_csv(wds, 7) || !is_valid_hex_csv(mw, 12) || !is_valid_hex_csv(ma, 12) {
+                return Err(provider::InvalidInput)
+            }
+            for fi in 5..19 {
+                let hf = match field_at(line, fi) {
+                    Some(v) => v,
+                    None => return Err(provider::InvalidInput),
+                }
+                if !is_valid_hex_str(hf) {
+                    return Err(provider::InvalidInput)
+                }
+            }
+        } else if tag_byte == 90 {
+            // 'Z' localized time-zone display name record (7 fields).
+            if count_fields(line) != 7 {
+                return Err(provider::InvalidInput)
+            }
+            let zid = match field_at(line, 2) {
+                Some(v) => v,
+                None => return Err(provider::InvalidInput),
+            }
+            match provider::validate_time_zone(zid) {
+                Ok(_) => {
+                },
+                Err(_) => return Err(provider::InvalidInput),
+            }
+            for fi in 3..7 {
+                let hf = match field_at(line, fi) {
+                    Some(v) => v,
+                    None => return Err(provider::InvalidInput),
+                }
+                if !is_valid_hex_str(hf) {
+                    return Err(provider::InvalidInput)
+                }
+            }
+        } else {
+            return Err(provider::InvalidInput)
+        }
+    }
+    if seen_locales != loc_count || seen_currencies != cur_count {
+        return Err(provider::InvalidInput)
+    }
+    Ok(NativeBundle { schema_major: major as u16, schema_minor: minor as u16, feature_flags: flags as u32, cldr_version: cldr_ver, unicode_version: unicode_ver, locale_count: loc_count, currency_count: cur_count, checksum_hex: checksum_hex, body: body })
+}
+
+fn is_valid_hex_csv(csv: Str, expected_items: i64) -> bool {
+    let mut count = 0
+    let mut start = 0
+    while start <= csv.len {
+        let comma = find_byte_from(csv, start, 44)
+        let end = if comma < 0 {
+            csv.len
+        } else {
+            comma
+        }
+        let item = slice_str(csv, start, end)
+        if !is_valid_hex_str(item) {
+            return false
+        }
+        count += 1
+        if comma < 0 {
+            break
+        }
+        start = comma + 1
+    }
+    count == expected_items
+}
+
+/// Looks up a locale record inside a validated `NativeBundle` by exact ASCII
+/// case-insensitive BCP 47 tag match.
+pub fn find_locale_record(bundle: NativeBundle, locale: Str) -> Option[NativeLocaleRecord] {
+    let mut pos = 0
+    while pos < bundle.body.len {
+        let line_end = find_byte_from(bundle.body, pos, 10)
+        if line_end < 0 {
+            return None
+        }
+        let line = slice_str(bundle.body, pos, line_end)
+        pos = line_end + 1
+        if line.len > 2 && core::octet(line, 0) == 76 && core::octet(line, 1) == 124 {
+            match field_at(line, 1) {
+                Some(tag_str) => {
+                    if tag::eq_ignore_ascii_case(tag_str, locale) {
+                        return parse_locale_line(line)
+                    }
+                },
+                None => {
+                },
+            }
+        }
+    }
+    None
+}
+
+/// Returns true when `bundle` contains explicit data for `locale`.
+pub fn bundle_has_locale(bundle: NativeBundle, locale: Str) -> bool {
+    match find_locale_record(bundle, locale) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Looks up the ISO 4217 currency fraction digits compiled into `bundle`.
+pub fn find_currency_fraction_digits(bundle: NativeBundle, currency_code: Str) -> Option[i64] {
+    let mut pos = 0
+    while pos < bundle.body.len {
+        let line_end = find_byte_from(bundle.body, pos, 10)
+        if line_end < 0 {
+            return None
+        }
+        let line = slice_str(bundle.body, pos, line_end)
+        pos = line_end + 1
+        if line.len > 2 && core::octet(line, 0) == 67 && core::octet(line, 1) == 124 {
+            match field_at(line, 1) {
+                Some(code) => {
+                    if code == currency_code {
+                        match field_at(line, 2) {
+                            Some(frac_s) => match parse_u64_strict(frac_s) {
+                                Some(v) => return Some(v as i64),
+                                None => return None,
+                            },
+                            None => return None,
+                        }
+                    }
+                },
+                None => {
+                },
+            }
+        }
+    }
+    None
+}
+
+/// Looks up a locale-specific currency symbol (hex-encoded UTF-8) in `bundle`,
+/// walking the locale's explicit parent chain if defined.
+pub fn find_currency_symbol_hex(bundle: NativeBundle, locale: Str, currency_code: Str) -> Option[Str] {
+    let mut cur_locale = locale
+    let mut depth = 0
+    while cur_locale.len > 0 && depth < 4 {
+        let mut pos = 0
+        while pos < bundle.body.len {
+            let line_end = find_byte_from(bundle.body, pos, 10)
+            if line_end < 0 {
+                break
+            }
+            let line = slice_str(bundle.body, pos, line_end)
+            pos = line_end + 1
+            if line.len > 2 && core::octet(line, 0) == 83 && core::octet(line, 1) == 124 {
+                let loc_match = match field_at(line, 1) {
+                    Some(t) => tag::eq_ignore_ascii_case(t, cur_locale),
+                    None => false,
+                }
+                let code_match = match field_at(line, 2) {
+                    Some(c) => c == currency_code,
+                    None => false,
+                }
+                if loc_match && code_match {
+                    return field_at(line, 3)
+                }
+            }
+        }
+        cur_locale = match find_locale_record(bundle, cur_locale) {
+            Some(rec) => rec.parent,
+            None => "",
+        }
+        depth += 1
+    }
+    None
+}
+
+/// Constructs a `NativeProvider` with non-zoned features enabled by `bundle`
+/// (plurals, decimals, currency). Attach a `tz::TzProvider` via
+/// `native_provider_with_tz` to enable zoned date/time formatting (`CAP_DATES | CAP_TIME_ZONES`).
+pub fn native_provider(bundle: NativeBundle) -> Result[NativeProvider, provider::I18nError] {
+    let non_date_mask: u32 = provider::CAP_PLURALS | provider::CAP_DECIMALS | provider::CAP_CURRENCY | provider::CAP_COLLATION | provider::CAP_CASE_MAPPING
+    Ok(NativeProvider { bundle: bundle, contract: provider::current_contract_version(), enabled_flags: bundle.feature_flags & non_date_mask, disabled: false, has_tz: false, tz_prov: tz::tz_provider_disabled() })
+}
+
+/// Constructs a `NativeProvider` enabling zoned date/time formatting (`CAP_DATES | CAP_TIME_ZONES`)
+/// backed by both a CLDR `NativeBundle` (with `CAP_DATES`) and an explicit N03 `tz::TzProvider`.
+pub fn native_provider_with_tz(bundle: NativeBundle, tz_prov: tz::TzProvider) -> Result[NativeProvider, provider::I18nError] {
+    if (bundle.feature_flags & provider::CAP_DATES) == 0 || tz_prov.disabled {
+        return Err(provider::UnsupportedFeature)
+    }
+    Ok(NativeProvider { bundle: bundle, contract: provider::current_contract_version(), enabled_flags: bundle.feature_flags | provider::CAP_TIME_ZONES, disabled: false, has_tz: true, tz_prov: tz_prov })
+}
+
+/// Constructs a `NativeProvider` enabling only `requested_flags`.
+/// Fails closed with `Err(provider::UnsupportedFeature)` if any requested
+/// feature is absent from `bundle.feature_flags`.
+pub fn native_provider_with_features(bundle: NativeBundle, requested_flags: u32) -> Result[NativeProvider, provider::I18nError] {
+    if (bundle.feature_flags & requested_flags) != requested_flags {
+        return Err(provider::UnsupportedFeature)
+    }
+    Ok(NativeProvider { bundle: bundle, contract: provider::current_contract_version(), enabled_flags: requested_flags, disabled: false, has_tz: false, tz_prov: tz::tz_provider_disabled() })
+}
+
+/// Constructs an explicitly disabled `NativeProvider` with zero retained locale data.
+pub fn native_provider_disabled() -> NativeProvider {
+    let empty_bundle = NativeBundle { schema_major: NATIVE_DATA_SCHEMA_MAJOR, schema_minor: NATIVE_DATA_SCHEMA_MINOR, feature_flags: provider::CAP_NONE, cldr_version: "disabled", unicode_version: "17.0.0", locale_count: 0, currency_count: 0, checksum_hex: "", body: "" }
+    NativeProvider { bundle: empty_bundle, contract: provider::current_contract_version(), enabled_flags: provider::CAP_NONE, disabled: true, has_tz: false, tz_prov: tz::tz_provider_disabled() }
+}
+
+/// Rejects non-finite IEEE-754 floats (`NaN`, `+inf`, `-inf`) deterministically
+/// with `Err(provider::InvalidDecimal)`.
+pub fn validate_finite_f64(value: f64) -> Result[f64, provider::I18nError] {
+    if math::is_nan(value) || math::is_infinite(value) {
+        return Err(provider::InvalidDecimal)
+    }
+    Ok(value)
+}
+
+fn put_byte(mut dst: Bytes, idx: i64, val: u8) {
+    let _ = core::set(mut dst, idx, val)
+}
+
+fn write_str_into_buf(mut dst: Bytes, pos: i64, s: Str) -> i64 {
+    for i in 0..s.len {
+        put_byte(mut dst, pos + i, core::octet(s, i) as u8)
+    }
+    pos + s.len
+}
+
+fn write_hex_into_buf(mut dst: Bytes, pos: i64, hex_str: Str) -> i64 {
+    let mut out_pos = pos
+    let mut i = 0
+    while i + 1 < hex_str.len {
+        let hi = hex_nibble(core::octet(hex_str, i))
+        let lo = hex_nibble(core::octet(hex_str, i + 1))
+        put_byte(mut dst, out_pos, (hi * 16 + lo) as u8)
+        out_pos += 1
+        i += 2
+    }
+    out_pos
+}
+
+fn hex_byte_len(hex_str: Str) -> i64 {
+    hex_str.len / 2
+}
+
+fn localized_digit_byte_len(digits_hex: Str) -> i64 {
+    let total_bytes = digits_hex.len / 2
+    if total_bytes == 20 {
+        2
+    } else {
+        1
+    }
+}
+
+fn write_localized_digit_into_buf(mut dst: Bytes, pos: i64, digits_hex: Str, d: i64) -> i64 {
+    let total_bytes = digits_hex.len / 2
+    if total_bytes == 10 {
+        let base = d * 2
+        let hi = hex_nibble(core::octet(digits_hex, base))
+        let lo = hex_nibble(core::octet(digits_hex, base + 1))
+        put_byte(mut dst, pos, (hi * 16 + lo) as u8)
+        return pos + 1
+    }
+    if total_bytes == 20 {
+        let base = d * 4
+        let b0 = hex_nibble(core::octet(digits_hex, base)) * 16 + hex_nibble(core::octet(digits_hex, base + 1))
+        let b1 = hex_nibble(core::octet(digits_hex, base + 2)) * 16 + hex_nibble(core::octet(digits_hex, base + 3))
+        put_byte(mut dst, pos, b0 as u8)
+        put_byte(mut dst, pos + 1, b1 as u8)
+        return pos + 2
+    }
+    put_byte(mut dst, pos, (48 + d) as u8)
+    pos + 1
+}
+
+/// Evaluates CLDR 48.0 cardinal plural rules for the approved 6-locale subset
+/// (`en`, `fr`, `tr`, `ar`, `pl`, `ja`) using exact `PluralOperands`.
+fn select_cldr_cardinal(rule: Str, operands: provider::PluralOperands) -> provider::PluralCategory {
+    let i_val = operands.i_val
+    let v = operands.v
+    let w = operands.w
+    let mod100 = operands.i_mod_100 as i64
+    let mod10 = mod100 % 10
+    if rule == "ja" {
+        return provider::PluralOther
+    }
+    if rule == "en" {
+        // CLDR en cardinal: one => i = 1 and v = 0
+        if !operands.i_overflows_u64 && i_val == 1 && v == 0 {
+            return provider::PluralOne
+        }
+        return provider::PluralOther
+    }
+    if rule == "fr" {
+        // CLDR fr cardinal: one => i = 0,1 (applies to 0, 1, 1.0, 1.5)
+        if !operands.i_overflows_u64 && (i_val == 0 || i_val == 1) {
+            return provider::PluralOne
+        }
+        return provider::PluralOther
+    }
+    if rule == "tr" {
+        // CLDR tr cardinal: one => n = 1 (i = 1 and w = 0, so both 1 and 1.0 are one)
+        if !operands.i_overflows_u64 && i_val == 1 && w == 0 {
+            return provider::PluralOne
+        }
+        return provider::PluralOther
+    }
+    if rule == "pl" {
+        // CLDR pl cardinal: v = 0 required for one/few/many; decimals (v != 0) are other.
+        if v != 0 {
+            return provider::PluralOther
+        }
+        if !operands.i_overflows_u64 && i_val == 1 {
+            return provider::PluralOne
+        }
+        if mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14) {
+            return provider::PluralFew
+        }
+        return provider::PluralMany
+    }
+    if rule == "ar" {
+        // CLDR ar cardinal: all non-other categories require w = 0 (integer value).
+        if w != 0 {
+            return provider::PluralOther
+        }
+        if !operands.i_overflows_u64 && i_val == 0 {
+            return provider::PluralZero
+        }
+        if !operands.i_overflows_u64 && i_val == 1 {
+            return provider::PluralOne
+        }
+        if !operands.i_overflows_u64 && i_val == 2 {
+            return provider::PluralTwo
+        }
+        if mod100 >= 3 && mod100 <= 10 {
+            return provider::PluralFew
+        }
+        if mod100 >= 11 && mod100 <= 99 {
+            return provider::PluralMany
+        }
+        return provider::PluralOther
+    }
+    provider::PluralOther
+}
+
+fn should_group_at(rec: NativeLocaleRecord, int_len: i64, remaining_after: i64, grouping: provider::GroupingStrategy) -> bool {
+    let min_digits = match grouping {
+        provider::GroupingNever => return false,
+        provider::GroupingAlways => rec.primary_group_size + 1,
+        provider::GroupingMin2 => rec.primary_group_size + 2,
+        provider::GroupingAuto => rec.primary_group_size + rec.min_grouping_digits,
+    }
+    if int_len < min_digits {
+        return false
+    }
+    if remaining_after <= 0 {
+        return false
+    }
+    if remaining_after == rec.primary_group_size {
+        return true
+    }
+    if remaining_after > rec.primary_group_size {
+        return ((remaining_after - rec.primary_group_size) % rec.secondary_group_size) == 0
+    }
+    false
+}
+
+/// Validates a `DecimalAmount` and bounded scale exponent without touching floats.
+fn validate_decimal_amount(amount: provider::DecimalAmount) -> Result[bool, provider::I18nError] {
+    if amount.integer_digits.len == 0 {
+        return Err(provider::InvalidDecimal)
+    }
+    if amount.integer_digits.len + amount.fraction_digits.len > provider::MAX_DECIMAL_DIGITS {
+        return Err(provider::InvalidDecimal)
+    }
+    if amount.exponent < -MAX_DECIMAL_EXPONENT || amount.exponent > MAX_DECIMAL_EXPONENT {
+        return Err(provider::InvalidDecimal)
+    }
+    for i in 0..amount.integer_digits.len {
+        let b = core::octet(amount.integer_digits, i)
+        if b < 48 || b > 57 {
+            return Err(provider::InvalidDecimal)
+        }
+    }
+    for j in 0..amount.fraction_digits.len {
+        let b = core::octet(amount.fraction_digits, j)
+        if b < 48 || b > 57 {
+            return Err(provider::InvalidDecimal)
+        }
+    }
+    Ok(true)
+}
+
+fn validate_decimal_options(options: provider::DecimalFormatOptions) -> Result[bool, provider::I18nError] {
+    if options.min_fraction_digits > options.max_fraction_digits {
+        return Err(provider::InvalidInput)
+    }
+    if options.max_fraction_digits > MAX_FRACTION_DIGITS {
+        return Err(provider::InvalidInput)
+    }
+    if options.min_integer_digits > MAX_INTEGER_PADDING {
+        return Err(provider::InvalidInput)
+    }
+    Ok(true)
+}
+
+/// Virtual base-10 digit at `place` (where `place == 0` is the units digit 10^0,
+/// `place > 0` is integer place 10^place, and `place < 0` is fractional place 10^place),
+/// accounting for `amount.exponent` with zero heap allocation and zero binary floats.
+fn raw_digit_at(amount: provider::DecimalAmount, place: i64) -> i64 {
+    let il = amount.integer_digits.len
+    let fl = amount.fraction_digits.len
+    let exp = amount.exponent as i64
+    let k = il - 1 + exp - place
+    if k < 0 || k >= il + fl {
+        return 0
+    }
+    if k < il {
+        core::octet(amount.integer_digits, k) - 48
+    } else {
+        core::octet(amount.fraction_digits, k - il) - 48
+    }
+}
+
+fn raw_lo_place(amount: provider::DecimalAmount) -> i64 {
+    -(amount.fraction_digits.len) + (amount.exponent as i64)
+}
+
+fn raw_hi_place(amount: provider::DecimalAmount) -> i64 {
+    let il = amount.integer_digits.len
+    let exp = amount.exponent as i64
+    let top = il - 1 + exp
+    let bot = raw_lo_place(amount)
+    let mut p = top
+    while p >= bot {
+        if raw_digit_at(amount, p) != 0 {
+            return p
+        }
+        p -= 1
+    }
+    0
+}
+
+fn any_nonzero_at_or_below(amount: provider::DecimalAmount, start_place: i64) -> bool {
+    let bot = raw_lo_place(amount)
+    if start_place < bot {
+        return false
+    }
+    let mut p = start_place
+    while p >= bot {
+        if raw_digit_at(amount, p) != 0 {
+            return true
+        }
+        p -= 1
+    }
+    false
+}
+
+/// Precomputed exact decimal rounding and layout plan (zero heap allocation).
+struct DecimalPlan {
+    amount: provider::DecimalAmount,
+    round_up_mag: bool,
+    carry_stop_place: i64,
+    eff_int_digits: i64,
+    eff_frac_digits: i64,
+    rounded_is_zero: bool,
+    show_minus: bool,
+    show_plus: bool,
+}
+
+fn plan_digit_at(amount: provider::DecimalAmount, round_up_mag: bool, carry_stop_place: i64, place: i64) -> i64 {
+    if !round_up_mag {
+        return raw_digit_at(amount, place)
+    }
+    if place < carry_stop_place {
+        0
+    } else if place == carry_stop_place {
+        raw_digit_at(amount, place) + 1
+    } else {
+        raw_digit_at(amount, place)
+    }
+}
+
+fn build_decimal_plan(amount: provider::DecimalAmount, min_int: i64, min_frac: i64, max_frac: i64, rounding: provider::RoundingMode, sign_display: provider::SignDisplay, neg_zero: NegativeZeroPolicy) -> DecimalPlan {
+    let cut_place = -max_frac
+    let next_d = raw_digit_at(amount, cut_place - 1)
+    let has_tail = any_nonzero_at_or_below(amount, cut_place - 2)
+    let has_dropped = next_d > 0 || has_tail
+    let keep_last = raw_digit_at(amount, cut_place)
+    let round_up_mag = match rounding {
+        provider::RoundTrunc => false,
+        provider::RoundFloor => amount.negative && has_dropped,
+        provider::RoundCeil => !amount.negative && has_dropped,
+        provider::RoundHalfExpand => next_d >= 5,
+        provider::RoundHalfEven => next_d > 5 || (next_d == 5 && (has_tail || (keep_last % 2) == 1)),
+    }
+    let mut carry_stop = cut_place
+    if round_up_mag {
+        let top_raw = amount.integer_digits.len + (amount.exponent as i64) + 2
+        let scan_top = if top_raw > 1 {
+            top_raw
+        } else {
+            1
+        }
+        while carry_stop <= scan_top && raw_digit_at(amount, carry_stop) == 9 {
+            carry_stop += 1
+        }
+    }
+    // Highest non-zero integer place >= 0 after rounding.
+    let mut hi_bound = raw_hi_place(amount)
+    if hi_bound < 0 {
+        hi_bound = 0
+    }
+    if round_up_mag && carry_stop > hi_bound {
+        hi_bound = carry_stop
+    }
+    let mut eff_hi = 0
+    let mut p = hi_bound
+    while p >= 0 {
+        if plan_digit_at(amount, round_up_mag, carry_stop, p) != 0 {
+            eff_hi = p
+            break
+        }
+        p -= 1
+    }
+    let mut eff_int = eff_hi + 1
+    let min_int_eff = if min_int < 1 {
+        1
+    } else {
+        min_int
+    }
+    if eff_int < min_int_eff {
+        eff_int = min_int_eff
+    }
+    // Effective fractional digits: start from declared visible fraction digits (clamped to max_frac),
+    // strip trailing zeros down to min_frac.
+    let lo_raw = raw_lo_place(amount)
+    let mut decl_frac = if lo_raw < 0 {
+        -lo_raw
+    } else {
+        0
+    }
+    if decl_frac > max_frac {
+        decl_frac = max_frac
+    }
+    if decl_frac < min_frac {
+        decl_frac = min_frac
+    }
+    let mut eff_frac = decl_frac
+    while eff_frac > min_frac && plan_digit_at(amount, round_up_mag, carry_stop, -eff_frac) == 0 {
+        eff_frac -= 1
+    }
+    // Determine if rounded value is numerically zero.
+    let mut is_zero = eff_hi == 0 && plan_digit_at(amount, round_up_mag, carry_stop, 0) == 0
+    if is_zero {
+        for j in 1..(eff_frac + 1) {
+            if plan_digit_at(amount, round_up_mag, carry_stop, -j) != 0 {
+                is_zero = false
+                break
+            }
+        }
+    }
+    let allow_neg_zero = match neg_zero {
+        NegZeroPreserveSign => true,
+        NegZeroNormalizeToZero => false,
+    }
+    let show_minus = match sign_display {
+        provider::SignNever => false,
+        provider::SignAuto => amount.negative && (!is_zero || allow_neg_zero),
+        provider::SignAlways => amount.negative,
+        provider::SignExceptZero => amount.negative && !is_zero,
+    }
+    let show_plus = match sign_display {
+        provider::SignAlways => !amount.negative,
+        provider::SignExceptZero => !amount.negative && !is_zero,
+        _ => false,
+    }
+    DecimalPlan { amount: amount, round_up_mag: round_up_mag, carry_stop_place: carry_stop, eff_int_digits: eff_int, eff_frac_digits: eff_frac, rounded_is_zero: is_zero, show_minus: show_minus, show_plus: show_plus }
+}
+
+fn measure_plan_bytes(rec: NativeLocaleRecord, plan: DecimalPlan, grouping: provider::GroupingStrategy) -> i64 {
+    let mut total = 0
+    if plan.show_minus {
+        total += hex_byte_len(rec.minus_hex)
+    } else if plan.show_plus {
+        total += 1
+    }
+    let d_len = localized_digit_byte_len(rec.digits_hex)
+    let g_len = hex_byte_len(rec.group_sep_hex)
+    for i in 0..plan.eff_int_digits {
+        total += d_len
+        let rem = plan.eff_int_digits - 1 - i
+        if should_group_at(rec, plan.eff_int_digits, rem, grouping) {
+            total += g_len
+        }
+    }
+    if plan.eff_frac_digits > 0 {
+        total += hex_byte_len(rec.decimal_sep_hex)
+        total += plan.eff_frac_digits * d_len
+    }
+    total
+}
+
+fn write_plan_into_buf(mut dst: Bytes, start: i64, rec: NativeLocaleRecord, plan: DecimalPlan, grouping: provider::GroupingStrategy) -> i64 {
+    let mut pos = start
+    if plan.show_minus {
+        pos = write_hex_into_buf(mut dst, pos, rec.minus_hex)
+    } else if plan.show_plus {
+        put_byte(mut dst, pos, 43 as u8)
+        pos += 1
+    }
+    for i in 0..plan.eff_int_digits {
+        let place = plan.eff_int_digits - 1 - i
+        let d = plan_digit_at(plan.amount, plan.round_up_mag, plan.carry_stop_place, place)
+        pos = write_localized_digit_into_buf(mut dst, pos, rec.digits_hex, d)
+        if should_group_at(rec, plan.eff_int_digits, place, grouping) {
+            pos = write_hex_into_buf(mut dst, pos, rec.group_sep_hex)
+        }
+    }
+    if plan.eff_frac_digits > 0 {
+        pos = write_hex_into_buf(mut dst, pos, rec.decimal_sep_hex)
+        for j in 1..(plan.eff_frac_digits + 1) {
+            let d = plan_digit_at(plan.amount, plan.round_up_mag, plan.carry_stop_place, -j)
+            pos = write_localized_digit_into_buf(mut dst, pos, rec.digits_hex, d)
+        }
+    }
+    pos
+}
+
+/// Rounds an exact `DecimalAmount` to its displayed digit representation under
+/// `min_fraction_digits`, `max_fraction_digits`, and `rounding` (zero binary floats).
+///
+/// The returned `DecimalAmount` preserves visible trailing zeros up to `eff_frac_digits`
+/// and has `exponent == 0`, making the relationship between display rounding and CLDR
+/// plural operand derivation explicit.
+pub fn round_decimal_for_display(mut p: @stack, amount: provider::DecimalAmount, options: provider::DecimalFormatOptions) -> Result[provider::DecimalAmount, provider::I18nError] @p ! Alloc(p) {
+    validate_decimal_amount(amount)?
+    validate_decimal_options(options)?
+    let plan = build_decimal_plan(amount, options.min_integer_digits as i64, options.min_fraction_digits as i64, options.max_fraction_digits as i64, options.rounding, options.sign_display, NegZeroPreserveSign)
+    let mut int_buf = match Bytes::try_alloc(mut p, plan.eff_int_digits, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(provider::PoolExhausted),
+    }
+    for i in 0..plan.eff_int_digits {
+        let place = plan.eff_int_digits - 1 - i
+        let d = plan_digit_at(plan.amount, plan.round_up_mag, plan.carry_stop_place, place)
+        put_byte(mut int_buf, i, (48 + d) as u8)
+    }
+    let int_str = match Bytes::into_str_prefix(move int_buf, plan.eff_int_digits) {
+        Ok(s) => s,
+        Err(_) => return Err(provider::PoolExhausted),
+    }
+    let frac_str = if plan.eff_frac_digits == 0 {
+        ""
+    } else {
+        let mut frac_buf = match Bytes::try_alloc(mut p, plan.eff_frac_digits, 0) {
+            Ok(b) => b,
+            Err(_) => return Err(provider::PoolExhausted),
+        }
+        for j in 0..plan.eff_frac_digits {
+            let d = plan_digit_at(plan.amount, plan.round_up_mag, plan.carry_stop_place, -(j + 1))
+            put_byte(mut frac_buf, j, (48 + d) as u8)
+        }
+        match Bytes::into_str_prefix(move frac_buf, plan.eff_frac_digits) {
+            Ok(s) => s,
+            Err(_) => return Err(provider::PoolExhausted),
+        }
+    }
+    Ok(provider::DecimalAmount { negative: amount.negative && !plan.rounded_is_zero, integer_digits: int_str, fraction_digits: frac_str, exponent: 0 })
+}
+
+/// Derives CLDR `PluralOperands` from the displayed (rounded and fraction-normalized)
+/// representation of `amount` under `options` (UTS #35 Part 3 §5.1.1).
+pub fn plural_operands_for_display(mut p: @stack, amount: provider::DecimalAmount, options: provider::DecimalFormatOptions) -> Result[provider::PluralOperands, provider::I18nError] @p ! Alloc(p) {
+    let displayed = round_decimal_for_display(mut p, amount, options)?
+    Ok(provider::plural_operands_from_decimal(displayed))
+}
+
+/// Selects the CLDR plural category for the displayed (rounded) representation of `amount`.
+pub fn select_plural_for_display[P: provider::LocaleProvider](prov: P, mut p: @stack, locale: Str, rule: provider::PluralRuleType, amount: provider::DecimalAmount, options: provider::DecimalFormatOptions) -> Result[provider::PluralCategory, provider::I18nError] ! Alloc(p) {
+    let ops = plural_operands_for_display(mut p, amount, options)?
+    prov.select_plural(locale, rule, ops)
+}
+
+fn prepare_decimal_plan(prov: NativeProvider, locale: Str, amount: provider::DecimalAmount, options: provider::DecimalFormatOptions, neg_zero: NegativeZeroPolicy) -> Result[(NativeLocaleRecord, DecimalPlan), provider::I18nError] {
+    if prov.disabled || (prov.enabled_flags & provider::CAP_DECIMALS) == 0 {
+        return Err(provider::UnsupportedFeature)
+    }
+    if !provider::is_contract_compatible(options.contract, prov.contract) {
+        return Err(provider::IncompatibleContractVersion)
+    }
+    validate_decimal_amount(amount)?
+    validate_decimal_options(options)?
+    let rec = match find_locale_record(prov.bundle, locale) {
+        Some(r) => r,
+        None => return Err(provider::UnsupportedLocale),
+    }
+    if options.numbering_system.len > 0 && !tag::eq_ignore_ascii_case(options.numbering_system, rec.numbering_system) {
+        return Err(provider::UnsupportedFeature)
+    }
+    let plan = build_decimal_plan(amount, options.min_integer_digits as i64, options.min_fraction_digits as i64, options.max_fraction_digits as i64, options.rounding, options.sign_display, neg_zero)
+    Ok((rec, plan))
+}
+
+/// Measures the exact UTF-8 byte length of formatting `amount` with `prov` and `options`
+/// without allocating.
+pub fn measure_decimal(prov: NativeProvider, locale: Str, amount: provider::DecimalAmount, options: provider::DecimalFormatOptions) -> Result[i64, provider::I18nError] {
+    let (rec, plan) = prepare_decimal_plan(prov, locale, amount, options, NegZeroPreserveSign)?
+    Ok(measure_plan_bytes(rec, plan, options.grouping))
+}
+
+/// Measures the exact UTF-8 byte length of formatting `amount` with an explicit `NegativeZeroPolicy`.
+pub fn measure_decimal_with_policy(prov: NativeProvider, locale: Str, amount: provider::DecimalAmount, options: provider::DecimalFormatOptions, neg_zero: NegativeZeroPolicy) -> Result[i64, provider::I18nError] {
+    let (rec, plan) = prepare_decimal_plan(prov, locale, amount, options, neg_zero)?
+    Ok(measure_plan_bytes(rec, plan, options.grouping))
+}
+
+/// Formats `amount` directly into a fixed-capacity caller `Bytes` buffer `dst`.
+///
+/// Succeeds for exact-fit (`needed == dst.len`) or larger buffers and returns
+/// `Ok(bytes_written)`. Fails closed with `Err(provider::BufferTooSmall)` without
+/// modifying `dst` when `needed > dst.len`.
+pub fn format_decimal_into(prov: NativeProvider, locale: Str, amount: provider::DecimalAmount, options: provider::DecimalFormatOptions, mut dst: Bytes) -> Result[i64, provider::I18nError] {
+    format_decimal_into_with_policy(prov, locale, amount, options, NegZeroPreserveSign, mut dst)
+}
+
+/// Formats `amount` directly into `dst` with an explicit `NegativeZeroPolicy`.
+pub fn format_decimal_into_with_policy(prov: NativeProvider, locale: Str, amount: provider::DecimalAmount, options: provider::DecimalFormatOptions, neg_zero: NegativeZeroPolicy, mut dst: Bytes) -> Result[i64, provider::I18nError] {
+    let (rec, plan) = prepare_decimal_plan(prov, locale, amount, options, neg_zero)?
+    let needed = measure_plan_bytes(rec, plan, options.grouping)
+    if needed > dst.len {
+        return Err(provider::BufferTooSmall)
+    }
+    let written = write_plan_into_buf(mut dst, 0, rec, plan, options.grouping)
+    Ok(written)
+}
+
+struct CurrencyPlan {
+    rec: NativeLocaleRecord,
+    num_plan: DecimalPlan,
+    sym_hex: Str,
+    currency_code: Str,
+    show_minus: bool,
+    show_plus: bool,
+}
+
+fn prepare_currency_plan(prov: NativeProvider, locale: Str, amount: provider::CurrencyAmount, options: provider::CurrencyFormatOptions, neg_zero: NegativeZeroPolicy) -> Result[CurrencyPlan, provider::I18nError] {
+    if prov.disabled || (prov.enabled_flags & provider::CAP_CURRENCY) == 0 {
+        return Err(provider::UnsupportedFeature)
+    }
+    if !provider::is_contract_compatible(options.decimal.contract, prov.contract) {
+        return Err(provider::IncompatibleContractVersion)
+    }
+    if !provider::is_valid_currency_code(amount.currency_code) {
+        return Err(provider::InvalidCurrencyCode)
+    }
+    validate_decimal_amount(amount.amount)?
+    match options.display {
+        provider::CurrencyName => return Err(provider::UnsupportedFeature),
+        _ => {
+        },
+    }
+    let rec = match find_locale_record(prov.bundle, locale) {
+        Some(r) => r,
+        None => return Err(provider::UnsupportedLocale),
+    }
+    if options.decimal.numbering_system.len > 0 && !tag::eq_ignore_ascii_case(options.decimal.numbering_system, rec.numbering_system) {
+        return Err(provider::UnsupportedFeature)
+    }
+    let frac_digits = match find_currency_fraction_digits(prov.bundle, amount.currency_code) {
+        Some(f) => f,
+        None => return Err(provider::MissingData),
+    }
+    let sym_hex = match options.display {
+        provider::CurrencyCode => "",
+        _ => match find_currency_symbol_hex(prov.bundle, locale, amount.currency_code) {
+            Some(h) => h,
+            None => "",
+        },
+    }
+    let sign_plan = build_decimal_plan(amount.amount, options.decimal.min_integer_digits as i64, frac_digits, frac_digits, options.decimal.rounding, options.decimal.sign_display, neg_zero)
+    let num_plan = build_decimal_plan(amount.amount, options.decimal.min_integer_digits as i64, frac_digits, frac_digits, options.decimal.rounding, provider::SignNever, neg_zero)
+    Ok(CurrencyPlan { rec: rec, num_plan: num_plan, sym_hex: sym_hex, currency_code: amount.currency_code, show_minus: sign_plan.show_minus, show_plus: sign_plan.show_plus })
+}
+
+fn effective_currency_sep_hex(cp: CurrencyPlan) -> Str {
+    if cp.rec.currency_sep_hex.len > 0 {
+        cp.rec.currency_sep_hex
+    } else if cp.sym_hex.len == 0 {
+        // CLDR currencySpacing: insert NBSP (U+00A0) between an alphabetic ISO code and digits.
+        "c2a0"
+    } else {
+        ""
+    }
+}
+
+fn measure_currency_plan_bytes(cp: CurrencyPlan, grouping: provider::GroupingStrategy) -> i64 {
+    let mut total = 0
+    if cp.show_minus {
+        total += hex_byte_len(cp.rec.minus_hex)
+    } else if cp.show_plus {
+        total += 1
+    }
+    total += hex_byte_len(cp.rec.bidi_prefix_hex)
+    let sym_len = if cp.sym_hex.len > 0 {
+        hex_byte_len(cp.sym_hex)
+    } else {
+        cp.currency_code.len
+    }
+    total += sym_len + hex_byte_len(effective_currency_sep_hex(cp))
+    total += measure_plan_bytes(cp.rec, cp.num_plan, grouping)
+    total += hex_byte_len(cp.rec.bidi_suffix_hex)
+    total
+}
+
+fn write_currency_plan_into_buf(mut dst: Bytes, cp: CurrencyPlan, grouping: provider::GroupingStrategy) -> i64 {
+    let mut pos = 0
+    if cp.show_minus {
+        pos = write_hex_into_buf(mut dst, pos, cp.rec.minus_hex)
+    } else if cp.show_plus {
+        put_byte(mut dst, pos, 43 as u8)
+        pos += 1
+    }
+    pos = write_hex_into_buf(mut dst, pos, cp.rec.bidi_prefix_hex)
+    let sep_hex = effective_currency_sep_hex(cp)
+    let is_prefix = cp.rec.currency_position == "prefix"
+    if is_prefix {
+        if cp.sym_hex.len > 0 {
+            pos = write_hex_into_buf(mut dst, pos, cp.sym_hex)
+        } else {
+            pos = write_str_into_buf(mut dst, pos, cp.currency_code)
+        }
+        pos = write_hex_into_buf(mut dst, pos, sep_hex)
+    }
+    pos = write_plan_into_buf(mut dst, pos, cp.rec, cp.num_plan, grouping)
+    if !is_prefix {
+        pos = write_hex_into_buf(mut dst, pos, sep_hex)
+        if cp.sym_hex.len > 0 {
+            pos = write_hex_into_buf(mut dst, pos, cp.sym_hex)
+        } else {
+            pos = write_str_into_buf(mut dst, pos, cp.currency_code)
+        }
+    }
+    pos = write_hex_into_buf(mut dst, pos, cp.rec.bidi_suffix_hex)
+    pos
+}
+
+/// Measures the exact UTF-8 byte length of formatting a `CurrencyAmount` without allocating.
+pub fn measure_currency(prov: NativeProvider, locale: Str, amount: provider::CurrencyAmount, options: provider::CurrencyFormatOptions) -> Result[i64, provider::I18nError] {
+    let cp = prepare_currency_plan(prov, locale, amount, options, NegZeroPreserveSign)?
+    Ok(measure_currency_plan_bytes(cp, options.decimal.grouping))
+}
+
+/// Formats `amount` directly into a fixed-capacity caller `Bytes` buffer `dst`.
+///
+/// Succeeds on exact-fit (`needed == dst.len`) or larger buffers; fails closed with
+/// `Err(provider::BufferTooSmall)` leaving `dst` untouched when `needed > dst.len`.
+pub fn format_currency_into(prov: NativeProvider, locale: Str, amount: provider::CurrencyAmount, options: provider::CurrencyFormatOptions, mut dst: Bytes) -> Result[i64, provider::I18nError] {
+    format_currency_into_with_policy(prov, locale, amount, options, NegZeroPreserveSign, mut dst)
+}
+
+/// Formats a currency amount into `dst` with an explicit `NegativeZeroPolicy`.
+pub fn format_currency_into_with_policy(prov: NativeProvider, locale: Str, amount: provider::CurrencyAmount, options: provider::CurrencyFormatOptions, neg_zero: NegativeZeroPolicy, mut dst: Bytes) -> Result[i64, provider::I18nError] {
+    let cp = prepare_currency_plan(prov, locale, amount, options, neg_zero)?
+    let needed = measure_currency_plan_bytes(cp, options.decimal.grouping)
+    if needed > dst.len {
+        return Err(provider::BufferTooSmall)
+    }
+    let written = write_currency_plan_into_buf(mut dst, cp, options.decimal.grouping)
+    Ok(written)
+}
+
+impl provider::LocaleProvider for NativeProvider {
+    pub fn contract_version(self) -> provider::ContractVersion {
+        self.contract
+    }
+
+    pub fn capabilities(self) -> provider::ProviderCapabilities {
+        provider::ProviderCapabilities { contract: self.contract, kind: provider::NativeProvider, flags: self.enabled_flags, data_version: self.bundle.cldr_version }
+    }
+
+    pub fn select_plural(self, locale: Str, rule: provider::PluralRuleType, operands: provider::PluralOperands) -> Result[provider::PluralCategory, provider::I18nError] {
+        if self.disabled || (self.enabled_flags & provider::CAP_PLURALS) == 0 {
+            return Err(provider::UnsupportedFeature)
+        }
+        if !provider::is_contract_compatible(operands.contract, self.contract) {
+            return Err(provider::IncompatibleContractVersion)
+        }
+        match rule {
+            provider::Ordinal => return Err(provider::UnsupportedFeature),
+            provider::Cardinal => {
+            },
+        }
+        let rec = match find_locale_record(self.bundle, locale) {
+            Some(r) => r,
+            None => return Err(provider::UnsupportedLocale),
+        }
+        Ok(select_cldr_cardinal(rec.plural_rule, operands))
+    }
+
+    pub fn format_decimal(self, mut p: @stack, locale: Str, amount: provider::DecimalAmount, options: provider::DecimalFormatOptions) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
+        let (rec, plan) = prepare_decimal_plan(self, locale, amount, options, NegZeroPreserveSign)?
+        let needed = measure_plan_bytes(rec, plan, options.grouping)
+        let mut out = match Bytes::try_alloc(mut p, needed, 0) {
+            Ok(b) => b,
+            Err(_) => return Err(provider::PoolExhausted),
+        }
+        let written = write_plan_into_buf(mut out, 0, rec, plan, options.grouping)
+        match Bytes::into_str_prefix(move out, written) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(provider::PoolExhausted),
+        }
+    }
+
+    pub fn format_currency(self, mut p: @stack, locale: Str, amount: provider::CurrencyAmount, options: provider::CurrencyFormatOptions) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
+        let cp = prepare_currency_plan(self, locale, amount, options, NegZeroPreserveSign)?
+        let needed = measure_currency_plan_bytes(cp, options.decimal.grouping)
+        let mut out = match Bytes::try_alloc(mut p, needed, 0) {
+            Ok(b) => b,
+            Err(_) => return Err(provider::PoolExhausted),
+        }
+        let written = write_currency_plan_into_buf(mut out, cp, options.decimal.grouping)
+        match Bytes::into_str_prefix(move out, written) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(provider::PoolExhausted),
+        }
+    }
+
+    pub fn format_date(self, mut p: @stack, locale: Str, input: provider::ZonedDateInput, options: provider::DateFormatOptions) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
+        let res = format_zoned_date(self, mut p, locale, input, options)?
+        Ok(res.text)
+    }
+
+    pub fn compare_strings(self, locale: Str, left: Str, right: Str, options: provider::CollationOptions) -> Result[slice::Ordering, provider::I18nError] {
+        if self.disabled || (self.enabled_flags & provider::CAP_COLLATION) == 0 {
+            return Err(provider::UnsupportedFeature)
+        }
+        let rec = match find_locale_record(self.bundle, locale) {
+            Some(r) => r,
+            None => return Err(provider::UnsupportedLocale),
+        }
+        collation::compare_strings_with_profile(self.contract, self.bundle.cldr_version, self.bundle.unicode_version, rec.locale, rec.collation_profile, left, right, options)
+    }
+
+    pub fn select_message(self, mut p: @stack, request: provider::MessageRequest, args: Slice[provider::MessageArg]) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
+        let _ = p
+        let _ = request
+        let _ = args
+        Err(provider::UnsupportedFeature)
+    }
+}
+
+// --- N04: CLDR 48.0 Gregorian Date/Time Formatting over N03 Time Zones (#304) ---
+struct NativeDateRecord {
+    weekdays_csv: Str,
+    months_wide_csv: Str,
+    months_abbr_csv: Str,
+    am_hex: Str,
+    pm_hex: Str,
+    date_full_hex: Str,
+    date_long_hex: Str,
+    date_med_hex: Str,
+    date_short_hex: Str,
+    time_h12_short_hex: Str,
+    time_h12_med_hex: Str,
+    time_h23_short_hex: Str,
+    time_h23_med_hex: Str,
+    dt_join_med_hex: Str,
+    dt_join_short_hex: Str,
+    gmt_prefix_hex: Str,
+    gmt_minus_hex: Str,
+}
+
+struct NativeZoneNames {
+    std_short_hex: Str,
+    dst_short_hex: Str,
+    std_long_hex: Str,
+    dst_long_hex: Str,
+}
+
+struct DateFormatPlan {
+    rec: NativeLocaleRecord,
+    drec: NativeDateRecord,
+    date_pat_hex: Str,
+    time_pat_hex: Str,
+    join_hex: Str,
+    eff_hc_code: i64,
+    eff_hc_name: Str,
+    eff_tz_style: provider::TimeZoneNameStyle,
+    eff_calendar: Str,
+}
+
+struct DateCacheEntry {
+    valid: bool,
+    locale: Str,
+    date_style_code: i64,
+    time_style_code: i64,
+    hour_cycle_code: i64,
+    tz_style_code: i64,
+    calendar: Str,
+    numbering_system: Str,
+    plan: DateFormatPlan,
+}
+
+/// Bounded, caller-owned pattern cache (zero mutable globals, zero heap allocation)
+/// for repeated localized date/time formatting. Concurrent callers each hold their
+/// own cache value and never interfere.
+pub struct DatePatternCache {
+    pub capacity: i64,
+    pub len: i64,
+    pub hits: i64,
+    pub misses: i64,
+    pub evictions: i64,
+    next_evict: i64,
+    e0: DateCacheEntry,
+    e1: DateCacheEntry,
+    e2: DateCacheEntry,
+    e3: DateCacheEntry,
+    e4: DateCacheEntry,
+    e5: DateCacheEntry,
+    e6: DateCacheEntry,
+    e7: DateCacheEntry,
+}
+
+fn empty_date_cache_entry() -> DateCacheEntry {
+    let empty_loc = NativeLocaleRecord { locale: "", parent: "", direction: "", calendar: "", numbering_system: "", plural_rule: "", min_grouping_digits: 1, primary_group_size: 3, secondary_group_size: 3, currency_position: "", hour_cycle: "", case_profile: "", collation_profile: "", default_currency: "", digits_hex: "", decimal_sep_hex: "", group_sep_hex: "", minus_hex: "", currency_sep_hex: "", bidi_prefix_hex: "", bidi_suffix_hex: "" }
+    let empty_drec = NativeDateRecord { weekdays_csv: "", months_wide_csv: "", months_abbr_csv: "", am_hex: "", pm_hex: "", date_full_hex: "", date_long_hex: "", date_med_hex: "", date_short_hex: "", time_h12_short_hex: "", time_h12_med_hex: "", time_h23_short_hex: "", time_h23_med_hex: "", dt_join_med_hex: "", dt_join_short_hex: "", gmt_prefix_hex: "", gmt_minus_hex: "" }
+    let empty_plan = DateFormatPlan { rec: empty_loc, drec: empty_drec, date_pat_hex: "", time_pat_hex: "", join_hex: "", eff_hc_code: 0, eff_hc_name: "", eff_tz_style: provider::TzNameNone, eff_calendar: "" }
+    DateCacheEntry { valid: false, locale: "", date_style_code: 0, time_style_code: 0, hour_cycle_code: 0, tz_style_code: 0, calendar: "", numbering_system: "", plan: empty_plan }
+}
+
+/// Constructs a bounded caller-owned `DatePatternCache` with `1 <= capacity <= 8`.
+pub fn date_pattern_cache(capacity: i64) -> Result[DatePatternCache, provider::I18nError] {
+    if capacity < 1 || capacity > 8 {
+        return Err(provider::InvalidInput)
+    }
+    let e = empty_date_cache_entry()
+    Ok(DatePatternCache { capacity: capacity, len: 0, hits: 0, misses: 0, evictions: 0, next_evict: 0, e0: e, e1: e, e2: e, e3: e, e4: e, e5: e, e6: e, e7: e })
+}
+
+fn cache_get_slot(c: DatePatternCache, idx: i64) -> DateCacheEntry {
+    if idx == 0 {
+        c.e0
+    } else if idx == 1 {
+        c.e1
+    } else if idx == 2 {
+        c.e2
+    } else if idx == 3 {
+        c.e3
+    } else if idx == 4 {
+        c.e4
+    } else if idx == 5 {
+        c.e5
+    } else if idx == 6 {
+        c.e6
+    } else {
+        c.e7
+    }
+}
+
+fn cache_set_slot(mut c: DatePatternCache, idx: i64, entry: DateCacheEntry) {
+    if idx == 0 {
+        c.e0 = entry
+    } else if idx == 1 {
+        c.e1 = entry
+    } else if idx == 2 {
+        c.e2 = entry
+    } else if idx == 3 {
+        c.e3 = entry
+    } else if idx == 4 {
+        c.e4 = entry
+    } else if idx == 5 {
+        c.e5 = entry
+    } else if idx == 6 {
+        c.e6 = entry
+    } else if idx == 7 {
+        c.e7 = entry
+    }
+}
+
+fn date_style_id(s: provider::DateStyle) -> i64 {
+    match s {
+        provider::DateStyleNone => 0,
+        provider::DateStyleFull => 1,
+        provider::DateStyleLong => 2,
+        provider::DateStyleMedium => 3,
+        provider::DateStyleShort => 4,
+    }
+}
+
+fn time_style_id(s: provider::TimeStyle) -> i64 {
+    match s {
+        provider::TimeStyleNone => 0,
+        provider::TimeStyleFull => 1,
+        provider::TimeStyleLong => 2,
+        provider::TimeStyleMedium => 3,
+        provider::TimeStyleShort => 4,
+    }
+}
+
+fn hour_cycle_id(h: provider::HourCycle) -> i64 {
+    match h {
+        provider::HourCycleDefault => 0,
+        provider::HourCycleH11 => 1,
+        provider::HourCycleH12 => 2,
+        provider::HourCycleH23 => 3,
+        provider::HourCycleH24 => 4,
+    }
+}
+
+fn tz_style_id(t: provider::TimeZoneNameStyle) -> i64 {
+    match t {
+        provider::TzNameNone => 0,
+        provider::TzNameShort => 1,
+        provider::TzNameLong => 2,
+        provider::TzNameShortOffset => 3,
+        provider::TzNameLongOffset => 4,
+    }
+}
+
+fn csv_item_at(csv: Str, target_idx: i64) -> Str {
+    let mut start = 0
+    let mut idx = 0
+    while start <= csv.len {
+        let comma = find_byte_from(csv, start, 44)
+        let end = if comma < 0 {
+            csv.len
+        } else {
+            comma
+        }
+        if idx == target_idx {
+            return slice_str(csv, start, end)
+        }
+        if comma < 0 {
+            return ""
+        }
+        start = comma + 1
+        idx += 1
+    }
+    ""
+}
+
+fn parse_date_line(line: Str) -> Option[NativeDateRecord] {
+    if count_fields(line) != 19 {
+        return None
+    }
+    Some(NativeDateRecord { weekdays_csv: field_at(line, 2)?, months_wide_csv: field_at(line, 3)?, months_abbr_csv: field_at(line, 4)?, am_hex: field_at(line, 5)?, pm_hex: field_at(line, 6)?, date_full_hex: field_at(line, 7)?, date_long_hex: field_at(line, 8)?, date_med_hex: field_at(line, 9)?, date_short_hex: field_at(line, 10)?, time_h12_short_hex: field_at(line, 11)?, time_h12_med_hex: field_at(line, 12)?, time_h23_short_hex: field_at(line, 13)?, time_h23_med_hex: field_at(line, 14)?, dt_join_med_hex: field_at(line, 15)?, dt_join_short_hex: field_at(line, 16)?, gmt_prefix_hex: field_at(line, 17)?, gmt_minus_hex: field_at(line, 18)? })
+}
+
+fn find_date_record(bundle: NativeBundle, locale: Str) -> Option[NativeDateRecord] {
+    let mut cur_locale = locale
+    let mut depth = 0
+    while cur_locale.len > 0 && depth < 4 {
+        let mut pos = 0
+        while pos < bundle.body.len {
+            let line_end = find_byte_from(bundle.body, pos, 10)
+            if line_end < 0 {
+                break
+            }
+            let line = slice_str(bundle.body, pos, line_end)
+            pos = line_end + 1
+            if line.len > 2 && core::octet(line, 0) == 68 && core::octet(line, 1) == 124 {
+                match field_at(line, 1) {
+                    Some(t) => if tag::eq_ignore_ascii_case(t, cur_locale) {
+                        return parse_date_line(line)
+                    },
+                    None => {
+                    },
+                }
+            }
+        }
+        cur_locale = match find_locale_record(bundle, cur_locale) {
+            Some(r) => r.parent,
+            None => "",
+        }
+        depth += 1
+    }
+    None
+}
+
+fn find_zone_names(bundle: NativeBundle, locale: Str, canonical_zone: Str) -> Option[NativeZoneNames] {
+    let mut cur_locale = locale
+    let mut depth = 0
+    while cur_locale.len > 0 && depth < 4 {
+        let mut pos = 0
+        while pos < bundle.body.len {
+            let line_end = find_byte_from(bundle.body, pos, 10)
+            if line_end < 0 {
+                break
+            }
+            let line = slice_str(bundle.body, pos, line_end)
+            pos = line_end + 1
+            if line.len > 2 && core::octet(line, 0) == 90 && core::octet(line, 1) == 124 {
+                let loc_ok = match field_at(line, 1) {
+                    Some(t) => tag::eq_ignore_ascii_case(t, cur_locale),
+                    None => false,
+                }
+                let zone_ok = match field_at(line, 2) {
+                    Some(z) => z == canonical_zone,
+                    None => false,
+                }
+                if loc_ok && zone_ok {
+                    return Some(NativeZoneNames { std_short_hex: field_at(line, 3)?, dst_short_hex: field_at(line, 4)?, std_long_hex: field_at(line, 5)?, dst_long_hex: field_at(line, 6)? })
+                }
+            }
+        }
+        cur_locale = match find_locale_record(bundle, cur_locale) {
+            Some(r) => r.parent,
+            None => "",
+        }
+        depth += 1
+    }
+    None
+}
+
+fn map_tz_error(err: tz::TzError) -> provider::I18nError {
+    match err {
+        tz::TzInvalidZoneId => provider::InvalidTimeZone,
+        tz::TzUnknownZone => provider::InvalidTimeZone,
+        tz::TzMissingData => provider::MissingData,
+        tz::TzMalformedData => provider::MissingData,
+        tz::TzIncompatibleSchema => provider::IncompatibleContractVersion,
+        tz::TzDisabled => provider::UnsupportedFeature,
+        _ => provider::InvalidDate,
+    }
+}
+
+fn prepare_date_plan(prov: NativeProvider, locale: Str, input_calendar: Str, options: provider::DateFormatOptions) -> Result[DateFormatPlan, provider::I18nError] {
+    if prov.disabled || !prov.has_tz || (prov.enabled_flags & provider::CAP_DATES) == 0 || (prov.enabled_flags & provider::CAP_TIME_ZONES) == 0 {
+        return Err(provider::UnsupportedFeature)
+    }
+    if !provider::is_contract_compatible(options.contract, prov.contract) {
+        return Err(provider::IncompatibleContractVersion)
+    }
+    let ds = date_style_id(options.date_style)
+    let ts = time_style_id(options.time_style)
+    if ds == 0 && ts == 0 {
+        return Err(provider::InvalidInput)
+    }
+    let rec = match find_locale_record(prov.bundle, locale) {
+        Some(r) => r,
+        None => return Err(provider::UnsupportedLocale),
+    }
+    if options.numbering_system.len > 0 && !tag::eq_ignore_ascii_case(options.numbering_system, rec.numbering_system) {
+        return Err(provider::UnsupportedFeature)
+    }
+    // Validate calendar explicitly: only Gregorian ("gregory") is supported in N04.
+    if options.calendar.len > 0 && input_calendar.len > 0 && !tag::eq_ignore_ascii_case(options.calendar, input_calendar) {
+        return Err(provider::UnsupportedFeature)
+    }
+    let eff_cal = if options.calendar.len > 0 {
+        options.calendar
+    } else if input_calendar.len > 0 {
+        input_calendar
+    } else {
+        rec.calendar
+    }
+    if !tag::eq_ignore_ascii_case(eff_cal, "gregory") {
+        return Err(provider::UnsupportedFeature)
+    }
+    let drec = match find_date_record(prov.bundle, rec.locale) {
+        Some(d) => d,
+        None => return Err(provider::MissingData),
+    }
+    let date_pat_hex = match options.date_style {
+        provider::DateStyleNone => "",
+        provider::DateStyleFull => drec.date_full_hex,
+        provider::DateStyleLong => drec.date_long_hex,
+        provider::DateStyleMedium => drec.date_med_hex,
+        provider::DateStyleShort => drec.date_short_hex,
+    }
+    let eff_hc_code = match options.hour_cycle {
+        provider::HourCycleH11 => 1,
+        provider::HourCycleH12 => 2,
+        provider::HourCycleH23 => 3,
+        provider::HourCycleH24 => 4,
+        provider::HourCycleDefault => if rec.hour_cycle == "h12" {
+            2
+        } else if rec.hour_cycle == "h11" {
+            1
+        } else if rec.hour_cycle == "h24" {
+            4
+        } else {
+            3
+        },
+    }
+    let eff_hc_name = if eff_hc_code == 1 {
+        "h11"
+    } else if eff_hc_code == 2 {
+        "h12"
+    } else if eff_hc_code == 4 {
+        "h24"
+    } else {
+        "h23"
+    }
+    let use_12h = eff_hc_code == 1 || eff_hc_code == 2
+    let time_pat_hex = match options.time_style {
+        provider::TimeStyleNone => "",
+        provider::TimeStyleShort => if use_12h {
+            drec.time_h12_short_hex
+        } else {
+            drec.time_h23_short_hex
+        },
+        _ => if use_12h {
+            drec.time_h12_med_hex
+        } else {
+            drec.time_h23_med_hex
+        },
+    }
+    let join_hex = if ds != 0 && ts != 0 {
+        match options.date_style {
+            provider::DateStyleShort => drec.dt_join_short_hex,
+            _ => drec.dt_join_med_hex,
+        }
+    } else {
+        ""
+    }
+    let eff_tz_style = match options.time_zone_name {
+        provider::TzNameNone => match options.time_style {
+            provider::TimeStyleLong => provider::TzNameShort,
+            provider::TimeStyleFull => provider::TzNameLong,
+            _ => provider::TzNameNone,
+        },
+        other => other,
+    }
+    Ok(DateFormatPlan { rec: rec, drec: drec, date_pat_hex: date_pat_hex, time_pat_hex: time_pat_hex, join_hex: join_hex, eff_hc_code: eff_hc_code, eff_hc_name: eff_hc_name, eff_tz_style: eff_tz_style, eff_calendar: "gregory" })
+}
+
+fn localized_int_digit_count(val: i64, min_width: i64) -> i64 {
+    let mut v = if val < 0 {
+        -val
+    } else {
+        val
+    }
+    let mut digits = 1
+    while v >= 10 {
+        v = v / 10
+        digits += 1
+    }
+    if digits < min_width {
+        min_width
+    } else {
+        digits
+    }
+}
+
+fn write_localized_int(mut dst: Bytes, pos: i64, digits_hex: Str, val: i64, min_width: i64) -> i64 {
+    let mut v = if val < 0 {
+        -val
+    } else {
+        val
+    }
+    let count = localized_int_digit_count(v, min_width)
+    let mut pow10 = 1
+    for _ in 1..count {
+        pow10 *= 10
+    }
+    let mut out_pos = pos
+    for _ in 0..count {
+        let d = (v / pow10) % 10
+        out_pos = write_localized_digit_into_buf(mut dst, out_pos, digits_hex, d)
+        pow10 = pow10 / 10
+    }
+    out_pos
+}
+
+fn weekday_index(d: time::Date) -> i64 {
+    match time::weekday(d) {
+        time::Monday => 0,
+        time::Tuesday => 1,
+        time::Wednesday => 2,
+        time::Thursday => 3,
+        time::Friday => 4,
+        time::Saturday => 5,
+        time::Sunday => 6,
+    }
+}
+
+fn effective_hour_value(hour24: i64, hc_code: i64) -> i64 {
+    if hc_code == 1 {
+        hour24 % 12
+    } else if hc_code == 2 {
+        let h = hour24 % 12
+        if h == 0 {
+            12
+        } else {
+            h
+        }
+    } else if hc_code == 4 {
+        if hour24 == 0 {
+            24
+        } else {
+            hour24
+        }
+    } else {
+        hour24
+    }
+}
+
+fn decode_hex_byte_at(hex_str: Str, byte_idx: i64) -> i64 {
+    let off = byte_idx * 2
+    hex_nibble(core::octet(hex_str, off)) * 16 + hex_nibble(core::octet(hex_str, off + 1))
+}
+
+fn token_code_from_hex(pat_hex: Str, start_b: i64, end_b: i64) -> i64 {
+    let n = end_b - start_b
+    if n == 1 {
+        let b0 = decode_hex_byte_at(pat_hex, start_b)
+        if b0 == 69 {
+            return 1 // E
+        }
+        if b0 == 121 {
+            return 2 // y
+        }
+        if b0 == 77 {
+            return 3 // M
+        }
+        if b0 == 100 {
+            return 4 // d
+        }
+        if b0 == 104 {
+            return 5 // h
+        }
+        if b0 == 97 {
+            return 6 // a
+        }
+    } else if n == 2 {
+        let b0 = decode_hex_byte_at(pat_hex, start_b)
+        let b1 = decode_hex_byte_at(pat_hex, start_b + 1)
+        if b0 == 121 && b1 == 121 {
+            return 10 // yy
+        }
+        if b0 == 77 && b1 == 77 {
+            return 11 // MM
+        }
+        if b0 == 100 && b1 == 100 {
+            return 12 // dd
+        }
+        if b0 == 104 && b1 == 104 {
+            return 13 // hh
+        }
+        if b0 == 109 && b1 == 109 {
+            return 14 // mm
+        }
+        if b0 == 115 && b1 == 115 {
+            return 15 // ss
+        }
+    } else if n == 3 {
+        let b0 = decode_hex_byte_at(pat_hex, start_b)
+        let b1 = decode_hex_byte_at(pat_hex, start_b + 1)
+        let b2 = decode_hex_byte_at(pat_hex, start_b + 2)
+        if b0 == 77 && b1 == 77 && b2 == 77 {
+            return 20 // MMM
+        }
+    } else if n == 4 {
+        let b0 = decode_hex_byte_at(pat_hex, start_b)
+        let b1 = decode_hex_byte_at(pat_hex, start_b + 1)
+        let b2 = decode_hex_byte_at(pat_hex, start_b + 2)
+        let b3 = decode_hex_byte_at(pat_hex, start_b + 3)
+        if b0 == 77 && b1 == 77 && b2 == 77 && b3 == 77 {
+            return 21 // MMMM
+        }
+    }
+    0
+}
+
+fn measure_token_bytes(plan: DateFormatPlan, zi: tz::ZonedInstant, tok: i64) -> i64 {
+    let d_len = localized_digit_byte_len(plan.rec.digits_hex)
+    if tok == 1 {
+        hex_byte_len(csv_item_at(plan.drec.weekdays_csv, weekday_index(zi.date)))
+    } else if tok == 2 {
+        localized_int_digit_count(zi.date.year as i64, 1) * d_len
+    } else if tok == 3 {
+        localized_int_digit_count(zi.date.month as i64, 1) * d_len
+    } else if tok == 4 {
+        localized_int_digit_count(zi.date.day as i64, 1) * d_len
+    } else if tok == 5 {
+        localized_int_digit_count(effective_hour_value(zi.time.hour as i64, plan.eff_hc_code), 1) * d_len
+    } else if tok == 6 {
+        if zi.time.hour < 12 {
+            hex_byte_len(plan.drec.am_hex)
+        } else {
+            hex_byte_len(plan.drec.pm_hex)
+        }
+    } else if tok == 10 || tok == 11 || tok == 12 || tok == 13 || tok == 14 || tok == 15 {
+        2 * d_len
+    } else if tok == 20 {
+        hex_byte_len(csv_item_at(plan.drec.months_abbr_csv, (zi.date.month as i64) - 1))
+    } else if tok == 21 {
+        hex_byte_len(csv_item_at(plan.drec.months_wide_csv, (zi.date.month as i64) - 1))
+    } else {
+        0
+    }
+}
+
+fn write_token_into_buf(mut dst: Bytes, pos: i64, plan: DateFormatPlan, zi: tz::ZonedInstant, tok: i64) -> i64 {
+    if tok == 1 {
+        write_hex_into_buf(mut dst, pos, csv_item_at(plan.drec.weekdays_csv, weekday_index(zi.date)))
+    } else if tok == 2 {
+        write_localized_int(mut dst, pos, plan.rec.digits_hex, zi.date.year as i64, 1)
+    } else if tok == 3 {
+        write_localized_int(mut dst, pos, plan.rec.digits_hex, zi.date.month as i64, 1)
+    } else if tok == 4 {
+        write_localized_int(mut dst, pos, plan.rec.digits_hex, zi.date.day as i64, 1)
+    } else if tok == 5 {
+        write_localized_int(mut dst, pos, plan.rec.digits_hex, effective_hour_value(zi.time.hour as i64, plan.eff_hc_code), 1)
+    } else if tok == 6 {
+        if zi.time.hour < 12 {
+            write_hex_into_buf(mut dst, pos, plan.drec.am_hex)
+        } else {
+            write_hex_into_buf(mut dst, pos, plan.drec.pm_hex)
+        }
+    } else if tok == 10 {
+        write_localized_int(mut dst, pos, plan.rec.digits_hex, (zi.date.year as i64) % 100, 2)
+    } else if tok == 11 {
+        write_localized_int(mut dst, pos, plan.rec.digits_hex, zi.date.month as i64, 2)
+    } else if tok == 12 {
+        write_localized_int(mut dst, pos, plan.rec.digits_hex, zi.date.day as i64, 2)
+    } else if tok == 13 {
+        write_localized_int(mut dst, pos, plan.rec.digits_hex, effective_hour_value(zi.time.hour as i64, plan.eff_hc_code), 2)
+    } else if tok == 14 {
+        write_localized_int(mut dst, pos, plan.rec.digits_hex, zi.time.minute as i64, 2)
+    } else if tok == 15 {
+        write_localized_int(mut dst, pos, plan.rec.digits_hex, zi.time.second as i64, 2)
+    } else if tok == 20 {
+        write_hex_into_buf(mut dst, pos, csv_item_at(plan.drec.months_abbr_csv, (zi.date.month as i64) - 1))
+    } else if tok == 21 {
+        write_hex_into_buf(mut dst, pos, csv_item_at(plan.drec.months_wide_csv, (zi.date.month as i64) - 1))
+    } else {
+        pos
+    }
+}
+
+fn measure_pattern_hex(plan: DateFormatPlan, zi: tz::ZonedInstant, pat_hex: Str) -> i64 {
+    let total_b = hex_byte_len(pat_hex)
+    let mut i = 0
+    let mut out = 0
+    while i < total_b {
+        let b = decode_hex_byte_at(pat_hex, i)
+        if b == 123 {
+            let mut close = i + 1
+            while close < total_b && decode_hex_byte_at(pat_hex, close) != 125 {
+                close += 1
+            }
+            if close < total_b {
+                let tok = token_code_from_hex(pat_hex, i + 1, close)
+                out += measure_token_bytes(plan, zi, tok)
+                i = close + 1
+                continue
+            }
+        }
+        out += 1
+        i += 1
+    }
+    out
+}
+
+fn write_pattern_hex_into_buf(mut dst: Bytes, start: i64, plan: DateFormatPlan, zi: tz::ZonedInstant, pat_hex: Str) -> i64 {
+    let total_b = hex_byte_len(pat_hex)
+    let mut i = 0
+    let mut pos = start
+    while i < total_b {
+        let b = decode_hex_byte_at(pat_hex, i)
+        if b == 123 {
+            let mut close = i + 1
+            while close < total_b && decode_hex_byte_at(pat_hex, close) != 125 {
+                close += 1
+            }
+            if close < total_b {
+                let tok = token_code_from_hex(pat_hex, i + 1, close)
+                pos = write_token_into_buf(mut dst, pos, plan, zi, tok)
+                i = close + 1
+                continue
+            }
+        }
+        put_byte(mut dst, pos, b as u8)
+        pos += 1
+        i += 1
+    }
+    pos
+}
+
+fn resolve_zone_label_hex(bundle: NativeBundle, plan: DateFormatPlan, zi: tz::ZonedInstant) -> Str {
+    match plan.eff_tz_style {
+        provider::TzNameShort => match find_zone_names(bundle, plan.rec.locale, zi.canonical_zone) {
+            Some(zn) => if zi.is_dst {
+                zn.dst_short_hex
+            } else {
+                zn.std_short_hex
+            },
+            None => "",
+        },
+        provider::TzNameLong => match find_zone_names(bundle, plan.rec.locale, zi.canonical_zone) {
+            Some(zn) => if zi.is_dst {
+                zn.dst_long_hex
+            } else {
+                zn.std_long_hex
+            },
+            None => "",
+        },
+        _ => "",
+    }
+}
+
+fn is_long_offset_style(style: provider::TimeZoneNameStyle) -> bool {
+    match style {
+        provider::TzNameLong => true,
+        provider::TzNameLongOffset => true,
+        _ => false,
+    }
+}
+
+fn measure_zone_suffix(bundle: NativeBundle, plan: DateFormatPlan, zi: tz::ZonedInstant) -> i64 {
+    match plan.eff_tz_style {
+        provider::TzNameNone => return 0,
+        _ => {
+        },
+    }
+    let label_hex = resolve_zone_label_hex(bundle, plan, zi)
+    if label_hex.len > 0 {
+        return 1 + hex_byte_len(label_hex)
+    }
+    // Explicit localized numeric offset fallback (e.g. GMT+5:45, UTC+2, غرينتش+٣).
+    let mut total = 1 + hex_byte_len(plan.drec.gmt_prefix_hex)
+    let off = zi.offset_secs as i64
+    if off == 0 {
+        return total
+    }
+    let abs_off = if off < 0 {
+        total += hex_byte_len(plan.drec.gmt_minus_hex)
+        -off
+    } else {
+        total += 1
+        off
+    }
+    let hrs = abs_off / 3600
+    let mins = (abs_off % 3600) / 60
+    let d_len = localized_digit_byte_len(plan.rec.digits_hex)
+    if is_long_offset_style(plan.eff_tz_style) {
+        total += 2 * d_len + 1 + 2 * d_len
+    } else {
+        total += localized_int_digit_count(hrs, 1) * d_len
+        if mins != 0 {
+            total += 1 + 2 * d_len
+        }
+    }
+    total
+}
+
+fn write_zone_suffix_into_buf(mut dst: Bytes, start: i64, bundle: NativeBundle, plan: DateFormatPlan, zi: tz::ZonedInstant) -> i64 {
+    match plan.eff_tz_style {
+        provider::TzNameNone => return start,
+        _ => {
+        },
+    }
+    let mut pos = start
+    put_byte(mut dst, pos, 32 as u8)
+    pos += 1
+    let label_hex = resolve_zone_label_hex(bundle, plan, zi)
+    if label_hex.len > 0 {
+        return write_hex_into_buf(mut dst, pos, label_hex)
+    }
+    pos = write_hex_into_buf(mut dst, pos, plan.drec.gmt_prefix_hex)
+    let off = zi.offset_secs as i64
+    if off == 0 {
+        return pos
+    }
+    let abs_off = if off < 0 {
+        pos = write_hex_into_buf(mut dst, pos, plan.drec.gmt_minus_hex)
+        -off
+    } else {
+        put_byte(mut dst, pos, 43 as u8)
+        pos += 1
+        off
+    }
+    let hrs = abs_off / 3600
+    let mins = (abs_off % 3600) / 60
+    if is_long_offset_style(plan.eff_tz_style) {
+        pos = write_localized_int(mut dst, pos, plan.rec.digits_hex, hrs, 2)
+        put_byte(mut dst, pos, 58 as u8)
+        pos += 1
+        pos = write_localized_int(mut dst, pos, plan.rec.digits_hex, mins, 2)
+    } else {
+        pos = write_localized_int(mut dst, pos, plan.rec.digits_hex, hrs, 1)
+        if mins != 0 {
+            put_byte(mut dst, pos, 58 as u8)
+            pos += 1
+            pos = write_localized_int(mut dst, pos, plan.rec.digits_hex, mins, 2)
+        }
+    }
+    pos
+}
+
+fn measure_date_plan_bytes(bundle: NativeBundle, plan: DateFormatPlan, zi: tz::ZonedInstant) -> i64 {
+    let mut total = 0
+    if plan.date_pat_hex.len > 0 {
+        total += measure_pattern_hex(plan, zi, plan.date_pat_hex)
+    }
+    if plan.join_hex.len > 0 {
+        total += hex_byte_len(plan.join_hex)
+    }
+    if plan.time_pat_hex.len > 0 {
+        total += measure_pattern_hex(plan, zi, plan.time_pat_hex)
+    }
+    total += measure_zone_suffix(bundle, plan, zi)
+    total
+}
+
+fn write_date_plan_into_buf(mut dst: Bytes, bundle: NativeBundle, plan: DateFormatPlan, zi: tz::ZonedInstant) -> i64 {
+    let mut pos = 0
+    if plan.date_pat_hex.len > 0 {
+        pos = write_pattern_hex_into_buf(mut dst, pos, plan, zi, plan.date_pat_hex)
+    }
+    if plan.join_hex.len > 0 {
+        pos = write_hex_into_buf(mut dst, pos, plan.join_hex)
+    }
+    if plan.time_pat_hex.len > 0 {
+        pos = write_pattern_hex_into_buf(mut dst, pos, plan, zi, plan.time_pat_hex)
+    }
+    pos = write_zone_suffix_into_buf(mut dst, pos, bundle, plan, zi)
+    pos
+}
+
+fn build_resolved_date_options(plan: DateFormatPlan, requested_tz: Str, zi: tz::ZonedInstant, options: provider::DateFormatOptions) -> ResolvedDateOptions {
+    ResolvedDateOptions { locale: plan.rec.locale, calendar: plan.eff_calendar, numbering_system: plan.rec.numbering_system, time_zone: requested_tz, canonical_time_zone: zi.canonical_zone, hour_cycle: plan.eff_hc_name, date_style: options.date_style, time_style: options.time_style, time_zone_name: plan.eff_tz_style, offset_secs: zi.offset_secs, is_dst: zi.is_dst, zone_abbr: zi.abbr }
+}
+
+fn render_date_plan(mut p: @stack, bundle: NativeBundle, plan: DateFormatPlan, requested_tz: Str, zi: tz::ZonedInstant, options: provider::DateFormatOptions) -> Result[FormattedDateResult, provider::I18nError] @p ! Alloc(p) {
+    let needed = measure_date_plan_bytes(bundle, plan, zi)
+    let mut out = match Bytes::try_alloc(mut p, needed, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(provider::PoolExhausted),
+    }
+    let written = write_date_plan_into_buf(mut out, bundle, plan, zi)
+    let text = match Bytes::into_str_prefix(move out, written) {
+        Ok(s) => s,
+        Err(_) => return Err(provider::PoolExhausted),
+    }
+    Ok(FormattedDateResult { text: text, resolved: build_resolved_date_options(plan, requested_tz, zi, options) })
+}
+
+/// Measures the exact UTF-8 byte length of formatting a UTC `SystemTime` instant
+/// in `time_zone` without allocating.
+pub fn measure_instant(prov: NativeProvider, locale: Str, instant: time::SystemTime, time_zone: Str, options: provider::DateFormatOptions) -> Result[i64, provider::I18nError] {
+    let plan = prepare_date_plan(prov, locale, "", options)?
+    let zi = match tz::resolve_instant(prov.tz_prov, time_zone, instant) {
+        Ok(v) => v,
+        Err(e) => return Err(map_tz_error(e)),
+    }
+    Ok(measure_date_plan_bytes(prov.bundle, plan, zi))
+}
+
+/// Formats a UTC `SystemTime` instant directly into a caller-owned `Bytes` buffer `dst`.
+/// Exact-fit (`needed == dst.len`) succeeds; insufficient space returns `Err(provider::BufferTooSmall)`
+/// leaving `dst` untouched.
+pub fn format_instant_into(prov: NativeProvider, locale: Str, instant: time::SystemTime, time_zone: Str, options: provider::DateFormatOptions, mut dst: Bytes) -> Result[i64, provider::I18nError] {
+    let plan = prepare_date_plan(prov, locale, "", options)?
+    let zi = match tz::resolve_instant(prov.tz_prov, time_zone, instant) {
+        Ok(v) => v,
+        Err(e) => return Err(map_tz_error(e)),
+    }
+    let needed = measure_date_plan_bytes(prov.bundle, plan, zi)
+    if needed > dst.len {
+        return Err(provider::BufferTooSmall)
+    }
+    Ok(write_date_plan_into_buf(mut dst, prov.bundle, plan, zi))
+}
+
+/// Formats a UTC `SystemTime` instant using explicit `(locale, time_zone, options)` via N03
+/// time-zone resolution and CLDR 48.0 Gregorian patterns, surfacing all resolved settings.
+pub fn format_instant(prov: NativeProvider, mut p: @stack, locale: Str, instant: time::SystemTime, time_zone: Str, options: provider::DateFormatOptions) -> Result[FormattedDateResult, provider::I18nError] @p ! Alloc(p) {
+    let plan = prepare_date_plan(prov, locale, "", options)?
+    let zi = match tz::resolve_instant(prov.tz_prov, time_zone, instant) {
+        Ok(v) => v,
+        Err(e) => return Err(map_tz_error(e)),
+    }
+    render_date_plan(mut p, prov.bundle, plan, time_zone, zi, options)
+}
+
+/// Formats a UTC `SystemTime` instant using a caller-owned bounded `DatePatternCache`.
+/// Cache entries are keyed by complete effective formatting options and bounded to
+/// `cache.capacity` (FIFO eviction) with zero mutable global state.
+pub fn format_instant_cached(prov: NativeProvider, mut cache: DatePatternCache, mut p: @stack, locale: Str, instant: time::SystemTime, time_zone: Str, options: provider::DateFormatOptions) -> Result[FormattedDateResult, provider::I18nError] @p ! Alloc(p) {
+    if prov.disabled || !prov.has_tz || (prov.enabled_flags & provider::CAP_DATES) == 0 || (prov.enabled_flags & provider::CAP_TIME_ZONES) == 0 {
+        return Err(provider::UnsupportedFeature)
+    }
+    if !provider::is_contract_compatible(options.contract, prov.contract) {
+        return Err(provider::IncompatibleContractVersion)
+    }
+    let ds = date_style_id(options.date_style)
+    let ts = time_style_id(options.time_style)
+    let hc = hour_cycle_id(options.hour_cycle)
+    let tzs = tz_style_id(options.time_zone_name)
+    let mut found = false
+    let mut plan = cache.e0.plan
+    for i in 0..cache.len {
+        let entry = cache_get_slot(cache, i)
+        if entry.valid && entry.date_style_code == ds && entry.time_style_code == ts && entry.hour_cycle_code == hc && entry.tz_style_code == tzs && tag::eq_ignore_ascii_case(entry.locale, locale) && tag::eq_ignore_ascii_case(entry.calendar, options.calendar) && tag::eq_ignore_ascii_case(entry.numbering_system, options.numbering_system) {
+            found = true
+            plan = entry.plan
+            cache.hits += 1
+            break
+        }
+    }
+    if !found {
+        plan = prepare_date_plan(prov, locale, "", options)?
+        cache.misses += 1
+        let new_entry = DateCacheEntry { valid: true, locale: locale, date_style_code: ds, time_style_code: ts, hour_cycle_code: hc, tz_style_code: tzs, calendar: options.calendar, numbering_system: options.numbering_system, plan: plan }
+        if cache.len < cache.capacity {
+            let slot = cache.len
+            cache_set_slot(mut cache, slot, new_entry)
+            cache.len += 1
+        } else {
+            let slot = cache.next_evict
+            cache_set_slot(mut cache, slot, new_entry)
+            cache.next_evict = (cache.next_evict + 1) % cache.capacity
+            cache.evictions += 1
+        }
+    }
+    let zi = match tz::resolve_instant(prov.tz_prov, time_zone, instant) {
+        Ok(v) => v,
+        Err(e) => return Err(map_tz_error(e)),
+    }
+    render_date_plan(mut p, prov.bundle, plan, time_zone, zi, options)
+}
+
+/// Formats a `provider::ZonedDateInput` through N03 time-zone verification:
+/// - When `input.has_offset` is true, resolves via `tz::resolve_local_with_offset`
+///   so two instants within a DST fall-back overlap remain distinguishable by offset.
+/// - When `input.has_offset` is false, resolves via `tz::disambiguate_local(..., DisambiguateReject)`
+///   so nonexistent gaps and un-disambiguated overlaps fail closed with `Err(provider::InvalidDate)`.
+pub fn format_zoned_date(prov: NativeProvider, mut p: @stack, locale: Str, input: provider::ZonedDateInput, options: provider::DateFormatOptions) -> Result[FormattedDateResult, provider::I18nError] @p ! Alloc(p) {
+    if !provider::is_contract_compatible(input.contract, prov.contract) {
+        return Err(provider::IncompatibleContractVersion)
+    }
+    let plan = prepare_date_plan(prov, locale, input.calendar, options)?
+    let loc = tz::LocalDateTime { date: input.date, time: input.time }
+    let zi = if input.has_offset {
+        match tz::resolve_local_with_offset(prov.tz_prov, input.time_zone, loc, input.offset_secs) {
+            Ok(v) => v,
+            Err(e) => return Err(map_tz_error(e)),
+        }
+    } else {
+        match tz::disambiguate_local(prov.tz_prov, input.time_zone, loc, tz::DisambiguateReject) {
+            Ok(v) => v,
+            Err(e) => return Err(map_tz_error(e)),
+        }
+    }
+    render_date_plan(mut p, prov.bundle, plan, input.time_zone, zi, options)
+}
+
+// --- N05: Locale-Aware Case Conversion & Keyed Collation (#305) ---
+fn resolve_case_profile(prov: NativeProvider, locale: Str) -> Result[Str, provider::I18nError] {
+    if prov.disabled || (prov.enabled_flags & provider::CAP_CASE_MAPPING) == 0 {
+        return Err(provider::UnsupportedFeature)
+    }
+    let rec = match find_locale_record(prov.bundle, locale) {
+        Some(r) => r,
+        None => return Err(provider::UnsupportedLocale),
+    }
+    Ok(rec.case_profile)
+}
+
+fn resolve_collation_record(prov: NativeProvider, locale: Str) -> Result[NativeLocaleRecord, provider::I18nError] {
+    if prov.disabled || (prov.enabled_flags & provider::CAP_COLLATION) == 0 {
+        return Err(provider::UnsupportedFeature)
+    }
+    match find_locale_record(prov.bundle, locale) {
+        Some(r) => Ok(r),
+        None => Err(provider::UnsupportedLocale),
+    }
+}
+
+/// Measures the exact UTF-8 byte length of locale-aware lowercase conversion.
+pub fn measure_lowercase_locale(prov: NativeProvider, locale: Str, s: Str) -> Result[i64, provider::I18nError] {
+    let prof = resolve_case_profile(prov, locale)?
+    collation::measure_lowercase_with_profile(prof, s)
+}
+
+/// Writes locale-aware lowercase conversion into caller-owned `dst` (Turkish `İ`/`I` + `I\u{0307}`, Greek `Final_Sigma`, Unicode expansions).
+pub fn to_lowercase_locale_into(prov: NativeProvider, locale: Str, s: Str, mut dst: Bytes) -> Result[i64, provider::I18nError] {
+    let prof = resolve_case_profile(prov, locale)?
+    collation::to_lowercase_into_with_profile(prof, s, mut dst)
+}
+
+/// Allocates and returns locale-aware lowercase conversion in caller pool `p`.
+pub fn to_lowercase_locale(prov: NativeProvider, mut p: @stack, locale: Str, s: Str) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
+    let prof = resolve_case_profile(prov, locale)?
+    collation::to_lowercase_with_profile(mut p, prof, s)
+}
+
+/// Measures the exact UTF-8 byte length of locale-aware uppercase conversion.
+pub fn measure_uppercase_locale(prov: NativeProvider, locale: Str, s: Str) -> Result[i64, provider::I18nError] {
+    let prof = resolve_case_profile(prov, locale)?
+    collation::measure_uppercase_with_profile(prof, s)
+}
+
+/// Writes locale-aware uppercase conversion into caller-owned `dst` (Turkish `i` -> `İ`, `ı` -> `I`, `ß` -> `SS`, `ﬁ` -> `FI`).
+pub fn to_uppercase_locale_into(prov: NativeProvider, locale: Str, s: Str, mut dst: Bytes) -> Result[i64, provider::I18nError] {
+    let prof = resolve_case_profile(prov, locale)?
+    collation::to_uppercase_into_with_profile(prof, s, mut dst)
+}
+
+/// Allocates and returns locale-aware uppercase conversion in caller pool `p`.
+pub fn to_uppercase_locale(prov: NativeProvider, mut p: @stack, locale: Str, s: Str) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
+    let prof = resolve_case_profile(prov, locale)?
+    collation::to_uppercase_with_profile(mut p, prof, s)
+}
+
+/// Measures the exact byte length of the collation sort key for `s` under `(locale, options)`.
+pub fn measure_sort_key(prov: NativeProvider, locale: Str, s: Str, options: provider::CollationOptions) -> Result[i64, provider::I18nError] {
+    let rec = resolve_collation_record(prov, locale)?
+    collation::measure_sort_key_with_profile(prov.contract, rec.collation_profile, s, options)
+}
+
+/// Writes collation sort key bytes directly into caller-owned `dst` and returns `(identity, bytes_written)`.
+pub fn write_sort_key_into(prov: NativeProvider, locale: Str, s: Str, options: provider::CollationOptions, mut dst: Bytes) -> Result[(collation::SortKeyIdentity, i64), provider::I18nError] {
+    let rec = resolve_collation_record(prov, locale)?
+    collation::write_sort_key_into_with_profile(prov.contract, prov.bundle.cldr_version, prov.bundle.unicode_version, rec.locale, rec.collation_profile, s, options, mut dst)
+}
+
+/// Builds an exact-fit `collation::SortKey` in caller pool `p` embedding locale, options, and CLDR/Unicode versions.
+pub fn build_sort_key(prov: NativeProvider, mut p: @stack, locale: Str, s: Str, options: provider::CollationOptions) -> Result[collation::SortKey, provider::I18nError] @p ! Alloc(p) {
+    let rec = resolve_collation_record(prov, locale)?
+    collation::build_sort_key_with_profile(mut p, prov.contract, prov.bundle.cldr_version, prov.bundle.unicode_version, rec.locale, rec.collation_profile, s, options)
+}
+
+/// Direct locale-aware comparison with deterministic UTF-8 tie-breaking on collation-equal strings.
+pub fn compare_strings_deterministic(prov: NativeProvider, locale: Str, left: Str, right: Str, options: provider::CollationOptions) -> Result[slice::Ordering, provider::I18nError] {
+    let rec = resolve_collation_record(prov, locale)?
+    collation::compare_strings_deterministic_with_profile(prov.contract, prov.bundle.cldr_version, prov.bundle.unicode_version, rec.locale, rec.collation_profile, left, right, options)
+}
+
+/// Returns true iff `left` and `right` are equivalent under `(locale, options)` collation.
+pub fn equals_under_collation(prov: NativeProvider, locale: Str, left: Str, right: Str, options: provider::CollationOptions) -> Result[bool, provider::I18nError] {
+    let ord = prov.compare_strings(locale, left, right, options)?
+    Ok(match ord {
+        slice::Equal => true,
+        _ => false,
+    })
+}

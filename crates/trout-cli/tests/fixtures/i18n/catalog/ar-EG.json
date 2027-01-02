@@ -1,0 +1,24 @@
+{
+  "locale": "ar-EG",
+  "messages": {
+    "greeting.simple": {
+      "text": "Marhaba {{literal}}"
+    },
+    "welcome.title": {
+      "text": "Ahlan, {name}!"
+    },
+    "cart.items": {
+      "plural": {
+        "selector": "count",
+        "cases": {
+          "zero": "ar:zero({count}, {total})",
+          "one": "ar:one({count}, {total})",
+          "two": "ar:two({count}, {total})",
+          "few": "ar:few({count}, {total})",
+          "many": "ar:many({count}, {total})",
+          "other": "ar:other({count}, {total})"
+        }
+      }
+    }
+  }
+}

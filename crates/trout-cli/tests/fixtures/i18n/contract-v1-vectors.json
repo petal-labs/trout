@@ -1,0 +1,119 @@
+{
+  "schema": "trout.i18n.contract.v1",
+  "contract_version": { "major": 1, "minor": 0 },
+  "iana_registry_date": "2025-08-25",
+  "bcp47_rfc": "RFC 5646",
+  "lookup_rfc": "RFC 4647",
+  "limits": {
+    "max_tag_bytes": 128,
+    "max_subtags": 32,
+    "max_extlangs": 3,
+    "max_variants": 8,
+    "max_extensions": 8,
+    "max_extension_keys": 16,
+    "max_private_use": 16,
+    "max_decimal_digits": 64,
+    "max_time_zone_bytes": 64
+  },
+  "tag_cases": [
+    { "input": "zh-hant-tw", "syntactic": "zh-Hant-TW", "canonical": "zh-Hant-TW", "alias_status": "Canonical", "direction": "Ltr" },
+    { "input": "sr-latn", "syntactic": "sr-Latn", "canonical": "sr-Latn", "alias_status": "Canonical", "direction": "Ltr" },
+    { "input": "sr-latn-rs", "syntactic": "sr-Latn-RS", "canonical": "sr-Latn-RS", "alias_status": "Canonical", "direction": "Ltr" },
+    { "input": "EN-us-U-nu-LATN", "syntactic": "en-US-u-nu-latn", "canonical": "en-US-u-nu-latn", "alias_status": "Canonical", "direction": "Ltr" },
+    { "input": "en-US-u-nu-latn-ca-gregory", "syntactic": "en-US-u-ca-gregory-nu-latn", "canonical": "en-US-u-ca-gregory-nu-latn", "alias_status": "Canonical", "direction": "Ltr" },
+    { "input": "en-US-z-zz-a-aa", "syntactic": "en-US-a-aa-z-zz", "canonical": "en-US-a-aa-z-zz", "alias_status": "Canonical", "direction": "Ltr" },
+    { "input": "x-CUSTOM-1-a", "syntactic": "x-custom-1-a", "canonical": "x-custom-1-a", "alias_status": "PrivateUseOnly", "direction": "Ltr" },
+    { "input": "iw-il", "syntactic": "iw-IL", "canonical": "he-IL", "alias_status": "Aliased", "direction": "Rtl" },
+    { "input": "ar-latn", "syntactic": "ar-Latn", "canonical": "ar-Latn", "alias_status": "Canonical", "direction": "Ltr" },
+    { "input": "ar-eg", "syntactic": "ar-EG", "canonical": "ar-EG", "alias_status": "Canonical", "direction": "Rtl" },
+    { "input": "zh-cmn-hans-cn", "syntactic": "zh-cmn-Hans-CN", "canonical": "cmn-Hans-CN", "alias_status": "Aliased", "direction": "Ltr" },
+    { "input": "en-gb-oed", "syntactic": "en-GB-oed", "canonical": "en-GB-oxendict", "alias_status": "Aliased", "direction": "Ltr" },
+    { "input": "I-KLINGON", "syntactic": "i-klingon", "canonical": "tlh", "alias_status": "Aliased", "direction": "Ltr" },
+    { "input": "no-bok", "syntactic": "no-bok", "canonical": "nb", "alias_status": "Aliased", "direction": "Ltr" },
+    { "input": "zh-min-nan", "syntactic": "zh-min-nan", "canonical": "nan", "alias_status": "Aliased", "direction": "Ltr" },
+    { "input": "i-enochian", "syntactic": "i-enochian", "canonical": "i-enochian", "alias_status": "DeprecatedNoReplacement", "direction": "Ltr" }
+  ],
+  "invalid_tag_cases": [
+    { "input": "", "error": "EmptyTag" },
+    { "input": "en_US", "error": "InvalidCharacter" },
+    { "input": "en-", "error": "InvalidSubtag" },
+    { "input": "en--US", "error": "InvalidSubtag" },
+    { "input": "en-123456789", "error": "InvalidSubtag" },
+    { "input": "en-u", "error": "DanglingSingleton" },
+    { "input": "en-x", "error": "DanglingSingleton" },
+    { "input": "en-u-a-bb", "error": "DanglingSingleton" },
+    { "input": "en-US-nedis-NEDIS", "error": "DuplicateVariant" },
+    { "input": "en-US-a-bb-A-cc", "error": "DuplicateSingleton" },
+    { "input": "en-US-u-nu-latn-nu-arab", "error": "DuplicateExtensionKey" },
+    { "input": "en-t-m0-ungegn-M0-bgn", "error": "DuplicateExtensionKey" }
+  ],
+  "lookup_cases": [
+    {
+      "requested": "zh-Hant-TW",
+      "supported": ["en-US", "zh-Hant", "sr-Latn", "he-IL", "ar-EG", "ja-JP"],
+      "default_locale": "en-US",
+      "resolved": "zh-Hant",
+      "fallback_reason": "FallbackTagTruncation",
+      "truncation_steps": 1,
+      "direction": "Ltr"
+    },
+    {
+      "requested": "sr-Latn",
+      "supported": ["en-US", "zh-Hant", "sr-Latn", "he-IL", "ar-EG", "ja-JP"],
+      "default_locale": "en-US",
+      "resolved": "sr-Latn",
+      "fallback_reason": "FallbackExactMatch",
+      "truncation_steps": 0,
+      "direction": "Ltr"
+    },
+    {
+      "requested": "en-US-u-nu-latn",
+      "supported": ["en-US", "zh-Hant", "sr-Latn", "he-IL", "ar-EG", "ja-JP"],
+      "default_locale": "en-US",
+      "resolved": "en-US",
+      "fallback_reason": "FallbackTagTruncation",
+      "truncation_steps": 2,
+      "extension_outcome_strip": "ExtStripped",
+      "extension_outcome_preserve": "ExtPreservedUnverified"
+    },
+    {
+      "requested": "iw-IL",
+      "supported": ["en-US", "zh-Hant", "sr-Latn", "he-IL", "ar-EG", "ja-JP"],
+      "default_locale": "en-US",
+      "resolved": "he-IL",
+      "fallback_reason": "FallbackAliasMatch",
+      "truncation_steps": 0,
+      "direction": "Rtl"
+    }
+  ],
+  "catalog_inheritance_cases": [
+    { "tag": "zh-Hant-TW", "parent": "zh-Hant", "reason": "InheritanceHasParent" },
+    { "tag": "zh-Hant", "parent": "", "reason": "InheritanceScriptBoundary" },
+    { "tag": "sr-Latn-RS", "parent": "sr-Latn", "reason": "InheritanceHasParent" },
+    { "tag": "sr-Latn", "parent": "", "reason": "InheritanceScriptBoundary" },
+    { "tag": "en-US", "parent": "en", "reason": "InheritanceHasParent" },
+    { "tag": "en", "parent": "", "reason": "InheritanceReachedRoot" }
+  ],
+  "plural_cases": [
+    { "locale": "en-US", "input": "1", "category": "one" },
+    { "locale": "en-US", "input": "1.0", "category": "other" },
+    { "locale": "fr-FR", "input": "0", "category": "one" },
+    { "locale": "fr-FR", "input": "2", "category": "other" },
+    { "locale": "ja-JP", "input": "1", "category": "other" },
+    { "locale": "ar-EG", "input": "0", "category": "zero" },
+    { "locale": "ar-EG", "input": "1", "category": "one" },
+    { "locale": "ar-EG", "input": "2", "category": "two" },
+    { "locale": "ar-EG", "input": "5", "category": "few" },
+    { "locale": "ar-EG", "input": "15", "category": "many" },
+    { "locale": "ar-EG", "input": "100", "category": "other" },
+    { "locale": "pl-PL", "input": "1", "category": "one" },
+    { "locale": "pl-PL", "input": "2", "category": "few" },
+    { "locale": "pl-PL", "input": "5", "category": "many" },
+    { "locale": "pl-PL", "input": "1.0", "category": "other" }
+  ],
+  "decimal_and_currency_cases": [
+    { "locale": "en-US", "value": "9007199254740993", "stub_formatted": "9,007,199,254,740,993" },
+    { "locale": "fr-FR", "currency": "EUR", "value": "1234.50", "stub_formatted": "1 234,50 EUR" },
+    { "locale": "en-US", "currency": "USD", "value": "19.95", "stub_formatted": "$19.95" }
+  ]
+}

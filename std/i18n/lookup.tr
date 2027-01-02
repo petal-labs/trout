@@ -1,0 +1,484 @@
+// RFC 4647 §3.4 locale lookup, explicit policy resolution, direction inference,
+// catalog inheritance separation, and request-scoped `LocaleContext`.
+//
+// Design invariants:
+// - Pure, offline, deterministic: zero ambient OS locale or time zone lookups.
+// - RFC 4647 §3.4 right-to-left tag truncation never leaves a dangling singleton.
+// - Tag truncation is strictly separated from CLDR-style catalog inheritance.
+// - Unsupported locale and extension policies are always exposed explicitly.
+use std::i18n::provider
+
+use std::i18n::tag
+
+/// Policy applied when no supported locale matches the requested language tag.
+pub enum UnsupportedLocalePolicy {
+    LocaleUseDefault,
+    LocaleReject,
+}
+
+/// Policy applied when the requested tag contains extensions or private-use
+/// subtags that are not matched by the resolved supported locale.
+pub enum ExtensionPolicy {
+    ExtensionsStripUnsupported,
+    ExtensionsPreserveRequested,
+    ExtensionsRejectUnsupported,
+}
+
+/// Policy controlling whether pinned IANA Language Subtag Registry aliases are
+/// applied before RFC 4647 lookup.
+pub enum AliasPolicy {
+    AliasesApplyRegistry,
+    AliasesSyntacticOnly,
+}
+
+/// Reason explaining how `LocaleContext.resolved` was selected from `supported`.
+pub enum FallbackReason {
+    FallbackExactMatch,
+    FallbackAliasMatch,
+    FallbackTagTruncation,
+    FallbackDefault,
+}
+
+/// Outcome describing how extensions/private-use subtags on the requested tag
+/// were handled during lookup.
+pub enum ExtensionOutcome {
+    ExtNoneRequested,
+    ExtRetained,
+    ExtStripped,
+    ExtPreservedUnverified,
+}
+
+/// Writing direction derived deterministically from resolved script or language.
+pub enum TextDirection {
+    DirLtr,
+    DirRtl,
+}
+
+/// Reason why a CLDR-style catalog parent step continued or stopped.
+pub enum InheritanceStopReason {
+    InheritanceHasParent,
+    InheritanceScriptBoundary,
+    InheritanceReachedRoot,
+}
+
+/// Result of a single CLDR-style catalog inheritance step (distinct from RFC 4647
+/// syntactic tag truncation).
+pub struct CatalogParent {
+    pub parent: Str,
+    pub reason: InheritanceStopReason,
+}
+
+/// Explicit configuration for RFC 4647 locale lookup.
+pub struct LookupConfig {
+    pub default_locale: Str,
+    pub default_time_zone: Str,
+    pub unsupported_locale: UnsupportedLocalePolicy,
+    pub extensions: ExtensionPolicy,
+    pub aliases: AliasPolicy,
+    pub limits: tag::ParseLimits,
+    pub capabilities: provider::ProviderCapabilities,
+}
+
+/// Returns the default lookup configuration using `default_locale`, `"UTC"` time
+/// zone, `LocaleUseDefault`, `ExtensionsStripUnsupported`, `AliasesApplyRegistry`,
+/// and no provider capabilities.
+pub fn default_lookup_config(default_locale: Str) -> LookupConfig {
+    LookupConfig { default_locale: default_locale, default_time_zone: "UTC", unsupported_locale: LocaleUseDefault, extensions: ExtensionsStripUnsupported, aliases: AliasesApplyRegistry, limits: tag::default_parse_limits(), capabilities: provider::no_provider_capabilities() }
+}
+
+/// Application-facing request-scoped locale context returned by RFC 4647 lookup.
+/// All strings are allocated in the caller-supplied `StackPool`.
+pub struct LocaleContext {
+    pub contract: provider::ContractVersion,
+    pub requested: Str,
+    pub resolved: Str,
+    pub alias_status: tag::AliasStatus,
+    pub fallback_reason: FallbackReason,
+    pub truncation_steps: i64,
+    pub applied_locale_policy: UnsupportedLocalePolicy,
+    pub applied_extension_policy: ExtensionPolicy,
+    pub extension_outcome: ExtensionOutcome,
+    pub direction: TextDirection,
+    pub time_zone: Str,
+    pub calendar: Str,
+    pub numbering_system: Str,
+    pub capabilities: provider::ProviderCapabilities,
+}
+
+fn slice_str(s: Str, lo: i64, hi: i64) -> Str {
+    match core::view(s, lo, hi) {
+        Some(v) => v,
+        None => "",
+    }
+}
+
+fn last_dash(s: Str) -> i64 {
+    let mut i = s.len - 1
+    while i >= 0 {
+        if core::octet(s, i) == 45 {
+            return i
+        }
+        i -= 1
+    }
+    -1
+}
+
+/// Returns true if `tag_str` ends in a single-character singleton subtag
+/// (e.g. `"en-US-u"`, `"en-x"`, or `"x"`).
+pub fn has_dangling_singleton(tag_str: Str) -> bool {
+    if tag_str.len == 0 {
+        return false
+    }
+    let dash = last_dash(tag_str)
+    let tail_len = if dash < 0 {
+        tag_str.len
+    } else {
+        tag_str.len - dash - 1
+    }
+    tail_len == 1
+}
+
+/// Performs one RFC 4647 §3.4 right-to-left lookup truncation step.
+///
+/// Removes the rightmost subtag and immediately removes any newly exposed
+/// trailing singleton subtag (length 1) so no dangling singleton can ever be
+/// returned. Returns `None` when no non-empty prefix remains.
+pub fn truncate_tag_once(tag_str: Str) -> Option[Str] {
+    let mut cur = tag_str
+    let dash = last_dash(cur)
+    if dash <= 0 {
+        return None
+    }
+    cur = slice_str(cur, 0, dash)
+    // RFC 4647 §3.4 rule 2: if the subtag now at the right end is a singleton
+    // (length 1), remove it as well.
+    while cur.len > 0 && has_dangling_singleton(cur) {
+        let prev = last_dash(cur)
+        if prev <= 0 {
+            return None
+        }
+        cur = slice_str(cur, 0, prev)
+    }
+    if cur.len == 0 {
+        None
+    } else {
+        Some(cur)
+    }
+}
+
+fn is_rtl_script(script: Str) -> bool {
+    tag::eq_ignore_ascii_case(script, "Arab") || tag::eq_ignore_ascii_case(script, "Hebr") || tag::eq_ignore_ascii_case(script, "Syrc") || tag::eq_ignore_ascii_case(script, "Thaa") || tag::eq_ignore_ascii_case(script, "Nkoo") || tag::eq_ignore_ascii_case(script, "Adlm") || tag::eq_ignore_ascii_case(script, "Mand") || tag::eq_ignore_ascii_case(script, "Samr") || tag::eq_ignore_ascii_case(script, "Mend") || tag::eq_ignore_ascii_case(script, "Rohg") || tag::eq_ignore_ascii_case(script, "Yezi") || tag::eq_ignore_ascii_case(script, "Chrs") || tag::eq_ignore_ascii_case(script, "Sogd") || tag::eq_ignore_ascii_case(script, "Elym") || tag::eq_ignore_ascii_case(script, "Hatr") || tag::eq_ignore_ascii_case(script, "Nbat") || tag::eq_ignore_ascii_case(script, "Palm") || tag::eq_ignore_ascii_case(script, "Phli") || tag::eq_ignore_ascii_case(script, "Phlp") || tag::eq_ignore_ascii_case(script, "Phnx") || tag::eq_ignore_ascii_case(script, "Prti") || tag::eq_ignore_ascii_case(script, "Avst") || tag::eq_ignore_ascii_case(script, "Armi") || tag::eq_ignore_ascii_case(script, "Cprt") || tag::eq_ignore_ascii_case(script, "Hung") || tag::eq_ignore_ascii_case(script, "Khar") || tag::eq_ignore_ascii_case(script, "Lydi") || tag::eq_ignore_ascii_case(script, "Mani") || tag::eq_ignore_ascii_case(script, "Merc") || tag::eq_ignore_ascii_case(script, "Mero") || tag::eq_ignore_ascii_case(script, "Narb") || tag::eq_ignore_ascii_case(script, "Orkh") || tag::eq_ignore_ascii_case(script, "Sarb") || tag::eq_ignore_ascii_case(script, "Sogo") || tag::eq_ignore_ascii_case(script, "Gara")
+}
+
+fn is_rtl_language(lang: Str) -> bool {
+    tag::eq_ignore_ascii_case(lang, "ar") || tag::eq_ignore_ascii_case(lang, "he") || tag::eq_ignore_ascii_case(lang, "iw") || tag::eq_ignore_ascii_case(lang, "fa") || tag::eq_ignore_ascii_case(lang, "ur") || tag::eq_ignore_ascii_case(lang, "ps") || tag::eq_ignore_ascii_case(lang, "sd") || tag::eq_ignore_ascii_case(lang, "ug") || tag::eq_ignore_ascii_case(lang, "yi") || tag::eq_ignore_ascii_case(lang, "ji") || tag::eq_ignore_ascii_case(lang, "dv") || tag::eq_ignore_ascii_case(lang, "ckb") || tag::eq_ignore_ascii_case(lang, "ks") || tag::eq_ignore_ascii_case(lang, "syr") || tag::eq_ignore_ascii_case(lang, "nqo") || tag::eq_ignore_ascii_case(lang, "arc") || tag::eq_ignore_ascii_case(lang, "azb") || tag::eq_ignore_ascii_case(lang, "bgn") || tag::eq_ignore_ascii_case(lang, "glk") || tag::eq_ignore_ascii_case(lang, "khw") || tag::eq_ignore_ascii_case(lang, "lrc") || tag::eq_ignore_ascii_case(lang, "mzn") || tag::eq_ignore_ascii_case(lang, "pnb") || tag::eq_ignore_ascii_case(lang, "prs") || tag::eq_ignore_ascii_case(lang, "skr") || tag::eq_ignore_ascii_case(lang, "bal") || tag::eq_ignore_ascii_case(lang, "bqi")
+}
+
+/// Infers `TextDirection` deterministically from a parsed BCP 47 tag.
+/// An explicit script subtag always overrides the language's default script
+/// (for example `ar-Latn` is `DirLtr`, while `ar-EG` is `DirRtl`).
+pub fn infer_direction(parsed: tag::LocaleTag) -> TextDirection {
+    if parsed.script.len > 0 {
+        if is_rtl_script(parsed.script) {
+            return DirRtl
+        }
+        return DirLtr
+    }
+    if parsed.language.len > 0 && is_rtl_language(parsed.language) {
+        return DirRtl
+    }
+    DirLtr
+}
+
+/// Strips extensions (`-u-`, `-t-`, etc.) and private-use (`-x-`) suffixes from
+/// a canonical BCP 47 tag, returning the base `lang[-script][-region][-variant]`
+/// prefix without allocation.
+pub fn strip_extensions_view(canonical_tag: Str) -> Str {
+    let mut pos = 0
+    while pos < canonical_tag.len {
+        let mut dash = pos
+        while dash < canonical_tag.len && core::octet(canonical_tag, dash) != 45 {
+            dash += 1
+        }
+        if dash - pos == 1 {
+            if pos == 0 {
+                return ""
+            }
+            return slice_str(canonical_tag, 0, pos - 1)
+        }
+        pos = dash + 1
+    }
+    canonical_tag
+}
+
+fn is_cldr_script_boundary(base: Str) -> bool {
+    tag::eq_ignore_ascii_case(base, "zh-Hant") || tag::eq_ignore_ascii_case(base, "sr-Latn") || tag::eq_ignore_ascii_case(base, "bs-Cyrl") || tag::eq_ignore_ascii_case(base, "uz-Arab") || tag::eq_ignore_ascii_case(base, "uz-Cyrl") || tag::eq_ignore_ascii_case(base, "az-Cyrl") || tag::eq_ignore_ascii_case(base, "pa-Arab") || tag::eq_ignore_ascii_case(base, "mn-Mong") || tag::eq_ignore_ascii_case(base, "vai-Latn") || tag::eq_ignore_ascii_case(base, "shi-Latn")
+}
+
+/// Computes one CLDR-style catalog inheritance step for a canonical locale tag.
+///
+/// Unlike RFC 4647 §3.4 tag truncation (`truncate_tag_once`), catalog
+/// inheritance stops at script boundaries so `zh-Hant` does not inherit from
+/// `zh` (Simplified Chinese) and `sr-Latn` does not inherit from `sr`
+/// (Cyrillic Serbian).
+pub fn catalog_parent(canonical_tag: Str) -> CatalogParent {
+    let base = strip_extensions_view(canonical_tag)
+    if base.len == 0 {
+        return CatalogParent { parent: "", reason: InheritanceReachedRoot }
+    }
+    if is_cldr_script_boundary(base) {
+        return CatalogParent { parent: "", reason: InheritanceScriptBoundary }
+    }
+    match truncate_tag_once(base) {
+        Some(parent) => CatalogParent { parent: parent, reason: InheritanceHasParent },
+        None => CatalogParent { parent: "", reason: InheritanceReachedRoot },
+    }
+}
+
+fn map_tag_err(err: tag::TagError) -> provider::I18nError {
+    match err {
+        tag::TagPoolFull => provider::PoolExhausted,
+        _ => provider::MalformedTag(err),
+    }
+}
+
+fn copy_str(mut p: @stack, s: Str) -> Result[Str, provider::I18nError] @p ! Alloc(p) {
+    if s.len == 0 {
+        return Ok("")
+    }
+    let mut out = match Bytes::try_alloc(mut p, s.len, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(provider::PoolExhausted),
+    }
+    for i in 0..s.len {
+        out[i] = core::octet(s, i) as u8
+    }
+    match Bytes::into_str_prefix(move out, s.len) {
+        Ok(res) => Ok(res),
+        Err(_) => Err(provider::PoolExhausted),
+    }
+}
+
+fn supported_entry_matches(candidate: Str, entry: Str, aliases: AliasPolicy, limits: tag::ParseLimits) -> Result[bool, provider::I18nError] {
+    let parsed = match tag::parse_with_limits(entry, limits) {
+        Ok(t) => t,
+        Err(e) => return Err(map_tag_err(e)),
+    }
+    // Fast path: direct case-insensitive equality when no alias/reordering check is needed.
+    if tag::eq_ignore_ascii_case(candidate, entry) {
+        return Ok(true)
+    }
+    // Slow path: canonicalize the supported entry in a fixed local scratch pool
+    // so matching never consumes caller pool space proportional to supported.len.
+    pool scratch = StackPool::fixed(1024)
+    let canon = match tag::canonicalize_with_limits(mut scratch, entry, limits) {
+        Ok(c) => c,
+        Err(e) => return Err(map_tag_err(e)),
+    }
+    let target = match aliases {
+        AliasesApplyRegistry => canon.canonical,
+        AliasesSyntacticOnly => canon.syntactic,
+    }
+    Ok(tag::eq_ignore_ascii_case(candidate, target))
+}
+
+fn find_supported_match(candidate: Str, supported: Slice[Str], aliases: AliasPolicy, limits: tag::ParseLimits) -> Result[i64, provider::I18nError] {
+    for i in 0..supported.len {
+        let entry = match core::get(supported, i) {
+            Some(s) => s,
+            None => "",
+        }
+        if supported_entry_matches(candidate, entry, aliases, limits)? {
+            return Ok(i)
+        }
+    }
+    Ok(-1)
+}
+
+fn extract_unicode_kw(parsed: tag::LocaleTag, key: Str) -> Str {
+    match parsed.unicode_keyword(key) {
+        Some(v) => v,
+        None => "",
+    }
+}
+
+fn is_aliased(status: tag::AliasStatus) -> bool {
+    match status {
+        tag::Aliased => true,
+        _ => false,
+    }
+}
+
+/// Resolves `requested` against `supported` using RFC 4647 §3.4 lookup and
+/// `config.default_time_zone`, allocating the resulting `LocaleContext` in `p`.
+pub fn lookup_locale(mut p: @stack, requested: Str, supported: Slice[Str], config: LookupConfig) -> Result[LocaleContext, provider::I18nError] @p ! Alloc(p) {
+    lookup_locale_with_zone(mut p, requested, "", supported, config)
+}
+
+/// Resolves `requested` and an optional explicit `time_zone` override against
+/// `supported` using RFC 4647 §3.4 lookup, allocating all output strings in `p`.
+pub fn lookup_locale_with_zone(mut p: @stack, requested: Str, time_zone: Str, supported: Slice[Str], config: LookupConfig) -> Result[LocaleContext, provider::I18nError] @p ! Alloc(p) {
+    let chosen_tz = if time_zone.len > 0 {
+        provider::validate_time_zone(time_zone)?
+    } else {
+        provider::validate_time_zone(config.default_time_zone)?
+    }
+    // Validate RFC 4647 wildcard `"*"` separately from BCP 47 language tags.
+    if requested == "*" {
+        return match config.unsupported_locale {
+            LocaleReject => Err(provider::UnsupportedLocale),
+            LocaleUseDefault => {
+                let def_canon = match tag::canonicalize_with_limits(mut p, config.default_locale, config.limits) {
+                    Ok(c) => c,
+                    Err(e) => return Err(map_tag_err(e)),
+                }
+                let req_copy = copy_str(mut p, "*")?
+                let tz_copy = copy_str(mut p, chosen_tz)?
+                let resolved_str = match config.aliases {
+                    AliasesApplyRegistry => def_canon.canonical,
+                    AliasesSyntacticOnly => def_canon.syntactic,
+                }
+                let cal = copy_str(mut p, extract_unicode_kw(def_canon.tag, "ca"))?
+                let nu = copy_str(mut p, extract_unicode_kw(def_canon.tag, "nu"))?
+                Ok(LocaleContext { contract: provider::current_contract_version(), requested: req_copy, resolved: resolved_str, alias_status: tag::Canonical, fallback_reason: FallbackDefault, truncation_steps: 0, applied_locale_policy: config.unsupported_locale, applied_extension_policy: config.extensions, extension_outcome: ExtNoneRequested, direction: infer_direction(def_canon.tag), time_zone: tz_copy, calendar: cal, numbering_system: nu, capabilities: config.capabilities })
+            },
+        }
+    }
+    let req_canon = match tag::canonicalize_with_limits(mut p, requested, config.limits) {
+        Ok(c) => c,
+        Err(e) => return Err(map_tag_err(e)),
+    }
+    let candidate = match config.aliases {
+        AliasesApplyRegistry => req_canon.canonical,
+        AliasesSyntacticOnly => req_canon.syntactic,
+    }
+    let used_alias = match config.aliases {
+        AliasesApplyRegistry => is_aliased(req_canon.alias_status),
+        AliasesSyntacticOnly => false,
+    }
+    let req_has_ext = req_canon.tag.has_extensions() || req_canon.tag.has_private_use()
+    // RFC 4647 §3.4 lookup loop with progressive right-to-left truncation.
+    let mut cur = candidate
+    let mut steps = 0
+    let mut matched_idx = -1
+    let mut searching = true
+    while searching {
+        let idx = find_supported_match(cur, supported, config.aliases, config.limits)?
+        if idx >= 0 {
+            matched_idx = idx
+            searching = false
+        } else {
+            match truncate_tag_once(cur) {
+                Some(shorter) => {
+                    cur = shorter
+                    steps += 1
+                },
+                None => {
+                    searching = false
+                },
+            }
+        }
+    }
+    if matched_idx >= 0 {
+        let matched_raw = match core::get(supported, matched_idx) {
+            Some(s) => s,
+            None => "",
+        }
+        let matched_canon = match tag::canonicalize_with_limits(mut p, matched_raw, config.limits) {
+            Ok(c) => c,
+            Err(e) => return Err(map_tag_err(e)),
+        }
+        let resolved_str = match config.aliases {
+            AliasesApplyRegistry => matched_canon.canonical,
+            AliasesSyntacticOnly => matched_canon.syntactic,
+        }
+        let matched_has_ext = matched_canon.tag.has_extensions() || matched_canon.tag.has_private_use()
+        let dropped_ext = req_has_ext && (steps > 0 || !matched_has_ext)
+        let ext_outcome = if !req_has_ext {
+            ExtNoneRequested
+        } else if !dropped_ext {
+            ExtRetained
+        } else {
+            match config.extensions {
+                ExtensionsRejectUnsupported => return Err(provider::UnsupportedExtension),
+                ExtensionsStripUnsupported => ExtStripped,
+                ExtensionsPreserveRequested => ExtPreservedUnverified,
+            }
+        }
+        let cal_src = match ext_outcome {
+            ExtRetained => extract_unicode_kw(matched_canon.tag, "ca"),
+            ExtPreservedUnverified => extract_unicode_kw(req_canon.tag, "ca"),
+            _ => extract_unicode_kw(matched_canon.tag, "ca"),
+        }
+        let nu_src = match ext_outcome {
+            ExtRetained => extract_unicode_kw(matched_canon.tag, "nu"),
+            ExtPreservedUnverified => extract_unicode_kw(req_canon.tag, "nu"),
+            _ => extract_unicode_kw(matched_canon.tag, "nu"),
+        }
+        let reason = if steps > 0 {
+            FallbackTagTruncation
+        } else if used_alias {
+            FallbackAliasMatch
+        } else {
+            FallbackExactMatch
+        }
+        let tz_copy = copy_str(mut p, chosen_tz)?
+        let cal_copy = copy_str(mut p, cal_src)?
+        let nu_copy = copy_str(mut p, nu_src)?
+        return Ok(LocaleContext { contract: provider::current_contract_version(), requested: req_canon.syntactic, resolved: resolved_str, alias_status: req_canon.alias_status, fallback_reason: reason, truncation_steps: steps, applied_locale_policy: config.unsupported_locale, applied_extension_policy: config.extensions, extension_outcome: ext_outcome, direction: infer_direction(matched_canon.tag), time_zone: tz_copy, calendar: cal_copy, numbering_system: nu_copy, capabilities: config.capabilities })
+    }
+    // No supported locale matched.
+    match config.unsupported_locale {
+        LocaleReject => Err(provider::UnsupportedLocale),
+        LocaleUseDefault => {
+            if req_has_ext {
+                match config.extensions {
+                    ExtensionsRejectUnsupported => return Err(provider::UnsupportedExtension),
+                    _ => {
+                    },
+                }
+            }
+            let def_canon = match tag::canonicalize_with_limits(mut p, config.default_locale, config.limits) {
+                Ok(c) => c,
+                Err(e) => return Err(map_tag_err(e)),
+            }
+            let resolved_str = match config.aliases {
+                AliasesApplyRegistry => def_canon.canonical,
+                AliasesSyntacticOnly => def_canon.syntactic,
+            }
+            let ext_outcome = if !req_has_ext {
+                ExtNoneRequested
+            } else {
+                match config.extensions {
+                    ExtensionsStripUnsupported => ExtStripped,
+                    ExtensionsPreserveRequested => ExtPreservedUnverified,
+                    ExtensionsRejectUnsupported => return Err(provider::UnsupportedExtension),
+                }
+            }
+            let cal_src = match ext_outcome {
+                ExtPreservedUnverified => extract_unicode_kw(req_canon.tag, "ca"),
+                _ => extract_unicode_kw(def_canon.tag, "ca"),
+            }
+            let nu_src = match ext_outcome {
+                ExtPreservedUnverified => extract_unicode_kw(req_canon.tag, "nu"),
+                _ => extract_unicode_kw(def_canon.tag, "nu"),
+            }
+            let tz_copy = copy_str(mut p, chosen_tz)?
+            let cal_copy = copy_str(mut p, cal_src)?
+            let nu_copy = copy_str(mut p, nu_src)?
+            Ok(LocaleContext { contract: provider::current_contract_version(), requested: req_canon.syntactic, resolved: resolved_str, alias_status: req_canon.alias_status, fallback_reason: FallbackDefault, truncation_steps: 0, applied_locale_policy: config.unsupported_locale, applied_extension_policy: config.extensions, extension_outcome: ext_outcome, direction: infer_direction(def_canon.tag), time_zone: tz_copy, calendar: cal_copy, numbering_system: nu_copy, capabilities: config.capabilities })
+        },
+    }
+}
+
+/// Resolves a `LocaleContext` while automatically populating `capabilities`
+/// from an attached `LocaleProvider` and verifying contract compatibility.
+pub fn resolve_with_provider[P: provider::LocaleProvider](mut p: @stack, provider_impl: P, requested: Str, time_zone: Str, supported: Slice[Str], config: LookupConfig) -> Result[LocaleContext, provider::I18nError] @p ! Alloc(p) {
+    let caps = provider_impl.capabilities()
+    if !caps.is_compatible(provider::current_contract_version()) {
+        return Err(provider::IncompatibleContractVersion)
+    }
+    let mut cfg = config
+    cfg.capabilities = caps
+    lookup_locale_with_zone(mut p, requested, time_zone, supported, cfg)
+}

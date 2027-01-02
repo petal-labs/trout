@@ -1,0 +1,1094 @@
+// Opt-in IANA time-zone provider over `std::time` (#303 / #294).
+//
+// Operates strictly over caller-supplied immutable `TRTZ1` v1.0 time-zone data
+// bundles (e.g. `std::i18n::tz_data::default_tz_bundle_raw()`). Performs zero
+// ambient host timezone lookups (`TZ` / `/etc/localtime`), zero runtime network
+// access, and zero heap allocations during resolution. Keeps `std::time` UTC
+// conversions and RFC 3339 codecs completely independent.
+use std::hash
+
+use std::i18n::provider
+
+use std::time
+
+/// Current `TRTZ1` time-zone bundle schema major version.
+pub const TZ_DATA_SCHEMA_MAJOR: u16 = 1
+
+/// Current `TRTZ1` time-zone bundle schema minor version.
+pub const TZ_DATA_SCHEMA_MINOR: u16 = 0
+
+/// Maximum accepted raw `TRTZ1` bundle byte length (256 KiB).
+pub const MAX_TZ_BUNDLE_BYTES: i64 = 262144
+
+/// Order-preserving bias (2^39) added to signed 40-bit transition timestamps in packed hex.
+const TS_BIAS: i64 = 549755813888
+
+/// Maximum allowed UTC offset magnitude in seconds (+/- 16 hours).
+const MAX_OFFSET_SECS: i64 = 57600
+
+/// Typed failure modes for time-zone bundle loading and civil/instant resolution.
+pub enum TzError {
+    TzMissingData,
+    TzMalformedData,
+    TzIncompatibleSchema,
+    TzUnknownZone,
+    TzInvalidZoneId,
+    TzInvalidDateTime,
+    TzOutOfRange,
+    TzOverflow,
+    TzAmbiguousLocalTime,
+    TzNonexistentLocalTime,
+    TzOffsetMismatch,
+    TzDisabled,
+}
+
+/// Validated immutable handle to a `TRTZ1` v1.0 time-zone data bundle.
+pub struct TzBundle {
+    pub schema_major: u16,
+    pub schema_minor: u16,
+    pub tzdb_version: Str,
+    pub min_year: i32,
+    pub max_year: i32,
+    pub min_epoch_secs: i64,
+    pub max_epoch_secs: i64,
+    pub zone_count: i64,
+    pub alias_count: i64,
+    pub transition_count: i64,
+    pub checksum_hex: Str,
+    body: Str,
+}
+
+/// Opt-in time-zone provider backed by a validated `TzBundle` (or explicitly disabled).
+pub struct TzProvider {
+    pub bundle: TzBundle,
+    pub disabled: bool,
+}
+
+/// Wall-clock civil date and time-of-day without an assumed UTC offset.
+pub struct LocalDateTime {
+    pub date: time::Date,
+    pub time: time::TimeOfDay,
+}
+
+/// Resolved IANA zone metadata including alias canonicalization.
+pub struct ZoneInfo {
+    pub canonical_id: Str,
+    pub requested_id: Str,
+    pub is_alias: bool,
+    pub transition_count: i64,
+}
+
+/// Resolved instant paired with its local civil wall clock, UTC offset, DST flag,
+/// zone abbreviation, and canonical IANA zone identifier.
+pub struct ZonedInstant {
+    pub instant: time::SystemTime,
+    pub date: time::Date,
+    pub time: time::TimeOfDay,
+    pub offset_secs: i32,
+    pub is_dst: bool,
+    pub abbr: Str,
+    pub canonical_zone: Str,
+}
+
+/// Details of a nonexistent local wall-clock gap (e.g. spring-forward DST or
+/// forward historical offset jump).
+pub struct LocalGap {
+    pub transition_instant: time::SystemTime,
+    pub before_offset_secs: i32,
+    pub after_offset_secs: i32,
+    pub gap_secs: i32,
+    pub before_abbr: Str,
+    pub after_abbr: Str,
+    pub canonical_zone: Str,
+}
+
+/// Outcome of resolving a local wall-clock date/time in an IANA zone without
+/// guessing implicitly.
+pub enum LocalResolution {
+    LocalUnique(ZonedInstant),
+    /// Fall-back overlap returning both candidate instants in chronological order:
+    /// `(earlier_instant, later_instant)`.
+    LocalAmbiguous(ZonedInstant, ZonedInstant),
+    /// Spring-forward or forward-offset gap with transition details.
+    LocalNonexistent(LocalGap),
+    /// Requested local date/time or candidate instant falls outside the bundle horizon.
+    LocalOutOfRange,
+}
+
+/// Explicit disambiguation policy for gaps and overlaps.
+pub enum Disambiguation {
+    /// Reject both ambiguous overlaps and nonexistent gaps with typed errors.
+    DisambiguateReject,
+    /// TC39 Temporal / RFC 5545 compatible: earlier instant on overlap, shift forward by `gap_secs` on gap.
+    DisambiguateCompatible,
+    /// Pick earlier instant on overlap; shift backward by `gap_secs` on gap.
+    DisambiguateEarlier,
+    /// Pick later instant on overlap; shift forward by `gap_secs` on gap.
+    DisambiguateLater,
+    /// Pick later instant on overlap; clamp to the first valid instant at `transition_instant` on gap.
+    DisambiguateNextValid,
+}
+
+struct TzTypeInfo {
+    offset_secs: i32,
+    is_dst: bool,
+    abbr: Str,
+}
+
+struct PosixRule {
+    has_dst: bool,
+    std_offset_secs: i32,
+    std_abbr: Str,
+    dst_offset_secs: i32,
+    dst_abbr: Str,
+    start_month: i64,
+    start_week: i64,
+    start_weekday: i64,
+    start_secs: i64,
+    end_month: i64,
+    end_week: i64,
+    end_weekday: i64,
+    end_secs: i64,
+}
+
+struct ZoneRecord {
+    canonical_id: Str,
+    init_type_idx: i64,
+    type_count: i64,
+    trans_count: i64,
+    posix: PosixRule,
+    types_spec: Str,
+    packed_hex: Str,
+}
+
+struct OffsetInterval {
+    start_secs: i64,
+    end_secs: i64,
+    has_start: bool,
+    has_end: bool,
+    offset_secs: i32,
+    is_dst: bool,
+    abbr: Str,
+}
+
+fn str_slice(s: Str, start: i64, end: i64) -> Str {
+    match core::view(s, start, end) {
+        Some(v) => v,
+        None => "",
+    }
+}
+
+fn find_byte_from(s: Str, needle: i64, from: i64) -> i64 {
+    let mut i = from
+    while i < s.len {
+        if core::octet(s, i) == needle {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+fn field_at_delim(s: Str, delim: i64, target_idx: i64) -> Option[Str] {
+    let mut cur = 0
+    let mut idx = 0
+    while cur <= s.len {
+        let next = find_byte_from(s, delim, cur)
+        let end = if next < 0 {
+            s.len
+        } else {
+            next
+        }
+        if idx == target_idx {
+            return Some(str_slice(s, cur, end))
+        }
+        if next < 0 {
+            return None
+        }
+        cur = next + 1
+        idx += 1
+    }
+    None
+}
+
+fn count_fields_delim(s: Str, delim: i64) -> i64 {
+    let mut count = 1
+    for i in 0..s.len {
+        if core::octet(s, i) == delim {
+            count += 1
+        }
+    }
+    count
+}
+
+fn parse_i64_strict(s: Str) -> Option[i64] {
+    if s.len == 0 || s.len > 19 {
+        return None
+    }
+    let mut neg = false
+    let mut pos = 0
+    let first = core::octet(s, 0)
+    if first == 45 {
+        neg = true
+        pos = 1
+    } else if first == 43 {
+        pos = 1
+    }
+    if pos >= s.len {
+        return None
+    }
+    let mut acc: i64 = 0
+    while pos < s.len {
+        let c = core::octet(s, pos)
+        if c < 48 || c > 57 {
+            return None
+        }
+        let d = c - 48
+        if acc > 922337203685477580 || (acc == 922337203685477580 && d > 7) {
+            return None
+        }
+        acc = acc * 10 + d
+        pos += 1
+    }
+    if neg {
+        Some(-acc)
+    } else {
+        Some(acc)
+    }
+}
+
+fn hex_nibble(c: i64) -> i64 {
+    if c >= 48 && c <= 57 {
+        c - 48
+    } else if c >= 97 && c <= 102 {
+        10 + (c - 97)
+    } else if c >= 65 && c <= 70 {
+        10 + (c - 65)
+    } else {
+        -1
+    }
+}
+
+fn parse_u64_hex16(s: Str) -> Option[u64] {
+    if s.len != 16 {
+        return None
+    }
+    let mut acc: u64 = 0
+    for i in 0..16 {
+        let n = hex_nibble(core::octet(s, i))
+        if n < 0 {
+            return None
+        }
+        acc = (acc << 4) | (n as u64)
+    }
+    Some(acc)
+}
+
+fn decode_packed_time(packed: Str, idx: i64) -> Option[i64] {
+    let base = idx * 12
+    if base < 0 || base + 12 > packed.len {
+        return None
+    }
+    let mut acc: i64 = 0
+    for k in 0..10 {
+        let n = hex_nibble(core::octet(packed, base + k))
+        if n < 0 {
+            return None
+        }
+        acc = acc * 16 + n
+    }
+    Some(acc - TS_BIAS)
+}
+
+fn decode_packed_type(packed: Str, idx: i64) -> Option[i64] {
+    let base = idx * 12 + 10
+    if base < 0 || base + 2 > packed.len {
+        return None
+    }
+    let hi = hex_nibble(core::octet(packed, base))
+    let lo = hex_nibble(core::octet(packed, base + 1))
+    if hi < 0 || lo < 0 {
+        return None
+    }
+    Some(hi * 16 + lo)
+}
+
+fn parse_type_entry(entry: Str) -> Option[TzTypeInfo] {
+    if count_fields_delim(entry, 44) != 3 {
+        return None
+    }
+    let off_s = field_at_delim(entry, 44, 0)?
+    let dst_s = field_at_delim(entry, 44, 1)?
+    let abbr = field_at_delim(entry, 44, 2)?
+    let off = parse_i64_strict(off_s)?
+    if off < -MAX_OFFSET_SECS || off > MAX_OFFSET_SECS {
+        return None
+    }
+    let is_dst = if dst_s == "1" {
+        true
+    } else if dst_s == "0" {
+        false
+    } else {
+        return None
+    }
+    if abbr.len == 0 || abbr.len > 16 {
+        return None
+    }
+    Some(TzTypeInfo { offset_secs: off as i32, is_dst: is_dst, abbr: abbr })
+}
+
+fn type_at(types_spec: Str, target_idx: i64) -> Option[TzTypeInfo] {
+    let entry = field_at_delim(types_spec, 59, target_idx)?
+    parse_type_entry(entry)
+}
+
+fn parse_posix_rule(rule_spec: Str) -> Option[PosixRule] {
+    let n = count_fields_delim(rule_spec, 44)
+    if n == 2 {
+        let std_off = parse_i64_strict(field_at_delim(rule_spec, 44, 0)?)?
+        let std_abbr = field_at_delim(rule_spec, 44, 1)?
+        if std_off < -MAX_OFFSET_SECS || std_off > MAX_OFFSET_SECS || std_abbr.len == 0 {
+            return None
+        }
+        return Some(PosixRule { has_dst: false, std_offset_secs: std_off as i32, std_abbr: std_abbr, dst_offset_secs: std_off as i32, dst_abbr: std_abbr, start_month: 1, start_week: 1, start_weekday: 0, start_secs: 0, end_month: 1, end_week: 1, end_weekday: 0, end_secs: 0 })
+    }
+    if n == 12 {
+        let std_off = parse_i64_strict(field_at_delim(rule_spec, 44, 0)?)?
+        let std_abbr = field_at_delim(rule_spec, 44, 1)?
+        let dst_off = parse_i64_strict(field_at_delim(rule_spec, 44, 2)?)?
+        let dst_abbr = field_at_delim(rule_spec, 44, 3)?
+        let sm = parse_i64_strict(field_at_delim(rule_spec, 44, 4)?)?
+        let sw = parse_i64_strict(field_at_delim(rule_spec, 44, 5)?)?
+        let sd = parse_i64_strict(field_at_delim(rule_spec, 44, 6)?)?
+        let ssec = parse_i64_strict(field_at_delim(rule_spec, 44, 7)?)?
+        let em = parse_i64_strict(field_at_delim(rule_spec, 44, 8)?)?
+        let ew = parse_i64_strict(field_at_delim(rule_spec, 44, 9)?)?
+        let ed = parse_i64_strict(field_at_delim(rule_spec, 44, 10)?)?
+        let esec = parse_i64_strict(field_at_delim(rule_spec, 44, 11)?)?
+        if std_off < -MAX_OFFSET_SECS || std_off > MAX_OFFSET_SECS || dst_off < -MAX_OFFSET_SECS || dst_off > MAX_OFFSET_SECS {
+            return None
+        }
+        if std_abbr.len == 0 || dst_abbr.len == 0 {
+            return None
+        }
+        if sm < 1 || sm > 12 || sw < 1 || sw > 5 || sd < 0 || sd > 6 {
+            return None
+        }
+        if em < 1 || em > 12 || ew < 1 || ew > 5 || ed < 0 || ed > 6 {
+            return None
+        }
+        if ssec < -604800 || ssec > 604800 || esec < -604800 || esec > 604800 {
+            return None
+        }
+        return Some(PosixRule { has_dst: true, std_offset_secs: std_off as i32, std_abbr: std_abbr, dst_offset_secs: dst_off as i32, dst_abbr: dst_abbr, start_month: sm, start_week: sw, start_weekday: sd, start_secs: ssec, end_month: em, end_week: ew, end_weekday: ed, end_secs: esec })
+    }
+    None
+}
+
+fn parse_zone_line(line: Str) -> Option[ZoneRecord] {
+    if count_fields_delim(line, 124) != 8 {
+        return None
+    }
+    let id = field_at_delim(line, 124, 1)?
+    let init_idx = parse_i64_strict(field_at_delim(line, 124, 2)?)?
+    let type_count = parse_i64_strict(field_at_delim(line, 124, 3)?)?
+    let trans_count = parse_i64_strict(field_at_delim(line, 124, 4)?)?
+    let posix_str = field_at_delim(line, 124, 5)?
+    let types_spec = field_at_delim(line, 124, 6)?
+    let packed_hex = field_at_delim(line, 124, 7)?
+    if id.len == 0 || type_count < 1 || init_idx < 0 || init_idx >= type_count || trans_count < 0 {
+        return None
+    }
+    if packed_hex.len != trans_count * 12 {
+        return None
+    }
+    let posix = parse_posix_rule(posix_str)?
+    Some(ZoneRecord { canonical_id: id, init_type_idx: init_idx, type_count: type_count, trans_count: trans_count, posix: posix, types_spec: types_spec, packed_hex: packed_hex })
+}
+
+fn validate_zone_record(z: ZoneRecord) -> bool {
+    if count_fields_delim(z.types_spec, 59) != z.type_count {
+        return false
+    }
+    for ti in 0..z.type_count {
+        match type_at(z.types_spec, ti) {
+            Some(_) => {
+            },
+            None => return false,
+        }
+    }
+    let mut has_prev = false
+    let mut prev_t: i64 = 0
+    for i in 0..z.trans_count {
+        let t = match decode_packed_time(z.packed_hex, i) {
+            Some(v) => v,
+            None => return false,
+        }
+        let tidx = match decode_packed_type(z.packed_hex, i) {
+            Some(v) => v,
+            None => return false,
+        }
+        if tidx < 0 || tidx >= z.type_count {
+            return false
+        }
+        if has_prev && t <= prev_t {
+            return false
+        }
+        prev_t = t
+        has_prev = true
+    }
+    true
+}
+
+/// Validates and loads an immutable `TRTZ1` v1.0 time-zone data bundle with zero
+/// partial state on error.
+pub fn load_bundle(raw: Str) -> Result[TzBundle, TzError] {
+    if raw.len == 0 {
+        return Err(TzMissingData)
+    }
+    if raw.len > MAX_TZ_BUNDLE_BYTES {
+        return Err(TzMalformedData)
+    }
+    let nl = find_byte_from(raw, 10, 0)
+    if nl < 0 {
+        return Err(TzMissingData)
+    }
+    let header = str_slice(raw, 0, nl)
+    let body = str_slice(raw, nl + 1, raw.len)
+    if count_fields_delim(header, 124) != 11 {
+        return Err(TzMalformedData)
+    }
+    let magic = match field_at_delim(header, 124, 0) {
+        Some(v) => v,
+        None => return Err(TzMalformedData),
+    }
+    if magic != "TRTZ1" {
+        return Err(TzMalformedData)
+    }
+    let major = match field_at_delim(header, 124, 1) {
+        Some(s) => match parse_i64_strict(s) {
+            Some(v) => v,
+            None => return Err(TzMalformedData),
+        },
+        None => return Err(TzMalformedData),
+    }
+    let minor = match field_at_delim(header, 124, 2) {
+        Some(s) => match parse_i64_strict(s) {
+            Some(v) => v,
+            None => return Err(TzMalformedData),
+        },
+        None => return Err(TzMalformedData),
+    }
+    if major != (TZ_DATA_SCHEMA_MAJOR as i64) {
+        return Err(TzIncompatibleSchema)
+    }
+    if minor < 0 || minor > 65535 {
+        return Err(TzMalformedData)
+    }
+    let tzdb_ver = match field_at_delim(header, 124, 3) {
+        Some(v) => if v.len > 0 {
+            v
+        } else {
+            return Err(TzMalformedData)
+        },
+        None => return Err(TzMalformedData),
+    }
+    let min_year = match field_at_delim(header, 124, 4) {
+        Some(s) => match parse_i64_strict(s) {
+            Some(v) => v,
+            None => return Err(TzMalformedData),
+        },
+        None => return Err(TzMalformedData),
+    }
+    let max_year = match field_at_delim(header, 124, 5) {
+        Some(s) => match parse_i64_strict(s) {
+            Some(v) => v,
+            None => return Err(TzMalformedData),
+        },
+        None => return Err(TzMalformedData),
+    }
+    if min_year < 1800 || max_year > 2500 || min_year > max_year {
+        return Err(TzMalformedData)
+    }
+    let expected_zones = match field_at_delim(header, 124, 6) {
+        Some(s) => match parse_i64_strict(s) {
+            Some(v) => v,
+            None => return Err(TzMalformedData),
+        },
+        None => return Err(TzMalformedData),
+    }
+    let expected_aliases = match field_at_delim(header, 124, 7) {
+        Some(s) => match parse_i64_strict(s) {
+            Some(v) => v,
+            None => return Err(TzMalformedData),
+        },
+        None => return Err(TzMalformedData),
+    }
+    let expected_trans = match field_at_delim(header, 124, 8) {
+        Some(s) => match parse_i64_strict(s) {
+            Some(v) => v,
+            None => return Err(TzMalformedData),
+        },
+        None => return Err(TzMalformedData),
+    }
+    let expected_body_len = match field_at_delim(header, 124, 9) {
+        Some(s) => match parse_i64_strict(s) {
+            Some(v) => v,
+            None => return Err(TzMalformedData),
+        },
+        None => return Err(TzMalformedData),
+    }
+    let checksum_hex = match field_at_delim(header, 124, 10) {
+        Some(v) => v,
+        None => return Err(TzMalformedData),
+    }
+    if expected_zones < 0 || expected_aliases < 0 || expected_trans < 0 || expected_body_len < 0 {
+        return Err(TzMalformedData)
+    }
+    if body.len < expected_body_len {
+        return Err(TzMissingData)
+    }
+    if body.len > expected_body_len {
+        return Err(TzMalformedData)
+    }
+    let expected_sum = match parse_u64_hex16(checksum_hex) {
+        Some(v) => v,
+        None => return Err(TzMalformedData),
+    }
+    if hash::fnv1a64_str(body) != expected_sum {
+        return Err(TzMalformedData)
+    }
+    let mut zones_seen: i64 = 0
+    let mut aliases_seen: i64 = 0
+    let mut trans_seen: i64 = 0
+    let mut pos: i64 = 0
+    while pos < body.len {
+        let next_nl = find_byte_from(body, 10, pos)
+        let line_end = if next_nl < 0 {
+            body.len
+        } else {
+            next_nl
+        }
+        let line = str_slice(body, pos, line_end)
+        if line.len > 0 {
+            let kind = core::octet(line, 0)
+            if kind == 65 {
+                // Alias: A|alias|target
+                if count_fields_delim(line, 124) != 3 {
+                    return Err(TzMalformedData)
+                }
+                let a = match field_at_delim(line, 124, 1) {
+                    Some(v) => v,
+                    None => return Err(TzMalformedData),
+                }
+                let t = match field_at_delim(line, 124, 2) {
+                    Some(v) => v,
+                    None => return Err(TzMalformedData),
+                }
+                if a.len == 0 || t.len == 0 {
+                    return Err(TzMalformedData)
+                }
+                aliases_seen += 1
+            } else if kind == 90 {
+                // Zone: Z|id|init|type_cnt|trans_cnt|posix|types|packed
+                let z = match parse_zone_line(line) {
+                    Some(rec) => rec,
+                    None => return Err(TzMalformedData),
+                }
+                if !validate_zone_record(z) {
+                    return Err(TzMalformedData)
+                }
+                zones_seen += 1
+                trans_seen += z.trans_count
+            } else {
+                return Err(TzMalformedData)
+            }
+        }
+        if next_nl < 0 {
+            break
+        }
+        pos = next_nl + 1
+    }
+    if zones_seen != expected_zones || aliases_seen != expected_aliases || trans_seen != expected_trans {
+        return Err(TzMalformedData)
+    }
+    let start_d = match time::date(min_year as i32, 1 as u8, 1 as u8) {
+        Some(d) => d,
+        None => return Err(TzMalformedData),
+    }
+    let end_d = match time::date(max_year as i32, 12 as u8, 31 as u8) {
+        Some(d) => d,
+        None => return Err(TzMalformedData),
+    }
+    let min_epoch = time::days_from_civil(start_d) * 86400
+    let max_epoch = time::days_from_civil(end_d) * 86400 + 86399
+    Ok(TzBundle { schema_major: major as u16, schema_minor: minor as u16, tzdb_version: tzdb_ver, min_year: min_year as i32, max_year: max_year as i32, min_epoch_secs: min_epoch, max_epoch_secs: max_epoch, zone_count: expected_zones, alias_count: expected_aliases, transition_count: expected_trans, checksum_hex: checksum_hex, body: body })
+}
+
+/// Constructs an active `TzProvider` backed by a validated `TzBundle`.
+pub fn tz_provider(bundle: TzBundle) -> TzProvider {
+    TzProvider { bundle: bundle, disabled: false }
+}
+
+/// Constructs an explicitly disabled `TzProvider` with zero retained data.
+pub fn tz_provider_disabled() -> TzProvider {
+    let empty = TzBundle { schema_major: TZ_DATA_SCHEMA_MAJOR, schema_minor: TZ_DATA_SCHEMA_MINOR, tzdb_version: "disabled", min_year: 1970, max_year: 1970, min_epoch_secs: 0, max_epoch_secs: 0, zone_count: 0, alias_count: 0, transition_count: 0, checksum_hex: "", body: "" }
+    TzProvider { bundle: empty, disabled: true }
+}
+
+fn find_alias_target(bundle: TzBundle, alias_id: Str) -> Option[Str] {
+    let body = bundle.body
+    let mut pos: i64 = 0
+    while pos < body.len {
+        let next_nl = find_byte_from(body, 10, pos)
+        let line_end = if next_nl < 0 {
+            body.len
+        } else {
+            next_nl
+        }
+        let line = str_slice(body, pos, line_end)
+        if line.len > 2 && core::octet(line, 0) == 65 && core::octet(line, 1) == 124 {
+            match field_at_delim(line, 124, 1) {
+                Some(a) => if a == alias_id {
+                    return field_at_delim(line, 124, 2)
+                },
+                None => {
+                },
+            }
+        }
+        if next_nl < 0 {
+            break
+        }
+        pos = next_nl + 1
+    }
+    None
+}
+
+fn find_zone_record(bundle: TzBundle, canonical_id: Str) -> Option[ZoneRecord] {
+    let body = bundle.body
+    let mut pos: i64 = 0
+    while pos < body.len {
+        let next_nl = find_byte_from(body, 10, pos)
+        let line_end = if next_nl < 0 {
+            body.len
+        } else {
+            next_nl
+        }
+        let line = str_slice(body, pos, line_end)
+        if line.len > 2 && core::octet(line, 0) == 90 && core::octet(line, 1) == 124 {
+            match field_at_delim(line, 124, 1) {
+                Some(id) => if id == canonical_id {
+                    return parse_zone_line(line)
+                },
+                None => {
+                },
+            }
+        }
+        if next_nl < 0 {
+            break
+        }
+        pos = next_nl + 1
+    }
+    None
+}
+
+fn resolve_zone_record(prov: TzProvider, zone_id: Str) -> Result[(ZoneRecord, bool), TzError] {
+    if prov.disabled {
+        return Err(TzDisabled)
+    }
+    match provider::validate_time_zone(zone_id) {
+        Ok(_) => {
+        },
+        Err(_) => return Err(TzInvalidZoneId),
+    }
+    match find_zone_record(prov.bundle, zone_id) {
+        Some(rec) => Ok((rec, false)),
+        None => match find_alias_target(prov.bundle, zone_id) {
+            Some(canon) => match find_zone_record(prov.bundle, canon) {
+                Some(rec) => Ok((rec, true)),
+                None => Err(TzMissingData),
+            },
+            None => Err(TzUnknownZone),
+        },
+    }
+}
+
+/// Resolves an IANA time-zone identifier (including aliases) against `prov`.
+pub fn resolve_zone_id(prov: TzProvider, zone_id: Str) -> Result[ZoneInfo, TzError] {
+    let (rec, is_alias) = resolve_zone_record(prov, zone_id)?
+    Ok(ZoneInfo { canonical_id: rec.canonical_id, requested_id: zone_id, is_alias: is_alias, transition_count: rec.trans_count })
+}
+
+/// Returns true when `zone_id` (canonical or alias) is present in `prov`.
+pub fn has_zone(prov: TzProvider, zone_id: Str) -> bool {
+    match resolve_zone_record(prov, zone_id) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn floor_div_i64(n: i64, d: i64) -> i64 {
+    let q = n / d
+    if n % d < 0 {
+        q - 1
+    } else {
+        q
+    }
+}
+
+fn pos_rem_i64(n: i64, d: i64) -> i64 {
+    let r = n % d
+    if r < 0 {
+        r + d
+    } else {
+        r
+    }
+}
+
+/// Evaluates a POSIX `Mm.w.d/s` rule in civil year `year` given `prev_offset_secs`
+/// (seconds east of UTC active immediately before the transition).
+fn posix_mrule_utc_secs(year: i32, month: i64, week: i64, weekday: i64, local_secs: i64, prev_offset_secs: i32) -> i64 {
+    let first_day = match time::date(year, month as u8, 1 as u8) {
+        Some(d) => d,
+        None => return 0,
+    }
+    let days1 = time::days_from_civil(first_day)
+    // 1970-01-01 (days == 0) was Thursday (4 in Sun=0..Sat=6).
+    let dow1 = pos_rem_i64(days1 + 4, 7)
+    let delta = pos_rem_i64(weekday - dow1, 7)
+    let mut dom = 1 + delta + (week - 1) * 7
+    let dim = time::days_in_month(year, month as u8) as i64
+    if week == 5 && dom > dim {
+        dom -= 7
+    }
+    let day_num = days1 + (dom - 1)
+    day_num * 86400 + local_secs - (prev_offset_secs as i64)
+}
+
+/// Evaluates the POSIX DST future rule around `t_secs`, constrained to transitions
+/// strictly greater than `min_trans_bound` (when `has_min_bound` is true).
+fn lookup_posix_interval(z: ZoneRecord, t_secs: i64, has_min_bound: bool, min_trans_bound: i64, floor_type: TzTypeInfo) -> OffsetInterval {
+    let pr = z.posix
+    if !pr.has_dst {
+        return OffsetInterval { start_secs: min_trans_bound, end_secs: 0, has_start: has_min_bound, has_end: false, offset_secs: floor_type.offset_secs, is_dst: floor_type.is_dst, abbr: floor_type.abbr }
+    }
+    let approx_d = match time::civil_from_days(floor_div_i64(t_secs, 86400)) {
+        Some(d) => d,
+        None => return OffsetInterval { start_secs: min_trans_bound, end_secs: 0, has_start: has_min_bound, has_end: false, offset_secs: pr.std_offset_secs, is_dst: false, abbr: pr.std_abbr },
+    }
+    let base_year = approx_d.year
+    let mut best_prev_t = min_trans_bound
+    let mut has_prev = has_min_bound
+    let mut prev_is_dst = floor_type.is_dst
+    let mut prev_off = floor_type.offset_secs
+    let mut prev_abbr = floor_type.abbr
+    let mut best_next_t: i64 = 0
+    let mut has_next = false
+    for dy in -1..2 {
+        let yr = base_year + (dy as i32)
+        // Start of DST: occurs while in standard time (prev offset = std_offset_secs).
+        let t_start = posix_mrule_utc_secs(yr, pr.start_month, pr.start_week, pr.start_weekday, pr.start_secs, pr.std_offset_secs)
+        // End of DST: occurs while in DST (prev offset = dst_offset_secs).
+        let t_end = posix_mrule_utc_secs(yr, pr.end_month, pr.end_week, pr.end_weekday, pr.end_secs, pr.dst_offset_secs)
+        if !has_min_bound || t_start > min_trans_bound {
+            if t_start <= t_secs {
+                if !has_prev || t_start > best_prev_t {
+                    has_prev = true
+                    best_prev_t = t_start
+                    prev_is_dst = true
+                    prev_off = pr.dst_offset_secs
+                    prev_abbr = pr.dst_abbr
+                }
+            } else if !has_next || t_start < best_next_t {
+                has_next = true
+                best_next_t = t_start
+            }
+        }
+        if !has_min_bound || t_end > min_trans_bound {
+            if t_end <= t_secs {
+                if !has_prev || t_end > best_prev_t {
+                    has_prev = true
+                    best_prev_t = t_end
+                    prev_is_dst = false
+                    prev_off = pr.std_offset_secs
+                    prev_abbr = pr.std_abbr
+                }
+            } else if !has_next || t_end < best_next_t {
+                has_next = true
+                best_next_t = t_end
+            }
+        }
+    }
+    OffsetInterval { start_secs: best_prev_t, end_secs: best_next_t, has_start: has_prev, has_end: has_next, offset_secs: prev_off, is_dst: prev_is_dst, abbr: prev_abbr }
+}
+
+/// Binary-searches the packed transition table (O(log N), zero allocation) and
+/// seamlessly transitions into the zone's POSIX future rule beyond the last
+/// explicit table entry.
+fn lookup_interval_at(z: ZoneRecord, t_secs: i64) -> Option[OffsetInterval] {
+    let init_ty = type_at(z.types_spec, z.init_type_idx)?
+    if z.trans_count == 0 {
+        if z.posix.has_dst {
+            return Some(lookup_posix_interval(z, t_secs, false, 0, init_ty))
+        }
+        return Some(OffsetInterval { start_secs: 0, end_secs: 0, has_start: false, has_end: false, offset_secs: init_ty.offset_secs, is_dst: init_ty.is_dst, abbr: init_ty.abbr })
+    }
+    let first_t = decode_packed_time(z.packed_hex, 0)?
+    if t_secs < first_t {
+        return Some(OffsetInterval { start_secs: 0, end_secs: first_t, has_start: false, has_end: true, offset_secs: init_ty.offset_secs, is_dst: init_ty.is_dst, abbr: init_ty.abbr })
+    }
+    // Binary search for largest index `lo` with trans_time(lo) <= t_secs.
+    let mut lo: i64 = 0
+    let mut hi: i64 = z.trans_count - 1
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        let mt = decode_packed_time(z.packed_hex, mid)?
+        if mt <= t_secs {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    let cur_t = decode_packed_time(z.packed_hex, lo)?
+    let cur_tidx = decode_packed_type(z.packed_hex, lo)?
+    let cur_ty = type_at(z.types_spec, cur_tidx)?
+    if lo + 1 < z.trans_count {
+        let next_t = decode_packed_time(z.packed_hex, lo + 1)?
+        return Some(OffsetInterval { start_secs: cur_t, end_secs: next_t, has_start: true, has_end: true, offset_secs: cur_ty.offset_secs, is_dst: cur_ty.is_dst, abbr: cur_ty.abbr })
+    }
+    Some(lookup_posix_interval(z, t_secs, true, cur_t, cur_ty))
+}
+
+fn build_zoned_instant(canonical_zone: Str, secs: i64, nanos: u32, interval: OffsetInterval) -> Result[ZonedInstant, TzError] {
+    if nanos >= 1000000000 {
+        return Err(TzInvalidDateTime)
+    }
+    let off = interval.offset_secs as i64
+    if (off > 0 && secs > i64::MAX - off) || (off < 0 && secs < i64::MIN - off) {
+        return Err(TzOverflow)
+    }
+    let local_secs = secs + off
+    let days = floor_div_i64(local_secs, 86400)
+    let sod = pos_rem_i64(local_secs, 86400)
+    let d = match time::civil_from_days(days) {
+        Some(v) => v,
+        None => return Err(TzOverflow),
+    }
+    let tod = time::TimeOfDay { hour: (sod / 3600) as u8, minute: (sod / 60 % 60) as u8, second: (sod % 60) as u8, nanos: nanos }
+    let inst = time::SystemTime { secs: secs, nanos: nanos }
+    Ok(ZonedInstant { instant: inst, date: d, time: tod, offset_secs: interval.offset_secs, is_dst: interval.is_dst, abbr: interval.abbr, canonical_zone: canonical_zone })
+}
+
+/// Maps a UTC `SystemTime` instant (preserving full nanosecond precision) to its
+/// local civil date, time-of-day, UTC offset, DST flag, abbreviation, and canonical
+/// IANA zone identifier. Fails closed outside the bundle horizon.
+pub fn resolve_instant(prov: TzProvider, zone_id: Str, instant: time::SystemTime) -> Result[ZonedInstant, TzError] {
+    if instant.nanos >= 1000000000 {
+        return Err(TzInvalidDateTime)
+    }
+    let (z, _) = resolve_zone_record(prov, zone_id)?
+    if instant.secs < prov.bundle.min_epoch_secs || instant.secs > prov.bundle.max_epoch_secs {
+        return Err(TzOutOfRange)
+    }
+    let interval = match lookup_interval_at(z, instant.secs) {
+        Some(iv) => iv,
+        None => return Err(TzMalformedData),
+    }
+    build_zoned_instant(z.canonical_id, instant.secs, instant.nanos, interval)
+}
+
+/// Converts a `ZonedInstant` into a `std::time::DateTime` suitable for `std::time::format_rfc3339`
+/// or `std::time::to_unix` without coupling `std::time` to time-zone tables.
+pub fn to_datetime(zi: ZonedInstant) -> time::DateTime {
+    time::DateTime { date: zi.date, time: zi.time, offset_secs: zi.offset_secs }
+}
+
+fn validate_local_datetime(local: LocalDateTime) -> Result[i64, TzError] {
+    match time::date(local.date.year, local.date.month, local.date.day) {
+        Some(_) => {
+        },
+        None => return Err(TzInvalidDateTime),
+    }
+    let t = local.time
+    if t.hour >= 24 || t.minute >= 60 || t.second >= 60 || t.nanos >= 1000000000 {
+        return Err(TzInvalidDateTime)
+    }
+    let days = time::days_from_civil(local.date)
+    if days < -786000000000 || days > 786000000000 {
+        return Err(TzOverflow)
+    }
+    let wall_secs = days * 86400 + (t.hour as i64) * 3600 + (t.minute as i64) * 60 + (t.second as i64)
+    Ok(wall_secs)
+}
+
+/// Resolves a local civil date/time in `zone_id` without implicit guessing:
+/// - `LocalUnique(z)`: exactly one valid instant
+/// - `LocalAmbiguous(earlier, later)`: fall-back overlap with both instants ordered chronologically
+/// - `LocalNonexistent(gap)`: spring-forward or forward-offset gap with transition metadata
+/// - `LocalOutOfRange`: local year or resolved candidate falls outside the bundle horizon
+pub fn resolve_local(prov: TzProvider, zone_id: Str, local: LocalDateTime) -> Result[LocalResolution, TzError] {
+    let (z, _) = resolve_zone_record(prov, zone_id)?
+    let wall_secs = validate_local_datetime(local)?
+    if local.date.year < prov.bundle.min_year || local.date.year > prov.bundle.max_year {
+        return Ok(LocalOutOfRange)
+    }
+    let nanos = local.time.nanos
+    if nanos >= 1000000000 {
+        return Err(TzInvalidDateTime)
+    }
+    let window_lo = wall_secs - MAX_OFFSET_SECS
+    let window_hi = wall_secs + MAX_OFFSET_SECS
+    let mut probe = window_lo
+    let mut match_count: i64 = 0
+    let mut first_secs: i64 = 0
+    let mut first_iv = OffsetInterval { start_secs: 0, end_secs: 0, has_start: false, has_end: false, offset_secs: 0, is_dst: false, abbr: "" }
+    let mut second_secs: i64 = 0
+    let mut second_iv = OffsetInterval { start_secs: 0, end_secs: 0, has_start: false, has_end: false, offset_secs: 0, is_dst: false, abbr: "" }
+    let mut has_prev_iv = false
+    let mut prev_iv = first_iv
+    let mut found_gap = false
+    let mut gap_trans: i64 = 0
+    let mut gap_before_off: i32 = 0
+    let mut gap_after_off: i32 = 0
+    let mut gap_before_abbr = ""
+    let mut gap_after_abbr = ""
+    let mut steps: i64 = 0
+    while steps < 16 {
+        let iv = match lookup_interval_at(z, probe) {
+            Some(v) => v,
+            None => return Err(TzMalformedData),
+        }
+        let cand_u = wall_secs - (iv.offset_secs as i64)
+        let in_start = !iv.has_start || cand_u >= iv.start_secs
+        let in_end = !iv.has_end || cand_u < iv.end_secs
+        if in_start && in_end {
+            if match_count == 0 {
+                first_secs = cand_u
+                first_iv = iv
+                match_count = 1
+            } else if match_count == 1 && cand_u != first_secs {
+                second_secs = cand_u
+                second_iv = iv
+                match_count = 2
+            }
+        }
+        if has_prev_iv && iv.has_start {
+            let wall_before = iv.start_secs + (prev_iv.offset_secs as i64)
+            let wall_after = iv.start_secs + (iv.offset_secs as i64)
+            if wall_after > wall_before && wall_secs >= wall_before && wall_secs < wall_after {
+                found_gap = true
+                gap_trans = iv.start_secs
+                gap_before_off = prev_iv.offset_secs
+                gap_after_off = iv.offset_secs
+                gap_before_abbr = prev_iv.abbr
+                gap_after_abbr = iv.abbr
+            }
+        }
+        has_prev_iv = true
+        prev_iv = iv
+        if !iv.has_end || iv.end_secs > window_hi {
+            break
+        }
+        probe = iv.end_secs
+        steps += 1
+    }
+    if match_count == 1 {
+        if first_secs < prov.bundle.min_epoch_secs || first_secs > prov.bundle.max_epoch_secs {
+            return Ok(LocalOutOfRange)
+        }
+        let zi = build_zoned_instant(z.canonical_id, first_secs, nanos, first_iv)?
+        return Ok(LocalUnique(zi))
+    }
+    if match_count == 2 {
+        if first_secs < prov.bundle.min_epoch_secs || first_secs > prov.bundle.max_epoch_secs || second_secs < prov.bundle.min_epoch_secs || second_secs > prov.bundle.max_epoch_secs {
+            return Ok(LocalOutOfRange)
+        }
+        let z1 = build_zoned_instant(z.canonical_id, first_secs, nanos, first_iv)?
+        let z2 = build_zoned_instant(z.canonical_id, second_secs, nanos, second_iv)?
+        if z1.instant.secs <= z2.instant.secs {
+            return Ok(LocalAmbiguous(z1, z2))
+        }
+        return Ok(LocalAmbiguous(z2, z1))
+    }
+    if found_gap {
+        if gap_trans < prov.bundle.min_epoch_secs || gap_trans > prov.bundle.max_epoch_secs {
+            return Ok(LocalOutOfRange)
+        }
+        let gap = LocalGap { transition_instant: time::SystemTime { secs: gap_trans, nanos: 0 }, before_offset_secs: gap_before_off, after_offset_secs: gap_after_off, gap_secs: gap_after_off - gap_before_off, before_abbr: gap_before_abbr, after_abbr: gap_after_abbr, canonical_zone: z.canonical_id }
+        return Ok(LocalNonexistent(gap))
+    }
+    Ok(LocalOutOfRange)
+}
+
+/// Resolves a local civil date/time using an explicit `Disambiguation` policy.
+/// Never guesses implicitly: callers must choose a policy (`DisambiguateReject`
+/// fails closed on both gaps and overlaps).
+pub fn disambiguate_local(prov: TzProvider, zone_id: Str, local: LocalDateTime, policy: Disambiguation) -> Result[ZonedInstant, TzError] {
+    let res = resolve_local(prov, zone_id, local)?
+    match res {
+        LocalUnique(zi) => Ok(zi),
+        LocalOutOfRange => Err(TzOutOfRange),
+        LocalAmbiguous(earlier, later) => match policy {
+            DisambiguateReject => Err(TzAmbiguousLocalTime),
+            DisambiguateCompatible => Ok(earlier),
+            DisambiguateEarlier => Ok(earlier),
+            DisambiguateLater => Ok(later),
+            DisambiguateNextValid => Ok(later),
+        },
+        LocalNonexistent(gap) => match policy {
+            DisambiguateReject => Err(TzNonexistentLocalTime),
+            DisambiguateNextValid => resolve_instant(prov, zone_id, gap.transition_instant),
+            DisambiguateCompatible => {
+                let wall_secs = validate_local_datetime(local)?
+                let shifted_secs = wall_secs - (gap.before_offset_secs as i64)
+                let nanos = local.time.nanos
+                if nanos >= 1000000000 {
+                    return Err(TzInvalidDateTime)
+                }
+                resolve_instant(prov, zone_id, time::SystemTime { secs: shifted_secs, nanos: nanos })
+            },
+            DisambiguateLater => {
+                let wall_secs = validate_local_datetime(local)?
+                let shifted_secs = wall_secs - (gap.before_offset_secs as i64)
+                let nanos = local.time.nanos
+                if nanos >= 1000000000 {
+                    return Err(TzInvalidDateTime)
+                }
+                resolve_instant(prov, zone_id, time::SystemTime { secs: shifted_secs, nanos: nanos })
+            },
+            DisambiguateEarlier => {
+                let wall_secs = validate_local_datetime(local)?
+                let shifted_secs = wall_secs - (gap.after_offset_secs as i64)
+                let nanos = local.time.nanos
+                if nanos >= 1000000000 {
+                    return Err(TzInvalidDateTime)
+                }
+                resolve_instant(prov, zone_id, time::SystemTime { secs: shifted_secs, nanos: nanos })
+            },
+        },
+    }
+}
+
+/// Resolves a local civil date/time paired with an explicit expected UTC offset,
+/// guaranteeing lossless round-trips for every valid instant including fall-back
+/// overlaps. Returns `Err(TzOffsetMismatch)` when the offset does not match any
+/// valid candidate at `local`.
+pub fn resolve_local_with_offset(prov: TzProvider, zone_id: Str, local: LocalDateTime, expected_offset_secs: i32) -> Result[ZonedInstant, TzError] {
+    let res = resolve_local(prov, zone_id, local)?
+    match res {
+        LocalUnique(zi) => if zi.offset_secs == expected_offset_secs {
+            Ok(zi)
+        } else {
+            Err(TzOffsetMismatch)
+        },
+        LocalAmbiguous(earlier, later) => if earlier.offset_secs == expected_offset_secs {
+            Ok(earlier)
+        } else if later.offset_secs == expected_offset_secs {
+            Ok(later)
+        } else {
+            Err(TzOffsetMismatch)
+        },
+        LocalNonexistent(_) => Err(TzNonexistentLocalTime),
+        LocalOutOfRange => Err(TzOutOfRange),
+    }
+}

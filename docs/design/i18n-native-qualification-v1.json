@@ -1,0 +1,203 @@
+{
+  "schema": "trout.i18n.native.qualification.v1",
+  "epic": "#294",
+  "issue": "#306",
+  "contract_version": "1.0",
+  "provider": "std::i18n::native::NativeProvider + std::i18n::tz::TzProvider",
+  "data_versions": {
+    "cldr": "48.0",
+    "unicode": "17.0.0",
+    "tzdb": "2026e",
+    "cldr_schema": "TRLD1 v1.0",
+    "tzdb_schema": "TRTZ1 v1.0",
+    "cldr_feature_flags": 222,
+    "cldr_bundle_bytes": 7613,
+    "cldr_bundle_sha256": "0eed5ea195e1e67485bbc925b1e7825a32c66422911b93cdffc9250a33e502ca",
+    "tzdb_bundle_bytes": 15607,
+    "tzdb_bundle_sha256": "f20910047c723d817dc5aba1df8312826d4cdba9b0245b17858da9798ffe0479",
+    "tzdb_horizon": {
+      "min_year": 1900,
+      "max_year": 2100,
+      "min_epoch_secs": -2208988800,
+      "max_epoch_secs": 4133980799
+    },
+    "combined_rodata_bytes": 23220,
+    "rodata_budget_bytes": 65536
+  },
+  "licenses": {
+    "cldr": {
+      "spdx": "Unicode-3.0",
+      "file": "data/i18n/LICENSE.txt"
+    },
+    "tzdb": {
+      "spdx": "LicenseRef-PublicDomain",
+      "file": "data/i18n/TZDB-LICENSE.txt"
+    }
+  },
+  "platforms": [
+    {
+      "target": "x86_64-unknown-linux-gnu",
+      "status": "qualified",
+      "backends": [
+        "cranelift",
+        "llvm-release"
+      ],
+      "features": [
+        "provider_selection",
+        "decimals",
+        "currency",
+        "plurals",
+        "tzdb",
+        "dates_times",
+        "locale_casing",
+        "collation"
+      ],
+      "blocker": null
+    },
+    {
+      "target": "wasm32-unknown-unknown",
+      "status": "qualified_pure_subset",
+      "backends": [
+        "llvm-wasm32"
+      ],
+      "features": [
+        "provider_selection",
+        "decimals",
+        "currency",
+        "plurals",
+        "tzdb",
+        "dates_times",
+        "locale_casing",
+        "collation"
+      ],
+      "blocker": null
+    },
+    {
+      "target": "aarch64-apple-darwin",
+      "status": "blocked_no_runner",
+      "backends": [],
+      "features": [],
+      "blocker": "Pure-Trout implementation has zero OS/FFI dependencies; native execution evidence requires an Apple Silicon CI runner unavailable in this Linux devbox."
+    },
+    {
+      "target": "x86_64-pc-windows-msvc",
+      "status": "blocked_no_runner",
+      "backends": [],
+      "features": [],
+      "blocker": "Pure-Trout implementation has zero OS/FFI dependencies; native execution evidence requires a Windows x64 CI runner unavailable in this Linux devbox."
+    }
+  ],
+  "approved_locales": [
+    {
+      "locale": "en-US",
+      "direction": "ltr",
+      "calendar": "gregory",
+      "numbering_system": "latn",
+      "hour_cycle_default": "h12",
+      "currency_default": "USD",
+      "case_profile": "default",
+      "collation_profile": "root",
+      "reference_zones": [
+        "UTC",
+        "America/New_York",
+        "America/Los_Angeles"
+      ]
+    },
+    {
+      "locale": "fr-FR",
+      "direction": "ltr",
+      "calendar": "gregory",
+      "numbering_system": "latn",
+      "hour_cycle_default": "h23",
+      "currency_default": "EUR",
+      "case_profile": "default",
+      "collation_profile": "fr",
+      "reference_zones": [
+        "UTC",
+        "Europe/Paris",
+        "America/New_York"
+      ]
+    },
+    {
+      "locale": "tr-TR",
+      "direction": "ltr",
+      "calendar": "gregory",
+      "numbering_system": "latn",
+      "hour_cycle_default": "h23",
+      "currency_default": "TRY",
+      "case_profile": "turkish",
+      "collation_profile": "tr",
+      "reference_zones": [
+        "UTC",
+        "Europe/Istanbul"
+      ]
+    },
+    {
+      "locale": "ar-EG",
+      "direction": "rtl",
+      "calendar": "gregory",
+      "numbering_system": "arab",
+      "hour_cycle_default": "h12",
+      "currency_default": "EGP",
+      "case_profile": "default",
+      "collation_profile": "ar",
+      "reference_zones": [
+        "UTC",
+        "Africa/Cairo"
+      ]
+    },
+    {
+      "locale": "pl-PL",
+      "direction": "ltr",
+      "calendar": "gregory",
+      "numbering_system": "latn",
+      "hour_cycle_default": "h23",
+      "currency_default": "PLN",
+      "case_profile": "default",
+      "collation_profile": "pl",
+      "reference_zones": [
+        "UTC",
+        "Europe/Warsaw"
+      ]
+    },
+    {
+      "locale": "ja-JP",
+      "direction": "ltr",
+      "calendar": "gregory",
+      "numbering_system": "latn",
+      "hour_cycle_default": "h23",
+      "currency_default": "JPY",
+      "case_profile": "default",
+      "collation_profile": "ja",
+      "reference_zones": [
+        "UTC",
+        "Asia/Tokyo"
+      ]
+    }
+  ],
+  "reviewed_host_parity_exceptions": [
+    {
+      "id": "catalog-default-date-seconds-vs-ecma402",
+      "scope": "Compiled #298 catalog {date} placeholder using provider::default_date_options() vs #299 web/trout-i18n-intl.mjs",
+      "difference": "provider::default_date_options() uses DateStyleMedium + TimeStyleShort + TzNameShort (omitting seconds), whereas ECMA-402 forbids combining dateStyle/timeStyle with timeZoneName so #299 defaults to DateStyleMedium + TimeStyleLong (with seconds).",
+      "semantic_check": "When both sides run with DateStyleMedium + TimeStyleLong + TzNameNone (as verified on host-intl-v1-vectors.json), outputs match byte-for-byte with zero spacing or bidi normalization.",
+      "expiry_condition": "Revisit when ECMA-402 allows combining dateStyle/timeStyle with timeZoneName or if Trout catalog default_date_options() switches to TimeStyleLong."
+    },
+    {
+      "id": "catalog-int-grouping-vs-web-adapter",
+      "scope": "Compiled #298 catalog {int} placeholder (std/i18n/catalog.tr MsgInt) vs #299 web/trout-i18n-intl.mjs",
+      "difference": "std/i18n/catalog.tr formats MsgInt with default_decimal_options() (GroupingAuto, max_fraction_digits=0), whereas #299 web/trout-i18n-intl.mjs formats pType==='int' with useGrouping=false so IDs omit grouping separators.",
+      "semantic_check": "Under matching grouping options (both ungrouped REF and grouped CAT_REF verified across all 5 locales), outputs match byte-for-byte including NNBSP (U+202F), NBSP (U+00A0), and Arabic-Indic separators.",
+      "expiry_condition": "Revisit if catalog.v2 introduces distinct int vs id placeholder kinds or standardizes MsgInt grouping across #298 and #299."
+    }
+  ],
+  "explicit_exclusions": [
+    "Non-Gregorian calendars (japanese, islamic, hebrew, buddhism, iso8601) -> Err(UnsupportedFeature)",
+    "CurrencyDisplay::CurrencyName (long localized currency names) -> Err(UnsupportedFeature)",
+    "Unsupported -u-co- collation tailorings (phonebk, pinyin, stroke, emoji) -> Err(UnsupportedFeature)",
+    "Full 100k-entry DUCET / Han stroke-radical collation tables -> out of <= 64 KB .rodata subset",
+    "Ordinal plural rules & relative-time / list / unit formatters -> not part of #294 v1.0",
+    "Ambient OS locale (LC_ALL/LANG) and OS timezone (TZ) reads -> explicitly forbidden",
+    "Runtime network downloads of CLDR/tzdb data -> explicitly forbidden"
+  ]
+}
