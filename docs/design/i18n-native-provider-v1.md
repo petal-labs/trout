@@ -40,7 +40,7 @@ This document records the pre-series baseline, backend comparison (generated CLD
 
 - **N01 (`#301`, shipped here):** `TRLD1` v1.0 immutable bundle format, checksum/version/truncation validation, locale + parent-closure & feature subsetting, `NativeProvider` implementing `#295` `spec LocaleProvider`, disabled path, and core CLDR 48.0 decimal, currency, and cardinal plural execution.
 - **N02 (`#302`, shipped here):** Zero-float exact decimal & currency formatter (`DecimalAmount` with explicit sign and bounded scale `[-32, 32]`, preserving large integers `> 2⁵³` and `i64::MIN..=i64::MAX`), all 5 `RoundingMode`s (`RoundHalfEven`, `RoundHalfExpand`, `RoundFloor`, `RoundCeil`, `RoundTrunc`), explicit `NegativeZeroPolicy`, CLDR `currencySpacing` NBSP, non-finite float rejection (`validate_finite_f64`), full CLDR 48.0 cardinal plural rules across all 6 locales, explicit display-rounding-to-plural APIs (`round_decimal_for_display`, `plural_operands_for_display`, `select_plural_for_display`), zero-allocation measure/write bounded buffer APIs (`measure_decimal`, `format_decimal_into`, `measure_currency`, `format_currency_into`), unchanged `#298` catalog interoperability across `StubProvider` and `NativeProvider`, and independent pinned fixtures (`crates/trout-cli/tests/fixtures/i18n/native-numbers-v1-vectors.json`).
-- **N03 (`#303`):** Independently pinned IANA tzdb (`2026e`) transition index, gap/overlap disambiguation, and alias resolution.
+- **N03 (`#303`, shipped here):** Independently pinned public-domain IANA tzdb (`2026e`) `TRTZ1` v1.0 transition index (`std::i18n::tz` + `std::i18n::tz_data` + `ci/generate-tzdb-data.py`), fixed-stride 12-byte packed hex transitions for zero-allocation $O(\log N)$ binary search, pre-parsed POSIX TZ future rules over explicit horizon `1900..=2100`, IANA `Link` alias resolution, gap/overlap/out-of-range classification, 5 explicit `Disambiguation` modes, lossless explicit-offset round-trips (`resolve_local_with_offset`), and zero changes to `std::time`.
 - **N04 (`#304`):** Localized Gregorian date/time formatting (`CAP_DATES` / `CAP_TIME_ZONES`).
 - **N05 (`#305`):** Locale-aware casing (Turkish dotted/dotless I) and Unicode/CLDR collation (`CAP_CASE_MAPPING` / `CAP_COLLATION`).
 - **N06 (`#306`):** Cross-platform qualification, offline data update/rollback, and host parity matrix.
@@ -49,18 +49,23 @@ This document records the pre-series baseline, backend comparison (generated CLD
 
 - **Pinned CLDR release:** `48.0` (aligned with Unicode `17.0.0` and ICU `78.3`)
 - **Pinned Unicode version:** `17.0.0`
-- **Pinned IANA tzdb release (tracked independently for N03 `#303`):** `2026e`
-- **License:** `Unicode-3.0` ([`data/i18n/LICENSE.txt`](../../data/i18n/LICENSE.txt))
-- **Source & Manifest:** [`data/i18n/cldr-48-subset.json`](../../data/i18n/cldr-48-subset.json) (`sha256: 768c00586e44e50f04b3e76dda6995c0dd1918b91430141c3a3d254aaaa19202`), [`data/i18n/cldr-48-manifest.json`](../../data/i18n/cldr-48-manifest.json)
-- **Default 6-locale generated module:** [`std/i18n/native_data.tr`](../../std/i18n/native_data.tr) (`1,569 bytes`, `sha256: 63776170f23166c20843a83825bb4d29030accdadaf10dea55e30a585846ffcb`)
+- **Pinned IANA tzdb release (tracked independently from CLDR):** `2026e` (Public Domain, [`data/i18n/TZDB-LICENSE.txt`](../../data/i18n/TZDB-LICENSE.txt))
+- **License:** `Unicode-3.0` ([`data/i18n/LICENSE.txt`](../../data/i18n/LICENSE.txt)) for CLDR; Public Domain for IANA tzdb
+- **CLDR Source & Manifest:** [`data/i18n/cldr-48-subset.json`](../../data/i18n/cldr-48-subset.json) (`sha256: 768c00586e44e50f04b3e76dda6995c0dd1918b91430141c3a3d254aaaa19202`), [`data/i18n/cldr-48-manifest.json`](../../data/i18n/cldr-48-manifest.json)
+- **Default 6-locale CLDR generated module:** [`std/i18n/native_data.tr`](../../std/i18n/native_data.tr) (`1,569 bytes`, `sha256: 63776170f23166c20843a83825bb4d29030accdadaf10dea55e30a585846ffcb`)
+- **IANA tzdb Source & Manifest:** [`data/i18n/tzdb-2026e-subset.json`](../../data/i18n/tzdb-2026e-subset.json) (`sha256: 6f621fb18a676d78ec538d27d0f21e239d7434252a6f5030ff0ef6522090010a`), [`data/i18n/tzdb-2026e-manifest.json`](../../data/i18n/tzdb-2026e-manifest.json)
+- **Default 10-zone tzdb generated module:** [`std/i18n/tz_data.tr`](../../std/i18n/tz_data.tr) (`15,607 bytes`, `1,165 transitions`, `16 aliases`, `sha256: f20910047c723d817dc5aba1df8312826d4cdba9b0245b17858da9798ffe0479`)
 
 Regenerate or verify offline without network access:
 
 ```sh
 python3 ci/generate-cldr-data.py
 python3 ci/generate-cldr-data.py --check
-# Subset example (only en-US decimals, 141 bytes):
+python3 ci/generate-tzdb-data.py
+python3 ci/generate-tzdb-data.py --check
+# Subset examples:
 python3 ci/generate-cldr-data.py --locales en-US --features decimals --emit-bundle target/en_dec.trld
+python3 ci/generate-tzdb-data.py --zones UTC,Asia/Kathmandu --emit-bundle target/min.trtz
 ```
 
 ## 4. Schema Versioning, Bounds, and Error Contract
@@ -73,7 +78,7 @@ python3 ci/generate-cldr-data.py --locales en-US --features decimals --emit-bund
   - Uncompiled feature requested via `native_provider_with_features` or called on a subset/disabled provider -> `Err(provider::UnsupportedFeature)`
   - Absent locale -> `Err(provider::UnsupportedLocale)`
 - **No external resource capabilities granted implicitly:** Loading an external `.trld` file from disk uses ordinary root-approved Trout `FS` capabilities; using checked-in `std::i18n::native_data` requires zero ambient effects.
-- **Size & startup budget:** Initial 6-locale `.rodata` payload is budgeted at `<= 64 KB` across N01–N05 (`1.57 KB` used in N01), with `0 bytes` retained in no-use binaries and `< 1 ms` cold bundle validation.
+- **Size & startup budget:** Initial 6-locale `.rodata` payload is budgeted at `<= 64 KB` across N01–N05 (`1.57 KB` CLDR + `15.6 KB` 10-zone tzdb used through N03), with `0 bytes` retained in no-use binaries and `< 1 ms` cold bundle validation.
 
 ## 5. Stub-to-Native Swap & Verification
 
@@ -101,4 +106,17 @@ See [`examples/runnable/i18n_native_swap.tr`](../../examples/runnable/i18n_nativ
   - `needed <= dst.len` (including exact-fit `needed == dst.len`) writes `needed` bytes and returns `Ok(needed)` without touching trailing bytes.
   - `needed > dst.len` fails closed with `Err(provider::BufferTooSmall)` leaving `dst` 100% unmodified.
 - Verified against independent pinned fixtures in [`crates/trout-cli/tests/fixtures/i18n/native-numbers-v1-vectors.json`](../../crates/trout-cli/tests/fixtures/i18n/native-numbers-v1-vectors.json) and [`crates/trout-cli/tests/std_i18n_native_numbers.rs`](../../crates/trout-cli/tests/std_i18n_native_numbers.rs) (including unchanged `#298` catalog execution across `StubProvider` and `NativeProvider`, Cranelift, LLVM release, host `LC_ALL`/`TZ` overrides, and Node ICU 78.3 cross-checks).
+
+## 7. Opt-In IANA Time-Zone Provider (`std::i18n::tz`, `#303`)
+
+- **Separate tzdb release pinning:** IANA tzdb `2026e` is pinned independently from CLDR `48.0` in [`data/i18n/tzdb-2026e-subset.json`](../../data/i18n/tzdb-2026e-subset.json) and compiled offline by [`ci/generate-tzdb-data.py`](../../ci/generate-tzdb-data.py) into `TRTZ1` v1.0 immutable bundles (`std/i18n/tz_data.tr`). Unused zones and their aliases are completely omitted when generating minimal subsets (`--zones`).
+- **Packed index & future rules:** Each zone packs sorted transitions into fixed 12-byte ASCII hex entries (10-char biased 40-bit timestamp + 2-char type index) for zero-allocation $O(\log N)$ binary search, paired with pre-parsed POSIX TZ `Mm.w.d[/s]` future rules (supporting Northern & Southern Hemispheres, half-hour DST shifts, `/24` midnight end-of-day transitions, and non-hour offsets) over the explicit horizon `1900..=2100`.
+- **No implicit guessing:**
+  - `resolve_instant(prov, zone, instant)` maps `std::time::SystemTime` to `ZonedInstant` preserving nanosecond precision (`nanos`), returning `Err(TzOutOfRange)` outside `[min_epoch_secs, max_epoch_secs]`.
+  - `resolve_local(prov, zone, local)` returns `LocalUnique(z)`, `LocalAmbiguous(earlier, later)` (guaranteed `earlier.instant.secs < later.instant.secs`), `LocalNonexistent(LocalGap)`, or `LocalOutOfRange`.
+  - `disambiguate_local(prov, zone, local, policy)` requires an explicit `Disambiguation` (`DisambiguateReject`, `DisambiguateCompatible`, `DisambiguateEarlier`, `DisambiguateLater`, `DisambiguateNextValid`).
+  - `resolve_local_with_offset(prov, zone, local, expected_offset_secs)` guarantees lossless round-trips for every valid instant including fall-back overlaps (`Err(TzOffsetMismatch)` on wrong offset).
+  - `to_datetime(zi)` produces a `std::time::DateTime` interoperable with `std::time::format_rfc3339` and `std::time::to_unix` while keeping `std::time` completely independent of time-zone data.
+- **Verification:** Cross-checked immediately before (`t-1`), at (`t`), and after (`t+1`) 15 selected transitions across `UTC`, `America/Los_Angeles`, `Europe/Paris`, `Asia/Kathmandu`, `Australia/Lord_Howe`, `Asia/Tokyo`, and `Africa/Cairo` (including 1948/1951/1986 historical transitions and 2050 POSIX future transitions) in [`tzdb-2026e-v1-vectors.json`](../../crates/trout-cli/tests/fixtures/i18n/tzdb-2026e-v1-vectors.json) and [`std_i18n_tz.rs`](../../crates/trout-cli/tests/std_i18n_tz.rs) across Cranelift (under conflicting `TZ`), LLVM release, and freestanding `wasm32-unknown-unknown`.
+
 

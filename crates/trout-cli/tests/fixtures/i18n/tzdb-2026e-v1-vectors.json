@@ -1,0 +1,1099 @@
+{
+  "schema": "trout.i18n.tzdb.vectors.v1",
+  "tzdb_version": "2026e",
+  "horizon": {
+    "min_year": 1900,
+    "max_year": 2100
+  },
+  "reference_engine": "IANA tzdb 2026e / Python zoneinfo",
+  "coordinated_with": [
+    "#294",
+    "#301",
+    "#303",
+    "#304",
+    "#306"
+  ],
+  "transition_cases": [
+    {
+      "id": "la-2025-spring",
+      "zone": "America/Los_Angeles",
+      "transition_secs": 1741514400,
+      "before": {
+        "secs": 1741514399,
+        "year": 2025,
+        "month": 3,
+        "day": 9,
+        "hour": 1,
+        "minute": 59,
+        "second": 59,
+        "offset_secs": -28800,
+        "is_dst": false,
+        "abbr": "PST"
+      },
+      "at": {
+        "secs": 1741514400,
+        "year": 2025,
+        "month": 3,
+        "day": 9,
+        "hour": 3,
+        "minute": 0,
+        "second": 0,
+        "offset_secs": -25200,
+        "is_dst": true,
+        "abbr": "PDT"
+      },
+      "after": {
+        "secs": 1741514401,
+        "year": 2025,
+        "month": 3,
+        "day": 9,
+        "hour": 3,
+        "minute": 0,
+        "second": 1,
+        "offset_secs": -25200,
+        "is_dst": true,
+        "abbr": "PDT"
+      }
+    },
+    {
+      "id": "la-2025-fall",
+      "zone": "America/Los_Angeles",
+      "transition_secs": 1762074000,
+      "before": {
+        "secs": 1762073999,
+        "year": 2025,
+        "month": 11,
+        "day": 2,
+        "hour": 1,
+        "minute": 59,
+        "second": 59,
+        "offset_secs": -25200,
+        "is_dst": true,
+        "abbr": "PDT"
+      },
+      "at": {
+        "secs": 1762074000,
+        "year": 2025,
+        "month": 11,
+        "day": 2,
+        "hour": 1,
+        "minute": 0,
+        "second": 0,
+        "offset_secs": -28800,
+        "is_dst": false,
+        "abbr": "PST"
+      },
+      "after": {
+        "secs": 1762074001,
+        "year": 2025,
+        "month": 11,
+        "day": 2,
+        "hour": 1,
+        "minute": 0,
+        "second": 1,
+        "offset_secs": -28800,
+        "is_dst": false,
+        "abbr": "PST"
+      }
+    },
+    {
+      "id": "la-2050-spring-posix",
+      "zone": "America/Los_Angeles",
+      "transition_secs": 2530778400,
+      "before": {
+        "secs": 2530778399,
+        "year": 2050,
+        "month": 3,
+        "day": 13,
+        "hour": 1,
+        "minute": 59,
+        "second": 59,
+        "offset_secs": -28800,
+        "is_dst": false,
+        "abbr": "PST"
+      },
+      "at": {
+        "secs": 2530778400,
+        "year": 2050,
+        "month": 3,
+        "day": 13,
+        "hour": 3,
+        "minute": 0,
+        "second": 0,
+        "offset_secs": -25200,
+        "is_dst": true,
+        "abbr": "PDT"
+      },
+      "after": {
+        "secs": 2530778401,
+        "year": 2050,
+        "month": 3,
+        "day": 13,
+        "hour": 3,
+        "minute": 0,
+        "second": 1,
+        "offset_secs": -25200,
+        "is_dst": true,
+        "abbr": "PDT"
+      }
+    },
+    {
+      "id": "la-2050-fall-posix",
+      "zone": "America/Los_Angeles",
+      "transition_secs": 2551338000,
+      "before": {
+        "secs": 2551337999,
+        "year": 2050,
+        "month": 11,
+        "day": 6,
+        "hour": 1,
+        "minute": 59,
+        "second": 59,
+        "offset_secs": -25200,
+        "is_dst": true,
+        "abbr": "PDT"
+      },
+      "at": {
+        "secs": 2551338000,
+        "year": 2050,
+        "month": 11,
+        "day": 6,
+        "hour": 1,
+        "minute": 0,
+        "second": 0,
+        "offset_secs": -28800,
+        "is_dst": false,
+        "abbr": "PST"
+      },
+      "after": {
+        "secs": 2551338001,
+        "year": 2050,
+        "month": 11,
+        "day": 6,
+        "hour": 1,
+        "minute": 0,
+        "second": 1,
+        "offset_secs": -28800,
+        "is_dst": false,
+        "abbr": "PST"
+      }
+    },
+    {
+      "id": "paris-2025-spring",
+      "zone": "Europe/Paris",
+      "transition_secs": 1743296400,
+      "before": {
+        "secs": 1743296399,
+        "year": 2025,
+        "month": 3,
+        "day": 30,
+        "hour": 1,
+        "minute": 59,
+        "second": 59,
+        "offset_secs": 3600,
+        "is_dst": false,
+        "abbr": "CET"
+      },
+      "at": {
+        "secs": 1743296400,
+        "year": 2025,
+        "month": 3,
+        "day": 30,
+        "hour": 3,
+        "minute": 0,
+        "second": 0,
+        "offset_secs": 7200,
+        "is_dst": true,
+        "abbr": "CEST"
+      },
+      "after": {
+        "secs": 1743296401,
+        "year": 2025,
+        "month": 3,
+        "day": 30,
+        "hour": 3,
+        "minute": 0,
+        "second": 1,
+        "offset_secs": 7200,
+        "is_dst": true,
+        "abbr": "CEST"
+      }
+    },
+    {
+      "id": "paris-2025-fall",
+      "zone": "Europe/Paris",
+      "transition_secs": 1761440400,
+      "before": {
+        "secs": 1761440399,
+        "year": 2025,
+        "month": 10,
+        "day": 26,
+        "hour": 2,
+        "minute": 59,
+        "second": 59,
+        "offset_secs": 7200,
+        "is_dst": true,
+        "abbr": "CEST"
+      },
+      "at": {
+        "secs": 1761440400,
+        "year": 2025,
+        "month": 10,
+        "day": 26,
+        "hour": 2,
+        "minute": 0,
+        "second": 0,
+        "offset_secs": 3600,
+        "is_dst": false,
+        "abbr": "CET"
+      },
+      "after": {
+        "secs": 1761440401,
+        "year": 2025,
+        "month": 10,
+        "day": 26,
+        "hour": 2,
+        "minute": 0,
+        "second": 1,
+        "offset_secs": 3600,
+        "is_dst": false,
+        "abbr": "CET"
+      }
+    },
+    {
+      "id": "paris-2050-spring-posix",
+      "zone": "Europe/Paris",
+      "transition_secs": 2531955600,
+      "before": {
+        "secs": 2531955599,
+        "year": 2050,
+        "month": 3,
+        "day": 27,
+        "hour": 1,
+        "minute": 59,
+        "second": 59,
+        "offset_secs": 3600,
+        "is_dst": false,
+        "abbr": "CET"
+      },
+      "at": {
+        "secs": 2531955600,
+        "year": 2050,
+        "month": 3,
+        "day": 27,
+        "hour": 3,
+        "minute": 0,
+        "second": 0,
+        "offset_secs": 7200,
+        "is_dst": true,
+        "abbr": "CEST"
+      },
+      "after": {
+        "secs": 2531955601,
+        "year": 2050,
+        "month": 3,
+        "day": 27,
+        "hour": 3,
+        "minute": 0,
+        "second": 1,
+        "offset_secs": 7200,
+        "is_dst": true,
+        "abbr": "CEST"
+      }
+    },
+    {
+      "id": "kathmandu-1986-shift",
+      "zone": "Asia/Kathmandu",
+      "transition_secs": 504901800,
+      "before": {
+        "secs": 504901799,
+        "year": 1985,
+        "month": 12,
+        "day": 31,
+        "hour": 23,
+        "minute": 59,
+        "second": 59,
+        "offset_secs": 19800,
+        "is_dst": false,
+        "abbr": "+0530"
+      },
+      "at": {
+        "secs": 504901800,
+        "year": 1986,
+        "month": 1,
+        "day": 1,
+        "hour": 0,
+        "minute": 15,
+        "second": 0,
+        "offset_secs": 20700,
+        "is_dst": false,
+        "abbr": "+0545"
+      },
+      "after": {
+        "secs": 504901801,
+        "year": 1986,
+        "month": 1,
+        "day": 1,
+        "hour": 0,
+        "minute": 15,
+        "second": 1,
+        "offset_secs": 20700,
+        "is_dst": false,
+        "abbr": "+0545"
+      }
+    },
+    {
+      "id": "lord-howe-2025-fall-halfhour",
+      "zone": "Australia/Lord_Howe",
+      "transition_secs": 1743865200,
+      "before": {
+        "secs": 1743865199,
+        "year": 2025,
+        "month": 4,
+        "day": 6,
+        "hour": 1,
+        "minute": 59,
+        "second": 59,
+        "offset_secs": 39600,
+        "is_dst": true,
+        "abbr": "+11"
+      },
+      "at": {
+        "secs": 1743865200,
+        "year": 2025,
+        "month": 4,
+        "day": 6,
+        "hour": 1,
+        "minute": 30,
+        "second": 0,
+        "offset_secs": 37800,
+        "is_dst": false,
+        "abbr": "+1030"
+      },
+      "after": {
+        "secs": 1743865201,
+        "year": 2025,
+        "month": 4,
+        "day": 6,
+        "hour": 1,
+        "minute": 30,
+        "second": 1,
+        "offset_secs": 37800,
+        "is_dst": false,
+        "abbr": "+1030"
+      }
+    },
+    {
+      "id": "lord-howe-2025-spring-halfhour",
+      "zone": "Australia/Lord_Howe",
+      "transition_secs": 1759591800,
+      "before": {
+        "secs": 1759591799,
+        "year": 2025,
+        "month": 10,
+        "day": 5,
+        "hour": 1,
+        "minute": 59,
+        "second": 59,
+        "offset_secs": 37800,
+        "is_dst": false,
+        "abbr": "+1030"
+      },
+      "at": {
+        "secs": 1759591800,
+        "year": 2025,
+        "month": 10,
+        "day": 5,
+        "hour": 2,
+        "minute": 30,
+        "second": 0,
+        "offset_secs": 39600,
+        "is_dst": true,
+        "abbr": "+11"
+      },
+      "after": {
+        "secs": 1759591801,
+        "year": 2025,
+        "month": 10,
+        "day": 5,
+        "hour": 2,
+        "minute": 30,
+        "second": 1,
+        "offset_secs": 39600,
+        "is_dst": true,
+        "abbr": "+11"
+      }
+    },
+    {
+      "id": "lord-howe-2050-fall-posix",
+      "zone": "Australia/Lord_Howe",
+      "transition_secs": 2532524400,
+      "before": {
+        "secs": 2532524399,
+        "year": 2050,
+        "month": 4,
+        "day": 3,
+        "hour": 1,
+        "minute": 59,
+        "second": 59,
+        "offset_secs": 39600,
+        "is_dst": true,
+        "abbr": "+11"
+      },
+      "at": {
+        "secs": 2532524400,
+        "year": 2050,
+        "month": 4,
+        "day": 3,
+        "hour": 1,
+        "minute": 30,
+        "second": 0,
+        "offset_secs": 37800,
+        "is_dst": false,
+        "abbr": "+1030"
+      },
+      "after": {
+        "secs": 2532524401,
+        "year": 2050,
+        "month": 4,
+        "day": 3,
+        "hour": 1,
+        "minute": 30,
+        "second": 1,
+        "offset_secs": 37800,
+        "is_dst": false,
+        "abbr": "+1030"
+      }
+    },
+    {
+      "id": "lord-howe-2050-spring-posix",
+      "zone": "Australia/Lord_Howe",
+      "transition_secs": 2548251000,
+      "before": {
+        "secs": 2548250999,
+        "year": 2050,
+        "month": 10,
+        "day": 2,
+        "hour": 1,
+        "minute": 59,
+        "second": 59,
+        "offset_secs": 37800,
+        "is_dst": false,
+        "abbr": "+1030"
+      },
+      "at": {
+        "secs": 2548251000,
+        "year": 2050,
+        "month": 10,
+        "day": 2,
+        "hour": 2,
+        "minute": 30,
+        "second": 0,
+        "offset_secs": 39600,
+        "is_dst": true,
+        "abbr": "+11"
+      },
+      "after": {
+        "secs": 2548251001,
+        "year": 2050,
+        "month": 10,
+        "day": 2,
+        "hour": 2,
+        "minute": 30,
+        "second": 1,
+        "offset_secs": 39600,
+        "is_dst": true,
+        "abbr": "+11"
+      }
+    },
+    {
+      "id": "tokyo-1948-hist-dst-start",
+      "zone": "Asia/Tokyo",
+      "transition_secs": -683802000,
+      "before": {
+        "secs": -683802001,
+        "year": 1948,
+        "month": 5,
+        "day": 1,
+        "hour": 23,
+        "minute": 59,
+        "second": 59,
+        "offset_secs": 32400,
+        "is_dst": false,
+        "abbr": "JST"
+      },
+      "at": {
+        "secs": -683802000,
+        "year": 1948,
+        "month": 5,
+        "day": 2,
+        "hour": 1,
+        "minute": 0,
+        "second": 0,
+        "offset_secs": 36000,
+        "is_dst": true,
+        "abbr": "JDT"
+      },
+      "after": {
+        "secs": -683801999,
+        "year": 1948,
+        "month": 5,
+        "day": 2,
+        "hour": 1,
+        "minute": 0,
+        "second": 1,
+        "offset_secs": 36000,
+        "is_dst": true,
+        "abbr": "JDT"
+      }
+    },
+    {
+      "id": "tokyo-1951-hist-dst-end",
+      "zone": "Asia/Tokyo",
+      "transition_secs": -577962000,
+      "before": {
+        "secs": -577962001,
+        "year": 1951,
+        "month": 9,
+        "day": 9,
+        "hour": 0,
+        "minute": 59,
+        "second": 59,
+        "offset_secs": 36000,
+        "is_dst": true,
+        "abbr": "JDT"
+      },
+      "at": {
+        "secs": -577962000,
+        "year": 1951,
+        "month": 9,
+        "day": 9,
+        "hour": 0,
+        "minute": 0,
+        "second": 0,
+        "offset_secs": 32400,
+        "is_dst": false,
+        "abbr": "JST"
+      },
+      "after": {
+        "secs": -577961999,
+        "year": 1951,
+        "month": 9,
+        "day": 9,
+        "hour": 0,
+        "minute": 0,
+        "second": 1,
+        "offset_secs": 32400,
+        "is_dst": false,
+        "abbr": "JST"
+      }
+    },
+    {
+      "id": "cairo-2025-fall-24h",
+      "zone": "Africa/Cairo",
+      "transition_secs": 1761858000,
+      "before": {
+        "secs": 1761857999,
+        "year": 2025,
+        "month": 10,
+        "day": 30,
+        "hour": 23,
+        "minute": 59,
+        "second": 59,
+        "offset_secs": 10800,
+        "is_dst": true,
+        "abbr": "EEST"
+      },
+      "at": {
+        "secs": 1761858000,
+        "year": 2025,
+        "month": 10,
+        "day": 30,
+        "hour": 23,
+        "minute": 0,
+        "second": 0,
+        "offset_secs": 7200,
+        "is_dst": false,
+        "abbr": "EET"
+      },
+      "after": {
+        "secs": 1761858001,
+        "year": 2025,
+        "month": 10,
+        "day": 30,
+        "hour": 23,
+        "minute": 0,
+        "second": 1,
+        "offset_secs": 7200,
+        "is_dst": false,
+        "abbr": "EET"
+      }
+    }
+  ],
+  "steady_cases": [
+    {
+      "id": "utc-1900",
+      "zone": "UTC",
+      "secs": -2208988800,
+      "year": 1900,
+      "month": 1,
+      "day": 1,
+      "hour": 0,
+      "minute": 0,
+      "second": 0,
+      "offset_secs": 0,
+      "is_dst": false,
+      "abbr": "UTC"
+    },
+    {
+      "id": "utc-1970",
+      "zone": "UTC",
+      "secs": 0,
+      "year": 1970,
+      "month": 1,
+      "day": 1,
+      "hour": 0,
+      "minute": 0,
+      "second": 0,
+      "offset_secs": 0,
+      "is_dst": false,
+      "abbr": "UTC"
+    },
+    {
+      "id": "utc-2025",
+      "zone": "UTC",
+      "secs": 1740000000,
+      "year": 2025,
+      "month": 2,
+      "day": 19,
+      "hour": 21,
+      "minute": 20,
+      "second": 0,
+      "offset_secs": 0,
+      "is_dst": false,
+      "abbr": "UTC"
+    },
+    {
+      "id": "utc-2100",
+      "zone": "UTC",
+      "secs": 4133980799,
+      "year": 2100,
+      "month": 12,
+      "day": 31,
+      "hour": 23,
+      "minute": 59,
+      "second": 59,
+      "offset_secs": 0,
+      "is_dst": false,
+      "abbr": "UTC"
+    },
+    {
+      "id": "kathmandu-2025",
+      "zone": "Asia/Kathmandu",
+      "secs": 1740000000,
+      "year": 2025,
+      "month": 2,
+      "day": 20,
+      "hour": 3,
+      "minute": 5,
+      "second": 0,
+      "offset_secs": 20700,
+      "is_dst": false,
+      "abbr": "+0545"
+    },
+    {
+      "id": "kathmandu-2050",
+      "zone": "Asia/Kathmandu",
+      "secs": 2530000000,
+      "year": 2050,
+      "month": 3,
+      "day": 4,
+      "hour": 15,
+      "minute": 31,
+      "second": 40,
+      "offset_secs": 20700,
+      "is_dst": false,
+      "abbr": "+0545"
+    },
+    {
+      "id": "tokyo-2025",
+      "zone": "Asia/Tokyo",
+      "secs": 1740000000,
+      "year": 2025,
+      "month": 2,
+      "day": 20,
+      "hour": 6,
+      "minute": 20,
+      "second": 0,
+      "offset_secs": 32400,
+      "is_dst": false,
+      "abbr": "JST"
+    },
+    {
+      "id": "tokyo-2050",
+      "zone": "Asia/Tokyo",
+      "secs": 2530000000,
+      "year": 2050,
+      "month": 3,
+      "day": 4,
+      "hour": 18,
+      "minute": 46,
+      "second": 40,
+      "offset_secs": 32400,
+      "is_dst": false,
+      "abbr": "JST"
+    }
+  ],
+  "overlap_cases": [
+    {
+      "id": "la-2025-fall-overlap",
+      "zone": "America/Los_Angeles",
+      "local": {
+        "year": 2025,
+        "month": 11,
+        "day": 2,
+        "hour": 1,
+        "minute": 30,
+        "second": 0
+      },
+      "earlier": {
+        "secs": 1762072200,
+        "year": 2025,
+        "month": 11,
+        "day": 2,
+        "hour": 1,
+        "minute": 30,
+        "second": 0,
+        "offset_secs": -25200,
+        "is_dst": true,
+        "abbr": "PDT"
+      },
+      "later": {
+        "secs": 1762075800,
+        "year": 2025,
+        "month": 11,
+        "day": 2,
+        "hour": 1,
+        "minute": 30,
+        "second": 0,
+        "offset_secs": -28800,
+        "is_dst": false,
+        "abbr": "PST"
+      }
+    },
+    {
+      "id": "la-2050-fall-overlap-posix",
+      "zone": "America/Los_Angeles",
+      "local": {
+        "year": 2050,
+        "month": 11,
+        "day": 6,
+        "hour": 1,
+        "minute": 30,
+        "second": 0
+      },
+      "earlier": {
+        "secs": 2551336200,
+        "year": 2050,
+        "month": 11,
+        "day": 6,
+        "hour": 1,
+        "minute": 30,
+        "second": 0,
+        "offset_secs": -25200,
+        "is_dst": true,
+        "abbr": "PDT"
+      },
+      "later": {
+        "secs": 2551339800,
+        "year": 2050,
+        "month": 11,
+        "day": 6,
+        "hour": 1,
+        "minute": 30,
+        "second": 0,
+        "offset_secs": -28800,
+        "is_dst": false,
+        "abbr": "PST"
+      }
+    },
+    {
+      "id": "paris-2025-fall-overlap",
+      "zone": "Europe/Paris",
+      "local": {
+        "year": 2025,
+        "month": 10,
+        "day": 26,
+        "hour": 2,
+        "minute": 30,
+        "second": 0
+      },
+      "earlier": {
+        "secs": 1761438600,
+        "year": 2025,
+        "month": 10,
+        "day": 26,
+        "hour": 2,
+        "minute": 30,
+        "second": 0,
+        "offset_secs": 7200,
+        "is_dst": true,
+        "abbr": "CEST"
+      },
+      "later": {
+        "secs": 1761442200,
+        "year": 2025,
+        "month": 10,
+        "day": 26,
+        "hour": 2,
+        "minute": 30,
+        "second": 0,
+        "offset_secs": 3600,
+        "is_dst": false,
+        "abbr": "CET"
+      }
+    },
+    {
+      "id": "lord-howe-2025-fall-halfhour-overlap",
+      "zone": "Australia/Lord_Howe",
+      "local": {
+        "year": 2025,
+        "month": 4,
+        "day": 6,
+        "hour": 1,
+        "minute": 45,
+        "second": 0
+      },
+      "earlier": {
+        "secs": 1743864300,
+        "year": 2025,
+        "month": 4,
+        "day": 6,
+        "hour": 1,
+        "minute": 45,
+        "second": 0,
+        "offset_secs": 39600,
+        "is_dst": true,
+        "abbr": "+11"
+      },
+      "later": {
+        "secs": 1743866100,
+        "year": 2025,
+        "month": 4,
+        "day": 6,
+        "hour": 1,
+        "minute": 45,
+        "second": 0,
+        "offset_secs": 37800,
+        "is_dst": false,
+        "abbr": "+1030"
+      }
+    },
+    {
+      "id": "lord-howe-2050-fall-halfhour-overlap-posix",
+      "zone": "Australia/Lord_Howe",
+      "local": {
+        "year": 2050,
+        "month": 4,
+        "day": 3,
+        "hour": 1,
+        "minute": 45,
+        "second": 0
+      },
+      "earlier": {
+        "secs": 2532523500,
+        "year": 2050,
+        "month": 4,
+        "day": 3,
+        "hour": 1,
+        "minute": 45,
+        "second": 0,
+        "offset_secs": 39600,
+        "is_dst": true,
+        "abbr": "+11"
+      },
+      "later": {
+        "secs": 2532525300,
+        "year": 2050,
+        "month": 4,
+        "day": 3,
+        "hour": 1,
+        "minute": 45,
+        "second": 0,
+        "offset_secs": 37800,
+        "is_dst": false,
+        "abbr": "+1030"
+      }
+    },
+    {
+      "id": "cairo-2025-fall-overlap",
+      "zone": "Africa/Cairo",
+      "local": {
+        "year": 2025,
+        "month": 10,
+        "day": 30,
+        "hour": 23,
+        "minute": 30,
+        "second": 0
+      },
+      "earlier": {
+        "secs": 1761856200,
+        "year": 2025,
+        "month": 10,
+        "day": 30,
+        "hour": 23,
+        "minute": 30,
+        "second": 0,
+        "offset_secs": 10800,
+        "is_dst": true,
+        "abbr": "EEST"
+      },
+      "later": {
+        "secs": 1761859800,
+        "year": 2025,
+        "month": 10,
+        "day": 30,
+        "hour": 23,
+        "minute": 30,
+        "second": 0,
+        "offset_secs": 7200,
+        "is_dst": false,
+        "abbr": "EET"
+      }
+    }
+  ],
+  "gap_cases": [
+    {
+      "id": "la-2025-spring-1h-gap",
+      "zone": "America/Los_Angeles",
+      "local": {
+        "year": 2025,
+        "month": 3,
+        "day": 9,
+        "hour": 2,
+        "minute": 30,
+        "second": 0
+      },
+      "transition_secs": 1741514400,
+      "before_offset_secs": -28800,
+      "after_offset_secs": -25200,
+      "gap_secs": 3600,
+      "compatible_secs": 1741516200,
+      "earlier_secs": 1741512600
+    },
+    {
+      "id": "la-2050-spring-1h-gap-posix",
+      "zone": "America/Los_Angeles",
+      "local": {
+        "year": 2050,
+        "month": 3,
+        "day": 13,
+        "hour": 2,
+        "minute": 30,
+        "second": 0
+      },
+      "transition_secs": 2530778400,
+      "before_offset_secs": -28800,
+      "after_offset_secs": -25200,
+      "gap_secs": 3600,
+      "compatible_secs": 2530780200,
+      "earlier_secs": 2530776600
+    },
+    {
+      "id": "paris-2025-spring-1h-gap",
+      "zone": "Europe/Paris",
+      "local": {
+        "year": 2025,
+        "month": 3,
+        "day": 30,
+        "hour": 2,
+        "minute": 30,
+        "second": 0
+      },
+      "transition_secs": 1743296400,
+      "before_offset_secs": 3600,
+      "after_offset_secs": 7200,
+      "gap_secs": 3600,
+      "compatible_secs": 1743298200,
+      "earlier_secs": 1743294600
+    },
+    {
+      "id": "lord-howe-2025-spring-30m-gap",
+      "zone": "Australia/Lord_Howe",
+      "local": {
+        "year": 2025,
+        "month": 10,
+        "day": 5,
+        "hour": 2,
+        "minute": 15,
+        "second": 0
+      },
+      "transition_secs": 1759591800,
+      "before_offset_secs": 37800,
+      "after_offset_secs": 39600,
+      "gap_secs": 1800,
+      "compatible_secs": 1759592700,
+      "earlier_secs": 1759590900
+    },
+    {
+      "id": "kathmandu-1986-15m-historical-gap",
+      "zone": "Asia/Kathmandu",
+      "local": {
+        "year": 1986,
+        "month": 1,
+        "day": 1,
+        "hour": 0,
+        "minute": 5,
+        "second": 0
+      },
+      "transition_secs": 504901800,
+      "before_offset_secs": 19800,
+      "after_offset_secs": 20700,
+      "gap_secs": 900,
+      "compatible_secs": 504902100,
+      "earlier_secs": 504901200
+    }
+  ],
+  "alias_cases": [
+    {
+      "alias": "Etc/UTC",
+      "canonical": "UTC"
+    },
+    {
+      "alias": "Zulu",
+      "canonical": "UTC"
+    },
+    {
+      "alias": "US/Pacific",
+      "canonical": "America/Los_Angeles"
+    },
+    {
+      "alias": "US/Eastern",
+      "canonical": "America/New_York"
+    },
+    {
+      "alias": "Asia/Katmandu",
+      "canonical": "Asia/Kathmandu"
+    },
+    {
+      "alias": "Australia/LHI",
+      "canonical": "Australia/Lord_Howe"
+    },
+    {
+      "alias": "Japan",
+      "canonical": "Asia/Tokyo"
+    },
+    {
+      "alias": "Egypt",
+      "canonical": "Africa/Cairo"
+    },
+    {
+      "alias": "Poland",
+      "canonical": "Europe/Warsaw"
+    },
+    {
+      "alias": "Turkey",
+      "canonical": "Europe/Istanbul"
+    }
+  ]
+}
