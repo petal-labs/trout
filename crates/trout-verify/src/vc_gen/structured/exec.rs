@@ -543,6 +543,8 @@ impl Engine<'_> {
             // change anything outside it.
             if contains_required_call(body, self.callees, &BTreeSet::new())
                 || Scan::expr(inner).changes_outside()
+                || (self.has_ens || self.measure.is_some())
+                    && self.callees.expr_leads_back(&self.decl.body, inner)
             {
                 self.note(inner.span, || super::terms::spelled(inner));
                 self.abandoned = true;

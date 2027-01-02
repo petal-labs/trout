@@ -247,7 +247,17 @@ struct Callee<'a> {
     inline: &'a [ContractClause],
 }
 
+/// The `dec` clause for recursion. The spec's comes first: it is the one that a caller sees.
+fn measure<'s>(sig: &'s FnSig, own: &'s [ContractClause]) -> Option<&'s ContractClause> {
+    let dec = |c: &&ContractClause| c.kind == ContractKind::Dec;
+    sig.contracts.iter().find(dec).or(own.iter().find(dec))
+}
+
 impl<'a> Callee<'a> {
+    fn measure(&self) -> Option<&'a ContractClause> {
+        measure(self.sig, self.inline)
+    }
+
     fn requirements(&self) -> impl Iterator<Item = &'a ContractClause> {
         self.sig
             .contracts
@@ -638,6 +648,7 @@ fn verify_fn(
     policy: &VerifierPolicy,
 ) -> VerificationReport {
     let mut obligations = Vec::new();
+    contracts.callees.enter(&impl_decl.body);
 
     // Inline promises are additional obligations. The implementation must
     // still prove the public spec without assuming any stronger inline req.
@@ -1070,6 +1081,13 @@ fn check_overflow_obligations(
     }
 }
 
+/// A recursive call in a proof without a `dec` clause that shows the recursion ends.
+const MISSING_MEASURE: &str = "missing_measure";
+
+fn gave_up(o: &ObligationResult) -> bool {
+    matches!(o.kind, "unsupported_obligation" | MISSING_MEASURE)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_postcondition_obligations(
     qname: &str,
@@ -1109,11 +1127,12 @@ fn check_postcondition_obligations(
                 Scope::Auto
             },
         ) {
-            let structured_unsupported = obs.iter().any(|o| o.kind == "unsupported_obligation")
+            let structured_unsupported = obs.iter().any(gave_up)
                 && !obs
                     .iter()
                     .any(|o| matches!(o.status, ProofStatus::Refuted { .. }));
             if structured_unsupported
+                && measure(spec_sig, &impl_decl.sig.contracts).is_none()
                 && let Some(gen_obs) = vc_gen::verify_general_calls(
                     qname, spec_sig, impl_decl, callees, spec_hash, policy,
                 )
@@ -1344,7 +1363,7 @@ fn check_postcondition_obligations(
         Scope::Auto,
     );
     if let Some(obs) = &structured_obs {
-        let structured_unsupported = obs.iter().any(|o| o.kind == "unsupported_obligation")
+        let structured_unsupported = obs.iter().any(gave_up)
             && !obs
                 .iter()
                 .any(|o| matches!(o.status, ProofStatus::Refuted { .. }));
@@ -1382,12 +1401,12 @@ fn check_postcondition_obligations(
         Scope::Whole,
     )
     .unwrap_or_default();
-    let gave_up = whole.iter().find(|o| o.kind == "unsupported_obligation");
-    if gave_up.is_none() && !whole.is_empty() {
+    let unsupported = whole.iter().find(|o| gave_up(o));
+    if !whole.is_empty() && unsupported.is_none_or(|o| o.kind == MISSING_MEASURE) {
         obligations.extend(whole);
         return;
     }
-    let (span, reason) = gave_up
+    let (span, reason) = unsupported
         .and_then(|o| Some((o.span, o.message.split_once(": ")?.1)))
         .unwrap_or((impl_decl.sig.span, "no counterexample fabricated"));
     obligations.push(ObligationResult {

@@ -220,6 +220,31 @@ fn test_verified_contracts() {
 }
 ```
 
+## Recursion
+
+A recursive function can use its own contract, as long as the recursion ends. Add `dec` with a value that gets smaller in every recursive call and never goes below zero:
+
+```trout
+pub fn steps(n: i64) -> i64
+  req n >= 0 && n <= 1_000
+  ens ret == n
+  dec n
+{
+    if n == 0 {
+        0
+    } else {
+        steps(n - 1) + 1
+    }
+}
+
+@test
+fn test_steps() {
+    assert_eq(steps(5), 5)
+}
+```
+
+Without `dec`, Trout reports `steps` as `unknown` and names the recursive call. If two functions call each other, both need a `dec`, and each call must lower the value. To walk through a slice with an index `i`, use `dec xs.len - i`.
+
 ## Test code is not verified
 
 `@test` and `@sim_test` code is not verified, so only test code may use it: a call, path or method call from any other code (a function body, a `req`/`ens` contract, a `const` initializer or an impl member) to an `@test`/`@sim_test` function or a member of a test impl is rejected with `E0318`. Within the caller's own package, any name, path ending or method access that names a test function or test member is refused. Another package's test items are refused too, whether named by their qualified path or called as a method; a method call is refused when the name belongs to that package's test code and to no non-test method or field. A test name in one package never matches another package's local names. Non-test builds (`trout build`, `trout run`) do not contain test code at all, so a reference the check could miss fails to compile instead of running unverified code. Test code may call any code. A `spec` is a contract, never test code: `@test`/`@sim_test` on a `spec` is rejected with `E0318`, and a spec's attributes are part of its spec-lock closure.
