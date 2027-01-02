@@ -1,0 +1,926 @@
+// Bounded Unicode 17.0.0 UAX #15 normalization (NFC, NFD, NFKC, NFKD) and
+// quick checks (`std::unicode::norm`).
+//
+// Design invariants:
+// - Strictly explicit: never changes Str equality, hashing, identifiers, or
+//   case folding, and never silently inserts U+034F (CGJ) stream-safe marks.
+// - Caller-owned output (`@out ! Alloc(out)`) and scratch (`! Alloc(scratch)`)
+//   with explicit UTF-8 byte and segment scalar limits; preserves input on failure.
+// - Non-quadratic on long combining runs: O(m) stable counting sort on
+//   Canonical_Combining_Class (1..=254) for runs > 16 and O(m) single-pass
+//   two-pointer canonical composition with UAX #15 blocking.
+// - Algorithmic Hangul syllable decomposition/composition per Unicode §3.12.
+// - Lives in its own submodule + norm_tables so programs that do not call
+//   normalization retain zero normalization tables.
+use std::text
+
+use std::unicode::norm_tables
+
+/// Default maximum normalized UTF-8 output length in bytes (1 MiB).
+pub const DEFAULT_MAX_OUTPUT_BYTES: i64 = 1048576
+
+/// Default maximum decomposed scalars buffered in a single starter segment.
+pub const DEFAULT_MAX_SEGMENT_SCALARS: i64 = 4096
+
+/// Fixed upper bound for the iterative recursive decomposition work stack.
+/// Unicode 17.0.0 maximum recursive decomposition depth is 3 and maximum
+/// single-scalar compatibility expansion length is 18.
+pub const MAX_DECOMP_STACK: i64 = 32
+
+// Hangul syllable constants (Unicode Standard §3.12).
+const HANGUL_S_BASE: i64 = 44032
+
+const HANGUL_L_BASE: i64 = 4352
+
+const HANGUL_V_BASE: i64 = 4449
+
+const HANGUL_T_BASE: i64 = 4519
+
+const HANGUL_L_COUNT: i64 = 19
+
+const HANGUL_V_COUNT: i64 = 21
+
+const HANGUL_T_COUNT: i64 = 28
+
+const HANGUL_N_COUNT: i64 = 588
+
+const HANGUL_S_COUNT: i64 = 11172
+
+/// Unicode normalization form (UAX #15).
+pub enum NormForm {
+    Nfc,
+    Nfd,
+    Nfkc,
+    Nfkd,
+}
+
+/// Three-valued UAX #15 quick-check verdict.
+pub enum QuickCheck {
+    QcYes,
+    QcNo,
+    QcMaybe,
+}
+
+/// Errors returned by bounded normalization and normalized-state checks.
+pub enum NormError {
+    OutputLimitExceeded,
+    SegmentLimitExceeded,
+    ScratchPoolFull,
+    OutputPoolFull,
+    InvalidLimits,
+}
+
+/// Explicit resource bounds enforced during normalization.
+pub struct NormLimits {
+    pub max_output_bytes: i64,
+    pub max_segment_scalars: i64,
+}
+
+/// Returns default bounded normalization limits (1 MiB output, 4096 scalars/segment).
+pub fn default_norm_limits() -> NormLimits {
+    NormLimits { max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES, max_segment_scalars: DEFAULT_MAX_SEGMENT_SCALARS }
+}
+
+/// Pinned UCD.zip SHA-256 digest used to generate the normalization tables.
+pub fn normalization_source_sha256() -> Str {
+    norm_tables::source_sha256()
+}
+
+// --- Table decoding helpers ---
+fn word(data: Str, at: i64) -> i64 {
+    let high = (core::octet(data, at) - 48) * 64 + core::octet(data, at + 1) - 48
+    let low = (core::octet(data, at + 2) - 48) * 64 + core::octet(data, at + 3) - 48
+    high * 4096 + low
+}
+
+fn lookup_range(data: Str, cp: i64) -> i64 {
+    let mut lo = 0
+    let mut hi = data.len / 8
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if word(data, mid * 8) <= cp {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    word(data, lo * 8 + 4)
+}
+
+fn lookup_exact(index: Str, cp: i64) -> i64 {
+    let mut lo = 0
+    let mut hi = index.len / 8
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let key = word(index, mid * 8)
+        if key == cp {
+            return word(index, mid * 8 + 4)
+        } else if key < cp {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    -1
+}
+
+fn meta_of(cp: i64) -> i64 {
+    if cp < 128 {
+        0
+    } else {
+        lookup_range(norm_tables::meta(), cp)
+    }
+}
+
+fn ccc_of(cp: i64) -> i64 {
+    if cp < 128 {
+        0
+    } else {
+        meta_of(cp) & 255
+    }
+}
+
+fn is_hangul_syllable(cp: i64) -> bool {
+    cp >= HANGUL_S_BASE && cp < HANGUL_S_BASE + HANGUL_S_COUNT
+}
+
+fn is_compat_form(form: NormForm) -> bool {
+    match form {
+        Nfkc => true,
+        Nfkd => true,
+        Nfc => false,
+        Nfd => false,
+    }
+}
+
+fn is_composed_form(form: NormForm) -> bool {
+    match form {
+        Nfc => true,
+        Nfkc => true,
+        Nfd => false,
+        Nfkd => false,
+    }
+}
+
+fn qc_bits_for(meta: i64, form: NormForm) -> i64 {
+    let shift = match form {
+        Nfc => norm_tables::NFC_QC_SHIFT,
+        Nfd => norm_tables::NFD_QC_SHIFT,
+        Nfkc => norm_tables::NFKC_QC_SHIFT,
+        Nfkd => norm_tables::NFKD_QC_SHIFT,
+    }
+    (meta >> shift) & 3
+}
+
+/// Returns the Unicode 17.0.0 Canonical_Combining_Class (0..=254) of `c`.
+pub fn combining_class(c: text::Char) -> u8 {
+    ccc_of(c.as_i64()) as u8
+}
+
+/// Returns true if `c` has `Full_Composition_Exclusion=Yes` in Unicode 17.0.0.
+pub fn is_composition_excluded(c: text::Char) -> bool {
+    (meta_of(c.as_i64()) & norm_tables::FULL_COMP_EXCLUSION) != 0
+}
+
+/// Returns the single-scalar UAX #15 quick-check property for `c` under `form`.
+pub fn quick_check_char(form: NormForm, c: text::Char) -> QuickCheck {
+    let q = qc_bits_for(meta_of(c.as_i64()), form)
+    if q == norm_tables::QC_NO {
+        QcNo
+    } else if q == norm_tables::QC_MAYBE {
+        QcMaybe
+    } else {
+        QcYes
+    }
+}
+
+/// Performs a zero-allocation UAX #15 quick check on `s` under `form`.
+/// Returns `QcYes` when guaranteed normalized, `QcNo` when guaranteed not
+/// normalized, and `QcMaybe` when NFC/NFKC composition must be verified.
+pub fn quick_check(form: NormForm, s: Str) -> QuickCheck {
+    let mut at = 0
+    let mut last_ccc = 0
+    let mut saw_maybe = false
+    while at < s.len {
+        let lead = core::octet(s, at)
+        if lead < 128 {
+            last_ccc = 0
+            at += 1
+        } else {
+            let cp = text::decode[Str](s, at)
+            let m = meta_of(cp)
+            let c = m & 255
+            if c != 0 && last_ccc > c {
+                return QcNo
+            }
+            let q = qc_bits_for(m, form)
+            if q == norm_tables::QC_NO {
+                return QcNo
+            }
+            if q == norm_tables::QC_MAYBE {
+                saw_maybe = true
+            }
+            last_ccc = c
+            at += text::lead_width(lead)
+        }
+    }
+    if saw_maybe {
+        QcMaybe
+    } else {
+        QcYes
+    }
+}
+
+// --- Algorithmic Hangul & canonical composition lookup ---
+fn compose_pair(first: i64, second: i64) -> i64 {
+    // Hangul L + V -> LV.
+    if first >= HANGUL_L_BASE && first < HANGUL_L_BASE + HANGUL_L_COUNT && second >= HANGUL_V_BASE && second < HANGUL_V_BASE + HANGUL_V_COUNT {
+        let l_idx = first - HANGUL_L_BASE
+        let v_idx = second - HANGUL_V_BASE
+        return HANGUL_S_BASE + (l_idx * HANGUL_V_COUNT + v_idx) * HANGUL_T_COUNT
+    }
+    // Hangul LV + T -> LVT.
+    if is_hangul_syllable(first) && ((first - HANGUL_S_BASE) % HANGUL_T_COUNT) == 0 && second > HANGUL_T_BASE && second < HANGUL_T_BASE + HANGUL_T_COUNT {
+        return first + (second - HANGUL_T_BASE)
+    }
+    // Binary search sorted 12-byte (first, second, composed) records.
+    let pairs = norm_tables::comp_pairs()
+    let mut lo = 0
+    let mut hi = pairs.len / 12
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let off = mid * 12
+        let k1 = word(pairs, off)
+        if k1 < first {
+            lo = mid + 1
+        } else if k1 > first {
+            hi = mid
+        } else {
+            let k2 = word(pairs, off + 4)
+            if k2 < second {
+                lo = mid + 1
+            } else if k2 > second {
+                hi = mid
+            } else {
+                return word(pairs, off + 8)
+            }
+        }
+    }
+    -1
+}
+
+// --- Bounded iterative recursive decomposition ---
+fn get_i64(xs: Slice[i64], idx: i64) -> i64 {
+    match core::get(xs, idx) {
+        Some(v) => v,
+        None => 0,
+    }
+}
+
+fn set_i64(mut xs: Slice[i64], idx: i64, v: i64) {
+    if idx >= 0 && idx < xs.len {
+        xs[idx] = v
+    }
+}
+
+// Expands a single scalar `cp` recursively into `out_buf[0..out_len]` using
+// a bounded fixed-size work stack (`MAX_DECOMP_STACK = 32`).
+fn decompose_scalar(cp: i64, compat: bool, mut out_buf: Slice[i64]) -> i64 {
+    if cp < 128 {
+        set_i64(mut out_buf, 0, cp)
+        return 1
+    }
+    if is_hangul_syllable(cp) {
+        let si = cp - HANGUL_S_BASE
+        let l = HANGUL_L_BASE + si / HANGUL_N_COUNT
+        let v = HANGUL_V_BASE + (si % HANGUL_N_COUNT) / HANGUL_T_COUNT
+        let t = si % HANGUL_T_COUNT
+        set_i64(mut out_buf, 0, l)
+        set_i64(mut out_buf, 1, v)
+        if t == 0 {
+            return 2
+        }
+        set_i64(mut out_buf, 2, HANGUL_T_BASE + t)
+        return 3
+    }
+    let m0 = meta_of(cp)
+    let has_c0 = (m0 & norm_tables::HAS_CANON) != 0
+    let has_k0 = compat && (m0 & norm_tables::HAS_COMPAT) != 0
+    if !has_c0 && !has_k0 {
+        set_i64(mut out_buf, 0, cp)
+        return 1
+    }
+    pool work_pool = StackPool::fixed(512)
+    let mut stack = match work_pool.try_alloc_slice[i64](MAX_DECOMP_STACK, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            set_i64(mut out_buf, 0, cp)
+            return 1
+        },
+    }
+    set_i64(mut stack, 0, cp)
+    let mut sp = 1
+    let mut out_len = 0
+    while sp > 0 {
+        sp -= 1
+        let x = get_i64(stack, sp)
+        if is_hangul_syllable(x) {
+            let si = x - HANGUL_S_BASE
+            set_i64(mut out_buf, out_len, HANGUL_L_BASE + si / HANGUL_N_COUNT)
+            set_i64(mut out_buf, out_len + 1, HANGUL_V_BASE + (si % HANGUL_N_COUNT) / HANGUL_T_COUNT)
+            let t = si % HANGUL_T_COUNT
+            if t == 0 {
+                out_len += 2
+            } else {
+                set_i64(mut out_buf, out_len + 2, HANGUL_T_BASE + t)
+                out_len += 3
+            }
+        } else {
+            let mx = meta_of(x)
+            let is_canon = (mx & norm_tables::HAS_CANON) != 0
+            let is_compat = !is_canon && compat && (mx & norm_tables::HAS_COMPAT) != 0
+            if is_canon {
+                let entry = lookup_exact(norm_tables::canon_index(), x)
+                let off = entry / 32
+                let count = entry % 32
+                let dat = norm_tables::canon_data()
+                let mut k = count - 1
+                while k >= 0 {
+                    set_i64(mut stack, sp, word(dat, (off + k) * 4))
+                    sp += 1
+                    k -= 1
+                }
+            } else if is_compat {
+                let entry = lookup_exact(norm_tables::compat_index(), x)
+                let off = entry / 32
+                let count = entry % 32
+                let dat = norm_tables::compat_data()
+                let mut k = count - 1
+                while k >= 0 {
+                    set_i64(mut stack, sp, word(dat, (off + k) * 4))
+                    sp += 1
+                    k -= 1
+                }
+            } else {
+                set_i64(mut out_buf, out_len, x)
+                out_len += 1
+            }
+        }
+    }
+    out_len
+}
+
+fn is_segment_boundary(cp: i64, do_compose: bool) -> bool {
+    if cp < 128 {
+        return true
+    }
+    let m = meta_of(cp)
+    if (m & 255) != 0 {
+        return false
+    }
+    if !do_compose {
+        return true
+    }
+    (m & norm_tables::MAY_COMPOSE_SECOND) == 0
+}
+
+// --- Non-quadratic stable canonical ordering (UAX #15 §D109) ---
+// Insertion sort for tiny runs (<= 16 marks): zero auxiliary buffer scan.
+fn insertion_sort_run(mut seg: Slice[i64], lo: i64, hi: i64) {
+    let mut i = lo + 1
+    while i < hi {
+        let key = get_i64(seg, i)
+        let key_ccc = ccc_of(key)
+        let mut j = i
+        while j > lo && ccc_of(get_i64(seg, j - 1)) > key_ccc {
+            set_i64(mut seg, j, get_i64(seg, j - 1))
+            j -= 1
+        }
+        set_i64(mut seg, j, key)
+        i += 1
+    }
+}
+
+// Stable O(m + 256) counting sort on Canonical_Combining_Class (1..=254) for
+// runs longer than 16 marks, eliminating O(m^2) blowup on long combining runs.
+fn counting_sort_run(mut seg: Slice[i64], mut tmp: Slice[i64], lo: i64, hi: i64) {
+    pool count_pool = StackPool::fixed(2560)
+    let mut counts = count_pool.alloc_slice[i64](256, 0)
+    let mut min_c = 255
+    let mut max_c = 0
+    for i in lo..hi {
+        let c = ccc_of(get_i64(seg, i))
+        set_i64(mut counts, c, get_i64(counts, c) + 1)
+        if c < min_c {
+            min_c = c
+        }
+        if c > max_c {
+            max_c = c
+        }
+    }
+    let mut acc = 0
+    let mut c = min_c
+    while c <= max_c {
+        let n = get_i64(counts, c)
+        set_i64(mut counts, c, acc)
+        acc += n
+        c += 1
+    }
+    for i in lo..hi {
+        let cp = get_i64(seg, i)
+        let cc = ccc_of(cp)
+        let dst = get_i64(counts, cc)
+        set_i64(mut tmp, dst, cp)
+        set_i64(mut counts, cc, dst + 1)
+    }
+    let len = hi - lo
+    for k in 0..len {
+        set_i64(mut seg, lo + k, get_i64(tmp, k))
+    }
+}
+
+fn canonical_order_segment(mut seg: Slice[i64], mut tmp: Slice[i64], seg_len: i64) {
+    let mut i = 0
+    while i < seg_len {
+        if ccc_of(get_i64(seg, i)) == 0 {
+            i += 1
+        } else {
+            let mut j = i + 1
+            let mut sorted = true
+            let mut prev_c = ccc_of(get_i64(seg, i))
+            while j < seg_len {
+                let c = ccc_of(get_i64(seg, j))
+                if c == 0 {
+                    break
+                }
+                if c < prev_c {
+                    sorted = false
+                }
+                prev_c = c
+                j += 1
+            }
+            if !sorted {
+                if j - i <= 16 {
+                    insertion_sort_run(mut seg, i, j)
+                } else {
+                    counting_sort_run(mut seg, mut tmp, i, j)
+                }
+            }
+            i = j
+        }
+    }
+}
+
+// Single-pass O(m) canonical composition with UAX #15 §D105 blocking.
+fn compose_segment(mut seg: Slice[i64], seg_len: i64) -> i64 {
+    let mut write_pos = 0
+    let mut starter_idx = -1
+    let mut last_ccc = 0
+    for read_pos in 0..seg_len {
+        let c = get_i64(seg, read_pos)
+        let cc = ccc_of(c)
+        let mut composed = false
+        if starter_idx >= 0 && (last_ccc == 0 || last_ccc < cc) {
+            let merged = compose_pair(get_i64(seg, starter_idx), c)
+            if merged >= 0 {
+                set_i64(mut seg, starter_idx, merged)
+                composed = true
+            }
+        }
+        if !composed {
+            set_i64(mut seg, write_pos, c)
+            if cc == 0 {
+                starter_idx = write_pos
+                last_ccc = 0
+            } else {
+                last_ccc = cc
+            }
+            write_pos += 1
+        }
+    }
+    write_pos
+}
+
+fn finalize_segment(mut seg: Slice[i64], mut tmp: Slice[i64], seg_len: i64, do_compose: bool) -> i64 {
+    if seg_len <= 1 {
+        return seg_len
+    }
+    canonical_order_segment(mut seg, mut tmp, seg_len)
+    if do_compose {
+        compose_segment(mut seg, seg_len)
+    } else {
+        seg_len
+    }
+}
+
+fn segment_utf8_bytes(seg: Slice[i64], seg_len: i64) -> i64 {
+    let mut total = 0
+    for i in 0..seg_len {
+        total += text::utf8_len_scalar(get_i64(seg, i) as u32)
+    }
+    total
+}
+
+fn write_segment_utf8(seg: Slice[i64], seg_len: i64, mut dst: Bytes, start_pos: i64) -> i64 {
+    let mut pos = start_pos
+    for i in 0..seg_len {
+        match text::char_from_u32(get_i64(seg, i) as u32) {
+            Some(ch) => {
+                match text::encode_utf8(ch, mut dst, pos) {
+                    Some(n) => {
+                        pos += n
+                    },
+                    None => {
+                    },
+                }
+            },
+            None => {
+            },
+        }
+    }
+    pos
+}
+
+fn segment_matches_source(seg: Slice[i64], seg_len: i64, s: Str, start_pos: i64) -> i64 {
+    let mut pos = start_pos
+    for i in 0..seg_len {
+        if pos >= s.len {
+            return -1
+        }
+        let lead = core::octet(s, pos)
+        let cp = if lead < 128 {
+            lead
+        } else {
+            text::decode[Str](s, pos)
+        }
+        if cp != get_i64(seg, i) {
+            return -1
+        }
+        pos += if lead < 128 {
+            1
+        } else {
+            text::lead_width(lead)
+        }
+    }
+    pos
+}
+
+// Read-only pre-scan computing the exact maximum segment scalar count in `s`
+// with zero caller-pool allocation.
+fn measure_max_segment(form: NormForm, s: Str, max_allowed: i64) -> Result[i64, NormError] {
+    let compat = is_compat_form(form)
+    let do_compose = is_composed_form(form)
+    pool decomp_pool = StackPool::fixed(512)
+    let mut decomp = match decomp_pool.try_alloc_slice[i64](MAX_DECOMP_STACK, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(ScratchPoolFull),
+    }
+    let mut cur_seg = 0
+    let mut max_seg = 0
+    let mut at = 0
+    while at < s.len {
+        let lead = core::octet(s, at)
+        if lead < 128 {
+            if cur_seg > max_seg {
+                max_seg = cur_seg
+            }
+            cur_seg = 1
+            if cur_seg > max_allowed {
+                return Err(SegmentLimitExceeded)
+            }
+            at += 1
+        } else {
+            let cp = text::decode[Str](s, at)
+            let dlen = decompose_scalar(cp, compat, mut decomp)
+            for k in 0..dlen {
+                let x = get_i64(decomp, k)
+                if cur_seg > 0 && is_segment_boundary(x, do_compose) {
+                    if cur_seg > max_seg {
+                        max_seg = cur_seg
+                    }
+                    cur_seg = 0
+                }
+                cur_seg += 1
+                if cur_seg > max_allowed {
+                    return Err(SegmentLimitExceeded)
+                }
+            }
+            at += text::lead_width(lead)
+        }
+    }
+    if cur_seg > max_seg {
+        max_seg = cur_seg
+    }
+    Ok(max_seg)
+}
+
+fn measure_output_bytes(form: NormForm, s: Str, max_output_bytes: i64, mut seg: Slice[i64], mut tmp: Slice[i64]) -> Result[i64, NormError] {
+    let compat = is_compat_form(form)
+    let do_compose = is_composed_form(form)
+    pool decomp_pool = StackPool::fixed(512)
+    let mut decomp = match decomp_pool.try_alloc_slice[i64](MAX_DECOMP_STACK, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(ScratchPoolFull),
+    }
+    let mut seg_len = 0
+    let mut total_bytes = 0
+    let mut at = 0
+    while at < s.len {
+        let lead = core::octet(s, at)
+        if lead < 128 {
+            if seg_len > 0 {
+                let final_len = finalize_segment(mut seg, mut tmp, seg_len, do_compose)
+                let add = segment_utf8_bytes(seg, final_len)
+                if add > max_output_bytes - total_bytes {
+                    return Err(OutputLimitExceeded)
+                }
+                total_bytes += add
+                seg_len = 0
+            }
+            set_i64(mut seg, 0, lead)
+            seg_len = 1
+            at += 1
+        } else {
+            let cp = text::decode[Str](s, at)
+            let dlen = decompose_scalar(cp, compat, mut decomp)
+            for k in 0..dlen {
+                let x = get_i64(decomp, k)
+                if seg_len > 0 && is_segment_boundary(x, do_compose) {
+                    let final_len = finalize_segment(mut seg, mut tmp, seg_len, do_compose)
+                    let add = segment_utf8_bytes(seg, final_len)
+                    if add > max_output_bytes - total_bytes {
+                        return Err(OutputLimitExceeded)
+                    }
+                    total_bytes += add
+                    seg_len = 0
+                }
+                set_i64(mut seg, seg_len, x)
+                seg_len += 1
+            }
+            at += text::lead_width(lead)
+        }
+    }
+    if seg_len > 0 {
+        let final_len = finalize_segment(mut seg, mut tmp, seg_len, do_compose)
+        let add = segment_utf8_bytes(seg, final_len)
+        if add > max_output_bytes - total_bytes {
+            return Err(OutputLimitExceeded)
+        }
+        total_bytes += add
+    }
+    Ok(total_bytes)
+}
+
+fn emit_normalized_utf8(form: NormForm, s: Str, mut seg: Slice[i64], mut tmp: Slice[i64], mut dst: Bytes) -> i64 {
+    let compat = is_compat_form(form)
+    let do_compose = is_composed_form(form)
+    pool decomp_pool = StackPool::fixed(512)
+    let mut decomp = match decomp_pool.try_alloc_slice[i64](MAX_DECOMP_STACK, 0) {
+        Ok(b) => b,
+        Err(_) => return 0,
+    }
+    let mut seg_len = 0
+    let mut out_pos = 0
+    let mut at = 0
+    while at < s.len {
+        let lead = core::octet(s, at)
+        if lead < 128 {
+            if seg_len > 0 {
+                let final_len = finalize_segment(mut seg, mut tmp, seg_len, do_compose)
+                out_pos = write_segment_utf8(seg, final_len, mut dst, out_pos)
+                seg_len = 0
+            }
+            set_i64(mut seg, 0, lead)
+            seg_len = 1
+            at += 1
+        } else {
+            let cp = text::decode[Str](s, at)
+            let dlen = decompose_scalar(cp, compat, mut decomp)
+            for k in 0..dlen {
+                let x = get_i64(decomp, k)
+                if seg_len > 0 && is_segment_boundary(x, do_compose) {
+                    let final_len = finalize_segment(mut seg, mut tmp, seg_len, do_compose)
+                    out_pos = write_segment_utf8(seg, final_len, mut dst, out_pos)
+                    seg_len = 0
+                }
+                set_i64(mut seg, seg_len, x)
+                seg_len += 1
+            }
+            at += text::lead_width(lead)
+        }
+    }
+    if seg_len > 0 {
+        let final_len = finalize_segment(mut seg, mut tmp, seg_len, do_compose)
+        out_pos = write_segment_utf8(seg, final_len, mut dst, out_pos)
+    }
+    out_pos
+}
+
+fn check_segments_equal(form: NormForm, s: Str, mut seg: Slice[i64], mut tmp: Slice[i64]) -> bool {
+    let compat = is_compat_form(form)
+    let do_compose = is_composed_form(form)
+    pool decomp_pool = StackPool::fixed(512)
+    let mut decomp = match decomp_pool.try_alloc_slice[i64](MAX_DECOMP_STACK, 0) {
+        Ok(b) => b,
+        Err(_) => return false,
+    }
+    let mut seg_len = 0
+    let mut orig_pos = 0
+    let mut at = 0
+    while at < s.len {
+        let lead = core::octet(s, at)
+        if lead < 128 {
+            if seg_len > 0 {
+                let final_len = finalize_segment(mut seg, mut tmp, seg_len, do_compose)
+                orig_pos = segment_matches_source(seg, final_len, s, orig_pos)
+                if orig_pos < 0 {
+                    return false
+                }
+                seg_len = 0
+            }
+            set_i64(mut seg, 0, lead)
+            seg_len = 1
+            at += 1
+        } else {
+            let cp = text::decode[Str](s, at)
+            let dlen = decompose_scalar(cp, compat, mut decomp)
+            for k in 0..dlen {
+                let x = get_i64(decomp, k)
+                if seg_len > 0 && is_segment_boundary(x, do_compose) {
+                    let final_len = finalize_segment(mut seg, mut tmp, seg_len, do_compose)
+                    orig_pos = segment_matches_source(seg, final_len, s, orig_pos)
+                    if orig_pos < 0 {
+                        return false
+                    }
+                    seg_len = 0
+                }
+                set_i64(mut seg, seg_len, x)
+                seg_len += 1
+            }
+            at += text::lead_width(lead)
+        }
+    }
+    if seg_len > 0 {
+        let final_len = finalize_segment(mut seg, mut tmp, seg_len, do_compose)
+        orig_pos = segment_matches_source(seg, final_len, s, orig_pos)
+        if orig_pos < 0 {
+            return false
+        }
+    }
+    orig_pos == s.len
+}
+
+fn copy_exact_str(mut out: @stack, s: Str) -> Result[Str, NormError] @out ! Alloc(out) {
+    if s.len == 0 {
+        return Ok("")
+    }
+    let mut buf = match Bytes::try_alloc(mut out, s.len, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(OutputPoolFull),
+    }
+    for i in 0..s.len {
+        buf[i] = core::octet(s, i) as u8
+    }
+    match Bytes::into_str_prefix(move buf, s.len) {
+        Ok(res) => Ok(res),
+        Err(_) => Err(OutputPoolFull),
+    }
+}
+
+/// Checks whether `s` is already normalized in `form` under explicit `limits`
+/// using caller-owned `scratch` (zero allocation when `quick_check` decides).
+pub fn is_normalized_with(mut scratch: @stack, form: NormForm, s: Str, limits: NormLimits) -> Result[bool, NormError] ! Alloc(scratch) {
+    if limits.max_output_bytes < 0 || limits.max_segment_scalars < 1 {
+        return Err(InvalidLimits)
+    }
+    match quick_check(form, s) {
+        QcYes => return Ok(true),
+        QcNo => return Ok(false),
+        QcMaybe => {
+        },
+    }
+    let max_seg = measure_max_segment(form, s, limits.max_segment_scalars)?
+    let mut seg = match scratch.try_alloc_slice[i64](max_seg, 0) {
+        Ok(buf) => buf,
+        Err(_) => return Err(ScratchPoolFull),
+    }
+    let tmp_len = if max_seg > 16 {
+        max_seg
+    } else {
+        1
+    }
+    let mut tmp = match scratch.try_alloc_slice[i64](tmp_len, 0) {
+        Ok(buf) => buf,
+        Err(_) => return Err(ScratchPoolFull),
+    }
+    Ok(check_segments_equal(form, s, mut seg, mut tmp))
+}
+
+/// Checks whether `s` is normalized in `form` using a bounded local scratch
+/// buffer (for segments up to 256 scalars; use `is_normalized_with` for larger
+/// combining runs with explicit caller-owned scratch).
+pub fn is_normalized(form: NormForm, s: Str) -> bool {
+    match quick_check(form, s) {
+        QcYes => return true,
+        QcNo => return false,
+        QcMaybe => {
+        },
+    }
+    pool local_scratch = StackPool::fixed(4608)
+    let lim = NormLimits { max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES, max_segment_scalars: 256 }
+    match is_normalized_with(mut local_scratch, form, s, lim) {
+        Ok(v) => v,
+        Err(_) => false,
+    }
+}
+
+pub fn is_nfc(s: Str) -> bool {
+    is_normalized(Nfc, s)
+}
+
+pub fn is_nfd(s: Str) -> bool {
+    is_normalized(Nfd, s)
+}
+
+pub fn is_nfkc(s: Str) -> bool {
+    is_normalized(Nfkc, s)
+}
+
+pub fn is_nfkd(s: Str) -> bool {
+    is_normalized(Nfkd, s)
+}
+
+/// Normalizes `s` into `form` under explicit `limits`, allocating working
+/// state solely in `scratch` and the final exact-size UTF-8 string in `out`.
+/// Preserves `s` untouched on failure and never allocates from `out` if limits
+/// or scratch capacity fail.
+pub fn normalize_with(mut out: @stack, mut scratch: @stack, form: NormForm, s: Str, limits: NormLimits) -> Result[Str, NormError] @out ! Alloc(out), Alloc(scratch) {
+    if limits.max_output_bytes < 0 || limits.max_segment_scalars < 1 {
+        return Err(InvalidLimits)
+    }
+    if s.len == 0 {
+        return Ok("")
+    }
+    match quick_check(form, s) {
+        QcYes => {
+            if s.len > limits.max_output_bytes {
+                return Err(OutputLimitExceeded)
+            }
+            return copy_exact_str(mut out, s)
+        },
+        _ => {
+        },
+    }
+    let max_seg = measure_max_segment(form, s, limits.max_segment_scalars)?
+    let mut seg = match scratch.try_alloc_slice[i64](max_seg, 0) {
+        Ok(buf) => buf,
+        Err(_) => return Err(ScratchPoolFull),
+    }
+    let tmp_len = if max_seg > 16 {
+        max_seg
+    } else {
+        1
+    }
+    let mut tmp = match scratch.try_alloc_slice[i64](tmp_len, 0) {
+        Ok(buf) => buf,
+        Err(_) => return Err(ScratchPoolFull),
+    }
+    let total_bytes = measure_output_bytes(form, s, limits.max_output_bytes, mut seg, mut tmp)?
+    if total_bytes == 0 {
+        return Ok("")
+    }
+    let mut out_buf = match Bytes::try_alloc(mut out, total_bytes, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(OutputPoolFull),
+    }
+    let wrote = emit_normalized_utf8(form, s, mut seg, mut tmp, mut out_buf)
+    match Bytes::into_str_prefix(move out_buf, wrote) {
+        Ok(res) => Ok(res),
+        Err(_) => Err(OutputPoolFull),
+    }
+}
+
+/// Normalizes `s` into `form` using `default_norm_limits()`.
+pub fn normalize(mut out: @stack, mut scratch: @stack, form: NormForm, s: Str) -> Result[Str, NormError] @out ! Alloc(out), Alloc(scratch) {
+    normalize_with(mut out, mut scratch, form, s, default_norm_limits())
+}
+
+/// Normalizes `s` into Unicode Normalization Form C (NFC).
+pub fn nfc(mut out: @stack, mut scratch: @stack, s: Str) -> Result[Str, NormError] @out ! Alloc(out), Alloc(scratch) {
+    normalize(mut out, mut scratch, Nfc, s)
+}
+
+/// Normalizes `s` into Unicode Normalization Form D (NFD).
+pub fn nfd(mut out: @stack, mut scratch: @stack, s: Str) -> Result[Str, NormError] @out ! Alloc(out), Alloc(scratch) {
+    normalize(mut out, mut scratch, Nfd, s)
+}
+
+/// Normalizes `s` into Unicode Normalization Form KC (NFKC).
+pub fn nfkc(mut out: @stack, mut scratch: @stack, s: Str) -> Result[Str, NormError] @out ! Alloc(out), Alloc(scratch) {
+    normalize(mut out, mut scratch, Nfkc, s)
+}
+
+/// Normalizes `s` into Unicode Normalization Form KD (NFKD).
+pub fn nfkd(mut out: @stack, mut scratch: @stack, s: Str) -> Result[Str, NormError] @out ! Alloc(out), Alloc(scratch) {
+    normalize(mut out, mut scratch, Nfkd, s)
+}
